@@ -939,8 +939,11 @@ impl CanvasView {
         self.paths.borrow_mut().clear();
         self.labels.borrow_mut().clear();
         self.hovered = None;
-        let now = cx.background_executor().now();
-        self.changes.arrived(&self.file, &file, now);
+        // With change marks off, a card another program added is simply there.
+        if cx.global::<Config>().changes {
+            let now = cx.background_executor().now();
+            self.changes.arrived(&self.file, &file, now);
+        }
         self.file = file;
         self.read_again(cx);
         self.want_files(cx);

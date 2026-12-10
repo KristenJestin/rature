@@ -7,6 +7,7 @@
 //! font = "Geist"       # the text read; Geist and Geist Mono are bundled
 //! code_font = "Geist Mono"
 //! font_size = 16
+//! changes = false     # true: a file or canvas read again shows what changed since
 //! ```
 
 use std::path::PathBuf;
@@ -24,6 +25,9 @@ pub struct Config {
     pub font: String,
     pub code_font: String,
     pub font_size: f32,
+    /// Whether a Markdown file or a canvas read again shows what changed since it was last read
+    /// (or since git's `HEAD`). Off, it shows it as it is now, with no mark at all.
+    pub changes: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -43,6 +47,7 @@ impl Default for Config {
             font: typography::UI.into(),
             code_font: typography::MONO.into(),
             font_size: 16.,
+            changes: false,
         }
     }
 }
@@ -109,5 +114,14 @@ mod tests {
         let config: Config = toml::from_str("font = \"Noto Sans\"\n").unwrap();
         assert_eq!(config.font, "Noto Sans");
         assert_eq!(config.code_font, "Geist Mono");
+    }
+
+    #[test]
+    fn change_marks_are_off_unless_asked_for() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.changes);
+        let config: Config = toml::from_str("changes = true\n").unwrap();
+        assert!(config.changes);
+        assert_eq!(config.font_size, 16.);
     }
 }

@@ -477,7 +477,7 @@ impl Reader {
             return;
         };
         let (load, compare) = (self.loads.next(), self.compares.next());
-        let (ink, baseline, cached) = (render::ink(cx), self.baseline, self.old.clone());
+        let (ink, baseline, cached) = (render::ink(cx), self.baseline(cx), self.old.clone());
         let work = cx.background_executor().spawn(async move {
             timing::mark("  file read begins, off the main thread");
             let done = load::load(path, ink, baseline, cached);
@@ -532,7 +532,8 @@ impl Reader {
         self.keep_typed_code(&content, cx);
         self.editable = editable;
         let opened = std::mem::take(&mut self.loading);
-        if !opened {
+        // With change marks off, a block another program added is simply there.
+        if !opened && self.baseline(cx).is_some() {
             let now = cx.background_executor().now();
             self.entrances.changed(&self.prints, &done.prints, now);
         }
@@ -703,7 +704,7 @@ impl Reader {
         let generation = self.compares.next();
         if let (Some(path), Content::Canvas(file)) = (self.path.clone(), &self.content) {
             let file = file.clone();
-            let (ink, baseline) = (render::ink(cx), self.baseline);
+            let (ink, baseline) = (render::ink(cx), self.baseline(cx));
             let work = cx.background_executor().spawn({
                 let file = file.clone();
                 async move { load::compare_canvas(&path, &file, &ink, baseline) }
@@ -726,7 +727,7 @@ impl Reader {
             return;
         };
         let doc = doc.clone();
-        let (ink, baseline, cached) = (render::ink(cx), self.baseline, self.old.clone());
+        let (ink, baseline, cached) = (render::ink(cx), self.baseline(cx), self.old.clone());
         let work = cx.background_executor().spawn({
             let doc = doc.clone();
             async move { load::compare(&path, &doc, &ink, baseline, cached) }
@@ -775,6 +776,18 @@ impl Reader {
                     self.canvas_changes = Some(Arc::default());
                 }
             }
+            // Shown as it is now, with no mark: that is what is read, and the tree's dot goes.
+            Against::Latest => {
+                let read = match (&self.content, &self.board) {
+                    (_, Some(board)) => Some(board.read(cx).as_read()),
+                    (Content::Markdown(doc), _) => Some(doc.source.clone()),
+                    _ => None,
+                };
+                if let (Some(path), Some(read)) = (self.path.clone(), read) {
+                    state::mark_read(&path, &read);
+                    cx.emit(ReaderEvent::MarkedRead(path));
+                }
+            }
             Against::NoHead => {
                 if self.baseline == Baseline::Head {
                     self.baseline = Baseline::LastRead;
@@ -817,6 +830,12 @@ impl Reader {
 
     fn changes(&self) -> Option<&Changes> {
         self.before.as_ref().map(|(_, c)| c)
+    }
+
+    /// What a Markdown file or a canvas is compared to: nothing while change marks are off
+    /// (`changes` in the config), which then shows it as it is now.
+    fn baseline(&self, cx: &App) -> Option<Baseline> {
+        cx.global::<Config>().changes.then_some(self.baseline)
     }
 
     /// What is kept of the file the reader leaves, for the next time it opens: what was typed
@@ -1249,7 +1268,7 @@ impl Reader {
     }
 
     fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_change(true, cx) {
+        if self.baseline(cx).is_none() || self.board_change(true, cx) {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
@@ -1257,7 +1276,7 @@ impl Reader {
     }
 
     fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.board_change(false, cx) {
+        if self.baseline(cx).is_none() || self.board_change(false, cx) {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
@@ -1314,6 +1333,9 @@ impl Reader {
     /// Compares to git's version, or back to what was read. Git is asked off the main thread:
     /// the answer is said once it is known.
     fn switch_baseline(&mut self, _: &SwitchBaseline, _: &mut Window, cx: &mut Context<Self>) {
+        if self.baseline(cx).is_none() {
+            return;
+        }
         self.baseline = match self.baseline {
             Baseline::LastRead => Baseline::Head,
             Baseline::Head => Baseline::LastRead,
