@@ -217,6 +217,12 @@ fn main() {
     check("script built the list", beds.contains("Number(4"), &beds);
     let icons = run.eval("document.querySelectorAll('svg').length");
     check("inline SVG icons", !icons.contains("Number(0"), &icons);
+    let refused_data = run.refused.iter().filter(|r| r.contains("data:")).count();
+    check(
+        "data: images not refused",
+        refused_data == 0,
+        format!("{refused_data} refused"),
+    );
 
     // A click on the button toggles the page's class.
     match run.centre("#toggle") {

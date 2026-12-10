@@ -542,8 +542,9 @@ impl WebViewDelegate for PageDelegate {
         if debug() {
             eprintln!("gpui-servo: page {}: load of {url}", self.id);
         }
-        // Left alone, the load goes on: the scheme's handler serves it, or refuses it.
-        if self.own(&url) {
+        // Left alone, the load goes on: the scheme's handler serves it, or refuses it. `data:`
+        // and `blob:` never leave the process: an inline <svg> is drawn as a `data:` image.
+        if self.own(&url) || matches!(url.scheme(), "data" | "blob") {
             return;
         }
         self.send(PageEvent::Refused(format!(
