@@ -21,8 +21,9 @@ export HOME=$D/home XDG_RUNTIME_DIR=$D/runtime XDG_STATE_HOME=$D/state XDG_CONFI
   XDG_CACHE_HOME=$D/cache
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 
+# --debug lets weston-screenshooter take its screenshots; --fake-seat gives GPUI the seat it needs.
 XDG_RUNTIME_DIR=$D/wrun weston --backend=headless --renderer=pixman --xwayland --shell=kiosk \
-  --socket=wl-rature --width=$W --height=$H >"$D/weston.log" 2>&1 &
+  --fake-seat --debug --socket=wl-rature --width=$W --height=$H >"$D/weston.log" 2>&1 &
 WPID=$!
 for _ in $(seq 50); do grep -q 'xserver listening on display' "$D/weston.log" && break; sleep 0.2; done
 DISP=$(grep -o 'listening on display :[0-9]*' "$D/weston.log" | head -1 | grep -o ':[0-9]*')
@@ -37,7 +38,7 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=$D/bus
 shot() {
   rm -f "$D"/wayland-screenshot*.png
   (cd "$D" && XDG_RUNTIME_DIR=$D/wrun WAYLAND_DISPLAY=wl-rature weston-screenshooter >/dev/null 2>&1)
-  cp "$D"/wayland-screenshot*.png "$OUT/$1.png" 2>/dev/null && echo "shot $1"
+  cp "$D"/wayland-screenshot*.png "$OUT/$1.png" 2>/dev/null && echo "shot $1" || echo "no shot $1"
 }
 keys() { DISPLAY=$DISP python3 "$here/xkeys.py" "$@"; }
 
@@ -59,3 +60,4 @@ keys escape r
 sleep 2
 shot 5-source-again
 kill -0 "$APID" 2>/dev/null && echo "rature still running" || echo "rature ended"
+echo "--- weston"; tail -n 15 "$D/weston.log"
