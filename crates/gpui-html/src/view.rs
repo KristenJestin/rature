@@ -31,6 +31,9 @@ impl EventEmitter<HtmlEvent> for HtmlView {}
 /// burst of writes, is taken once.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// While a page animates, a frame at most this often: a display's refresh.
+const FRAME: Duration = Duration::from_millis(16);
+
 /// Set, each frame's cost goes to the standard error.
 const TIMING: &str = "GPUI_HTML_TIMING";
 
@@ -65,6 +68,11 @@ pub struct HtmlView {
     watched: HashSet<PathBuf>,
     /// Style sheets loaded again: each time a new query, so that Blitz loads it.
     reloads: u64,
+    /// The application's reduced motion, which the page's animations follow.
+    reduce: bool,
+    /// The next frame of an animation, waited for.
+    ticking: Option<Task<()>>,
+    frame_started: Option<std::time::Instant>,
     failed: Option<String>,
     focus: FocusHandle,
     raster: Option<Rasterizer>,
@@ -147,6 +155,9 @@ impl HtmlView {
             watcher,
             watched: HashSet::new(),
             reloads: 0,
+            reduce: cx.reduce_motion(),
+            ticking: None,
+            frame_started: None,
             failed,
             focus: cx.focus_handle(),
             raster,
@@ -181,6 +192,9 @@ impl HtmlView {
         });
         match opened {
             Ok(mut page) => {
+                if self.reduce {
+                    page.set_reduced_motion(true);
+                }
                 page.poll();
                 self.page = Some(page);
                 self.failed = None;
@@ -318,12 +332,30 @@ impl HtmlView {
         }
         if let Some(painted) = self.raster.as_ref().and_then(Rasterizer::take) {
             self.in_flight = false;
+            let animating = painted.animating;
             self.show(painted);
             changed = true;
+            if animating {
+                self.next_frame(cx);
+            }
         }
         if changed {
             cx.notify();
         }
+    }
+
+    /// An animation or a transition goes on: the next frame, no sooner than a display's refresh
+    /// after the last one began. At rest, none.
+    fn next_frame(&mut self, cx: &mut Context<Self>) {
+        let wait = FRAME.saturating_sub(self.frame_started.map_or(FRAME, |t| t.elapsed()));
+        self.ticking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.dirty = true;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn show(&mut self, painted: Painted) {
@@ -341,9 +373,6 @@ impl HtmlView {
             );
         }
         self.last = Some(cost);
-        if painted.animating {
-            self.dirty = true;
-        }
         let Some(pixels) =
             ::image::RgbaImage::from_raw(painted.width, painted.height, painted.bgra)
         else {
@@ -369,6 +398,7 @@ impl HtmlView {
         let (Some(page), Some(raster)) = (&mut self.page, &self.raster) else {
             return;
         };
+        self.frame_started = Some(std::time::Instant::now());
         let recorded = page.record();
         self.generation += 1;
         raster.send(self.generation, recorded);
@@ -522,6 +552,14 @@ impl Render for HtmlView {
                     window.drop_image(image).ok();
                 }
             }));
+        }
+        let reduce = cx.reduce_motion();
+        if reduce != self.reduce {
+            self.reduce = reduce;
+            if let Some(page) = &mut self.page {
+                page.set_reduced_motion(reduce);
+            }
+            self.dirty = true;
         }
         self.draw();
         if let Some(failed) = &self.failed {

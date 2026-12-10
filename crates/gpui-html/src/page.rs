@@ -261,12 +261,30 @@ const PRELUDE: &str = r##"(function () {
   };
   // A change of the file's <style> elements alone: their new text, in place, no script run again.
   globalThis.__gpuiHtmlSetStyles = function (texts) {
-    var styles = document.querySelectorAll("style");
+    var all = document.querySelectorAll("style");
+    var styles = [];
+    for (var j = 0; j < all.length; j++) { if (all[j].id !== REDUCE) styles.push(all[j]); }
     if (styles.length !== texts.length) return false;
     for (var i = 0; i < styles.length; i++) {
       if (styles[i].textContent !== texts[i]) styles[i].textContent = texts[i];
     }
     return true;
+  };
+  // Reduced motion: Blitz tells every page `prefers-reduced-motion: no-preference`, so the page
+  // cannot be asked; its animations and transitions are made to end at once instead.
+  var REDUCE = "__gpui-html-reduce-motion";
+  globalThis.__gpuiHtmlReduceMotion = function (on) {
+    var style = document.getElementById(REDUCE);
+    if (on && !style) {
+      style = document.createElement("style");
+      style.id = REDUCE;
+      style.textContent = "*, *::before, *::after { animation-duration: 0s !important; " +
+        "animation-delay: 0s !important; animation-iteration-count: 1 !important; " +
+        "transition-duration: 0s !important; transition-delay: 0s !important; }";
+      (document.head || document.documentElement).appendChild(style);
+    } else if (!on && style) {
+      style.parentNode.removeChild(style);
+    }
   };
   // A style sheet changed on disk: each <link> to it loads it again. How many did.
   globalThis.__gpuiHtmlReloadSheet = function (url, n) {
@@ -512,6 +530,12 @@ impl Page {
     /// Where the page asked to go since this was last called: links followed, `location` set.
     pub fn take_navigations(&self) -> Vec<Url> {
         std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Reduced motion: the page's CSS animations and transitions end at once.
+    pub fn set_reduced_motion(&mut self, reduce: bool) {
+        self.doc.eval(&format!("__gpuiHtmlReduceMotion({reduce})"));
+        self.keep_errors();
     }
 
     /// What `prefers-color-scheme` tells the page.

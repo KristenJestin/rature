@@ -471,6 +471,103 @@ fn a_page_that_listens_on_the_document_hears_its_clicks_and_keys() {
     );
 }
 
+fn between(value: u8, low: u8, high: u8) -> bool {
+    (low..=high).contains(&value)
+}
+
+/// The top left of an element, in CSS pixels.
+fn corner(page: &mut Page, selector: &str) -> (f32, f32) {
+    let found = ask(
+        page,
+        &format!(
+            "(function () {{ var r = document.querySelector({selector:?}).getBoundingClientRect(); return r.left + ',' + r.top; }})()"
+        ),
+    );
+    let (x, y) = found.split_once(',').unwrap();
+    (x.parse().unwrap(), y.parse().unwrap())
+}
+
+/// The fixture's transitions and animation last seconds, linear: a frame 4 s in is halfway.
+#[test]
+fn css_transitions_and_animations_are_drawn_between_their_ends() {
+    let mut page = open_named("motion.html");
+    let mut raster = Raster::new();
+    let pulse = centre(&mut page, "#pulse");
+    let (first, recorded) = Frame::of(&mut page, &mut raster);
+    assert!(
+        recorded.animating,
+        "an endless animation keeps the page drawing"
+    );
+    let before = first.at(pulse);
+    // A class added by a script starts two transitions; the pointer over a box, a third.
+    let go = centre(&mut page, "#go");
+    click(&mut page, go);
+    let _ = page.record();
+    let hover = centre(&mut page, "#hover");
+    let scroll = page.scroll();
+    page.handle(UiEventData::PointerMove(pointer(
+        At {
+            x: hover.0,
+            y: hover.1,
+        },
+        scroll,
+        MouseEventButton::Main,
+        MouseEventButtons::None,
+        Modifiers::empty(),
+    )));
+    let started = Instant::now();
+    let _ = page.record();
+    std::thread::sleep(Duration::from_millis(4000));
+    let (halfway, recorded) = Frame::of(&mut page, &mut raster);
+    halfway.save("motion-halfway");
+    let after = halfway.at(pulse);
+    let fade = halfway.at(centre(&mut page, "#fade"));
+    let hovered = halfway.at(hover);
+    let (left, top) = corner(&mut page, "#track");
+    let slid_in = halfway.at((left + 200., top + 30.));
+    let slid_from = halfway.at((left + 50., top + 30.));
+    println!(
+        "gpui-html cost: {:?} into the transitions: @keyframes rgba{before:?} then rgba{after:?}; \
+         opacity by a class rgba{fade:?}; :hover background rgba{hovered:?}; \
+         transform by a class: rgba{slid_from:?} where it was, rgba{slid_in:?} halfway",
+        started.elapsed()
+    );
+    assert!(recorded.animating);
+    assert_ne!(before, after, "the @keyframes animation did not move");
+    assert!(between(fade[0], 40, 215), "opacity not halfway: {fade:?}");
+    assert!(
+        between(hovered[0], 40, 215) && between(hovered[2], 40, 215),
+        "hover not halfway: {hovered:?}"
+    );
+    assert!(
+        slid_in[1] > slid_in[0].saturating_add(40) && is_white(slid_from),
+        "transform not halfway: {slid_from:?} {slid_in:?}"
+    );
+}
+
+#[test]
+fn a_page_at_rest_asks_for_no_frame() {
+    let mut page = open(SIZE);
+    let _ = page.record();
+    let recorded = page.record();
+    assert!(!recorded.animating);
+}
+
+#[test]
+fn with_reduced_motion_transitions_and_animations_end_at_once() {
+    let mut page = open_named("motion.html");
+    page.set_reduced_motion(true);
+    let mut raster = Raster::new();
+    let _ = Frame::of(&mut page, &mut raster);
+    let go = centre(&mut page, "#go");
+    click(&mut page, go);
+    let _ = page.record();
+    let (frame, recorded) = Frame::of(&mut page, &mut raster);
+    let fade = frame.at(centre(&mut page, "#fade"));
+    assert!(fade[0] < 20, "the fade did not end at once: {fade:?}");
+    assert!(!recorded.animating, "still animating with reduced motion");
+}
+
 #[test]
 fn an_icon_styled_by_a_class_alone_is_drawn_as_its_class_says() {
     let mut page = open(SIZE);

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kettle timer</title>
+<style>
+  /* Slow and linear, so that a frame taken halfway shows the state halfway. */
+  body { margin: 0; padding: 20px; font-family: sans-serif; background: rgb(255, 255, 255); }
+  .box { width: 200px; height: 80px; margin-bottom: 12px; }
+  #hover { background: rgb(0, 0, 255); transition: background-color 8s linear; }
+  #hover:hover { background: rgb(255, 0, 0); }
+  #fade { background: rgb(0, 0, 0); opacity: 0; transition: opacity 8s linear; }
+  #fade.on { opacity: 1; }
+  #track { width: 400px; height: 60px; margin-bottom: 12px; }
+  #slide { width: 100px; height: 60px; background: rgb(0, 128, 0); transform: translateX(0); transition: transform 8s linear; }
+  #slide.on { transform: translateX(300px); }
+  #pulse { animation: pulse 4s linear infinite alternate; }
+  @keyframes pulse { from { background: rgb(255, 255, 0); } to { background: rgb(0, 255, 255); } }
+</style>
+</head>
+<body>
+  <div id="hover" class="box"></div>
+  <div id="fade" class="box"></div>
+  <div id="track"><div id="slide"></div></div>
+  <div id="pulse" class="box"></div>
+  <button id="go" type="button">Boil</button>
+  <script>
+    'use strict';
+    // An invented kettle timer: a click starts two transitions, by adding a class.
+    document.getElementById('go').addEventListener('click', function () {
+      document.getElementById('fade').classList.add('on');
+      document.getElementById('slide').classList.add('on');
+    });
+  </script>
+</body>
+</html>

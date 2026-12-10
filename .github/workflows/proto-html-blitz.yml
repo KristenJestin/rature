@@ -149,17 +149,31 @@ jobs:
             mkdir -p "$d"/home "$d"/runtime "$d"/state "$d"/config
             chmod 700 "$d"/*
             HOME=$d/home XDG_RUNTIME_DIR=$d/runtime XDG_STATE_HOME=$d/state XDG_CONFIG_HOME=$d/config \
-              RATURE_TIMING=1 GPUI_HTML_TIMING=1 dbus-run-session -- "$bin" "$page" > "$out/$name.log" 2>&1 &
+              RATURE_TIMING=1 GPUI_HTML_TIMING=1 dbus-run-session -- "$bin" "${PAGE:-$page}" > "$out/$name.log" 2>&1 &
             sleep 10
             if [ "$#" -gt 0 ]; then python3 tools/xkeys.py "$@" >> "$out/$name.log" 2>&1; sleep 4; fi
             # THEN: a change to the page's files once it is shown and clicked.
             if [ -n "${THEN:-}" ]; then sh -c "$THEN"; sleep 4; fi
             import -window root "$out/window-$name.png" || true
+            # CPU: the window's processor time and frames over 5 s, from here on. Vulkan is drawn
+            # on the CPU here (lavapipe): each frame costs more than with a graphics card.
+            if [ -n "${CPU:-}" ] && pid=$(pgrep -n -f -- "^$bin "); then
+              t0=$(awk '{print $14 + $15}' "/proc/$pid/stat")
+              f0=$(grep -c "gpui-html: frame" "$out/$name.log" || true)
+              sleep 5
+              t1=$(awk '{print $14 + $15}' "/proc/$pid/stat")
+              f1=$(grep -c "gpui-html: frame" "$out/$name.log" || true)
+              tick=$(getconf CLK_TCK)
+              echo "- $name: $(( (t1 - t0) * 100 / (5 * tick) ))% of one core, $(( (f1 - f0) / 5 )) page frames a second" >> "$out/cpu.md"
+            fi
             pkill -f rature-html-view || true
             sleep 2
           }
-          # An .html file opens as its page; v shows its source.
-          shot page
+          # An .html file opens as its page, at rest once its timers are done; v shows its source.
+          CPU=1 shot page
+          # Animations: the Boil button starts two 8 s transitions by a class, the first box
+          # one on :hover, and an endless @keyframes runs: captured about halfway, then measured.
+          PAGE="$PWD/tests/fixtures/html/motion.html" CPU=1 shot motion click:250,475 click:330,150
           shot source v
           # Its source clicked, the editor takes the keys: Alt-v still shows the page.
           shot from-editor v click:400,200 alt+v
@@ -177,7 +191,11 @@ jobs:
             echo
             echo "Rature's own theme here is dark: the page is told prefers-color-scheme: dark. The same page light, without a window: garden-before.png; dark: garden-dark.png."
             echo
-            for shot in page source from-editor clicked link restyled; do
+            echo "Processor, the page at rest (page) and animating (motion):"
+            echo
+            cat "$out/cpu.md" 2>/dev/null || echo "- not measured"
+            echo
+            for shot in page motion source from-editor clicked link restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo
