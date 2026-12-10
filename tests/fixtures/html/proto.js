@@ -13,6 +13,9 @@
     dot: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="9"/></svg>',
     box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>',
   };
+  // Lucide's way: no paint of their own, a class gives them their stroke.
+  const ring = '<circle cx="12" cy="12" r="9"/><polyline points="8 12 11 15 16 9"/>';
+  const plain = '<path d="M5 12h14"/><rect x="4" y="4" width="16" height="16" rx="2"/>';
 
   const list = document.getElementById('list');
   const panel = document.getElementById('panel');
@@ -32,6 +35,14 @@
 
   document.getElementById('icons').innerHTML =
     icons.leaf + icons.check + icons.sun + icons.box + icons.dot;
+  document.getElementById('classed').innerHTML =
+    '<svg class="i" viewBox="0 0 24 24">' + ring + '</svg>' +
+    '<svg class="i small" viewBox="0 0 24 24">' + plain + '</svg>';
+
+  const meeting = new Date(2026, 11, 4, 9, 0);
+  document.getElementById('when').textContent =
+    meeting.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }) +
+    ' · ' + meeting.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
   document.querySelector('#add').insertAdjacentHTML('afterbegin', icons.leaf);
   document.querySelector('#toggle').insertAdjacentHTML('afterbegin', icons.box);
 

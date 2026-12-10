@@ -57,6 +57,68 @@ const PRELUDE: &str = r##"(function () {
       get length() { return items.size; }
     };
   }
+  // Blitz's events climb the page's elements and then reach the window, never the document node
+  // itself: a listener on `document`, the usual place for delegation, would hear no click, key
+  // or change. It is heard on the window too, which they reach right after the elements, as the
+  // document would; one dispatched at the document itself is heard there alone.
+  (function () {
+    var add = document.addEventListener, remove = document.removeEventListener;
+    if (typeof add !== "function" || typeof window.addEventListener !== "function") return;
+    var OWN = { DOMContentLoaded: 1, readystatechange: 1, visibilitychange: 1 };
+    var routed = [];
+    function find(type, listener) {
+      for (var i = 0; i < routed.length; i++) {
+        if (routed[i].type === type && routed[i].listener === listener) return i;
+      }
+      return -1;
+    }
+    document.addEventListener = function (type, listener, options) {
+      add.call(document, type, listener, options);
+      if (!listener || OWN[type] || find(type, listener) >= 0) return;
+      var wrapper = function (ev) {
+        if (ev.target === document || ev.target === window) return;
+        var e = asElement(ev);
+        return typeof listener === "function" ? listener.call(document, e) : listener.handleEvent(e);
+      };
+      routed.push({ type: type, listener: listener, wrapper: wrapper });
+      window.addEventListener(type, wrapper, options);
+    };
+    document.removeEventListener = function (type, listener, options) {
+      remove.call(document, type, listener, options);
+      var i = find(type, listener);
+      if (i < 0) return;
+      window.removeEventListener(type, routed[i].wrapper, options);
+      routed.splice(i, 1);
+    };
+  })();
+  // A click on text targets the text node: delegation (`ev.target.closest(...)`) wants an
+  // element, as a browser gives it.
+  function asElement(ev) {
+    var t = ev && ev.target;
+    if (!t || t.nodeType !== 3 || !t.parentNode || typeof Proxy !== "function") return ev;
+    var parent = t.parentNode;
+    return new Proxy(ev, {
+      get: function (o, p) {
+        if (p === "target" || p === "srcElement") return parent;
+        var v = o[p];
+        return typeof v === "function" ? v.bind(o) : v;
+      }
+    });
+  }
+  try {
+    var text = document.createTextNode("");
+    var textProto = Object.getPrototypeOf(text);
+    if (textProto && typeof text.closest !== "function") {
+      textProto.closest = function (s) {
+        var p = this.parentNode;
+        return p && typeof p.closest === "function" ? p.closest(s) : null;
+      };
+    }
+    if (textProto && typeof text.matches !== "function") {
+      textProto.matches = function () { return false; };
+    }
+  } catch (e) {}
+
   if (typeof globalThis.localStorage === "undefined") { globalThis.localStorage = storage(); }
   if (typeof globalThis.sessionStorage === "undefined") { globalThis.sessionStorage = storage(); }
 
@@ -90,14 +152,49 @@ const PRELUDE: &str = r##"(function () {
     var C = number(parts[1], 0.4), h = number(parts[2], 360) * Math.PI / 180;
     return srgb(L, C * Math.cos(h), C * Math.sin(h), alpha);
   }
-  // Blitz hands an inline SVG to usvg with its currentColor written as the CSS colour, and usvg
-  // reads no oklch(): an icon in such a colour would lose its strokes and fill in black.
+  // Blitz hands an inline SVG to usvg as XML: its attributes go, the document's CSS does not
+  // (`svg.icon { fill: none; stroke: currentColor }` would be lost, the icon filled in black),
+  // and its currentColor is written as the CSS colour, which usvg cannot read when it is
+  // oklch(). Stylo has the right style of each of its elements, attributes and CSS together:
+  // written back as attributes, in colours usvg reads. Done again for an icon whose colour,
+  // class, parent's class or content changed.
+  var PAINT = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+    "stroke-dashoffset"];
+  var NOT_PAINTED = { defs: 1, clippath: 1, mask: 1, lineargradient: 1, radialgradient: 1,
+    stop: 1, pattern: 1, filter: 1, marker: 1, symbol: 1, style: 1, title: 1, desc: 1 };
+  var done = typeof WeakMap === "function" ? new WeakMap() : null;
+  function inline(el) {
+    var cs = getComputedStyle(el);
+    if (!cs || typeof cs.getPropertyValue !== "function") return;
+    for (var j = 0; j < PAINT.length; j++) {
+      var v = String(cs.getPropertyValue(PAINT[j]) || "").trim();
+      // A gradient's url() resolved against the page would no longer name it inside the SVG.
+      if (!v || v.indexOf("url(") >= 0) continue;
+      if (v.toLowerCase() === "currentcolor") { v = "currentColor"; } else { v = legacy(v) || v; }
+      if (el.getAttribute(PAINT[j]) !== v) el.setAttribute(PAINT[j], v);
+    }
+  }
   globalThis.__gpuiHtmlSvgColors = function () {
     try {
       var svgs = document.querySelectorAll("svg");
       for (var i = 0; i < svgs.length; i++) {
-        var rgb = legacy(getComputedStyle(svgs[i]).color);
-        if (rgb && svgs[i].style.color !== rgb) svgs[i].style.color = rgb;
+        var svg = svgs[i];
+        var color = getComputedStyle(svg).color;
+        var rgb = legacy(color);
+        if (rgb) {
+          if (svg.style.color !== rgb) svg.style.color = rgb;
+          color = rgb;
+        }
+        var all = svg.querySelectorAll("*");
+        var parent = svg.parentNode && svg.parentNode.getAttribute ? svg.parentNode.getAttribute("class") : "";
+        var key = color + "|" + svg.getAttribute("class") + "|" + parent + "|" + all.length;
+        if (done && done.get(svg) === key) continue;
+        inline(svg);
+        for (var k = 0; k < all.length; k++) {
+          if (!NOT_PAINTED[String(all[k].tagName || "").toLowerCase()]) inline(all[k]);
+        }
+        if (done) done.set(svg, key);
       }
     } catch (e) {}
   };
@@ -574,7 +671,12 @@ impl Page {
     }
 
     fn keep_errors(&mut self) {
-        self.errors.extend(self.doc.take_js_errors());
+        let new = self.doc.take_js_errors();
+        // Seen from a terminal too: a page that does nothing says why.
+        for error in &new {
+            eprintln!("gpui-html: {}: {error}", self.url);
+        }
+        self.errors.extend(new);
         let extra = self.errors.len().saturating_sub(100);
         self.errors.drain(..extra);
     }

@@ -21,6 +21,9 @@ blitz-html = { git = "https://github.com/DioxusLabs/blitz", rev = "631cf24bb2246
 blitz-paint = { git = "https://github.com/DioxusLabs/blitz", rev = "631cf24bb2246fa9fe6066e436f1f4c821bcbc9a" }
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "631cf24bb2246fa9fe6066e436f1f4c821bcbc9a" }
 blitz-vibey-script = { git = "https://github.com/DioxusLabs/blitz", rev = "631cf24bb2246fa9fe6066e436f1f4c821bcbc9a" }
+# Boa as blitz-vibey-script has it, with `Intl` and its locale data: `toLocaleDateString`,
+# `Intl.DateTimeFormat`, `Intl.NumberFormat`. Without it a date prints as `toString()` does.
+boa_engine = { git = "https://github.com/DioxusLabs/boa", rev = "781f6b1329e340febcc1ef38e760e717b3f322cd", features = ["intl_bundled"], optional = true }
 # Blitz paints through anyrender; vello_cpu rasterises on the CPU into a buffer GPUI shows.
 anyrender = "0.16"
 anyrender_vello_cpu = { version = "0.20", features = ["multithreading"] }
@@ -30,6 +33,10 @@ data-url = "0.3"
 keyboard-types = "0.8"
 # The files a page read, followed: rewritten, the page shows them.
 notify = { version = "8", default-features = false }
+
+[features]
+default = ["intl"]
+intl = ["dep:boa_engine"]
 
 [dev-dependencies]
 # The tests save what they rasterised, for a look without a window.

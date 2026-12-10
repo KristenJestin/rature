@@ -385,6 +385,127 @@ fn a_link_asks_to_go_and_an_anchor_scrolls_the_page() {
     assert!(page.scroll().1 > before.1 + 500., "{:?}", page.scroll());
 }
 
+fn open_named(name: &str) -> Page {
+    let path = fixture().parent().unwrap().join(name);
+    let mut page = Page::open(&path, SIZE, false, || {}).unwrap();
+    page.poll();
+    let _ = page.record();
+    page
+}
+
+fn key(named: keyboard_types::NamedKey) -> UiEventData {
+    UiEventData::KeyDown(blitz_traits::events::BlitzKeyEvent {
+        key: keyboard_types::Key::Named(named),
+        code: keyboard_types::Code::Unidentified,
+        modifiers: Modifiers::empty(),
+        location: keyboard_types::Location::Standard,
+        is_auto_repeating: false,
+        is_composing: false,
+        state: blitz_traits::events::KeyState::Pressed,
+        text: None,
+    })
+}
+
+/// A page listening once, on the document, its buttons made again by innerHTML at each change.
+#[test]
+fn a_page_that_listens_on_the_document_hears_its_clicks_and_keys() {
+    let mut page = open_named("delegated.html");
+    assert_eq!(page.errors(), &[] as &[String]);
+    // On the text of a button: the listener sees an element, and `closest` finds the button.
+    let text = centre(&mut page, "#more span");
+    click(&mut page, text);
+    let _ = page.record();
+    let log = ask(&mut page, "S.log.join(' ')");
+    println!("gpui-html cost: a click on a button's text, heard on the document: {log}");
+    assert_eq!(ask(&mut page, "S.count"), "2", "{log}; {:?}", page.errors());
+    // On its icon, a fresh button made by innerHTML.
+    let icon = centre(&mut page, "#more svg");
+    click(&mut page, icon);
+    let _ = page.record();
+    assert_eq!(ask(&mut page, "S.count"), "4", "{:?}", page.errors());
+    // The panel opened by a click, closed by Escape heard on the document.
+    let labels = centre(&mut page, "#panel-button");
+    click(&mut page, labels);
+    let _ = page.record();
+    assert_eq!(ask(&mut page, "S.panel"), "true");
+    page.handle(key(keyboard_types::NamedKey::Escape));
+    page.poll();
+    assert_eq!(ask(&mut page, "S.panel"), "false", "{:?}", page.errors());
+    // Opened again, closed by a click outside it.
+    let labels = centre(&mut page, "#panel-button");
+    click(&mut page, labels);
+    let _ = page.record();
+    click(&mut page, (600., 600.));
+    assert_eq!(ask(&mut page, "S.panel"), "false");
+    // `change` bubbling to the document, `visibilitychange` at the document itself.
+    page.eval(
+        "var k = document.getElementById('kind'); k.value = 'honey'; \
+         k.dispatchEvent(new Event('change', { bubbles: true })); \
+         document.dispatchEvent(new Event('visibilitychange'));",
+    );
+    let log = ask(&mut page, "S.log.join(' ')");
+    assert!(log.contains("change:honey"), "{log}");
+    assert!(log.contains("visible:true"), "{log}");
+    // Heard once each, not twice: by the document and by the window both.
+    assert_eq!(log.matches("change:honey").count(), 1, "{log}");
+    // What delegation reads.
+    assert_eq!(
+        ask(
+            &mut page,
+            "document.getElementById('more').dataset.maxCount + ' ' + document.getElementById('more').tagName + ' ' + document.getElementById('more').matches('[data-a]')"
+        ),
+        "9 BUTTON true"
+    );
+    // A listener that throws: kept, and said (on the standard error too).
+    let fail = centre(&mut page, "#fail");
+    click(&mut page, fail);
+    assert!(
+        page.errors()
+            .iter()
+            .any(|e| e.contains("the shelf is full")),
+        "{:?}",
+        page.errors()
+    );
+}
+
+#[test]
+fn an_icon_styled_by_a_class_alone_is_drawn_as_its_class_says() {
+    let mut page = open(SIZE);
+    let mut raster = Raster::new();
+    let (frame, _) = Frame::of(&mut page, &mut raster);
+    frame.save("garden-classed-icons");
+    let (cx, cy) = centre(&mut page, "#classed svg:nth-child(1)");
+    // `fill: none`: inside the ring, away from its tick, the card shows through.
+    let inside = frame.at((cx - 9., cy - 9.));
+    // `stroke: currentColor`, 1.8 of 24 units: the ring itself, 18 px right of the centre.
+    let ring = frame.at((cx + 18., cy));
+    println!(
+        "gpui-html cost: a Lucide-like icon styled by its class alone: inside rgba{inside:?}, its stroke rgba{ring:?}"
+    );
+    assert!(is_white(inside), "filled: {inside:?}");
+    assert!(
+        ring[0] < 150 && ring[1] < 150 && ring[2] < 150,
+        "no stroke: {ring:?}"
+    );
+}
+
+#[test]
+fn dates_are_formatted_for_their_locale() {
+    let mut page = open(SIZE);
+    let when = ask(&mut page, "document.getElementById('when').textContent");
+    let number = ask(
+        &mut page,
+        "new Intl.NumberFormat('fr-FR').format(1234.5) + ' / ' + new Date(2026, 11, 4).toLocaleDateString('en-GB')",
+    );
+    println!(
+        "gpui-html cost: toLocaleDateString('fr-FR', …) gives {when:?}; Intl.NumberFormat and en-GB: {number:?}"
+    );
+    assert!(
+        when.contains("décembre") && when.contains("09:00"),
+        "{when}"
+    );
+}
+
 #[test]
 fn the_page_hears_the_window_s_dark_theme() {
     let mut page = open(SIZE);

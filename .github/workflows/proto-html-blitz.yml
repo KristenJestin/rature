@@ -158,21 +158,26 @@ jobs:
             pkill -f rature-html-view || true
             sleep 2
           }
-          shot source
-          shot page v
+          # An .html file opens as its page; v shows its source.
+          shot page
+          shot source v
+          # Its source clicked, the editor takes the keys: Alt-v still shows the page.
+          shot from-editor v click:400,200 alt+v
           # With no window manager the window stands at 212,50 (1180x900, as run 5 showed): the
           # Notes button at the right of the page's header, then the first seed of the list.
-          shot clicked v click:1328,121 click:310,260
-          # The page's link to other.html: Rature opens that file, as a note's link would.
-          shot link v click:262,328
+          shot clicked click:1328,121 click:310,260
+          # The page's link to other.html: Rature opens that file, itself shown as its page.
+          shot link click:262,328
           # Its <style> rewritten while it is shown: the header turns blue, the panel the click
           # opened and the seed picked stay as they are (no script runs again).
           THEN="sed -i 's/--leaf: oklch(62% 0.17 145);/--leaf: rgb(20, 40, 200);/' '$page'" \
-            shot restyled v click:1328,121 click:310,260
+            shot restyled click:1328,121 click:310,260
           {
             echo "### In Rature's window (Xvfb 1600x1000, no window manager, lavapipe: Vulkan on the CPU)"
             echo
-            for shot in source page clicked link restyled; do
+            echo "Rature's own theme here is dark: the page is told prefers-color-scheme: dark. The same page light, without a window: garden-before.png; dark: garden-dark.png."
+            echo
+            for shot in page source from-editor clicked link restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo

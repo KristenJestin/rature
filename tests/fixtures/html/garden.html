@@ -10,6 +10,9 @@
     --leaf: oklch(62% 0.17 145);
     --clay: oklch(64% 0.15 40);
     --line: oklch(88% 0.02 120);
+    --card: white;
+    --link: oklch(45% 0.18 260);
+    --field: white;
     --radius: 10px;
     --gap: 16px;
   }
@@ -24,13 +27,13 @@
   button {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius);
-    background: white; color: var(--ink); font-size: 14px; cursor: pointer;
+    background: var(--card); color: var(--ink); font-size: 14px; cursor: pointer;
   }
   button svg { width: 16px; height: 16px; }
   main {
     display: grid; grid-template-columns: 220px 1fr; gap: var(--gap); padding: 20px;
   }
-  .card { background: white; border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
   #list { margin: 0; padding-left: 18px; }
   #list li.picked { color: var(--clay); font-weight: bold; }
   #panel { display: none; background: var(--clay); color: white; }
@@ -38,13 +41,26 @@
   #icons { display: flex; gap: 12px; }
   #icons svg { width: 40px; height: 40px; color: oklch(55% 0.2 25); }
   #icons svg.warm { color: rgb(205, 60, 40); }
+  /* Icons styled by a class alone, as Lucide's are: no fill or stroke attribute of their own. */
+  svg.i { width: 48px; height: 48px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  svg.i.small { width: 20px; height: 20px; }
+  #classed { display: flex; gap: 12px; align-items: center; margin-top: 8px; }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .stats div { padding: 8px; border-radius: 6px; background: color-mix(in oklch, var(--leaf) 20%, white); }
+  .stats div { padding: 8px; border-radius: 6px; background: color-mix(in oklch, var(--leaf) 20%, var(--card)); }
   .links { font-size: 13px; }
+  a { color: var(--link); }
+  input[type=text] { background: var(--field); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 4px; }
   .log { margin: 0 20px; display: flex; gap: var(--gap); align-items: center; }
   .spacer { height: 1400px; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: oklch(22% 0.01 120); --ink: oklch(92% 0.01 120); }
+    :root {
+      --bg: oklch(20% 0.01 120);
+      --ink: oklch(92% 0.01 120);
+      --card: oklch(27% 0.01 120);
+      --line: oklch(38% 0.02 120);
+      --link: oklch(78% 0.12 250);
+      --field: oklch(23% 0.01 120);
+    }
   }
 </style>
 <link rel="stylesheet" href="garden.css">
@@ -71,6 +87,8 @@
       <div id="panel" class="card">Bring labelled envelopes; swaps start at ten.</div>
       <div class="card">
         <div id="icons"></div>
+        <div id="classed"></div>
+        <p id="when"></p>
         <p id="status">Loading…</p>
         <div class="stats"><div id="ticks">0</div><div>Beans</div><div>Squash</div></div>
       </div>
