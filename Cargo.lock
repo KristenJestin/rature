@@ -3954,6 +3954,7 @@ dependencies = [
  "gpui-fast",
  "http",
  "image",
+ "libc",
  "percent-encoding",
  "servo",
  "url",

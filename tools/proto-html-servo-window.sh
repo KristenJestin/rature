@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The Servo prototype's window, end to end, on CI: Rature (built with html-view) opens an HTML
 # file in a nested headless Weston (with Xwayland, as tools/capture.sh does), `r` shows its page
-# rendered, a click on the page's button; a screenshot after each step.
+# rendered, a click on the page's button; a screenshot after each step. Last, `q` with the page
+# shown: Rature must stop Servo and exit 0, where it used to end on a segmentation fault.
+# Exits 1 when it does not.
 # usage: tools/proto-html-servo-window.sh <rature> <page.html> <out-folder>
 # needs: weston (with Xwayland), weston-screenshooter, dbus-daemon, python3, libXtst.
 set -u
@@ -65,5 +67,19 @@ shot 4-typed
 keys Escape r
 sleep 2
 shot 5-source-again
-kill -0 "$APID" 2>/dev/null && echo "rature still running" || echo "rature ended"
+# The page shown again, the keyboard given back, then Rature quit as its user quits it.
+keys r
+sleep 3
+shot 6-rendered-again
+keys Escape q
+for _ in $(seq 60); do kill -0 "$APID" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "$APID" 2>/dev/null; then
+  echo "EXIT rature still running 30 s after q"
+  status=1
+else
+  wait "$APID"; code=$?; APID=
+  echo "EXIT rature ended with status $code"
+  status=$((code != 0))
+fi
 echo "--- weston"; tail -n 15 "$D/weston.log"
+exit "$status"

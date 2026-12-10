@@ -12,7 +12,7 @@ mod keys;
 pub mod sandbox;
 pub mod view;
 
-pub use engine::{Engine, Frame, Page, PageEvent};
+pub use engine::{Engine, Frame, Page, PageEvent, exit_now, shutdown};
 pub use view::{HtmlView, HtmlViewEvent};
 
 /// The crates the views are made with, for an embedder that has no direct dependency on them.

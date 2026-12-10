@@ -3,7 +3,7 @@
 //! sandbox's refusals. Each result is a line: `MEASURE …`, `CHECK <what>: ok` or `FAIL <what>: …`.
 //!
 //! usage: headless <page.html> [frame.png]
-//! It exits non-zero only when the page shows no frame at all.
+//! It exits non-zero only when the page shows no frame at all (1) or Servo does not stop (3).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -150,6 +150,23 @@ fn stats(name: &str, mut values: Vec<Duration>) {
     );
 }
 
+/// Servo stopped, then the process ended with `code`: an exit with Servo still running would
+/// crash in SpiderMonkey, and the code be lost.
+fn leave(code: i32) -> ! {
+    let started = Instant::now();
+    let stopped = gpui_servo::shutdown(Duration::from_secs(10));
+    println!(
+        "MEASURE shutdown: {:.0} ms, Servo {}",
+        started.elapsed().as_secs_f64() * 1000.,
+        if stopped { "stopped" } else { "still running" }
+    );
+    if !stopped {
+        println!("FAIL shutdown: Servo did not stop in 10 s");
+        gpui_servo::exit_now(3);
+    }
+    std::process::exit(code);
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let Some(file) = args.next().map(PathBuf::from) else {
@@ -175,7 +192,7 @@ fn main() {
     });
     if let Some(why) = &run.failed {
         println!("FAIL start: {why}");
-        std::process::exit(1);
+        leave(1);
     }
     if !shown {
         println!(
@@ -183,7 +200,7 @@ fn main() {
             run.loaded,
             run.costs.len()
         );
-        std::process::exit(1);
+        leave(1);
     }
     println!(
         "MEASURE first frame: {:.0} ms from the engine's start (Servo started, page loaded and drawn)",
@@ -355,10 +372,10 @@ fn main() {
             .unwrap_or_default(),
     );
 
-    // Servo's threads end with the process; SpiderMonkey may crash as its statics are torn down
-    // under them, which this line tells apart from a failure.
     println!("DONE");
-    std::process::exit(0);
+    // The page closed first, as a view going away does; Servo then stopped before the exit.
+    drop(run);
+    leave(0);
 }
 
 /// The frame as a PNG, its bytes put back in RGBA order.

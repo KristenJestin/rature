@@ -74,9 +74,8 @@ jobs:
       # The fixture rendered without a window, by Mesa's software GL: the cost of each frame (paint
       # and read back), a click and keys sent, the sandbox's refusals, and every file the engine
       # opened for writing.
-      # Its whole output is one annotation (the API serves those without a sign-in). The process
-      # may crash on its way out, SpiderMonkey's statics torn down under Servo's threads: `DONE`
-      # printed is what tells a finished run.
+      # Its whole output is one annotation (the API serves those without a sign-in). It must end
+      # with status 0: Servo stopped before the exit, which used to crash under its threads.
       - name: The page, headless
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -87,11 +86,13 @@ jobs:
           cargo build --release --locked -p gpui-servo --example headless 2>&1 | tee "$PROTO_OUT/example.log" \
             || { tools/proto-html-servo.sh annotate "$PROTO_OUT/example.log"; exit 1; }
           export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          status=0
           timeout 600 xvfb-run -a target/release/examples/headless \
             tests/fixtures/html/proto/index.html "$PROTO_OUT/headless.png" \
-            > "$PROTO_OUT/headless.txt" 2>&1 || echo "exit status $?" >> "$PROTO_OUT/headless.txt"
-          grep -E '^(MEASURE|CHECK|FAIL)' "$PROTO_OUT/headless.txt" > "$PROTO_OUT/results.txt" || true
-          if grep -q '^DONE' "$PROTO_OUT/headless.txt"; then
+            > "$PROTO_OUT/headless.txt" 2>&1 || status=$?
+          echo "EXIT status $status" >> "$PROTO_OUT/headless.txt"
+          grep -E '^(MEASURE|CHECK|FAIL|EXIT)' "$PROTO_OUT/headless.txt" > "$PROTO_OUT/results.txt" || true
+          if grep -q '^DONE' "$PROTO_OUT/headless.txt" && [ "$status" -eq 0 ]; then
             tools/proto-html-servo.sh note notice headless "$PROTO_OUT/results.txt"
             tools/proto-html-servo.sh note notice "headless output" "$PROTO_OUT/headless.txt"
           else
@@ -147,7 +148,7 @@ jobs:
             echo "Headless page (Mesa llvmpipe on the runner):"
             echo
             echo '```'
-            grep -E '^(MEASURE|CHECK|FAIL)' "$PROTO_OUT/headless.txt" || true
+            grep -E '^(MEASURE|CHECK|FAIL|EXIT)' "$PROTO_OUT/headless.txt" || true
             echo '```'
             echo
             echo "Opened for writing under strace, outside /tmp, /dev and a throwaway home: $(wc -l < "$PROTO_OUT/writes.txt") path(s), besides Mesa's shader cache ($(cat "$PROTO_OUT/mesa-writes.txt") path(s), the GL driver's)."
@@ -160,8 +161,9 @@ jobs:
           retention-days: 3
 
   # Rature's window, end to end, in a nested headless Weston: the source, `r`, the page rendered
-  # by Servo and drawn by GPUI (Mesa's lavapipe for its Vulkan), a click, keys. Its screenshots go
-  # with the pre-release. A newer Weston than 22.04's; the binary is the one built above.
+  # by Servo and drawn by GPUI (Mesa's lavapipe for its Vulkan), a click, keys, then `q` with the
+  # page shown, which must end Rature with status 0. Its screenshots go with the pre-release.
+  # A newer Weston than 22.04's; the binary is the one built above.
   window:
     needs: build
     runs-on: ubuntu-24.04
@@ -185,13 +187,20 @@ jobs:
         run: |
           mkdir -p out bin
           tar -C bin --strip-components=1 -xzf release/*.tar.gz
-          tools/proto-html-servo-window.sh bin/rature tests/fixtures/html/proto/index.html out > out/run.txt 2>&1 || true
+          status=0
+          tools/proto-html-servo-window.sh bin/rature tests/fixtures/html/proto/index.html out > out/run.txt 2>&1 || status=$?
           cat out/run.txt out/app.log > out/window.txt 2>/dev/null || true
-          tools/proto-html-servo.sh note notice window out/window.txt
           mkdir -p shots
           for f in out/*.png; do [ -e "$f" ] && cp "$f" "shots/window-${GITHUB_RUN_NUMBER}-$(basename "$f")"; done
           ls shots
+          if [ "$status" -eq 0 ]; then
+            tools/proto-html-servo.sh note notice window out/window.txt
+          else
+            tools/proto-html-servo.sh note error window out/window.txt
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: proto-window
           path: shots

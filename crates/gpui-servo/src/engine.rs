@@ -10,6 +10,10 @@
 //! new frame painted, read back to memory and sent: a copy per frame, which [`Frame`] times. Only
 //! one frame of a page is ever on its way: a frame that comes while the last one is not shown yet
 //! is painted, and read once that one is ([`Page::frame_shown`]).
+//!
+//! Servo must be stopped before the process exits ([`shutdown`]): left running, its script
+//! thread is still inside SpiderMonkey when the exit tears the process's statics down, and the
+//! process ends on a segmentation fault instead of its exit code.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -81,6 +85,8 @@ enum Command {
     Reload(u64),
     Eval(u64, String),
     Close(u64),
+    /// Every page closed and Servo stopped; the sender is told once it is.
+    Shutdown(Sender<()>),
 }
 
 struct Opening {
@@ -201,6 +207,43 @@ impl Engine {
     }
 }
 
+/// Stops the process's engine, if one was started: its pages closed, Servo's constellation told
+/// to exit and waited for, its threads joined and SpiderMonkey shut down, on the engine's thread
+/// as Servo needs. Call it before the process exits, once nothing shows a page any more.
+///
+/// Whether the engine stopped within `timeout` (true when none was started). When it did not,
+/// the process should end with [`exit_now`]: its usual exit would crash under Servo's threads.
+/// Servo is not started again: a page opened after this fails.
+pub fn shutdown(timeout: Duration) -> bool {
+    let Some(engine) = ENGINE.get() else {
+        return true;
+    };
+    let started = Instant::now();
+    let (done, stopped) = mpsc::channel();
+    if engine.commands.send(Command::Shutdown(done)).is_err() {
+        // The thread is gone already (never started, or ended): nothing of Servo runs.
+        return true;
+    }
+    let stopped = stopped.recv_timeout(timeout).is_ok();
+    if debug() {
+        eprintln!(
+            "gpui-servo: Servo {} after {:?}",
+            if stopped { "stopped" } else { "still running" },
+            started.elapsed()
+        );
+    }
+    stopped
+}
+
+/// Ends the process at once with `code`, without the exit handlers and static destructors that
+/// would run into Servo's threads: for when [`shutdown`] did not stop it in time. Nothing is
+/// flushed: what must be kept is written before.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: `_exit` takes no pointer and does not return; skipping the exit handlers is its
+    // purpose here.
+    unsafe { libc::_exit(code) }
+}
+
 /// A page open in the engine. Dropped, it is closed.
 pub struct Page {
     id: u64,
@@ -275,13 +318,28 @@ struct Open {
 fn run(scheme: &'static str, roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
     let servo = start(scheme, roots.clone(), waker);
     let mut pages: HashMap<u64, Open> = HashMap::new();
-    while let Ok(command) = commands.recv() {
+    let mut stopped = None;
+    // Servo's waker holds a sender: the channel never closes, only `Shutdown` ends the loop.
+    'commands: while let Ok(command) = commands.recv() {
         let mut next = Some(command);
         while let Some(command) = next {
+            if let Command::Shutdown(done) = command {
+                stopped = Some(done);
+                break 'commands;
+            }
             handle(&servo, &roots, &mut pages, command);
             next = commands.try_recv().ok();
         }
         servo.spin_event_loop();
+    }
+    // The pages first: their webviews hold Servo. Its last handle dropped, Servo asks its
+    // constellation to exit, spins until it has, then shuts SpiderMonkey down.
+    for (_, open) in pages.drain() {
+        roots.remove(&open.delegate.host);
+    }
+    drop(servo);
+    if let Some(done) = stopped {
+        let _ = done.send(());
     }
 }
 
@@ -348,7 +406,9 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                 | Command::Shown(id)
                 | Command::Reload(id)
                 | Command::Eval(id, _) => *id,
-                Command::Wake | Command::Open(_) | Command::Close(_) => return,
+                Command::Wake | Command::Open(_) | Command::Close(_) | Command::Shutdown(_) => {
+                    return;
+                }
             };
             let Some(open) = pages.get(&id) else {
                 return;
@@ -378,7 +438,7 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                         let _ = events.unbounded_send(PageEvent::Script(format!("{result:?}")));
                     });
                 }
-                Command::Wake | Command::Open(_) | Command::Close(_) => {}
+                Command::Wake | Command::Open(_) | Command::Close(_) | Command::Shutdown(_) => {}
             }
         }
     }

@@ -41,8 +41,6 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::*;
-#[cfg(feature = "html-view")]
-use gpui_servo as _;
 
 /// Set on the copy of Rature that runs the window, so it does not leave the terminal again.
 const FOREGROUND: &str = "RATURE_FOREGROUND";
@@ -229,6 +227,13 @@ fn main() {
         })
         .detach();
     });
+    // Servo, if a page was rendered, stopped before the exit's handlers run: left going, its
+    // script thread crashes them. What Rature keeps was written before it quit.
+    #[cfg(feature = "html-view")]
+    if !gpui_servo::shutdown(std::time::Duration::from_secs(5)) {
+        eprintln!("rature: Servo did not stop in time; leaving without the exit handlers");
+        gpui_servo::exit_now(0);
+    }
 }
 
 #[cfg(test)]
