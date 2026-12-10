@@ -21,9 +21,10 @@ export HOME=$D/home XDG_RUNTIME_DIR=$D/runtime XDG_STATE_HOME=$D/state XDG_CONFI
   XDG_CACHE_HOME=$D/cache
 unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 
-# --debug lets weston-screenshooter take its screenshots; --fake-seat gives GPUI the seat it needs.
+# --debug lets weston-screenshooter take its screenshots. Weston 13 (Ubuntu 24.04) has no
+# --fake-seat, which tools/capture.sh gives a newer one.
 XDG_RUNTIME_DIR=$D/wrun weston --backend=headless --renderer=pixman --xwayland --shell=kiosk \
-  --fake-seat --debug --socket=wl-rature --width=$W --height=$H >"$D/weston.log" 2>&1 &
+  --debug --socket=wl-rature --width=$W --height=$H >"$D/weston.log" 2>&1 &
 WPID=$!
 for _ in $(seq 50); do grep -q 'xserver listening on display' "$D/weston.log" && break; sleep 0.2; done
 DISP=$(grep -o 'listening on display :[0-9]*' "$D/weston.log" | head -1 | grep -o ':[0-9]*')
