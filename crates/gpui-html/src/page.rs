@@ -827,7 +827,11 @@ impl Raster {
             renderer.set_glyph_caching(self.options.glyph_cache);
             self.renderer = Some((renderer, width, height));
         }
-        &mut self.renderer.as_mut().expect("made above").0
+        let renderer = &mut self.renderer.as_mut().expect("made above").0;
+        // anyrender's renderer keeps what it was told to draw until it is reset: without this,
+        // each frame draws again every frame before it, and costs more than the last.
+        renderer.reset();
+        renderer
     }
 
     /// The scene's pixels, 4 bytes each, red first, premultiplied: drawn whole.

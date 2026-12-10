@@ -223,6 +223,7 @@ fn attribution(label: &str, scene: &Scene, width: u32, height: u32) {
         let mut samples = vec![];
         for _ in 0..9 {
             let t = Instant::now();
+            renderer.reset();
             renderer.render(
                 |painter| replay_where(scene, painter, Affine::IDENTITY, |c| choose(c)),
                 &mut buffer,
@@ -267,6 +268,39 @@ fn attribution(label: &str, scene: &Scene, width: u32, height: u32) {
          its opacity layers unwrapped {no_layers:.2} ms; its clip layers unwrapped {no_clips:.2} ms; without box shadows {no_shadows:.2} ms; \
          without strokes {no_strokes:.2} ms; its white background alone {background:.2} ms"
     );
+}
+
+/// The same scene drawn again and again by one renderer, never reset then reset each time: what
+/// the frames cost as they go.
+fn growth(label: &str, scene: &Scene, width: u32, height: u32) {
+    let mut buffer = vec![0u8; width as usize * height as usize * 4];
+    for reset in [false, true] {
+        let mut renderer = VelloCpuImageRenderer::new(width, height);
+        let mut costs = vec![];
+        for _ in 0..60 {
+            let t = Instant::now();
+            if reset {
+                renderer.reset();
+            }
+            renderer.render(
+                |painter| scene.replay(painter, Affine::IDENTITY),
+                &mut buffer,
+            );
+            costs.push(ms(t.elapsed()));
+        }
+        println!(
+            "gpui-html bench: {label}, one renderer {}: frame 1 {:.2} ms, frame 10 {:.2} ms, frame 30 {:.2} ms, frame 60 {:.2} ms",
+            if reset {
+                "reset before each frame"
+            } else {
+                "never reset (as anyrender's ImageRenderer::render leaves it)"
+            },
+            costs[0],
+            costs[9],
+            costs[29],
+            costs[59],
+        );
+    }
 }
 
 #[test]
@@ -331,6 +365,7 @@ fn a_page_full_of_animations_frame_by_frame() {
                 (size.height * size.scale).round() as u32,
             );
             census(&label, scene);
+            growth(&label, scene, width, height);
             attribution(&label, scene, width, height);
             if let Some(folder) = std::env::var_os("GPUI_HTML_SHOTS") {
                 let mut raster = Raster::new();
