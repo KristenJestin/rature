@@ -169,7 +169,7 @@ fn the_scripts_build_the_page() {
         );
         assert_eq!(
             ask(&mut page, "document.querySelectorAll('#icons svg').length"),
-            "4",
+            "5",
             "{how}"
         );
         assert_eq!(
@@ -177,7 +177,7 @@ fn the_scripts_build_the_page() {
                 &mut page,
                 "document.querySelectorAll('#icons path, #icons polyline, #icons circle, #icons rect').length"
             ),
-            "5",
+            "6",
             "{how}"
         );
         assert_eq!(
@@ -228,6 +228,15 @@ fn a_click_runs_the_page_s_listener_and_the_frame_shows_it() {
         r > g.saturating_add(40) && r > b.saturating_add(40),
         "sun {:?}",
         [r, g, b]
+    );
+    // The same shape, its `currentColor` an oklch() colour: drawn, in which colour is reported.
+    let dot = centre(&mut page, "#icons svg:nth-child(5)");
+    let drawn = before.at(dot);
+    assert!(!is_white(drawn), "dot {drawn:?}");
+    println!(
+        "gpui-html cost: an inline SVG whose currentColor is oklch(55% 0.2 25) is drawn in rgba{drawn:?} \
+         (a browser: about rgb(190, 40, 45)); with rgb(205, 60, 40): rgba{:?}",
+        [r, g, b, 255]
     );
 
     let toggle = centre(&mut page, "#toggle");
