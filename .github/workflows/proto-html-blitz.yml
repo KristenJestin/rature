@@ -111,9 +111,9 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 7
 
-  # The view itself, in Rature's window: tools/capture.sh in a nested headless Weston, Vulkan
-  # drawn on the CPU (lavapipe). What it captures is published with the rest; a failure here
-  # publishes nonetheless.
+  # The view itself, in Rature's window: an X server in memory (Xvfb, no window manager), Vulkan
+  # drawn on the CPU (lavapipe), its own HOME and XDG folders as tools/capture.sh has them. What
+  # it captures is published with the rest; a failure here publishes nonetheless.
   window:
     needs: build
     runs-on: ubuntu-24.04
@@ -128,33 +128,40 @@ jobs:
         with:
           name: proto-html-blitz
           path: built
-      - name: Weston, Xwayland, a CPU Vulkan driver and ImageMagick
+      - name: Xvfb, a CPU Vulkan driver and ImageMagick
         run: |
           sudo apt-get update
-          sudo apt-get install -y weston xwayland dbus imagemagick mesa-vulkan-drivers libvulkan1 libxtst6 libxkbcommon-x11-0 libxcb-xkb1 fonts-dejavu-core
-          # capture.sh calls ImageMagick 7's `magick`; Ubuntu has 6's `convert`.
-          mkdir -p "$RUNNER_TEMP/bin"
-          printf '#!/bin/sh\nexec convert "$@"\n' > "$RUNNER_TEMP/bin/magick"
-          chmod +x "$RUNNER_TEMP/bin/magick"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y xvfb dbus imagemagick mesa-vulkan-drivers libvulkan1 libxtst6 libxkbcommon-x11-0 libxcb-xkb1 fonts-dejavu-core
       - name: The fixture, as its source, as its page, and once a button of the page is clicked
-        env:
-          RATURE_BIN: ${{ github.workspace }}/built/rature-html-view
-          GPUI_HTML_TIMING: "1"
-          W: "1280"
-          H: "800"
-          WAIT: "8"
         run: |
           chmod +x built/rature-html-view
+          bin="$PWD/built/rature-html-view"
           out="$RUNNER_TEMP/window"
           mkdir -p "$out"
-          page=tests/fixtures/html/garden.html
-          tools/capture.sh "$page" "$out/window-source.png" > "$out/source.log" 2>&1 || true
-          KEYS="v" tools/capture.sh "$page" "$out/window-page.png" > "$out/page.log" 2>&1 || true
-          # The Notes button, at the right of the page's header, below Rature's bar.
-          KEYS="v click:1216,75" tools/capture.sh "$page" "$out/window-clicked.png" > "$out/clicked.log" 2>&1 || true
+          page="$PWD/tests/fixtures/html/garden.html"
+          Xvfb :99 -screen 0 1600x1000x24 > "$out/xvfb.log" 2>&1 &
+          sleep 2
+          export DISPLAY=:99
+          # One window each time, in folders of its own: never a state carried over.
+          shot() {
+            name=$1; shift
+            d=$(mktemp -d)
+            mkdir -p "$d"/home "$d"/runtime "$d"/state "$d"/config
+            chmod 700 "$d"/*
+            HOME=$d/home XDG_RUNTIME_DIR=$d/runtime XDG_STATE_HOME=$d/state XDG_CONFIG_HOME=$d/config \
+              RATURE_TIMING=1 GPUI_HTML_TIMING=1 dbus-run-session -- "$bin" "$page" > "$out/$name.log" 2>&1 &
+            sleep 10
+            if [ "$#" -gt 0 ]; then python3 tools/xkeys.py "$@" >> "$out/$name.log" 2>&1; sleep 4; fi
+            import -window root "$out/window-$name.png" || true
+            pkill -f rature-html-view || true
+            sleep 2
+          }
+          shot source
+          shot page v
+          # The Notes button, at the right of the page's header, below Rature's bar: a guess.
+          shot clicked v click:1500,75
           {
-            echo "### In Rature's window (headless Weston, Xwayland, lavapipe: Vulkan on the CPU)"
+            echo "### In Rature's window (Xvfb 1600x1000, no window manager, lavapipe: Vulkan on the CPU)"
             echo
             for shot in source page clicked; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
@@ -169,7 +176,7 @@ jobs:
             echo "The window's own start-up, and what it said (last lines of the page's capture):"
             echo
             echo '```'
-            grep -v -h "^gpui-html" "$out/page.log" | tail -n 25 || true
+            grep -v -h "^gpui-html" "$out/page.log" | tail -n 30 || true
             echo '```'
           } > "$out/window.md"
           cat "$out/window.md" >> "$GITHUB_STEP_SUMMARY"
