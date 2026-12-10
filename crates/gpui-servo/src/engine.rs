@@ -479,7 +479,12 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                 }
                 Command::Focus(_, focused) => webview.set_focused(focused),
                 Command::Theme(_, dark) => {
-                    webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light })
+                    webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+                    // The SVGs' paint read again under the new theme (`page.js`).
+                    webview.evaluate_javascript(
+                        "globalThis[Symbol.for('gpui-servo.paint')]?.()",
+                        |_| {},
+                    );
                 }
                 Command::Shown(_) => {
                     if open.delegate.dirty.get() {

@@ -18,6 +18,10 @@ use servo::protocol_handler::{
     Response, ResponseBody,
 };
 
+/// The script put first in every page served: Servo's inline SVGs given the page's paint
+/// (`page.js` says why).
+const PAGE_SCRIPT: &str = include_str!("page.js");
+
 /// Larger than this, a file is not served: a page's own folder holds pages, not videos.
 const LARGEST: u64 = 64 * 1024 * 1024;
 
@@ -226,9 +230,12 @@ impl ProtocolHandler for PageScheme {
         let Ok(mut bytes) = std::fs::read(&file) else {
             return refused("the file could not be read");
         };
-        if mime(&file).starts_with("text/html")
-            && let Some(script) = self.roots.take_prelude(&host, url.path())
-        {
+        if mime(&file).starts_with("text/html") {
+            let mut script = PAGE_SCRIPT.to_owned();
+            if let Some(prelude) = self.roots.take_prelude(&host, url.path()) {
+                script.push('\n');
+                script.push_str(&prelude);
+            }
             bytes = inject(&bytes, &script);
         }
         let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));

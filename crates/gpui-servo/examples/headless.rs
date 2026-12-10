@@ -238,6 +238,26 @@ fn main() {
     check("script built the list", beds.contains("Number(4"), &beds);
     let icons = run.eval("document.querySelectorAll('svg').length");
     check("inline SVG icons", !icons.contains("Number(0"), &icons);
+    // Their paint is the page's CSS (`svg.i`, a colour on their parent), which Servo's image of
+    // an <svg> never sees: the header's leaf is stroked in the accent green, not filled black.
+    run.wait(Duration::from_millis(500));
+    let written = run.eval(
+        "(() => { const s = document.querySelector('header svg'); \
+         return ['fill', 'stroke', 'stroke-width'].map(n => s.getAttribute(n)).join('|') })()",
+    );
+    let rect = run.eval(
+        "(() => { const r = document.querySelector('header svg').getBoundingClientRect(); \
+         return [r.x, r.y, r.width, r.height].map(Math.round).join(',') })()",
+    );
+    let (green, dark) = quoted(&rect)
+        .zip(run.last.as_ref())
+        .map(|(rect, frame)| icon_pixels(frame, rect))
+        .unwrap_or((0, 0));
+    check(
+        "icons take the page's paint",
+        quoted(&written).is_some_and(|w| w.starts_with("none|rgb(")) && green > 0 && dark == 0,
+        format!("attributes {written}; in {rect}: {green} accent pixel(s), {dark} black one(s)"),
+    );
     let refused_data = run.refused.iter().filter(|r| r.contains("data:")).count();
     check(
         "data: images not refused",
@@ -446,6 +466,37 @@ fn main() {
     // The page closed first, as a view going away does; Servo then stopped before the exit.
     drop(run);
     leave(0);
+}
+
+/// In the frame, inside `rect` (`x,y,width,height`), the pixels of the accent green and the
+/// near-black ones.
+fn icon_pixels(frame: &Frame, rect: &str) -> (usize, usize) {
+    let v: Vec<u32> = rect
+        .split(',')
+        .filter_map(|n| n.trim().parse::<f64>().ok())
+        .map(|n| n.max(0.) as u32)
+        .collect();
+    let [x, y, w, h] = v[..] else {
+        return (0, 0);
+    };
+    let (mut green, mut dark) = (0, 0);
+    for row in y..(y + h).min(frame.height) {
+        for col in x..(x + w).min(frame.width) {
+            let at = ((row * frame.width + col) * 4) as usize;
+            let (b, g, r) = (
+                i32::from(frame.bgra[at]),
+                i32::from(frame.bgra[at + 1]),
+                i32::from(frame.bgra[at + 2]),
+            );
+            if g > r + 40 && g > b + 20 {
+                green += 1;
+            }
+            if r < 60 && g < 60 && b < 60 {
+                dark += 1;
+            }
+        }
+    }
+    (green, dark)
 }
 
 /// The frame as a PNG, its bytes put back in RGBA order.
