@@ -46,7 +46,7 @@ impl Run {
                 PageEvent::Status(status) => println!("status: {status}"),
                 PageEvent::Script(result) => self.script = Some(result),
                 PageEvent::Refused(what) => self.refused.push(what),
-                PageEvent::Navigate { url, file } => self.navigated.push((url.into(), file)),
+                PageEvent::Navigate { url, file, .. } => self.navigated.push((url.into(), file)),
                 PageEvent::Failed(why) => self.failed = Some(why),
                 PageEvent::Console(line) => println!("console: {line}"),
                 PageEvent::Title(_) | PageEvent::Cursor(_) => {}
@@ -368,7 +368,7 @@ fn main() {
     let here = run.eval("location.href");
     check(
         "navigation away refused",
-        quoted(&here).is_some_and(|url| url.starts_with("rature://")),
+        quoted(&here).is_some_and(|url| url.starts_with("https://page-1.rature.invalid/")),
         format!(
             "{here}; {} navigation(s) told",
             run.navigated.len() - before
@@ -427,9 +427,16 @@ fn main() {
     check(
         "a reload keeps fields, scroll and storage",
         reloaded
-            && kept(&after).is_some_and(|k| k.starts_with("Kept|120|"))
+            && kept(&before).as_deref() == Some("Kept|120|5|leeks")
             && kept(&after) == kept(&before),
         format!("before: {before}; after: {after}"),
+    );
+    // A real origin, and a secure context, though nothing resolves its host.
+    let origin = run.eval("location.origin + '|' + isSecureContext");
+    check(
+        "the page has an origin of its own",
+        quoted(&origin) == Some("https://page-1.rature.invalid|true"),
+        &origin,
     );
 
     // The embedder's theme is the page's `prefers-color-scheme`.

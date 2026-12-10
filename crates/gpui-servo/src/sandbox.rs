@@ -1,22 +1,22 @@
-//! What a page may reach: the files of its own folder, served under a scheme of the embedder's
-//! (`rature://page-3/index.html`), never `file://`; nothing from the network; no other page.
+//! What a page may reach: the files of its own folder, never `file://`; nothing from the
+//! network; no other page.
 //!
-//! Each page has a host of its own, which names its folder. A request is answered only with a
-//! regular file inside that folder, once its path is resolved (`..` and links included). Every
-//! response carries a strict Content-Security-Policy: the page's scripts and styles run inline or
-//! from its scheme, nothing else is fetched, framed, submitted or navigated to.
+//! Each page has a host of its own under a domain that never resolves
+//! (`https://page-3.rature.invalid/index.html`): its origin is a real one, so its storage works
+//! and it is a secure context, and the engine's delegate answers every request to it from here
+//! before anything reaches the network. A request is answered only with a regular file inside the
+//! page's folder, once its path is resolved (`..` and links included). Every response carries a
+//! strict Content-Security-Policy: the page's scripts and styles run inline or from its own host,
+//! nothing else is fetched, framed, submitted or navigated to.
 
 use std::collections::HashMap;
-use std::future::{Future, ready};
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
-use http::{HeaderValue, header};
-use servo::protocol_handler::{
-    DoneChannel, FetchContext, NetworkError, ProtocolHandler, Request, ResourceFetchTiming,
-    Response, ResponseBody,
-};
+use http::{HeaderMap, HeaderValue, header};
+
+/// The domain the pages are served under: reserved, it never resolves (RFC 6761).
+pub const DOMAIN: &str = "invalid";
 
 /// The script put first in every page served: Servo's inline SVGs given the page's paint
 /// (`page.js` says why).
@@ -27,18 +27,22 @@ const LARGEST: u64 = 64 * 1024 * 1024;
 
 /// The policy each response carries. `'unsafe-inline'` and `'unsafe-eval'` stay: the pages are
 /// self-contained prototypes, their scripts and styles inline. Everything comes from the page's
-/// own scheme, `data:` or `blob:`; nothing connects out, nothing is framed or submitted.
-pub fn policy(scheme: &str) -> String {
-    format!(
-        "default-src {scheme}: data: blob: 'unsafe-inline' 'unsafe-eval'; \
-         connect-src {scheme}: data: blob:; \
-         frame-src 'none'; child-src 'none'; worker-src {scheme}: blob:; \
-         object-src 'none'; form-action 'none'; base-uri {scheme}:"
-    )
+/// own host, `data:` or `blob:`; nothing connects out, nothing is framed or submitted.
+pub const POLICY: &str = "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; \
+     connect-src 'self' data: blob:; \
+     frame-src 'none'; child-src 'none'; worker-src 'self' blob:; \
+     object-src 'none'; form-action 'none'; base-uri 'self'";
+
+/// A file of a page's folder, as it is served.
+pub struct Served {
+    /// Where it is, links resolved.
+    pub file: PathBuf,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
 }
 
 /// The folders the pages may read, by host. Shared by the engine, which adds and removes a
-/// page's folder, and the scheme's handler, which reads them on Servo's network threads.
+/// page's folder and serves its files.
 #[derive(Clone, Default)]
 pub struct Roots(Arc<RwLock<HashMap<String, Root>>>);
 
@@ -98,6 +102,38 @@ impl Roots {
             .unwrap_or_else(|e| e.into_inner())
             .get(host)
             .map(|root| root.folder.clone())
+    }
+
+    /// The file at `url_path` under `host`, ready to be sent: an HTML page with `page.js` and
+    /// its prelude first. `None` for anything but a regular file of the host's folder.
+    pub fn serve(&self, host: &str, url_path: &str) -> Option<Served> {
+        let file = self.resolve(host, url_path)?;
+        let mut body = std::fs::read(&file).ok()?;
+        let mime = mime(&file);
+        if mime.starts_with("text/html") {
+            let mut script = PAGE_SCRIPT.to_owned();
+            if let Some(prelude) = self.take_prelude(host, url_path) {
+                script.push('\n');
+                script.push_str(&prelude);
+            }
+            body = inject(&body, &script);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(POLICY),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        Some(Served {
+            file,
+            headers,
+            body,
+        })
     }
 
     /// The file a request's host and path name, if it is a regular file inside the host's
@@ -188,87 +224,6 @@ pub fn mime(path: &Path) -> &'static str {
     }
 }
 
-/// The handler of the embedder's scheme: a page's files, read from its folder.
-pub struct PageScheme {
-    scheme: String,
-    roots: Roots,
-}
-
-impl PageScheme {
-    pub fn new(scheme: &str, roots: Roots) -> Self {
-        Self {
-            scheme: scheme.to_owned(),
-            roots,
-        }
-    }
-}
-
-impl ProtocolHandler for PageScheme {
-    fn load<'a>(
-        &'a self,
-        request: &'a mut Request,
-        _done_chan: &mut DoneChannel,
-        _context: &FetchContext,
-    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
-        let url = request.current_url();
-        let refused = |why: &str| {
-            Box::pin(ready(Response::network_error(
-                NetworkError::ResourceLoadError(why.into()),
-            ))) as Pin<Box<dyn Future<Output = Response> + Send + 'a>>
-        };
-        if request.method != http::Method::GET && request.method != http::Method::HEAD {
-            return refused("only GET and HEAD are served");
-        }
-        let host = url.host_str().unwrap_or_default().to_owned();
-        let resolved = self.roots.resolve(&host, url.path());
-        if crate::engine::debug() {
-            eprintln!("gpui-servo: {url} -> {resolved:?}");
-        }
-        let Some(file) = resolved else {
-            return refused("not a file of the page's folder");
-        };
-        let Ok(mut bytes) = std::fs::read(&file) else {
-            return refused("the file could not be read");
-        };
-        if mime(&file).starts_with("text/html") {
-            let mut script = PAGE_SCRIPT.to_owned();
-            if let Some(prelude) = self.roots.take_prelude(&host, url.path()) {
-                script.push('\n');
-                script.push_str(&prelude);
-            }
-            bytes = inject(&bytes, &script);
-        }
-        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
-        let headers = &mut response.headers;
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime(&file)));
-        if let Ok(policy) = HeaderValue::from_str(&policy(&self.scheme)) {
-            headers.insert(header::CONTENT_SECURITY_POLICY, policy);
-        }
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        // The page's origin is opaque (a scheme of our own): its module scripts and `fetch()`s
-        // of its own files are cross-origin, and allowed.
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
-        *response.body.lock() = ResponseBody::Done(bytes);
-        Box::pin(ready(response))
-    }
-
-    fn is_fetchable(&self) -> bool {
-        true
-    }
-
-    // A secure context: the page's `crypto.subtle` and the like work as they would on https.
-    fn is_secure(&self) -> bool {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,13 +265,28 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_allows_only_the_page_scheme() {
-        let policy = policy("rature");
-        assert!(policy.starts_with("default-src rature: data: blob:"));
-        assert!(policy.contains("connect-src rature: data: blob:;"));
-        assert!(policy.contains("form-action 'none'"));
-        assert!(!policy.contains("http"));
-        assert!(!policy.contains("file:"));
+    fn the_policy_allows_only_the_page_itself() {
+        assert!(POLICY.starts_with("default-src 'self' data: blob:"));
+        assert!(POLICY.contains("connect-src 'self' data: blob:;"));
+        assert!(POLICY.contains("form-action 'none'"));
+        assert!(!POLICY.contains("http"));
+        assert!(!POLICY.contains("file:"));
+    }
+
+    #[test]
+    fn a_page_is_served_with_its_script_first_and_its_policy() {
+        let folder = folder("serve");
+        let roots = Roots::default();
+        roots.insert("page-1", &folder.join("page")).unwrap();
+        let page = roots.serve("page-1", "/index.html").unwrap();
+        let body = String::from_utf8(page.body).unwrap();
+        assert!(body.starts_with("<script>"), "{body}");
+        assert!(body.ends_with("</script><p>hi</p>"), "{body}");
+        assert_eq!(page.headers[header::CONTENT_SECURITY_POLICY], POLICY);
+        let script = roots.serve("page-1", "/assets/proto.js").unwrap();
+        assert_eq!(script.body, b"1");
+        assert!(roots.serve("page-1", "/../secret.txt").is_none());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

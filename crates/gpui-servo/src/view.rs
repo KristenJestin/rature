@@ -39,11 +39,13 @@ pub enum HtmlViewEvent {
     Refused(String),
     /// The page would go elsewhere: a link followed, a form sent, `location` set. It stays where
     /// it is; the embedder may open `file`, the file of the page's own folder `url` names (at its
-    /// `fragment`), or the address. `ctrl`: Ctrl was held at the last click.
+    /// `fragment`), or the address. `own`: `url` is under the page's own host, yet names no file
+    /// of its folder when `file` is `None`. `ctrl`: Ctrl was held at the last click.
     Navigate {
         url: String,
         file: Option<PathBuf>,
         fragment: Option<String>,
+        own: bool,
         ctrl: bool,
     },
     Title(Option<String>),
@@ -69,7 +71,7 @@ struct Cost {
 
 pub struct HtmlView {
     file: PathBuf,
-    scheme: &'static str,
+    site: &'static str,
     page: Option<Page>,
     frame: Option<Arc<RenderImage>>,
     /// Frames replaced, dropped from the atlas at the next render, where the window is known.
@@ -101,10 +103,10 @@ impl Focusable for HtmlView {
 }
 
 impl HtmlView {
-    /// A view of the HTML file at `file`, served under `scheme` (see [`Engine::get`]).
+    /// A view of the HTML file at `file`, served under `site` (see [`Engine::get`]).
     pub fn new(
         file: impl AsRef<Path>,
-        scheme: &'static str,
+        site: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,7 +126,7 @@ impl HtmlView {
         ];
         Self {
             file: file.as_ref().to_path_buf(),
-            scheme,
+            site,
             page: None,
             frame: None,
             retired: Vec::new(),
@@ -175,7 +177,7 @@ impl HtmlView {
             page.resize(width, height, scale);
             return;
         }
-        let (page, mut events) = Engine::get(self.scheme).open(&self.file, width, height, scale);
+        let (page, mut events) = Engine::get(self.site).open(&self.file, width, height, scale);
         page.theme(self.dark);
         self.page = Some(page);
         self._events = Some(cx.spawn(async move |this, cx| {
@@ -198,10 +200,11 @@ impl HtmlView {
             }
             PageEvent::Console(line) => cx.emit(HtmlViewEvent::Console(line)),
             PageEvent::Refused(what) => cx.emit(HtmlViewEvent::Refused(what)),
-            PageEvent::Navigate { url, file } => cx.emit(HtmlViewEvent::Navigate {
+            PageEvent::Navigate { url, file, own } => cx.emit(HtmlViewEvent::Navigate {
                 fragment: url.fragment().filter(|f| !f.is_empty()).map(str::to_owned),
                 url: url.into(),
                 file,
+                own,
                 ctrl: self.ctrl,
             }),
             PageEvent::Failed(why) => {

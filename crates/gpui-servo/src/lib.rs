@@ -2,8 +2,8 @@
 //!
 //! - [`engine`]: Servo on a thread of its own, each page drawn offscreen and read back as frames.
 //!   It knows nothing of GPUI.
-//! - [`sandbox`]: what a page may reach: its own folder's files under the embedder's scheme,
-//!   nothing from the network, no navigation away.
+//! - [`sandbox`]: what a page may reach: its own folder's files under a host of its own that
+//!   never resolves, nothing from the network, no navigation away.
 //! - [`view`]: [`HtmlView`], a GPUI view of a page: its frames drawn, the mouse, the wheel, the
 //!   keys and the input method sent to it.
 

@@ -87,9 +87,10 @@ actions!(
 #[cfg(feature = "html-view")]
 actions!(reader, [ToggleRendered]);
 
-/// The scheme an HTML file's page is served under: its folder, and nothing else.
+/// The site an HTML file's page is served under (`https://page-3.rature.invalid/`): its folder,
+/// and nothing else.
 #[cfg(feature = "html-view")]
-const PAGE_SCHEME: &str = "rature";
+const PAGE_SITE: &str = "rature";
 
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Reader");
@@ -2280,7 +2281,7 @@ impl Reader {
         };
         let dark = render::is_dark(cx);
         let view = cx.new(|cx| {
-            let mut view = gpui_servo::HtmlView::new(&path, PAGE_SCHEME, window, cx);
+            let mut view = gpui_servo::HtmlView::new(&path, PAGE_SITE, window, cx);
             view.set_dark(dark);
             view
         });
@@ -2295,12 +2296,9 @@ impl Reader {
                 gpui_servo::HtmlViewEvent::Refused(what) => {
                     eprintln!("rature: the page was refused {what}");
                 }
-                gpui_servo::HtmlViewEvent::Navigate {
-                    url,
-                    file,
-                    fragment,
-                    ctrl,
-                } => this.page_navigates(url, file.clone(), fragment.as_deref(), *ctrl, window, cx),
+                event @ gpui_servo::HtmlViewEvent::Navigate { .. } => {
+                    this.page_navigates(event, window, cx)
+                }
                 gpui_servo::HtmlViewEvent::Console(line) => eprintln!("rature: page: {line}"),
                 gpui_servo::HtmlViewEvent::Title(_) => {}
             },
@@ -2313,14 +2311,21 @@ impl Reader {
     /// to the page; a web address opens in the browser on a Ctrl-click, as a note's link does.
     fn page_navigates(
         &mut self,
-        url: &str,
-        file: Option<PathBuf>,
-        fragment: Option<&str>,
-        ctrl: bool,
+        event: &gpui_servo::HtmlViewEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(file) = file {
+        let gpui_servo::HtmlViewEvent::Navigate {
+            url,
+            file,
+            fragment,
+            own,
+            ctrl,
+        } = event
+        else {
+            return;
+        };
+        if let Some(file) = file.clone() {
             let jump = match fragment {
                 Some(anchor) => Jump::Anchor(document::decode(anchor)),
                 None => Jump::Top,
@@ -2330,19 +2335,14 @@ impl Reader {
             return self.open_linked(file, jump, window, cx);
         }
         match document::target(url) {
-            document::Target::Web if ctrl => cx.open_url(url),
+            // The page's own host, and yet no file of its folder: not there, or out of it.
+            _ if *own => self.fail(
+                format!("Not opened: {url} is no file of the page's folder"),
+                cx,
+            ),
+            document::Target::Web if *ctrl => cx.open_url(url),
             document::Target::Web => {
                 self.say(format!("{url}: Ctrl-click opens it in the browser"), cx)
-            }
-            // The page's own scheme, and yet no file of its folder: not there, or out of it.
-            _ if url
-                .strip_prefix(PAGE_SCHEME)
-                .is_some_and(|rest| rest.starts_with(':')) =>
-            {
-                self.fail(
-                    format!("Not opened: {url} is no file of the page's folder"),
-                    cx,
-                )
             }
             _ => self.fail(
                 format!("Not opened: {url}. Only http, https and mailto links open from here"),

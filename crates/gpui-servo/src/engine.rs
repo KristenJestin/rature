@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use dpi::PhysicalSize;
 use euclid::Scale;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use servo::protocol_handler::ProtocolRegistry;
 use servo::{
     ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, JSValue, LoadStatus,
     NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder,
@@ -36,7 +35,7 @@ use servo::{
 };
 use url::Url;
 
-use crate::sandbox::{PageScheme, Roots};
+use crate::sandbox::{DOMAIN, Roots};
 
 /// Where Servo's HTTP goes, should a request ever get past the delegate: a port nothing listens
 /// on (discard), on the machine itself. No page reaches the network through it.
@@ -111,10 +110,11 @@ pub enum PageEvent {
     Refused(String),
     /// A link followed, a form sent or `location` set to somewhere other than the page itself:
     /// the page stays where it is, and the embedder decides. `file` is the file of the page's own
-    /// folder it names, if it names one.
+    /// folder it names, if it names one; `own`, whether `url` is under the page's host at all.
     Navigate {
         url: Url,
         file: Option<PathBuf>,
+        own: bool,
     },
     /// The page could not be shown at all.
     Failed(String),
@@ -152,7 +152,7 @@ struct Opening {
 #[derive(Clone)]
 pub struct Engine {
     commands: Sender<Command>,
-    scheme: &'static str,
+    site: &'static str,
     roots: Roots,
 }
 
@@ -160,9 +160,10 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
 
 impl Engine {
-    /// The process's engine, started at the first call. Its pages are served under `scheme`
-    /// (`rature` serves `rature://`); a later call's scheme is not looked at.
-    pub fn get(scheme: &'static str) -> Engine {
+    /// The process's engine, started at the first call. Its pages are served under `site`, a
+    /// name of the embedder's (`rature` serves `https://page-3.rature.invalid/`, a domain that
+    /// never resolves; see [`crate::sandbox`]); a later call's site is not looked at.
+    pub fn get(site: &'static str) -> Engine {
         ENGINE
             .get_or_init(|| {
                 let (commands, receiver) = mpsc::channel();
@@ -171,14 +172,14 @@ impl Engine {
                 let thread_roots = roots.clone();
                 let spawned = std::thread::Builder::new()
                     .name("servo".into())
-                    .spawn(move || run(scheme, thread_roots, waker, receiver));
+                    .spawn(move || run(thread_roots, waker, receiver));
                 if let Err(error) = spawned {
                     // The pages opened will say it: their commands find no one.
                     eprintln!("gpui-servo: the engine's thread did not start: {error}");
                 }
                 Engine {
                     commands,
-                    scheme,
+                    site,
                     roots,
                 }
             })
@@ -195,7 +196,7 @@ impl Engine {
         scale: f32,
     ) -> (Page, UnboundedReceiver<PageEvent>) {
         let id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
-        let host = format!("page-{id}");
+        let host = format!("page-{id}.{}.{DOMAIN}", self.site);
         let (events, receiver) = unbounded();
         let in_flight = Arc::new(AtomicBool::new(false));
         let page = Page {
@@ -241,7 +242,7 @@ impl Engine {
         self.roots
             .insert(host, folder)
             .map_err(|e| format!("{}: {e}", folder.display()))?;
-        let mut url = Url::parse(&format!("{}://{host}/", self.scheme))
+        let mut url = Url::parse(&format!("https://{host}/"))
             .map_err(|e| format!("the page's address: {e}"))?;
         url.path_segments_mut()
             .map_err(|()| "the page's address has no path".to_string())?
@@ -364,8 +365,8 @@ struct Open {
 }
 
 /// The engine's thread: Servo started, then each command handled and Servo's loop spun.
-fn run(scheme: &'static str, roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
-    let servo = start(scheme, roots.clone(), waker);
+fn run(roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
+    let servo = start(waker);
     let mut pages: HashMap<u64, Open> = HashMap::new();
     let mut stopped = None;
     // Servo's waker holds a sender: the channel never closes, only `Shutdown` ends the loop.
@@ -398,7 +399,7 @@ fn run(scheme: &'static str, roots: Roots, waker: Sender<Command>, commands: Rec
     }
 }
 
-fn start(scheme: &'static str, roots: Roots, waker: Sender<Command>) -> Servo {
+fn start(waker: Sender<Command>) -> Servo {
     // Nothing kept between runs: no profile folder, storage that ends with the process.
     let opts = Opts {
         config_dir: None,
@@ -409,18 +410,13 @@ fn start(scheme: &'static str, roots: Roots, waker: Sender<Command>) -> Servo {
     let mut preferences = Preferences::default();
     preferences.network_http_proxy_uri = NOWHERE.into();
     preferences.network_https_proxy_uri = NOWHERE.into();
-    let mut protocols = ProtocolRegistry::default();
-    if let Err(error) = protocols.register(scheme, PageScheme::new(scheme, roots)) {
-        eprintln!("gpui-servo: the scheme {scheme}: could not be registered: {error:?}");
-    }
     if debug() {
-        eprintln!("gpui-servo: starting Servo, pages under {scheme}://");
+        eprintln!("gpui-servo: starting Servo");
     }
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(preferences)
         .event_loop_waker(Box::new(Waker(waker)))
-        .protocol_registry(protocols)
         .build();
     // Servo's log, to the standard error, when asked for as env_logger is.
     if std::env::var_os("RUST_LOG").is_some() {
@@ -692,18 +688,33 @@ impl WebViewDelegate for PageDelegate {
                 self.id
             );
         }
-        self.send(PageEvent::Navigate { url, file });
+        self.send(PageEvent::Navigate { url, file, own });
     }
 
-    /// Every request but for the page's own files is cancelled: a page is read offline.
+    /// The page's own files are answered here, from its folder; every other request is
+    /// cancelled: a page is read offline, and its host never resolves anyway.
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let url = load.request().url.clone().into_url();
         if debug() {
             eprintln!("gpui-servo: page {}: load of {url}", self.id);
         }
-        // Left alone, the load goes on: the scheme's handler serves it, or refuses it. `data:`
-        // and `blob:` never leave the process: an inline <svg> is drawn as a `data:` image.
-        if self.own(&url) || matches!(url.scheme(), "data" | "blob") {
+        // `data:` and `blob:` never leave the process: an inline <svg> is drawn as a `data:`
+        // image. Left alone, the load goes on.
+        if matches!(url.scheme(), "data" | "blob") {
+            return;
+        }
+        let method = &load.request().method;
+        let read = *method == http::Method::GET || *method == http::Method::HEAD;
+        if read
+            && self.own(&url)
+            && let Some(served) = self.roots.serve(&self.host, url.path())
+        {
+            if debug() {
+                eprintln!("gpui-servo: {url} -> {}", served.file.display());
+            }
+            let mut answer = load.intercept(WebResourceResponse::new(url).headers(served.headers));
+            answer.send_body_data(served.body);
+            answer.finish();
             return;
         }
         self.send(PageEvent::Refused(format!(
