@@ -111,8 +111,77 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 7
 
-  publish:
+  # The view itself, in Rature's window: tools/capture.sh in a nested headless Weston, Vulkan
+  # drawn on the CPU (lavapipe). What it captures is published with the rest; a failure here
+  # publishes nonetheless.
+  window:
     needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-html-blitz
+          path: built
+      - name: Weston, Xwayland, a CPU Vulkan driver and ImageMagick
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston xwayland dbus imagemagick mesa-vulkan-drivers libvulkan1 libxtst6 libxkbcommon-x11-0 libxcb-xkb1 fonts-dejavu-core
+          # capture.sh calls ImageMagick 7's `magick`; Ubuntu has 6's `convert`.
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nexec convert "$@"\n' > "$RUNNER_TEMP/bin/magick"
+          chmod +x "$RUNNER_TEMP/bin/magick"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: The fixture, as its source, as its page, and once a button of the page is clicked
+        env:
+          RATURE_BIN: ${{ github.workspace }}/built/rature-html-view
+          GPUI_HTML_TIMING: "1"
+          W: "1280"
+          H: "800"
+          WAIT: "8"
+        run: |
+          chmod +x built/rature-html-view
+          out="$RUNNER_TEMP/window"
+          mkdir -p "$out"
+          page=tests/fixtures/html/garden.html
+          tools/capture.sh "$page" "$out/window-source.png" > "$out/source.log" 2>&1 || true
+          KEYS="v" tools/capture.sh "$page" "$out/window-page.png" > "$out/page.log" 2>&1 || true
+          # The Notes button, at the right of the page's header, below Rature's bar.
+          KEYS="v click:1216,75" tools/capture.sh "$page" "$out/window-clicked.png" > "$out/clicked.log" 2>&1 || true
+          {
+            echo "### In Rature's window (headless Weston, Xwayland, lavapipe: Vulkan on the CPU)"
+            echo
+            for shot in source page clicked; do
+              if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
+            done
+            echo
+            echo "Frames of the page in the window (GPUI_HTML_TIMING), after the click:"
+            echo
+            echo '```'
+            grep -h "gpui-html" "$out/clicked.log" | head -n 20 || true
+            echo '```'
+            echo
+            echo "The window's own start-up, and what it said (last lines of the page's capture):"
+            echo
+            echo '```'
+            grep -v -h "^gpui-html" "$out/page.log" | tail -n 25 || true
+            echo '```'
+          } > "$out/window.md"
+          cat "$out/window.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-html-blitz-window
+          path: ${{ runner.temp }}/window
+          retention-days: 7
+
+  publish:
+    needs: [build, window]
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -122,6 +191,11 @@ jobs:
         with:
           name: proto-html-blitz
           path: out
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: proto-html-blitz-window
+          path: window
       - name: Publish the pre-release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -131,7 +205,7 @@ jobs:
           chmod +x out/rature-html-view out/rature-plain
           tar -C out -czf "out/rature-html-view-x86_64-linux.tar.gz" rature-html-view
           files=(out/rature-html-view-x86_64-linux.tar.gz out/rature-html-view out/notes.md)
-          for shot in out/shots/*.png; do [ -f "$shot" ] && files+=("$shot"); done
+          for shot in out/shots/*.png window/*.png; do [ -f "$shot" ] && files+=("$shot"); done
           {
             echo "A prototype, not a release: Rature with \`--features html-view\`, built from ${GITHUB_SHA:0:12} on \`proto/html-blitz\`."
             echo
@@ -146,5 +220,7 @@ jobs:
             echo "In the window, \`v\` shows the page rendered (Blitz, its scripts on Boa), \`v\` again its source; once the page is clicked it takes the keys, and \`Alt-v\` goes back to the source. \`GPUI_HTML_TIMING=1\` prints each frame's cost."
             echo
             cat out/notes.md
+            echo
+            if [ -f window/window.md ]; then cat window/window.md; else echo "The window was not captured."; fi
           } > notes.md
           gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --title "Rature proto: HTML in Blitz, run ${GITHUB_RUN_NUMBER}" --notes-file notes.md --prerelease --latest=false
