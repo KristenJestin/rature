@@ -939,8 +939,9 @@ impl CanvasView {
         self.paths.borrow_mut().clear();
         self.labels.borrow_mut().clear();
         self.hovered = None;
-        // With change marks off, a card another program added is simply there.
-        if cx.global::<Config>().changes {
+        // With change marks off, or without motion, a card another program added is simply
+        // there.
+        if cx.global::<Config>().changes && !cx.reduce_motion() {
             let now = cx.background_executor().now();
             self.changes.arrived(&self.file, &file, now);
         }

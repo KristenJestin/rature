@@ -73,6 +73,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
 | `math.rs` | Formulas drawn to SVG by RaTeX |
 | `timing.rs` | The start-up timings asked for with `RATURE_TIMING` |
+| `transition.rs` | The move to another file: the page fading in as it rises, the breadcrumb's fade, the tree's highlight sliding; free of GPUI |
 | `icons.rs` | The icons Rature adds to the kit's (Lucide) |
 | `kit.rs` | What Rature adds to the design system until the kit has it: the link colour, a text field's focus ring |
 

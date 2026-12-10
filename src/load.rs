@@ -207,8 +207,9 @@ fn prints(doc: &Document) -> Vec<u64> {
 
 /// Which blocks rise into place. Only the blocks drawn are built, so a block's entrance cannot
 /// be left to its own state, which is let go once it scrolls out: a block rises when it is new
-/// (the file just opened, or the block just written) and is drawn soon after, and then for as
-/// long as its entrance lasts. Scrolled to later, it is simply there.
+/// (the block just written) and is drawn soon after, and then for as long as its entrance lasts.
+/// Scrolled to later, it is simply there. A file just opened arrives as a whole page
+/// (`transition`): its blocks do not rise on their own as well.
 pub struct Entrances {
     /// When the file was opened: its blocks are new then.
     opened: Instant,
@@ -241,11 +242,10 @@ impl Entrances {
         }
     }
 
-    /// A file opened: all its blocks are new.
+    /// A file opened: its blocks are simply there, the page arriving with them; only what
+    /// arrives from now on rises.
     pub fn opened(&mut self, now: Instant) {
-        self.opened = now;
-        self.arrived.clear();
-        self.drawn.clear();
+        *self = Self::quiet(now, self.play);
     }
 
     /// The file changed from `before` to `after`: the blocks it did not have are new.
@@ -430,9 +430,12 @@ mod tests {
         entrances.changed(&[1, 2], &[1, 2, 3], at(3000));
         assert!(entrances.rises(3, at(3010)));
         assert!(!entrances.rises(2, at(3010)));
-        // Opened again: its blocks are new again.
+        // Another file opened: the page arrives, its blocks do not rise on their own.
         entrances.opened(at(5000));
-        assert!(entrances.rises(2, at(5010)));
+        assert!(!entrances.rises(2, at(5010)));
+        assert!(!entrances.rises(3, at(5010)));
+        entrances.changed(&[2], &[2, 4], at(6000));
+        assert!(entrances.rises(4, at(6010)));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod start;
 mod state;
 mod table;
 mod timing;
+mod transition;
 mod tree;
 mod watch;
 mod workspace;
@@ -142,6 +143,11 @@ fn main() {
             )
         });
         cx.set_global(timing::time("config loaded", config::Config::load));
+        // Every animation, the design system's and Rature's own, asks this flag. Set here, after
+        // the design system's init, it is ours: the desktop's later readings leave it alone.
+        if !cx.global::<config::Config>().motion {
+            cx.set_reduce_motion(true);
+        }
         cx.set_global(timing::time("state loaded", || match state {
             Ok(loading) => loading
                 .join()
