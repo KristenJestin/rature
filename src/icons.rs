@@ -20,6 +20,9 @@ pub const ROW_BELOW: Icon = Icon::Lucide("between-horizontal-end");
 pub const COLUMN_LEFT: Icon = Icon::Lucide("between-vertical-start");
 pub const COLUMN_RIGHT: Icon = Icon::Lucide("between-vertical-end");
 pub const LINK: Icon = Icon::Lucide("link");
+/// An `.html` file shown as its page (`html-view`).
+#[cfg_attr(not(feature = "html-view"), allow(dead_code))]
+pub const PAGE: Icon = Icon::Lucide("eye");
 
 gpui_kit::assets::icon_assets!(
     Lucide,
@@ -37,7 +40,8 @@ gpui_kit::assets::icon_assets!(
         BetweenHorizontalEnd,
         BetweenVerticalStart,
         BetweenVerticalEnd,
-        Link
+        Link,
+        Eye
     ]
 );
 
@@ -80,6 +84,7 @@ mod tests {
             COLUMN_LEFT,
             COLUMN_RIGHT,
             LINK,
+            PAGE,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

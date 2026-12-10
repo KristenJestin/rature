@@ -97,9 +97,12 @@ fn is_html(path: &Path) -> bool {
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Reader");
     // From the page itself, which takes the keys once clicked: Alt-v.
+    // `v` types into the source's editor once it is clicked: Alt-v switches from anywhere.
     #[cfg(feature = "html-view")]
     cx.bind_keys([
         KeyBinding::new("v", TogglePage, at),
+        KeyBinding::new("alt-v", TogglePage, at),
+        KeyBinding::new("alt-v", TogglePage, Some("Editing")),
         KeyBinding::new("alt-v", TogglePage, Some("HtmlPage")),
     ]);
     cx.bind_keys([
@@ -302,9 +305,10 @@ pub struct Reader {
     /// links lead heard.
     #[cfg(feature = "html-view")]
     html_page: Option<(Entity<gpui_html::HtmlView>, Subscription)>,
-    /// The `.html` files shown as their page, until the window closes.
+    /// The `.html` files shown as their source: the others show their page. Until the window
+    /// closes.
     #[cfg(feature = "html-view")]
-    pages: HashSet<PathBuf>,
+    sources: HashSet<PathBuf>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -394,7 +398,7 @@ impl Reader {
             #[cfg(feature = "html-view")]
             html_page: None,
             #[cfg(feature = "html-view")]
-            pages: HashSet::new(),
+            sources: HashSet::new(),
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -715,12 +719,12 @@ impl Reader {
             self.say("Only an HTML file has a page to show", cx);
             return;
         }
-        if !self.pages.remove(&path) {
-            self.pages.insert(path);
-        } else {
+        if !self.sources.remove(&path) {
+            self.sources.insert(path);
             self.html_page = None;
-            window.focus(&self.focus, cx);
         }
+        // Out of the source's editor or the page: `v` switches back.
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -731,7 +735,8 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<gpui_html::HtmlView>> {
-        let Some(path) = self.path.clone().filter(|path| self.pages.contains(path)) else {
+        let shown = |path: &PathBuf| is_html(path) && !self.sources.contains(path);
+        let Some(path) = self.path.clone().filter(shown) else {
             // Another file shown: the page, its scripts and its watcher end.
             self.html_page = None;
             return None;
@@ -1999,6 +2004,25 @@ impl Reader {
             Some((Side::Right, button)) => (None, Some(button)),
             None => (None, None),
         };
+        // An `.html` file: its page or its source, the one not shown a click away.
+        #[cfg(feature = "html-view")]
+        let page_toggle = self
+            .path
+            .as_deref()
+            .filter(|path| is_html(path))
+            .map(|path| {
+                let (glyph, tip) = if self.sources.contains(path) {
+                    (icons::PAGE, "Show the page  v, Alt-v")
+                } else {
+                    (icons::CODE, "Show the source  v, Alt-v")
+                };
+                act("toggle-page", glyph, tip, |this, window, cx| {
+                    this.toggle_page(&TogglePage, window, cx)
+                })
+                .into_any_element()
+            });
+        #[cfg(not(feature = "html-view"))]
+        let page_toggle: Option<AnyElement> = None;
         div()
             .flex_none()
             .h(px(44.))
@@ -2014,6 +2038,7 @@ impl Reader {
             .children(crumbs)
             .child(div().flex_1())
             .child(status)
+            .children(page_toggle)
             .when(!self.searching && hits.is_none(), |d| {
                 d.child(act(
                     "search",
