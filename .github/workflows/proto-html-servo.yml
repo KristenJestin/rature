@@ -1,0 +1,160 @@
+name: proto-html-servo
+
+# The Servo prototype (crates/gpui-servo, Rature's `html-view` feature), built on its own branch
+# only: Rature timed and weighed without the feature and with it, the crate's tests, a headless
+# page's frames measured, and a pre-release `proto-html-servo-<run>` with the binary. Nothing here
+# touches dev, main, their workflows or their releases.
+on:
+  push:
+    branches: [proto/html-servo]
+  workflow_dispatch:
+
+concurrency:
+  group: proto-html-servo-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.95"
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  PROTO_OUT: ${{ github.workspace }}/../proto-out
+
+jobs:
+  build:
+    # The glibc of ci.yml's packages: the binary runs on current Arch and Debian stable.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    steps:
+      # Servo's release build takes tens of gigabytes: the runner's preinstalled SDKs go.
+      - name: Room on the disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules
+          sudo docker image prune --all --force > /dev/null || true
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      # GPUI's libraries (ci.yml's), then Servo's: clang for its bindings, Mesa's EGL and its
+      # software renderer for the headless page, and what its crates link.
+      - name: The system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            clang libclang-dev llvm-dev cmake python3 m4 gperf \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libgbm-dev libdrm-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxmu-dev \
+            libudev-dev libdbus-1-dev liblzma-dev libunwind-dev libharfbuzz-dev libglib2.0-dev \
+            xvfb strace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-proto-html-servo
+          # A failed build keeps what it compiled: the next push starts from there.
+          cache-on-failure: true
+      - name: Rature without the feature
+        run: tools/proto-html-servo.sh build off
+      - name: Rature with html-view
+        run: tools/proto-html-servo.sh build on
+      - name: The tests, with html-view
+        run: |
+          set -o pipefail
+          cargo test --release --locked --features html-view 2>&1 | tee "$PROTO_OUT/test.log" \
+            || { tools/proto-html-servo.sh annotate "$PROTO_OUT/test.log"; grep -E '^(test .* FAILED|failures:|---- )' "$PROTO_OUT/test.log" | head -40 | sed 's/^/::error::/'; exit 1; }
+          grep -E '^test result:' "$PROTO_OUT/test.log" | sed 's/^/::notice title=tests::/'
+      # The fixture rendered without a window, by Mesa's software GL: the cost of each frame (paint
+      # and read back), a click and keys sent, the sandbox's refusals, and every file the engine
+      # opened for writing.
+      - name: The page, headless
+        run: |
+          set -o pipefail
+          cargo build --release --locked -p gpui-servo --example headless 2>&1 | tee "$PROTO_OUT/example.log" \
+            || { tools/proto-html-servo.sh annotate "$PROTO_OUT/example.log"; exit 1; }
+          export LIBGL_ALWAYS_SOFTWARE=1 MESA_SHADER_CACHE_DISABLE=true
+          export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          status=0
+          xvfb-run -a strace -f -qq -e trace=openat,creat,mkdir,rename,unlink -e status=successful \
+            -o "$PROTO_OUT/strace.txt" target/release/examples/headless \
+            tests/fixtures/html/proto/index.html "$PROTO_OUT/headless.png" \
+            > "$PROTO_OUT/headless.txt" 2>&1 || status=$?
+          tail -c 20000 "$PROTO_OUT/headless.txt" | grep -E '^(MEASURE|CHECK|FAIL)' | sed 's/^/::notice title=headless::/' || true
+          # Writes outside the throwaway home, /tmp and /dev: what the page wrote to the disk.
+          grep -E 'O_WRONLY|O_RDWR|O_CREAT|creat\(|mkdir\(|rename\(|unlink\(' "$PROTO_OUT/strace.txt" \
+            | grep -vE '"(/dev/|/proc/|/sys/|/tmp/|'"$HOME"'|'"$XDG_RUNTIME_DIR"')' \
+            | grep -oE '"[^"]+"' | sort -u | head -30 > "$PROTO_OUT/writes.txt" || true
+          echo "::notice title=writes::$(wc -l < "$PROTO_OUT/writes.txt") path(s) opened for writing outside /tmp, /dev and the throwaway home: $(tr '\n' ' ' < "$PROTO_OUT/writes.txt")"
+          if [ "$status" -ne 0 ]; then
+            tail -n 40 "$PROTO_OUT/headless.txt" | sed 's/^/::error title=headless::/'
+            exit "$status"
+          fi
+      - name: Disk left
+        if: always()
+        run: df -h /
+        continue-on-error: true
+      - name: Package
+        run: |
+          set -e
+          name="rature-proto-html-servo-${GITHUB_RUN_NUMBER}-x86_64-linux"
+          mkdir -p "$PROTO_OUT/release/$name"
+          cp "$PROTO_OUT/rature-on" "$PROTO_OUT/release/$name/rature"
+          cp LICENSE "$PROTO_OUT/release/$name/"
+          tar -C "$PROTO_OUT/release" -czf "$PROTO_OUT/release/$name.tar.gz" "$name"
+          rm -r "${PROTO_OUT:?}/release/$name"
+          cp "$PROTO_OUT/headless.png" "$PROTO_OUT/release/headless-${GITHUB_RUN_NUMBER}.png" || true
+          read -r _ off_s off_b < <(grep '^off ' "$PROTO_OUT/measures.txt")
+          read -r _ on_s on_b < <(grep '^on ' "$PROTO_OUT/measures.txt")
+          {
+            echo "Prototype, not a release: Rature with \`--features html-view\` (Servo 0.8 inside GPUI), built from ${GITHUB_SHA:0:12} on \`proto/html-servo\`."
+            echo
+            echo "Run: \`tar xzf $name.tar.gz && $name/rature path/to/page.html\`, then \`r\` toggles the source and the rendered page; \`Esc\` gives the keyboard back to Rature."
+            echo "It needs what Rature needs, plus Mesa's EGL (libEGL) for Servo's offscreen GL."
+            echo
+            echo "| Build (release, this runner) | Time | Binary |"
+            echo "|---|---|---|"
+            echo "| without html-view | ${off_s} s | $((off_b / 1024 / 1024)) MiB |"
+            echo "| with html-view (after the build without) | ${on_s} s | $((on_b / 1024 / 1024)) MiB |"
+            echo
+            echo "Headless page (Mesa llvmpipe on the runner):"
+            echo
+            echo '```'
+            grep -E '^(MEASURE|CHECK|FAIL)' "$PROTO_OUT/headless.txt" || true
+            echo '```'
+            echo
+            echo "Opened for writing outside /tmp, /dev and a throwaway home: $(wc -l < "$PROTO_OUT/writes.txt") path(s)."
+            sed 's/^/- /' "$PROTO_OUT/writes.txt"
+          } > "$PROTO_OUT/release/notes.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-release
+          path: ${{ env.PROTO_OUT }}/release
+          retention-days: 3
+
+  # Holds the write token: it runs none of the branch's code, only `gh` on the files built.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-release
+          path: release
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          tag="proto-html-servo-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" release/*.tar.gz release/*.png --target "$GITHUB_SHA" \
+            --title "Servo in GPUI, prototype ${GITHUB_RUN_NUMBER}" --notes-file release/notes.md \
+            --prerelease --latest=false

@@ -25,8 +25,15 @@ pub fn socket() -> PathBuf {
         Path::new("/run/user"),
         &std::env::temp_dir(),
     )
-    .join("rature.sock")
+    .join(SOCKET)
 }
+
+/// A build with the rendered HTML view has a window of its own: a file handed to the usual
+/// Rature, which has no Servo, would show only its source.
+#[cfg(not(feature = "html-view"))]
+const SOCKET: &str = "rature.sock";
+#[cfg(feature = "html-view")]
+const SOCKET: &str = "rature-html-view.sock";
 
 /// The user's runtime folder, where the socket and the canvases' locks are: the one `variable`
 /// (`XDG_RUNTIME_DIR`) names; without it, the one the system gives the user

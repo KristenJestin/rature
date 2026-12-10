@@ -41,6 +41,8 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::*;
+#[cfg(feature = "html-view")]
+use gpui_servo as _;
 
 /// Set on the copy of Rature that runs the window, so it does not leave the terminal again.
 const FOREGROUND: &str = "RATURE_FOREGROUND";

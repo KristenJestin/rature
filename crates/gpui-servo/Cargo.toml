@@ -1,0 +1,12 @@
+[package]
+name = "gpui-servo"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+description = "A web page rendered by Servo, shown and driven inside a GPUI window"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-fast", version = "=0.1.10" }
+servo = { version = "0.8.0", default-features = false, features = ["bundled", "js_jit"] }

@@ -36,6 +36,19 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 # GPUI's own, already built: an SVG's size, for a canvas's image cards.
 usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
+gpui-servo = { path = "crates/gpui-servo", optional = true }
+
+[features]
+# A rendered view of an `.html` file, by Servo. Off by default: Servo weighs tens of megabytes.
+html-view = ["dep:gpui-servo"]
+
+[workspace]
+members = ["crates/gpui-servo"]
+
+# What Servo and gpui-fast cannot share as published: `patches/*/Cargo.toml` says why each.
+[patch.crates-io]
+gpui-fast-web = { path = "patches/gpui-fast-web" }
+zed-font-kit = { path = "patches/zed-font-kit" }
 
 [profile.release]
 # The symbol tables (22 MB of the 96) are never loaded: start-up is the same without them. A
