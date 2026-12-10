@@ -15,7 +15,7 @@
 //! thread is still inside SpiderMonkey when the exit tears the process's statics down, and the
 //! process ends on a segmentation fault instead of its exit code.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -29,7 +29,7 @@ use euclid::Scale;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use servo::protocol_handler::ProtocolRegistry;
 use servo::{
-    ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, LoadStatus,
+    ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, JSValue, LoadStatus,
     NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext, Theme, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
     WebViewDelegate,
@@ -41,6 +41,47 @@ use crate::sandbox::{PageScheme, Roots};
 /// Where Servo's HTTP goes, should a request ever get past the delegate: a port nothing listens
 /// on (discard), on the machine itself. No page reaches the network through it.
 const NOWHERE: &str = "http://127.0.0.1:9";
+
+/// What a page holds that its file does not, read before it is loaded again: its fields' values,
+/// its scroll, its local and session storage. A JSON string.
+const SNAPSHOT: &str = r#"(() => {
+  const kept = get => {
+    try {
+      const s = get(), o = {};
+      for (let i = 0; i < s.length; i++) { const k = s.key(i); o[k] = s.getItem(k); }
+      return o;
+    } catch (e) { return null; }
+  };
+  const fields = Array.from(document.querySelectorAll('input, textarea, select'), (el, index) =>
+    ({ id: el.id || null, tag: el.tagName, index, value: el.value, checked: !!el.checked }));
+  return JSON.stringify({ x: scrollX, y: scrollY, local: kept(() => localStorage),
+    session: kept(() => sessionStorage), fields });
+})()"#;
+
+/// The page's state put back, given what [`SNAPSHOT`] read: the storage before its scripts run,
+/// the fields and the scroll once it is loaded. A field is found by its id, else by its place
+/// among the page's fields if it is of the same kind.
+const RESTORE: &str = r#"(s => {
+  const put = (get, o) => {
+    if (!o) return;
+    try { const st = get(); for (const k of Object.keys(o)) st.setItem(k, o[k]); } catch (e) {}
+  };
+  put(() => localStorage, s.local);
+  put(() => sessionStorage, s.session);
+  addEventListener('load', () => {
+    const all = document.querySelectorAll('input, textarea, select');
+    for (const f of s.fields) {
+      let el = f.id && document.getElementById(f.id);
+      if (!el && all[f.index] && all[f.index].tagName === f.tag) el = all[f.index];
+      if (!el) continue;
+      try {
+        if (el.type === 'checkbox' || el.type === 'radio') el.checked = f.checked;
+        else if (el.type !== 'file') el.value = f.value;
+      } catch (e) {}
+    }
+    scrollTo(s.x, s.y);
+  });
+})"#;
 
 /// A frame of a page, read back from GL: BGRA, its rows top to bottom, as GPUI's images are.
 pub struct Frame {
@@ -286,7 +327,8 @@ impl Page {
         self.engine.send(Command::Shown(self.id));
     }
 
-    /// The file read again, from the start.
+    /// The file read again, from the start, its scripts run again; what the page held that the
+    /// file does not (its fields' values, its scroll, its storage) is put back.
     pub fn reload(&self) {
         self.engine.send(Command::Reload(self.id));
     }
@@ -338,6 +380,12 @@ fn run(scheme: &'static str, roots: Roots, waker: Sender<Command>, commands: Rec
             next = commands.try_recv().ok();
         }
         servo.spin_event_loop();
+        // A page's state read, during the spin: it is loaded again now.
+        for open in pages.values() {
+            if let Some(state) = open.delegate.reload_with.take() {
+                reload(&roots, open, state);
+            }
+        }
     }
     // The pages first: their webviews hold Servo. Its last handle dropped, Servo asks its
     // constellation to exit, spins until it has, then shuts SpiderMonkey down.
@@ -438,7 +486,16 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                         open.delegate.frame(webview);
                     }
                 }
-                Command::Reload(_) => webview.reload(),
+                Command::Reload(_) => {
+                    let delegate = open.delegate.clone();
+                    webview.evaluate_javascript(SNAPSHOT, move |result| {
+                        let state = match result {
+                            Ok(JSValue::String(state)) => Some(state),
+                            _ => None,
+                        };
+                        delegate.reload_with.replace(Some(state));
+                    });
+                }
                 Command::Eval(_, script) => {
                     let events = open.delegate.events.clone();
                     webview.evaluate_javascript(script, move |result| {
@@ -449,6 +506,21 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
             }
         }
     }
+}
+
+/// The page loaded again, its `state` (read by [`SNAPSHOT`]) put back from the head of its
+/// document; without one, as it is on the disk.
+fn reload(roots: &Roots, open: &Open, state: Option<String>) {
+    let delegate = &open.delegate;
+    if let Some(state) = state {
+        // JSON is a script's expression; `<` escaped, it cannot close the element it is in.
+        let script = format!("{RESTORE}({});", state.replace('<', "\\u003c"));
+        roots.set_prelude(&delegate.host, &delegate.path, script);
+    }
+    if debug() {
+        eprintln!("gpui-servo: page {}: loaded again", delegate.id);
+    }
+    open.webview.reload();
 }
 
 fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
@@ -479,6 +551,7 @@ fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
         scheme,
         path: url.path().to_owned(),
         roots,
+        reload_with: RefCell::new(None),
         context: context.clone(),
         events,
         in_flight,
@@ -505,6 +578,8 @@ struct PageDelegate {
     /// The page's own path under its host: a navigation to it is an anchor or a reload.
     path: String,
     roots: Roots,
+    /// A reload asked for, its page's state read (`None`: it could not be): done after the spin.
+    reload_with: RefCell<Option<Option<String>>>,
     context: Rc<SoftwareRenderingContext>,
     events: UnboundedSender<PageEvent>,
     in_flight: Arc<AtomicBool>,

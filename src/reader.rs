@@ -572,7 +572,7 @@ impl Reader {
         timing::time("  put in place: content set", || {
             self.set_content(content, done.prints, cx)
         });
-        // The page follows its file as it is rewritten.
+        // The page follows its file as it is rewritten, keeping its fields, scroll and storage.
         #[cfg(feature = "html-view")]
         if !opened && let Some((view, _)) = &self.html {
             view.update(cx, |view, _| view.reload());

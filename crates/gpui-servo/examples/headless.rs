@@ -385,6 +385,33 @@ fn main() {
         println!("refused: {refusal}");
     }
 
+    // A reload keeps what the page holds that its file does not: a field's value, the scroll,
+    // the storage. Its scripts run again: the bed Enter added is gone.
+    let state = "(() => { const s = k => { try { return String(k()) } catch (e) { return 'none' } }; \
+         return [document.getElementById('name').value, Math.round(scrollY), \
+           s(() => localStorage.getItem('beds')), s(() => sessionStorage.getItem('bed')), \
+           document.querySelectorAll('#beds .card').length].join('|') })()";
+    run.eval(
+        "document.getElementById('name').value = 'Kept'; scrollTo(0, 120); \
+         try { localStorage.setItem('beds', '5') } catch (e) {} \
+         try { sessionStorage.setItem('bed', 'leeks') } catch (e) {} 'set'",
+    );
+    let before = run.eval(state);
+    run.loaded = false;
+    run.page.reload();
+    let reloaded = run.until(Duration::from_secs(10), |run| run.loaded);
+    run.wait(Duration::from_millis(500));
+    let after = run.eval(state);
+    let kept =
+        |s: &str| quoted(s).map(|s| s.rsplit_once('|').map_or(s, |(kept, _)| kept).to_owned());
+    check(
+        "a reload keeps fields, scroll and storage",
+        reloaded
+            && kept(&after).is_some_and(|k| k.starts_with("Kept|120|"))
+            && kept(&after) == kept(&before),
+        format!("before: {before}; after: {after}"),
+    );
+
     // The embedder's theme is the page's `prefers-color-scheme`.
     let query = "matchMedia('(prefers-color-scheme: dark)').matches";
     run.page.theme(true);
