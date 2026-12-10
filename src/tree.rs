@@ -16,7 +16,8 @@ use crate::{state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::listing::{Item, Listing};
 use gpui_design_system::rows::turning;
-use gpui_design_system::{Icon, Type, icon, palette, selectable, space};
+use gpui_design_system::toast::{Toast, toast};
+use gpui_design_system::{Icon, Menu, Type, icon, palette, selectable, space};
 
 actions!(tree, [Down, Up, Open, Close, First, Last]);
 
@@ -63,6 +64,9 @@ pub struct Tree {
     /// The folders shown open, each watched alone: the events, and the worker that adds and
     /// removes the watches off the main thread.
     watch: Option<(watch::Folders, Task<()>, Task<()>)>,
+    /// What can be done with the folder itself, from the header: its "⋯" button, or a click on
+    /// its name.
+    actions: Entity<Menu>,
 }
 
 impl Tree {
@@ -87,6 +91,7 @@ impl Tree {
                 None
             }
         };
+        let actions = cx.new(|cx| folder_actions(&root, cx));
         let mut tree = Self {
             root: root.clone(),
             children: HashMap::new(),
@@ -98,6 +103,7 @@ impl Tree {
             scroll: ScrollHandle::new(),
             list: Listing::default(),
             watch,
+            actions,
         };
         tree.load(&root, cx);
         tree.follow_open();
@@ -318,6 +324,41 @@ impl Tree {
     }
 }
 
+/// The menu of the folder a tree shows: entries are added here, each its own icon.
+fn folder_actions(root: &Path, cx: &mut Context<Menu>) -> Menu {
+    let (copied, opened) = (root.to_path_buf(), root.to_path_buf());
+    Menu::new("tree-folder-actions", "Folder actions", cx)
+        .entry("copy-path", "Copy path", Some(Icon::Copy), move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(path_text(&copied)));
+            toast(Toast::success("Path copied"), cx);
+        })
+        .entry(
+            "open-folder",
+            "Open folder",
+            Some(icons::FOLDER_OPEN),
+            move |_, cx| match not_openable(&opened) {
+                // The desktop is handed only a folder that is there: what it does with it,
+                // `xdg-open` run off the main thread, GPUI does not report.
+                None => cx.open_with_system(&opened),
+                Some(why) => toast(Toast::failure(why), cx),
+            },
+        )
+}
+
+/// The folder's path as it is copied: whole, as plain text.
+fn path_text(folder: &Path) -> String {
+    folder.to_string_lossy().into_owned()
+}
+
+/// Why `folder` cannot be handed to the desktop, if it cannot.
+fn not_openable(folder: &Path) -> Option<String> {
+    match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => None,
+        Ok(_) => Some(format!("{} is not a folder", folder.display())),
+        Err(_) => Some(format!("{} is not there", folder.display())),
+    }
+}
+
 /// The folders a tree shows open: its root, and each open folder whose folders above are open.
 fn shown_folders(
     root: &Path,
@@ -514,18 +555,39 @@ impl Render for Tree {
                     .gap(space::SM)
                     .border_b_1()
                     .border_color(p.line)
-                    .child(icon(Icon::Folder).text_color(p.mute))
                     .child(
+                        // The folder's name opens its menu, by either button.
                         div()
+                            .id("tree-folder")
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .medium()
-                            .text_color(p.text)
-                            .child(name),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap(space::SM)
+                            .cursor_pointer()
+                            .child(icon(Icon::Folder).text_color(p.mute))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .medium()
+                                    .text_color(p.text)
+                                    .child(name),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.actions.update(cx, |menu, cx| menu.toggle(window, cx));
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    this.actions.update(cx, |menu, cx| menu.open(window, cx));
+                                }),
+                            ),
+                    )
+                    .child(self.actions.clone()),
             )
             .child(
                 div()
@@ -549,7 +611,7 @@ impl Render for Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, list, shown_folders};
+    use super::{Entry, list, not_openable, path_text, shown_folders};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -587,6 +649,31 @@ mod tests {
             .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["specs", "a.md", "README.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_folder_s_path_is_copied_whole() {
+        let folder = PathBuf::from("/home/someone/notes/_specs été");
+        assert_eq!(path_text(&folder), "/home/someone/notes/_specs été");
+    }
+
+    #[test]
+    fn only_a_folder_that_is_there_is_handed_to_the_desktop() {
+        let root = std::env::temp_dir().join(format!("rature-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "# A\n").unwrap();
+        assert_eq!(not_openable(&root), None);
+        let file = root.join("a.md");
+        assert_eq!(
+            not_openable(&file),
+            Some(format!("{} is not a folder", file.display()))
+        );
+        let gone = root.join("gone");
+        assert_eq!(
+            not_openable(&gone),
+            Some(format!("{} is not there", gone.display()))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
