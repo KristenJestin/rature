@@ -470,15 +470,17 @@ pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Click {
     Follow(String),
+    /// Edited, the caret where it was clicked.
     Edit,
-    /// An image stays drawn: editing would put its source in its place.
-    Nothing,
+    /// An image clicked: its block is edited, the caret at the end of its source, where an image
+    /// among the text usually is; the image stays drawn under the source (`kept_images`).
+    EditImage,
 }
 
 pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
     match link {
         Some(link) if secondary => Click::Follow(link),
-        _ if image => Click::Nothing,
+        _ if image => Click::EditImage,
         _ => Click::Edit,
     }
 }
@@ -1272,9 +1274,9 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_an_image_keeps_its_block_and_ctrl_follows_it() {
+    fn a_click_on_an_image_edits_its_source_and_ctrl_follows_it() {
         let link = || Some("pump.png".to_string());
-        assert_eq!(click(link(), true, false), Click::Nothing);
+        assert_eq!(click(link(), true, false), Click::EditImage);
         assert_eq!(click(link(), true, true), Click::Follow("pump.png".into()));
         // The text around it, a link of it or not, edits as before.
         assert_eq!(click(None, false, false), Click::Edit);
