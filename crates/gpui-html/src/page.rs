@@ -119,6 +119,16 @@ const PRELUDE: &str = r##"(function () {
     }
   } catch (e) {}
 
+  // The page is shown while it lives: a visible tab's.
+  try {
+    if (typeof document.hidden === "undefined") {
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+    }
+    if (typeof document.visibilityState === "undefined") {
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    }
+  } catch (e) {}
+
   if (typeof globalThis.localStorage === "undefined") { globalThis.localStorage = storage(); }
   if (typeof globalThis.sessionStorage === "undefined") { globalThis.sessionStorage = storage(); }
 

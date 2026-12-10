@@ -437,17 +437,20 @@ fn a_page_that_listens_on_the_document_hears_its_clicks_and_keys() {
     let _ = page.record();
     click(&mut page, (600., 600.));
     assert_eq!(ask(&mut page, "S.panel"), "false");
-    // `change` bubbling to the document, `visibilitychange` at the document itself.
-    page.eval(
-        "var k = document.getElementById('kind'); k.value = 'honey'; \
-         k.dispatchEvent(new Event('change', { bubbles: true })); \
-         document.dispatchEvent(new Event('visibilitychange'));",
-    );
+    // A checkbox ticked: its `change` reaches the document, once (not by the window too).
+    let ripe = centre(&mut page, "#ripe");
+    click(&mut page, ripe);
     let log = ask(&mut page, "S.log.join(' ')");
-    assert!(log.contains("change:honey"), "{log}");
-    assert!(log.contains("visible:true"), "{log}");
-    // Heard once each, not twice: by the document and by the window both.
-    assert_eq!(log.matches("change:honey").count(), 1, "{log}");
+    println!("gpui-html cost: what the document heard: {log}");
+    assert_eq!(log.matches("change:ripe:true").count(), 1, "{log}");
+    // The page is shown: `document.hidden` is false, as a visible tab's.
+    assert_eq!(
+        ask(
+            &mut page,
+            "document.hidden + ' ' + document.visibilityState"
+        ),
+        "false visible"
+    );
     // What delegation reads.
     assert_eq!(
         ask(
@@ -697,6 +700,23 @@ fn what_the_page_lacks() {
             "typeof history === 'object' && typeof history.pushState === 'function'",
         ),
         ("XMLHttpRequest", "typeof XMLHttpRequest === 'function'"),
+        ("new Event()", "typeof new Event('x') === 'object'"),
+        (
+            "new CustomEvent()",
+            "typeof new CustomEvent('x') === 'object'",
+        ),
+        (
+            "EventTarget.dispatchEvent",
+            "typeof document.body.dispatchEvent === 'function'",
+        ),
+        (
+            "HTMLElement.click()",
+            "typeof document.body.click === 'function'",
+        ),
+        (
+            "document.createEvent",
+            "typeof document.createEvent === 'function'",
+        ),
         ("WebSocket", "typeof WebSocket === 'function'"),
     ];
     let mut missing = Vec::new();

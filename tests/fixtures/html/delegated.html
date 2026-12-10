@@ -14,6 +14,7 @@
 <body>
   <div id="app"></div>
   <select id="kind" data-a="kind"><option value="jam">Jam</option><option value="honey">Honey</option></select>
+  <label><input id="ripe" type="checkbox" data-a="ripe"> Ripe only</label>
   <script>
     'use strict';
     // An invented pantry page that listens once, on the document, and builds its buttons with
@@ -43,6 +44,7 @@
     document.addEventListener('change', ev => {
       const el = ev.target;
       if (el.dataset.a === 'kind' && el.value) { S.kind = el.value; S.log.push('change:' + el.value); }
+      if (el.dataset.a === 'ripe') { S.log.push('change:ripe:' + el.checked); }
     });
     document.addEventListener('keydown', ev => {
       if (ev.key === 'Escape' && S.panel) { S.panel = false; S.log.push('escape'); render(); }
