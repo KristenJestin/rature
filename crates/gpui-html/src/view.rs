@@ -379,11 +379,15 @@ impl HtmlView {
             .map(|t| (now - t).as_secs_f32() * 1000.);
         if self.timing {
             eprintln!(
-                "gpui-html: frame {} {}x{}: resolve {:.1} ms, paint {:.1} ms, raster {:.1} ms (off the main thread, {:.0}% of the frame drawn), {} since the last",
+                "gpui-html: frame {} {}x{}: resolve {:.1} ms (frame callbacks {:.1}, style and layout {:.1}, icons {:.1}, restyle {:.1}), paint {:.1} ms, raster {:.1} ms (off the main thread, {:.0}% of the frame drawn), {} since the last",
                 painted.generation,
                 cost.width,
                 cost.height,
                 cost.resolve,
+                painted.steps.scripts.as_secs_f32() * 1000.,
+                painted.steps.style.as_secs_f32() * 1000.,
+                painted.steps.svg.as_secs_f32() * 1000.,
+                painted.steps.restyle.as_secs_f32() * 1000.,
                 cost.record,
                 cost.raster,
                 cost.drawn * 100.,
@@ -459,7 +463,17 @@ impl HtmlView {
         let Some(page) = &mut self.page else {
             return;
         };
+        let started = std::time::Instant::now();
+        let moved = matches!(event, UiEventData::PointerMove(_));
         page.handle(event);
+        let took = started.elapsed().as_secs_f32() * 1000.;
+        // The page's listeners run here, on the main thread: what a click costs before its frame.
+        if self.timing && (!moved || took > 4.) {
+            eprintln!(
+                "gpui-html: {} handled in {took:.1} ms (its listeners included)",
+                if moved { "a pointer move" } else { "an event" }
+            );
+        }
         self.cursor = cursor(page.cursor());
         self.dirty = true;
         self.navigate(cx);

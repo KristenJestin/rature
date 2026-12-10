@@ -47,13 +47,8 @@ jobs:
           start=$SECONDS
           cargo test -p gpui-html --release --locked -- --nocapture --test-threads 1 2>&1 | tee "$RUNNER_TEMP/gpui-html-tests.log"
           echo "GPUI_HTML_TESTS_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
-      - name: The raster's bench on fewer processors (vello_cpu takes as many threads as it may use)
-        run: |
-          set -o pipefail
-          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Flags)' | cut -c1-200 > "$RUNNER_TEMP/cpu.txt" || true
-          for cpus in 0 0-1; do
-            taskset -c "$cpus" cargo test -p gpui-html --release --locked --test bench -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/gpui-html-bench.log"
-          done
+      - name: The processor
+        run: lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core)' | cut -c1-200 > "$RUNNER_TEMP/cpu.txt" || true
       - name: Rature without the feature
         env:
           RATURE_BUILD_VERSION: 0.0.0-proto-html-blitz.${{ github.run_number }}
@@ -110,7 +105,11 @@ jobs:
             cat "$RUNNER_TEMP/cpu.txt" 2>/dev/null || true
             echo '```'
             echo
-            grep -h "gpui-html bench" "$RUNNER_TEMP/gpui-html-tests.log" "$RUNNER_TEMP/gpui-html-bench.log" 2>/dev/null | sed 's/^gpui-html bench: /- /' || echo "- not measured"
+            grep -h "gpui-html bench" "$RUNNER_TEMP/gpui-html-tests.log" 2>/dev/null | sed 's/^.*gpui-html bench: /- /' || echo "- not measured"
+            echo
+            echo "### What the owner saw, on invented pages (tests/checks.rs)"
+            echo
+            grep -h "gpui-html check" "$RUNNER_TEMP/gpui-html-tests.log" 2>/dev/null | sed 's/^.*gpui-html check: /- /' || echo "- not run"
             echo
             echo "### The tests"
             echo
@@ -164,7 +163,7 @@ jobs:
             mkdir -p "$d"/home "$d"/runtime "$d"/state "$d"/config
             chmod 700 "$d"/*
             HOME=$d/home XDG_RUNTIME_DIR=$d/runtime XDG_STATE_HOME=$d/state XDG_CONFIG_HOME=$d/config \
-              RATURE_TIMING=1 GPUI_HTML_TIMING=1 GPUI_HTML_WHOLE=${GPUI_HTML_WHOLE:-} dbus-run-session -- "$bin" "${PAGE:-$page}" > "$out/$name.log" 2>&1 &
+              RATURE_TIMING=1 GPUI_HTML_TIMING=1 GPUI_HTML_PARTIAL=${GPUI_HTML_PARTIAL:-} dbus-run-session -- "$bin" "${PAGE:-$page}" > "$out/$name.log" 2>&1 &
             sleep 10
             if [ "$#" -gt 0 ]; then python3 tools/xkeys.py "$@" >> "$out/$name.log" 2>&1; sleep 4; fi
             # THEN: a change to the page's files once it is shown and clicked.
@@ -189,9 +188,11 @@ jobs:
           # Animations: the Boil button starts two 8 s transitions by a class, the first box
           # one on :hover, and an endless @keyframes runs: captured about halfway, then measured.
           PAGE="$PWD/tests/fixtures/html/motion.html" CPU=1 shot motion click:250,530 click:330,150
-          # The page full of animations: drawn where it changed, then whole each frame.
-          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 shot animations
-          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 GPUI_HTML_WHOLE=1 shot animations-whole
+          # The page full of animations: drawn whole each frame (the default), then where it changed.
+          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 shot animations-whole
+          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 GPUI_HTML_PARTIAL=1 shot animations
+          # A page rebuilt by innerHTML at each click: a menu entry, then a row of its table.
+          PAGE="$PWD/tests/fixtures/html/app.html" CPU=1 shot app click:262,190 click:700,300
           shot source v
           # Its source clicked, the editor takes the keys: Alt-v still shows the page.
           shot from-editor v click:400,200 alt+v
@@ -220,7 +221,13 @@ jobs:
             grep -h "gpui-html: frame" "$out/animations-whole.log" | tail -n 6 || true
             echo '```'
             echo
-            for shot in page motion animations animations-whole source from-editor clicked link restyled; do
+            echo "app.html, rebuilt by innerHTML at each click, in the window (its clicks and frames):"
+            echo
+            echo '```'
+            grep -h "gpui-html" "$out/app.log" | grep -v "a pointer move" | head -n 24 || true
+            echo '```'
+            echo
+            for shot in page motion animations animations-whole app source from-editor clicked link restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo
@@ -243,6 +250,39 @@ jobs:
             echo '```'
           } > "$out/window.md"
           cat "$out/window.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Text, Chrome against Blitz's three looks
+        run: |
+          out="$RUNNER_TEMP/window"
+          page="$PWD/tests/fixtures/html/text.html"
+          chrome=$(command -v google-chrome || command -v chromium || true)
+          if [ -n "$chrome" ]; then
+            "$chrome" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
+              --window-size=800,320 --screenshot="$out/text-chrome.png" "file://$page" > "$out/chrome.log" 2>&1 || true
+          fi
+          {
+            echo "### Text: Chrome ($("$chrome" --version 2>/dev/null || echo 'not found')) against Blitz"
+            echo
+            echo "Ink (how dark the page is on average, 0 for white), the same text.html at 800x320:"
+            echo
+            for f in "$out/text-chrome.png" built/shots/text-hinted.png built/shots/text-plain.png built/shots/text-darkened.png; do
+              if [ -f "$f" ]; then
+                echo "- $(basename "$f"): $(convert "$f" -alpha off -colorspace Gray -format '%[fx:1-mean]' info:)"
+              else
+                echo "- $(basename "$f"): missing"
+              fi
+            done
+          } > "$out/text.md"
+          # The same corner of each, three times larger, pixel for pixel, one under the other.
+          parts=()
+          for f in "$out/text-chrome.png" built/shots/text-hinted.png built/shots/text-plain.png built/shots/text-darkened.png; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f" .png)
+            convert "$f" -alpha off -crop 520x150+0+0 +repage -filter point -resize 300% \
+              -gravity north -background white -splice 0x36 -pointsize 24 -annotate +0+4 "$name" "$out/part-$name.png" && parts+=("$out/part-$name.png")
+          done
+          if [ "${#parts[@]}" -gt 0 ]; then convert "${parts[@]}" -append "$out/text-compare.png"; rm -f "${parts[@]}"; fi
+          cat "$out/text.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out/text.md" >> "$out/window.md"
       - uses: actions/upload-artifact@v4
         with:
           name: proto-html-blitz-window

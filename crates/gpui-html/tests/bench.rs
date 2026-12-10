@@ -346,7 +346,10 @@ fn a_page_full_of_animations_frame_by_frame() {
                 glyph_cache: true,
                 ..Default::default()
             }),
-            Raster::new(),
+            Raster::with(RasterOptions {
+                partial: true,
+                ..Default::default()
+            }),
         ];
         // Its timers and first transitions under way, every raster warm.
         let _ = run(&mut page, &mut rasters, 40, false);

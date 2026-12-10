@@ -130,6 +130,38 @@ const PRELUDE: &str = r##"(function () {
     }
   } catch (e) {}
 
+  // requestAnimationFrame: vibey's is a 16 ms timer whose callback is always told 16, so a page
+  // that measures time by it stands still. Its callbacks run with each frame drawn instead
+  // (`__gpuiHtmlFrame`), given the frame's time; the page is drawn again while it asks for more.
+  // And performance.now(), which vibey lacks, on the same clock.
+  var opened = Date.now();
+  if (typeof globalThis.performance === "undefined" || typeof globalThis.performance.now !== "function") {
+    globalThis.performance = { timeOrigin: opened, now: function () { return Date.now() - opened; } };
+  }
+  var frames = [], frameId = 0;
+  globalThis.requestAnimationFrame = function (callback) {
+    if (typeof callback !== "function") return 0;
+    frameId += 1;
+    frames.push({ id: frameId, callback: callback });
+    return frameId;
+  };
+  globalThis.cancelAnimationFrame = function (id) {
+    for (var i = 0; i < frames.length; i++) { if (frames[i].id === id) frames[i].cancelled = true; }
+    frames = frames.filter(function (f) { return f.id !== id; });
+  };
+  globalThis.__gpuiHtmlFrame = function (time) {
+    var due = frames;
+    frames = [];
+    for (var i = 0; i < due.length; i++) {
+      if (due[i].cancelled) continue;
+      try { due[i].callback(time); } catch (e) {
+        // Reported as a browser does, without stopping the other callbacks.
+        (function (error) { setTimeout(function () { throw error; }, 0); })(e);
+      }
+    }
+    return frames.length;
+  };
+
   if (typeof globalThis.localStorage === "undefined") { globalThis.localStorage = storage(); }
   if (typeof globalThis.sessionStorage === "undefined") { globalThis.sessionStorage = storage(); }
 
@@ -175,39 +207,48 @@ const PRELUDE: &str = r##"(function () {
   var NOT_PAINTED = { defs: 1, clippath: 1, mask: 1, lineargradient: 1, radialgradient: 1,
     stop: 1, pattern: 1, filter: 1, marker: 1, symbol: 1, style: 1, title: 1, desc: 1 };
   var done = typeof WeakMap === "function" ? new WeakMap() : null;
-  function inline(el) {
+  // Each read of a computed style makes vibey style the whole page again once anything changed:
+  // every value is read first, then every attribute written.
+  function read(el, color, writes) {
     var cs = getComputedStyle(el);
     if (!cs || typeof cs.getPropertyValue !== "function") return;
     for (var j = 0; j < PAINT.length; j++) {
       var v = String(cs.getPropertyValue(PAINT[j]) || "").trim();
       // A gradient's url() resolved against the page would no longer name it inside the SVG.
       if (!v || v.indexOf("url(") >= 0) continue;
-      if (v.toLowerCase() === "currentcolor") { v = "currentColor"; } else { v = legacy(v) || v; }
-      if (el.getAttribute(PAINT[j]) !== v) el.setAttribute(PAINT[j], v);
+      if (v.toLowerCase() === "currentcolor") { v = color || "currentColor"; } else { v = legacy(v) || v; }
+      writes.push([el, PAINT[j], v]);
     }
   }
   globalThis.__gpuiHtmlSvgColors = function () {
     try {
       var svgs = document.querySelectorAll("svg");
+      if (!svgs.length) return 0;
+      var writes = [], keys = [];
       for (var i = 0; i < svgs.length; i++) {
         var svg = svgs[i];
-        var color = getComputedStyle(svg).color;
-        var rgb = legacy(color);
-        if (rgb) {
-          if (svg.style.color !== rgb) svg.style.color = rgb;
-          color = rgb;
-        }
+        var computed = String(getComputedStyle(svg).color || "");
+        // currentColor written out as the colour itself: the icon follows its text's colour, a
+        // hover's included, without the page's own colour being overridden.
+        var color = legacy(computed) || computed;
         var all = svg.querySelectorAll("*");
         var parent = svg.parentNode && svg.parentNode.getAttribute ? svg.parentNode.getAttribute("class") : "";
         var key = color + "|" + svg.getAttribute("class") + "|" + parent + "|" + all.length;
         if (done && done.get(svg) === key) continue;
-        inline(svg);
+        read(svg, color, writes);
         for (var k = 0; k < all.length; k++) {
-          if (!NOT_PAINTED[String(all[k].tagName || "").toLowerCase()]) inline(all[k]);
+          if (!NOT_PAINTED[String(all[k].tagName || "").toLowerCase()]) read(all[k], color, writes);
         }
-        if (done) done.set(svg, key);
+        keys.push([svg, key]);
       }
-    } catch (e) {}
+      var changed = 0;
+      for (var w = 0; w < writes.length; w++) {
+        var el = writes[w][0], name = writes[w][1], value = writes[w][2];
+        if (el.getAttribute(name) !== value) { el.setAttribute(name, value); changed++; }
+      }
+      if (done) keys.forEach(function (k) { done.set(k[0], k[1]); });
+      return changed;
+    } catch (e) { return 0; }
   };
 
   // What a page keeps when its file is rewritten and it is opened again: its storage, and the
@@ -398,6 +439,21 @@ pub struct Recorded {
     pub animating: bool,
     pub resolve: Duration,
     pub record: Duration,
+    /// What `resolve` is made of.
+    pub steps: Steps,
+}
+
+/// The steps of resolving a frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Steps {
+    /// The page's animation frame callbacks.
+    pub scripts: Duration,
+    /// Styling and laying the page out.
+    pub style: Duration,
+    /// Reading its icons' colours, writing them as attributes.
+    pub svg: Duration,
+    /// Styling it again for them, when they changed.
+    pub restyle: Duration,
 }
 
 pub struct Page {
@@ -658,14 +714,24 @@ impl Page {
     pub fn record(&mut self) -> Recorded {
         let started = Instant::now();
         let now = self.now();
+        // Its animation frame callbacks first, as a browser runs them before it styles a frame.
+        let time = self.origin.elapsed().as_secs_f64() * 1000.;
+        let frames_asked = self
+            .ask(&format!("__gpuiHtmlFrame({time})"))
+            .is_some_and(|n| n != "0");
+        let scripts = started.elapsed();
         self.doc.resolve_and_settle(now, Some(&self.waker));
         // Laid out, a page opened again goes back where it was.
         if let Some((x, y)) = self.scroll_to.take() {
             self.doc.eval(&format!("scrollTo({x}, {y})"));
         }
+        let styled = Instant::now();
         // Its colours are known once styled; changed, the page is styled again.
-        self.doc.eval("__gpuiHtmlSvgColors()");
-        self.doc.resolve_and_settle(now, Some(&self.waker));
+        let svg_changed = self.ask("__gpuiHtmlSvgColors()").is_some_and(|n| n != "0");
+        let svg_read = Instant::now();
+        if svg_changed {
+            self.doc.resolve_and_settle(now, Some(&self.waker));
+        }
         let resolved = Instant::now();
         let mut inner = self.doc.inner_mut();
         let (width, height) = inner.viewport().window_size;
@@ -681,7 +747,7 @@ impl Page {
             AntiAliasing::Enabled,
         );
         paint_scene(&mut scene, &mut inner, scale, width, height, 0, 0);
-        let animating = inner.is_animating() || inner.needs_wakeup_at().is_some();
+        let animating = frames_asked || inner.is_animating() || inner.needs_wakeup_at().is_some();
         drop(inner);
         // What resolving asked for is in this frame.
         self.bell.rung.store(false, Ordering::SeqCst);
@@ -694,6 +760,12 @@ impl Page {
             animating,
             resolve: resolved - started,
             record: resolved.elapsed(),
+            steps: Steps {
+                scripts,
+                style: styled - started - scripts,
+                svg: svg_read - styled,
+                restyle: resolved - svg_read,
+            },
         }
     }
 
@@ -767,24 +839,106 @@ fn scheme(dark: bool) -> ColorScheme {
     }
 }
 
+/// How glyphs are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextLook {
+    /// As Blitz has them on Linux: outlines hinted, baseline on a whole pixel.
+    #[default]
+    Hinted,
+    /// Outlines as designed, baseline on a whole pixel: closer to FreeType's slight hinting.
+    Plain,
+    /// `Plain`, stems a little thicker, more for light text than dark: what Blitz does on macOS
+    /// (Pathfinder's stem darkening), in place of the gamma a browser gives text on Linux.
+    Darkened,
+}
+
+impl TextLook {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "hinted" => Some(Self::Hinted),
+            "plain" => Some(Self::Plain),
+            "darkened" => Some(Self::Darkened),
+            _ => None,
+        }
+    }
+}
+
 /// How a raster draws each frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RasterOptions {
-    /// Every frame drawn whole, never only what changed.
-    pub whole: bool,
+    /// Only what changed since the last frame drawn again; otherwise every frame whole.
+    pub partial: bool,
     /// vello_cpu's glyph atlas: a glyph's coverage kept from one frame to the next.
     pub glyph_cache: bool,
+    pub text: TextLook,
 }
 
 impl RasterOptions {
-    /// From the environment: `GPUI_HTML_WHOLE=1`, `GPUI_HTML_GLYPH_CACHE=1`.
+    /// From the environment: `GPUI_HTML_PARTIAL=1`, `GPUI_HTML_GLYPH_CACHE=1`,
+    /// `GPUI_HTML_TEXT=hinted|plain|darkened`.
     pub fn from_env() -> Self {
         let set = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0" && !v.is_empty());
+        let text = std::env::var("GPUI_HTML_TEXT")
+            .ok()
+            .and_then(|name| TextLook::named(&name.to_ascii_lowercase()))
+            .unwrap_or_default();
         Self {
-            whole: set("GPUI_HTML_WHOLE"),
+            partial: set("GPUI_HTML_PARTIAL"),
             glyph_cache: set("GPUI_HTML_GLYPH_CACHE"),
+            text,
         }
     }
+}
+
+/// The glyph runs of `scene` drawn as `look` says.
+pub fn restyle_text(scene: &mut Scene, look: TextLook) {
+    if look == TextLook::Hinted {
+        return;
+    }
+    for command in &mut scene.commands {
+        let anyrender::recording::RenderCommand::GlyphRun(run) = command else {
+            continue;
+        };
+        run.pixel_snap = anyrender::GlyphPixelSnap::Baseline;
+        if look == TextLook::Darkened
+            && let anyrender::Paint::Solid(color) = &run.brush
+        {
+            run.embolden = embolden(f64::from(run.font_size), *color, run.transform);
+        }
+    }
+}
+
+/// Blitz's `font_embolden` (blitz-paint, `text/parley.rs`), which it applies on macOS only:
+/// Pathfinder's stem darkening, scaled by the text's luminance, at most 0.3 device pixels.
+fn embolden(font_size: f64, color: Color, transform: Affine) -> peniko::kurbo::Vec2 {
+    const MAX_DEVICE_EMBOLDEN: f64 = 0.3;
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let (scale_x, scale_y) = (a.hypot(b), c.hypot(d));
+    let device_ppem = font_size * (a * d - b * c).abs().sqrt();
+    if scale_x == 0.0 || scale_y == 0.0 || !device_ppem.is_finite() {
+        return peniko::kurbo::Vec2::default();
+    }
+    let fs = device_ppem * embolden_scale(color);
+    peniko::kurbo::Vec2::new(
+        (0.0121 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_x,
+        (0.015125 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_y,
+    )
+}
+
+fn embolden_scale(color: Color) -> f64 {
+    const POINTS: [(f64, f64); 4] = [(0.1, 0.5), (0.125, 0.72), (0.35, 0.72), (1.0, 1.3)];
+    let lum = f64::from(color.discard_alpha().relative_luminance());
+    let mut prev = POINTS[0];
+    if lum <= prev.0 {
+        return prev.1;
+    }
+    for point in &POINTS[1..] {
+        if lum <= point.0 {
+            return prev.1 + (point.1 - prev.1) * (lum - prev.0) / (point.0 - prev.0);
+        }
+        prev = *point;
+    }
+    prev.1
 }
 
 /// Turns recorded scenes into pixels, keeping its buffers from one frame to the next, and the
@@ -838,8 +992,17 @@ impl Raster {
     pub fn rgba(&mut self, recorded: &Recorded) -> Vec<u8> {
         let (width, height) = (recorded.width.max(1), recorded.height.max(1));
         let mut pixels = vec![0; width as usize * height as usize * 4];
+        let restyled;
+        let scene = if self.options.text == TextLook::Hinted {
+            &recorded.scene
+        } else {
+            let mut scene = recorded.scene.clone();
+            restyle_text(&mut scene, self.options.text);
+            restyled = scene;
+            &restyled
+        };
         self.renderer(width, height).render(
-            |painter| recorded.scene.replay(painter, Affine::IDENTITY),
+            |painter| scene.replay(painter, Affine::IDENTITY),
             &mut pixels,
         );
         pixels
@@ -847,11 +1010,12 @@ impl Raster {
 
     /// The frame of `scene`, drawn where it differs from the last one: its pixels, as `rgba`'s,
     /// and what was drawn.
-    pub fn draw(&mut self, scene: Scene, width: u32, height: u32) -> (&[u8], Damage) {
+    pub fn draw(&mut self, mut scene: Scene, width: u32, height: u32) -> (&[u8], Damage) {
+        restyle_text(&mut scene, self.options.text);
         let (width, height) = (width.max(1), height.max(1));
         let size = width as usize * height as usize * 4;
         let damage = match &self.last {
-            Some(last) if self.frame.len() == size && !self.options.whole => {
+            Some(last) if self.frame.len() == size && self.options.partial => {
                 crate::damage::between(last, &scene, width, height)
             }
             _ => Damage::Full,
@@ -914,6 +1078,7 @@ pub struct Painted {
     pub animating: bool,
     pub resolve: Duration,
     pub record: Duration,
+    pub steps: Steps,
     pub raster: Duration,
 }
 
@@ -951,6 +1116,7 @@ impl Rasterizer {
                         animating,
                         resolve,
                         record,
+                        steps,
                     } = recorded;
                     let (rgba, damage) = raster.draw(scene, width, height);
                     let (width, height) = (width.max(1), height.max(1));
@@ -974,6 +1140,7 @@ impl Rasterizer {
                         animating,
                         resolve,
                         record,
+                        steps,
                         raster: started.elapsed(),
                     };
                     let mut slot = out.lock().unwrap_or_else(|e| e.into_inner());
