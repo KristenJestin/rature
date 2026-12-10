@@ -57,7 +57,8 @@ shot 3-clicked
 keys "click:$((W / 2)),$((44 + 100))" a b c
 sleep 2
 shot 4-typed
-keys escape r
+# X's keysym is `Escape`: `escape` names no key.
+keys Escape r
 sleep 2
 shot 5-source-again
 kill -0 "$APID" 2>/dev/null && echo "rature still running" || echo "rature ended"
