@@ -359,7 +359,8 @@ fn a_page_rebuilt_by_inner_html_at_each_click() {
     let (ex, ey, _, eh) = rect(&mut page, entry);
     let probe = (ex + 4., ey + eh / 2.);
     let before = run.at(probe);
-    move_to(&mut page, centre(&mut page, entry));
+    let over = centre(&mut page, entry);
+    move_to(&mut page, over);
     let hovered = frames(&mut page, &mut whole, &mut partial, limit);
     wrong += hovered.wrong;
     lines.push(format!(
