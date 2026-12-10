@@ -952,12 +952,14 @@ fn scheme(dark: bool) -> ColorScheme {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextLook {
     /// As Blitz has them on Linux: outlines hinted, baseline on a whole pixel.
-    #[default]
     Hinted,
     /// Outlines as designed, baseline on a whole pixel: closer to FreeType's slight hinting.
     Plain,
     /// `Plain`, stems a little thicker, more for light text than dark: what Blitz does on macOS
-    /// (Pathfinder's stem darkening), in place of the gamma a browser gives text on Linux.
+    /// (Pathfinder's stem darkening), at a third of its strength, which brings text as dark as
+    /// Chrome draws it on Linux (measured on text.html; Chrome also draws it in subpixels, which
+    /// vello_cpu cannot).
+    #[default]
     Darkened,
 }
 
@@ -999,13 +1001,43 @@ impl RasterOptions {
     }
 }
 
-/// The glyph runs of `scene` drawn as `look` says.
+/// `scene` made ready to draw: its colours inside sRGB, its glyph runs drawn as `look` says.
 pub fn restyle_text(scene: &mut Scene, look: TextLook) {
+    use anyrender::recording::RenderCommand;
+    // A colour interpolated between transparent and an oklch() one can leave sRGB (Stylo gives
+    // `color(srgb 1.021 0.868 0.852 / 0.506)` halfway): drawn as it is, its red overflows the
+    // byte it is blended into and comes out near 0, a cyan where a pale pink belongs.
+    let clamp = |color: &mut Color| {
+        for c in &mut color.components[..3] {
+            *c = c.clamp(0., 1.);
+        }
+    };
+    for command in &mut scene.commands {
+        match command {
+            RenderCommand::Fill(fill) => {
+                if let anyrender::Paint::Solid(color) = &mut fill.brush {
+                    clamp(color);
+                }
+            }
+            RenderCommand::Stroke(stroke) => {
+                if let anyrender::Paint::Solid(color) = &mut stroke.brush {
+                    clamp(color);
+                }
+            }
+            RenderCommand::GlyphRun(run) => {
+                if let anyrender::Paint::Solid(color) = &mut run.brush {
+                    clamp(color);
+                }
+            }
+            RenderCommand::BoxShadow(shadow) => clamp(&mut shadow.color),
+            _ => {}
+        }
+    }
     if look == TextLook::Hinted {
         return;
     }
     for command in &mut scene.commands {
-        let anyrender::recording::RenderCommand::GlyphRun(run) = command else {
+        let RenderCommand::GlyphRun(run) = command else {
             continue;
         };
         run.pixel_snap = anyrender::GlyphPixelSnap::Baseline;
@@ -1018,9 +1050,13 @@ pub fn restyle_text(scene: &mut Scene, look: TextLook) {
 }
 
 /// Blitz's `font_embolden` (blitz-paint, `text/parley.rs`), which it applies on macOS only:
-/// Pathfinder's stem darkening, scaled by the text's luminance, at most 0.3 device pixels.
+/// Pathfinder's stem darkening, scaled by the text's luminance, at most 0.3 device pixels; here
+/// at `STRENGTH` of it.
 fn embolden(font_size: f64, color: Color, transform: Affine) -> peniko::kurbo::Vec2 {
     const MAX_DEVICE_EMBOLDEN: f64 = 0.3;
+    // Measured on text.html at 800x320: ink 0.0399 plain, 0.0459 at full strength, 0.0418 in
+    // Chrome.
+    const STRENGTH: f64 = 0.33;
     let [a, b, c, d, _, _] = transform.as_coeffs();
     let (scale_x, scale_y) = (a.hypot(b), c.hypot(d));
     let device_ppem = font_size * (a * d - b * c).abs().sqrt();
@@ -1029,8 +1065,8 @@ fn embolden(font_size: f64, color: Color, transform: Affine) -> peniko::kurbo::V
     }
     let fs = device_ppem * embolden_scale(color);
     peniko::kurbo::Vec2::new(
-        (0.0121 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_x,
-        (0.015125 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_y,
+        STRENGTH * (0.0121 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_x,
+        STRENGTH * (0.015125 * fs).min(MAX_DEVICE_EMBOLDEN) / scale_y,
     )
 }
 
@@ -1101,15 +1137,8 @@ impl Raster {
     pub fn rgba(&mut self, recorded: &Recorded) -> Vec<u8> {
         let (width, height) = (recorded.width.max(1), recorded.height.max(1));
         let mut pixels = vec![0; width as usize * height as usize * 4];
-        let restyled;
-        let scene = if self.options.text == TextLook::Hinted {
-            &recorded.scene
-        } else {
-            let mut scene = recorded.scene.clone();
-            restyle_text(&mut scene, self.options.text);
-            restyled = scene;
-            &restyled
-        };
+        let mut scene = recorded.scene.clone();
+        restyle_text(&mut scene, self.options.text);
         self.renderer(width, height).render(
             |painter| scene.replay(painter, Affine::IDENTITY),
             &mut pixels,
