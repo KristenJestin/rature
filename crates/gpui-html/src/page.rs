@@ -927,7 +927,7 @@ impl Rasterizer {
         call: impl Fn() + Send + 'static,
     ) -> std::io::Result<Self> {
         let (jobs, todo) = std::sync::mpsc::channel::<(u64, Recorded)>();
-        let done = Arc::new(Mutex::new(None));
+        let done: Arc<Mutex<Option<Painted>>> = Arc::new(Mutex::new(None));
         let out = Arc::clone(&done);
         std::thread::Builder::new()
             .name("gpui-html-raster".into())
