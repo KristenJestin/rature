@@ -3309,6 +3309,7 @@ dependencies = [
  "gpui-fast",
  "image",
  "keyboard-types",
+ "notify",
  "peniko",
  "url",
 ]

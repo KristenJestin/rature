@@ -33,6 +33,33 @@ fn open(size: PageSize) -> Page {
     page
 }
 
+/// The fixture's files copied to a folder of the test's own, to be rewritten there.
+fn copied(name: &str) -> PathBuf {
+    let from = fixture();
+    let from = from.parent().unwrap();
+    let folder = std::env::temp_dir().join(format!("gpui-html-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for file in ["garden.html", "proto.js", "garden.css", "other.html"] {
+        std::fs::copy(from.join(file), folder.join(file)).unwrap();
+    }
+    folder.canonicalize().unwrap()
+}
+
+/// Draws the page until `js` says `want`, the files it loads coming on threads of their own.
+fn until(page: &mut Page, js: &str, want: &str) -> String {
+    let started = Instant::now();
+    loop {
+        let _ = page.record();
+        page.poll();
+        let got = ask(page, js);
+        if got.contains(want) || started.elapsed() > Duration::from_secs(5) {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
 /// The page as the owner's build makes it: the script put inside the HTML.
 fn open_inline(size: PageSize) -> Page {
     let path = fixture();
@@ -316,6 +343,159 @@ fn a_page_cannot_fetch_outside_its_folder_nor_the_network() {
     }
     said.sort();
     assert_eq!(said, ["network refused", "outside refused", "own true"]);
+}
+
+#[test]
+fn a_link_asks_to_go_and_an_anchor_scrolls_the_page() {
+    let mut page = open(SIZE);
+    let _ = page.record();
+    let other = centre(&mut page, "#other");
+    click(&mut page, other);
+    let asked = page.take_navigations();
+    assert!(
+        asked
+            .iter()
+            .any(|u| u.path().ends_with("/other.html") && u.fragment() == Some("tools")),
+        "{asked:?}"
+    );
+    let web = centre(&mut page, "#web");
+    click(&mut page, web);
+    let asked = page.take_navigations();
+    assert!(
+        asked
+            .iter()
+            .any(|u| u.as_str() == "https://example.com/seeds"),
+        "{asked:?}"
+    );
+    // Still the same page: a link is the embedder's to follow.
+    assert_eq!(
+        ask(&mut page, "document.querySelectorAll('#list li').length"),
+        "3"
+    );
+    let before = page.scroll();
+    let jump = centre(&mut page, "#jump");
+    click(&mut page, jump);
+    let _ = page.record();
+    let _ = page.record();
+    assert_eq!(page.take_navigations(), Vec::<Url>::new());
+    println!(
+        "gpui-html cost: a link to #swap-log scrolled the page from {before:?} to {:?}",
+        page.scroll()
+    );
+    assert!(page.scroll().1 > before.1 + 500., "{:?}", page.scroll());
+}
+
+#[test]
+fn the_page_hears_the_window_s_dark_theme() {
+    let mut page = open(SIZE);
+    let mut raster = Raster::new();
+    let below = (600., 650.);
+    let (light, _) = Frame::of(&mut page, &mut raster);
+    let [r, g, b, _] = light.at(below);
+    assert!(r > 200 && g > 200 && b > 200, "light {:?}", [r, g, b]);
+    page.set_dark(true);
+    let (dark, _) = Frame::of(&mut page, &mut raster);
+    dark.save("garden-dark");
+    let [r, g, b, _] = dark.at(below);
+    assert!(r < 80 && g < 80 && b < 80, "dark {:?}", [r, g, b]);
+}
+
+#[test]
+fn a_rewritten_style_element_applies_without_running_the_scripts_again() {
+    let folder = copied("restyle");
+    let path = folder.join("garden.html");
+    let mut page = Page::open(&path, SIZE, false, || {}).unwrap();
+    page.poll();
+    let mut raster = Raster::new();
+    let _ = Frame::of(&mut page, &mut raster);
+    let add = centre(&mut page, "#add");
+    click(&mut page, add);
+    assert_eq!(
+        ask(&mut page, "document.querySelectorAll('#list li').length"),
+        "4"
+    );
+    let html = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("--leaf: oklch(62% 0.17 145);", "--leaf: rgb(20, 40, 200);");
+    assert!(page.restyle(&html));
+    // The scripts did not run again: the seed added is still there.
+    assert_eq!(
+        ask(&mut page, "document.querySelectorAll('#list li').length"),
+        "4"
+    );
+    let (frame, _) = Frame::of(&mut page, &mut raster);
+    let [r, g, b, _] = frame.at((5., 5.));
+    assert!(b > 150 && r < 80 && g < 80, "header {:?}", [r, g, b]);
+    // A change outside the <style> elements is not a restyle.
+    let html = html.replace("Seed swap planner</h1>", "Seed swap</h1>");
+    assert!(!page.restyle(&html));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_rewritten_style_sheet_is_loaded_again() {
+    let folder = copied("sheet");
+    let mut page = Page::open(&folder.join("garden.html"), SIZE, false, || {}).unwrap();
+    page.poll();
+    let colour = "getComputedStyle(document.getElementById('status')).color";
+    let first = until(&mut page, colour, "30, 90, 60");
+    assert!(first.contains("30, 90, 60"), "{first}");
+    let sheet = folder.join("garden.css");
+    assert!(
+        page.files_read().contains(&sheet),
+        "{:?}",
+        page.files_read()
+    );
+    std::fs::write(&sheet, "#status { color: rgb(200, 10, 10); }\n").unwrap();
+    assert!(page.reload_sheet(&Url::from_file_path(&sheet).unwrap(), 1));
+    let second = until(&mut page, colour, "200, 10, 10");
+    assert!(second.contains("200, 10, 10"), "{second}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn opened_again_it_keeps_its_storage_its_fields_and_its_scroll() {
+    let mut page = open(SIZE);
+    let _ = page.record();
+    page.eval(
+        "localStorage.setItem('plan', 'beans'); sessionStorage.setItem('tab', 'log'); \
+         document.getElementById('name').value = 'Ada'; \
+         document.querySelector('input[name=bring]').checked = true; \
+         scrollTo(0, 600);",
+    );
+    let _ = page.record();
+    let _ = page.record();
+    let scrolled = page.scroll();
+    assert!(scrolled.1 > 300., "{scrolled:?}");
+    let kept = page.keep();
+
+    let mut again = Page::open_kept(&fixture(), SIZE, false, Some(kept), || {}).unwrap();
+    again.poll();
+    let _ = again.record();
+    let _ = again.record();
+    assert_eq!(ask(&mut again, "localStorage.getItem('plan')"), "beans");
+    assert_eq!(ask(&mut again, "sessionStorage.getItem('tab')"), "log");
+    assert_eq!(
+        ask(&mut again, "document.getElementById('name').value"),
+        "Ada"
+    );
+    assert_eq!(
+        ask(
+            &mut again,
+            "document.querySelector('input[name=bring]').checked"
+        ),
+        "true"
+    );
+    assert!(
+        (again.scroll().1 - scrolled.1).abs() < 2.,
+        "{:?} for {scrolled:?}",
+        again.scroll()
+    );
+    // The scripts ran again from the start: what they held is theirs to keep.
+    assert_eq!(
+        ask(&mut again, "document.querySelectorAll('#list li').length"),
+        "3"
+    );
 }
 
 /// Not a check: which of the APIs prototypes often use the page does not have, printed for the

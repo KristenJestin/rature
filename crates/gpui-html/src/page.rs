@@ -1,7 +1,7 @@
 //! A page and its scripts, free of any window: what the view drives, and what the tests drive
 //! without one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
@@ -12,6 +12,7 @@ use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::{Document as _, DocumentConfig};
 use blitz_paint::paint_scene;
 use blitz_traits::events::{UiEvent, UiEventData};
+use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::shell::{ColorScheme, ShellProvider, Viewport};
 use blitz_traits::time::Timestamp;
 use blitz_vibey_script::ScriptDocument;
@@ -27,7 +28,7 @@ pub const LOOP_LIMIT: u64 = 10_000_000;
 
 /// What a page finds that a browser gives it and Blitz does not: storage that lasts as long as the
 /// page, in memory only; `insertAdjacentHTML`, through `innerHTML`.
-const PRELUDE: &str = r#"(function () {
+const PRELUDE: &str = r##"(function () {
   var proto = typeof Element !== "undefined" && Element.prototype;
   if (proto && typeof proto.insertAdjacentHTML !== "function") {
     proto.insertAdjacentHTML = function (where, html) {
@@ -100,7 +101,85 @@ const PRELUDE: &str = r#"(function () {
       }
     } catch (e) {}
   };
-})();"#;
+
+  // What a page keeps when its file is rewritten and it is opened again: its storage, and the
+  // values of its fields, found again by id, else by name and rank, else by rank.
+  function eachField(visit) {
+    var counts = {};
+    var all = document.querySelectorAll("input, textarea, select");
+    for (var i = 0; i < all.length; i++) {
+      var f = all[i];
+      var type = String(f.getAttribute("type") || "").toLowerCase();
+      if (type === "file" || type === "password") continue;
+      var key = "idx:" + i;
+      var name = f.getAttribute("name");
+      if (f.id) {
+        key = "#" + f.id;
+      } else if (name) {
+        var n = f.tagName + ":" + name;
+        counts[n] = (counts[n] || 0) + 1;
+        key = "name:" + n + ":" + counts[n];
+      }
+      visit(f, key, type);
+    }
+  }
+  function dump(s) {
+    var o = {};
+    for (var i = 0; i < s.length; i++) { var k = s.key(i); o[k] = s.getItem(k); }
+    return o;
+  }
+  globalThis.__gpuiHtmlKeep = function () {
+    var fields = [];
+    try {
+      eachField(function (f, key) { fields.push({ key: key, value: String(f.value), checked: !!f.checked }); });
+    } catch (e) {}
+    return JSON.stringify({ local: dump(localStorage), session: dump(sessionStorage), fields: fields });
+  };
+  globalThis.__gpuiHtmlRestoreStorage = function (kept) {
+    var o = JSON.parse(kept);
+    Object.keys(o.local || {}).forEach(function (k) { localStorage.setItem(k, o.local[k]); });
+    Object.keys(o.session || {}).forEach(function (k) { sessionStorage.setItem(k, o.session[k]); });
+  };
+  globalThis.__gpuiHtmlRestoreFields = function (kept) {
+    var by = {};
+    (JSON.parse(kept).fields || []).forEach(function (f) { by[f.key] = f; });
+    var restored = 0;
+    eachField(function (f, key, type) {
+      var k = by[key];
+      if (!k) return;
+      if (type === "checkbox" || type === "radio") { f.checked = k.checked; } else { f.value = k.value; }
+      restored++;
+    });
+    return restored;
+  };
+  // A change of the file's <style> elements alone: their new text, in place, no script run again.
+  globalThis.__gpuiHtmlSetStyles = function (texts) {
+    var styles = document.querySelectorAll("style");
+    if (styles.length !== texts.length) return false;
+    for (var i = 0; i < styles.length; i++) {
+      if (styles[i].textContent !== texts[i]) styles[i].textContent = texts[i];
+    }
+    return true;
+  };
+  // A style sheet changed on disk: each <link> to it loads it again. How many did.
+  globalThis.__gpuiHtmlReloadSheet = function (url, n) {
+    var count = 0;
+    var links = document.querySelectorAll("link");
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var rel = String(link.getAttribute("rel") || "").toLowerCase();
+      var href = link.getAttribute("href");
+      if (rel.indexOf("stylesheet") < 0 || !href) continue;
+      var plain = href.split("#")[0].split("?")[0];
+      var full;
+      try { full = new URL(plain, location.href).href; } catch (e) { continue; }
+      if (full !== url) continue;
+      link.setAttribute("href", plain + "?gpui-html=" + n);
+      count++;
+    }
+    return count;
+  };
+})();"##;
 
 /// The size a page is laid out at: in the window's logical pixels, and the window's scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +227,31 @@ struct Shell {
     bell: Arc<Bell>,
 }
 
+/// Where a link of the page, or a script setting `location`, asks to go: kept for the embedder,
+/// never followed here. A link to `#anchor` of the page itself is not one: Blitz scrolls to it.
+struct Navigator {
+    asked: Arc<Mutex<Vec<Url>>>,
+    bell: Arc<Bell>,
+}
+
+impl NavigationProvider for Navigator {
+    fn navigate_to(&self, options: NavigationOptions) {
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(options.url);
+        self.bell.ring();
+    }
+}
+
+/// What a page keeps across its file being rewritten: its `localStorage` and `sessionStorage`,
+/// the values of its fields, and how far it was scrolled.
+#[derive(Clone, Debug, Default)]
+pub struct Kept {
+    state: String,
+    scroll: (f32, f32),
+}
+
 impl ShellProvider for Shell {
     fn request_redraw(&self) {
         self.bell.ring();
@@ -168,12 +272,20 @@ pub struct Recorded {
 
 pub struct Page {
     doc: ScriptDocument,
+    url: Url,
+    html: String,
+    sandbox: Arc<Sandbox>,
     origin: Instant,
     bell: Arc<Bell>,
     waker: Waker,
+    asked: Arc<Mutex<Vec<Url>>>,
     size: PageSize,
     dark: bool,
     errors: Vec<String>,
+    /// What the page kept before it was opened again: its fields filled once its scripts ran,
+    /// its scroll once it is laid out.
+    fields: Option<String>,
+    scroll_to: Option<(f32, f32)>,
 }
 
 impl Page {
@@ -186,12 +298,27 @@ impl Page {
         dark: bool,
         call: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        Self::open_kept(path, size, dark, None, call)
+    }
+
+    /// Opens `path` again, with what the page kept before (`keep`).
+    pub fn open_kept(
+        path: &Path,
+        size: PageSize,
+        dark: bool,
+        kept: Option<Kept>,
+        call: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let html = std::fs::read_to_string(path)?;
         let path = path.canonicalize()?;
         let folder = path.parent().unwrap_or(Path::new("/"));
         let base = Url::from_file_path(&path)
             .map_err(|_| std::io::Error::other("the page's path is not absolute"))?;
-        Self::from_html(&html, base, Sandbox::new(folder)?, size, dark, call)
+        let mut page = Self::from_html(&html, base, Sandbox::new(folder)?, size, dark, call)?;
+        if let Some(kept) = kept {
+            page.restore(kept);
+        }
+        Ok(page)
     }
 
     pub fn from_html(
@@ -207,29 +334,41 @@ impl Page {
             rung: AtomicBool::new(false),
             call: Box::new(call),
         });
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let (width, height) = size.physical();
         let config = DocumentConfig {
             base_url: Some(base.to_string()),
             net_provider: Some(Arc::new(PageResources(Arc::clone(&sandbox)))),
+            navigation_provider: Some(Arc::new(Navigator {
+                asked: Arc::clone(&asked),
+                bell: Arc::clone(&bell),
+            })),
             shell_provider: Some(Arc::new(Shell {
                 bell: Arc::clone(&bell),
             })),
             viewport: Some(Viewport::new(width, height, size.scale, scheme(dark))),
             ..Default::default()
         };
-        let mut doc = ScriptDocument::from_html(html, config).with_fetcher(PageScripts(sandbox));
+        let mut doc =
+            ScriptDocument::from_html(html, config).with_fetcher(PageScripts(Arc::clone(&sandbox)));
         doc.runtime_limits_mut()
             .set_loop_iteration_limit(LOOP_LIMIT);
         doc.eval(PRELUDE);
         let waker = Waker::from(Arc::clone(&bell));
         let mut page = Self {
             doc,
+            url: base,
+            html: html.to_string(),
+            sandbox,
             origin: Instant::now(),
             bell,
             waker,
+            asked,
             size,
             dark,
             errors: Vec::new(),
+            fields: None,
+            scroll_to: None,
         };
         page.keep_errors();
         Ok(page)
@@ -243,6 +382,89 @@ impl Page {
         self.size
     }
 
+    /// The page's own URL, `file:`.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The text the page was opened from, or last restyled from.
+    pub fn html(&self) -> &str {
+        &self.html
+    }
+
+    /// The files the page read besides itself: scripts, style sheets, images, what it fetched.
+    pub fn files_read(&self) -> Vec<PathBuf> {
+        self.sandbox.files_read()
+    }
+
+    /// Where the page asked to go since this was last called: links followed, `location` set.
+    pub fn take_navigations(&self) -> Vec<Url> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// What `prefers-color-scheme` tells the page.
+    pub fn set_dark(&mut self, dark: bool) {
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        let mut viewport = self.doc.inner().viewport().clone();
+        viewport.color_scheme = scheme(dark);
+        self.doc.inner_mut().set_viewport(viewport);
+    }
+
+    /// An expression's value, as a string, from the page.
+    fn ask(&mut self, expression: &str) -> Option<String> {
+        self.doc
+            .eval(&format!("__blitz_send_message(String({expression}))"));
+        self.keep_errors();
+        self.doc.take_messages().pop()
+    }
+
+    /// What the page would lose if opened again: kept for `open_kept`.
+    pub fn keep(&mut self) -> Kept {
+        Kept {
+            state: self.ask("__gpuiHtmlKeep()").unwrap_or_else(|| "{}".into()),
+            scroll: self.scroll(),
+        }
+    }
+
+    /// Storage at once, before the scripts run; fields once they ran; the scroll once laid out.
+    fn restore(&mut self, kept: Kept) {
+        // JSON has its control characters escaped: as a Rust string literal it is a JS one.
+        self.doc
+            .eval(&format!("__gpuiHtmlRestoreStorage({:?})", kept.state));
+        self.keep_errors();
+        self.fields = Some(kept.state);
+        self.scroll_to = Some(kept.scroll).filter(|&(x, y)| x != 0. || y != 0.);
+    }
+
+    /// The file changed in its `<style>` elements alone: their new text goes in place, no script
+    /// runs again. False when the page's `<style>` elements are not the file's, one added by a
+    /// script say: the page is then opened again instead.
+    pub fn restyle(&mut self, html: &str) -> bool {
+        let Some(styles) = css_only_change(&self.html, html) else {
+            return false;
+        };
+        let texts: Vec<String> = styles.iter().map(|s| format!("{s:?}")).collect();
+        let done = self.ask(&format!("__gpuiHtmlSetStyles([{}])", texts.join(", ")));
+        if done.as_deref() != Some("true") {
+            return false;
+        }
+        self.html = html.to_string();
+        true
+    }
+
+    /// A style sheet the page links to changed on disk: loaded again by each `<link>` to it.
+    /// False when no `<link>` names it (an `@import`, say).
+    pub fn reload_sheet(&mut self, sheet: &Url, nth: u64) -> bool {
+        let count = self.ask(&format!(
+            "__gpuiHtmlReloadSheet({:?}, {nth})",
+            sheet.as_str()
+        ));
+        count.is_some_and(|c| c != "0")
+    }
+
     /// Whether the page rang since it was last polled or drawn, and forgets it.
     pub fn take_rung(&self) -> bool {
         self.bell.rung.swap(false, Ordering::SeqCst)
@@ -253,6 +475,11 @@ impl Page {
     pub fn poll(&mut self) -> bool {
         self.bell.rung.store(false, Ordering::SeqCst);
         let ran = self.doc.poll(Some(TaskContext::from_waker(&self.waker)));
+        // The first poll ran the scripts, which may have made the fields.
+        if let Some(state) = self.fields.take() {
+            self.doc
+                .eval(&format!("__gpuiHtmlRestoreFields({state:?})"));
+        }
         self.keep_errors();
         ran
     }
@@ -292,6 +519,10 @@ impl Page {
         let started = Instant::now();
         let now = self.now();
         self.doc.resolve_and_settle(now, Some(&self.waker));
+        // Laid out, a page opened again goes back where it was.
+        if let Some((x, y)) = self.scroll_to.take() {
+            self.doc.eval(&format!("scrollTo({x}, {y})"));
+        }
         // Its colours are known once styled; changed, the page is styled again.
         self.doc.eval("__gpuiHtmlSvgColors()");
         self.doc.resolve_and_settle(now, Some(&self.waker));
@@ -347,6 +578,40 @@ impl Page {
         let extra = self.errors.len().saturating_sub(100);
         self.errors.drain(..extra);
     }
+}
+
+/// The `<style>` elements' texts of `new`, when it differs from `old` in them alone.
+pub fn css_only_change(old: &str, new: &str) -> Option<Vec<String>> {
+    let (old_rest, old_styles) = split_styles(old);
+    let (new_rest, new_styles) = split_styles(new);
+    (old_rest == new_rest && old_styles.len() == new_styles.len() && old_styles != new_styles)
+        .then_some(new_styles)
+}
+
+/// The text of each `<style>` element, and the file without them.
+fn split_styles(html: &str) -> (String, Vec<String>) {
+    let lower = html.to_ascii_lowercase();
+    let (mut rest, mut styles) = (String::new(), Vec::new());
+    let mut at = 0;
+    while let Some(open) = lower[at..].find("<style").map(|i| at + i) {
+        let after = lower.as_bytes().get(open + 6).copied();
+        let Some(end_of_tag) = lower[open..].find('>').map(|i| open + i + 1) else {
+            break;
+        };
+        if !matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            rest.push_str(&html[at..end_of_tag]);
+            at = end_of_tag;
+            continue;
+        }
+        let Some(close) = lower[end_of_tag..].find("</style").map(|i| end_of_tag + i) else {
+            break;
+        };
+        rest.push_str(&html[at..end_of_tag]);
+        styles.push(html[end_of_tag..close].to_string());
+        at = close;
+    }
+    rest.push_str(&html[at..]);
+    (rest, styles)
 }
 
 fn scheme(dark: bool) -> ColorScheme {
@@ -455,5 +720,26 @@ impl Rasterizer {
 
     pub fn take(&self) -> Option<Painted> {
         self.done.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_inside_the_style_elements_alone_is_told_apart() {
+        let old =
+            "<html><STYLE>a { color: red }</STYLE><style media=\"x\">b {}</style><p>Hi</p></html>";
+        let new = old.replace("red", "blue");
+        assert_eq!(
+            css_only_change(old, &new),
+            Some(vec!["a { color: blue }".to_string(), "b {}".to_string()])
+        );
+        assert_eq!(css_only_change(old, old), None);
+        assert_eq!(css_only_change(old, &new.replace("Hi", "Ho")), None);
+        // A <styles> element is not a <style> one.
+        let odd = "<styles>x</styles><p>a</p>";
+        assert_eq!(css_only_change(odd, &odd.replace('x', "y")), None);
     }
 }

@@ -298,9 +298,10 @@ pub struct Reader {
     code: Option<CodeFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
-    /// The page an `.html` file shows, while it is shown rather than its source.
+    /// The page an `.html` file shows, while it is shown rather than its source, and where its
+    /// links lead heard.
     #[cfg(feature = "html-view")]
-    html_page: Option<Entity<gpui_html::HtmlView>>,
+    html_page: Option<(Entity<gpui_html::HtmlView>, Subscription)>,
     /// The `.html` files shown as their page, until the window closes.
     #[cfg(feature = "html-view")]
     pages: HashSet<PathBuf>,
@@ -642,6 +643,12 @@ impl Reader {
         if let Some(board) = &self.board {
             board.update(cx, |board, _| board.restyle());
         }
+        // A page is told the theme's darkness; its own colours stay its own.
+        #[cfg(feature = "html-view")]
+        if let Some((page, _)) = &self.html_page {
+            let dark = render::is_dark(cx);
+            page.update(cx, |page, cx| page.set_dark(dark, cx));
+        }
         // Only a file read is shown: read again, its formulas in the new ink.
         self.reload(cx);
     }
@@ -691,11 +698,7 @@ impl Reader {
             }
             (_, None) => None,
         };
-        // The file read again: its page starts again from it, its scripts run again.
-        #[cfg(feature = "html-view")]
-        {
-            self.html_page = None;
-        }
+        // A page shown follows the files it read itself, keeping what it can when they change.
         self.content = content;
         self.prints = prints;
         self.relist(cx);
@@ -728,19 +731,63 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<gpui_html::HtmlView>> {
-        let path = self.path.clone().filter(|path| self.pages.contains(path))?;
+        let Some(path) = self.path.clone().filter(|path| self.pages.contains(path)) else {
+            // Another file shown: the page, its scripts and its watcher end.
+            self.html_page = None;
+            return None;
+        };
         // Not while the file is being read.
         if !matches!(self.content, Content::Code { .. }) {
             return None;
         }
-        if let Some(page) = &self.html_page
+        if let Some((page, _)) = &self.html_page
             && page.read(cx).path() == path
         {
             return Some(page.clone());
         }
-        let page = cx.new(|cx| gpui_html::HtmlView::new(&path, window, cx));
-        self.html_page = Some(page.clone());
+        let dark = render::is_dark(cx);
+        let page = cx.new(|cx| gpui_html::HtmlView::new(&path, dark, window, cx));
+        let heard = cx.subscribe_in(
+            &page,
+            window,
+            |this, _, event: &gpui_html::HtmlEvent, window, cx| {
+                this.page_navigates(event, window, cx)
+            },
+        );
+        self.html_page = Some((page.clone(), heard));
         Some(page)
+    }
+
+    /// A link of the page: a local file opens here, the back key returning to the page; a web
+    /// address opens in the browser on a Ctrl-click, as a note's link does; nothing else opens.
+    #[cfg(feature = "html-view")]
+    fn page_navigates(
+        &mut self,
+        event: &gpui_html::HtmlEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gpui_html::HtmlEvent::Navigate { url, ctrl } = event;
+        match url.scheme() {
+            "file" => {
+                let Ok(target) = url.to_file_path() else {
+                    return self.fail(format!("Not opened: {url}"), cx);
+                };
+                let jump = match url.fragment() {
+                    Some(anchor) if !anchor.is_empty() => Jump::Anchor(document::decode(anchor)),
+                    _ => Jump::Top,
+                };
+                self.open_linked(target, jump, window, cx);
+            }
+            "http" | "https" | "mailto" if *ctrl => cx.open_url(url.as_str()),
+            "http" | "https" | "mailto" => {
+                self.say(format!("{url}: Ctrl-click opens it in the browser"), cx)
+            }
+            _ => self.fail(
+                format!("Not opened: {url}. Only http, https and mailto links open from here"),
+                cx,
+            ),
+        }
     }
 
     /// The page's blocks changed in number or in height: laid out again, the reading position

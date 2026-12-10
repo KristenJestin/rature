@@ -28,6 +28,8 @@ peniko = "0.6"
 cursor-icon = "1"
 data-url = "0.3"
 keyboard-types = "0.8"
+# The files a page read, followed: rewritten, the page shows them.
+notify = { version = "8", default-features = false }
 
 [dev-dependencies]
 # The tests save what they rasterised, for a look without a window.

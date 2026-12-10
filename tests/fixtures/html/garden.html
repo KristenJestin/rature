@@ -40,7 +40,14 @@
   #icons svg.warm { color: rgb(205, 60, 40); }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .stats div { padding: 8px; border-radius: 6px; background: color-mix(in oklch, var(--leaf) 20%, white); }
+  .links { font-size: 13px; }
+  .log { margin: 0 20px; display: flex; gap: var(--gap); align-items: center; }
+  .spacer { height: 1400px; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: oklch(22% 0.01 120); --ink: oklch(92% 0.01 120); }
+  }
 </style>
+<link rel="stylesheet" href="garden.css">
 </head>
 <body>
   <header>
@@ -54,6 +61,11 @@
     <section class="card">
       <h2>Seeds</h2>
       <ul id="list"></ul>
+      <p class="links">
+        <a id="other" href="other.html#tools">Tools</a> ·
+        <a id="web" href="https://example.com/seeds">Seed bank</a> ·
+        <a id="jump" href="#swap-log">Swap log</a>
+      </p>
     </section>
     <section>
       <div id="panel" class="card">Bring labelled envelopes; swaps start at ten.</div>
@@ -64,6 +76,13 @@
       </div>
     </section>
   </main>
+  <section class="card log">
+    <label>Your name <input id="name" type="text"></label>
+    <label><input type="checkbox" name="bring" value="beans"> I bring beans</label>
+  </section>
+  <div class="spacer"></div>
+  <h2 id="swap-log">Swap log</h2>
+  <p>Nothing swapped yet.</p>
   <script src="proto.js"></script>
 </body>
 </html>

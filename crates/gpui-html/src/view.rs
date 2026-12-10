@@ -1,15 +1,35 @@
 //! The page in a GPUI element: drawn as an image of its pixels, sent the element's pointer, wheel
 //! and key events.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use blitz_traits::events::{MouseEventButtons, UiEventData};
 use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::*;
+use notify::Watcher as _;
+use url::Url;
 
 use crate::input::{self, At};
-use crate::page::{Page, PageSize, Painted, Rasterizer};
+use crate::page::{Kept, Page, PageSize, Painted, Rasterizer};
+
+/// What the view tells the application showing it.
+#[derive(Clone, Debug)]
+pub enum HtmlEvent {
+    /// A link of the page, or a script setting `location`, asks to go to `url`; `ctrl` says
+    /// whether Ctrl (or Super) was held at the click or key that led there. Never followed by
+    /// the view: a link to `#anchor` of the page itself scrolls it, and is not one of these.
+    Navigate { url: Url, ctrl: bool },
+}
+
+impl EventEmitter<HtmlEvent> for HtmlView {}
+
+/// How long the files a page read rest after a change before it is shown: an editor's save, a
+/// burst of writes, is taken once.
+const SETTLE: Duration = Duration::from_millis(150);
 
 /// Set, each frame's cost goes to the standard error.
 const TIMING: &str = "GPUI_HTML_TIMING";
@@ -33,7 +53,18 @@ struct Shown {
 
 pub struct HtmlView {
     path: PathBuf,
+    /// `path` with its links resolved: what the watcher names.
+    real_path: PathBuf,
     page: Option<Page>,
+    bell: UnboundedSender<()>,
+    size: PageSize,
+    dark: bool,
+    /// Ctrl or Super held at the last press: a link it follows opens outside.
+    ctrl: bool,
+    watcher: Option<notify::RecommendedWatcher>,
+    watched: HashSet<PathBuf>,
+    /// Style sheets loaded again: each time a new query, so that Blitz loads it.
+    reloads: u64,
     failed: Option<String>,
     focus: FocusHandle,
     raster: Option<Rasterizer>,
@@ -51,13 +82,15 @@ pub struct HtmlView {
     timing: bool,
     release: Option<Subscription>,
     _wake: Task<()>,
+    _changes: Task<()>,
 }
 
 impl HtmlView {
     /// Opens the page at `path`, laid out at the window's size until the element's is known, and
-    /// runs its scripts.
-    pub fn new(path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (bell, mut rung) = futures::channel::mpsc::unbounded::<()>();
+    /// runs its scripts. `dark` is what `prefers-color-scheme` tells it. The files it reads are
+    /// followed: one rewritten, the page shows it, keeping what it can (`files_changed`).
+    pub fn new(path: &Path, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (bell, mut rung) = unbounded::<()>();
         let wake = cx.spawn(async move |this, cx| {
             while rung.next().await.is_some() {
                 if this.update(cx, |this, cx| this.woken(cx)).is_err() {
@@ -65,37 +98,55 @@ impl HtmlView {
                 }
             }
         });
+        let (changed, mut changes) = unbounded::<PathBuf>();
+        let follow = cx.spawn(async move |this, cx| {
+            while let Some(first) = changes.next().await {
+                let mut paths = HashSet::from([first]);
+                cx.background_executor().timer(SETTLE).await;
+                while let Ok(path) = changes.try_recv() {
+                    paths.insert(path);
+                }
+                if this
+                    .update(cx, |this, cx| this.files_changed(paths, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                for path in event.paths {
+                    let _ = changed.unbounded_send(path);
+                }
+            }
+        })
+        .ok();
         let viewport = window.viewport_size();
         let size = PageSize {
             width: f32::from(viewport.width).max(1.),
             height: f32::from(viewport.height).max(1.),
             scale: window.scale_factor(),
         };
-        // Rung from any thread: the timers', a file read's.
-        let page_bell = std::sync::Mutex::new(bell.clone());
-        let opened = Page::open(path, size, false, move || {
-            if let Ok(bell) = page_bell.lock() {
-                let _ = bell.unbounded_send(());
-            }
-        });
+        let raster_bell = bell.clone();
         let raster = Rasterizer::spawn(move || {
-            let _ = bell.unbounded_send(());
+            let _ = raster_bell.unbounded_send(());
         });
-        let (page, raster, failed) = match (opened, raster) {
-            (Ok(mut page), Ok(raster)) => {
-                page.poll();
-                (Some(page), Some(raster), None)
-            }
-            (Err(e), _) => (
-                None,
-                None,
-                Some(format!("The page could not be opened: {e}")),
-            ),
-            (_, Err(e)) => (None, None, Some(format!("The page cannot be drawn: {e}"))),
+        let (raster, failed) = match raster {
+            Ok(raster) => (Some(raster), None),
+            Err(e) => (None, Some(format!("The page cannot be drawn: {e}"))),
         };
-        Self {
+        let mut view = Self {
             path: path.to_path_buf(),
-            page,
+            real_path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+            page: None,
+            bell,
+            size,
+            dark,
+            ctrl: false,
+            watcher,
+            watched: HashSet::new(),
+            reloads: 0,
             failed,
             focus: cx.focus_handle(),
             raster,
@@ -111,6 +162,126 @@ impl HtmlView {
             timing: std::env::var_os(TIMING).is_some(),
             release: None,
             _wake: wake,
+            _changes: follow,
+        };
+        if view.raster.is_some() {
+            view.open(None);
+        }
+        view
+    }
+
+    /// Opens the page, with what it kept before, and runs its scripts.
+    fn open(&mut self, kept: Option<Kept>) {
+        // Rung from any thread: the timers', a file read's.
+        let bell = std::sync::Mutex::new(self.bell.clone());
+        let opened = Page::open_kept(&self.path, self.size, self.dark, kept, move || {
+            if let Ok(bell) = bell.lock() {
+                let _ = bell.unbounded_send(());
+            }
+        });
+        match opened {
+            Ok(mut page) => {
+                page.poll();
+                self.page = Some(page);
+                self.failed = None;
+            }
+            Err(e) => {
+                self.page = None;
+                self.failed = Some(format!("The page could not be opened: {e}"));
+            }
+        }
+        self.dirty = true;
+        self.watch();
+    }
+
+    /// Follows the folders of the files the page read, itself included.
+    fn watch(&mut self) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let read = self.page.as_ref().map(Page::files_read).unwrap_or_default();
+        for file in read.iter().chain([&self.real_path]) {
+            if let Some(folder) = file.parent()
+                && self.watched.insert(folder.to_path_buf())
+            {
+                let _ = watcher.watch(folder, notify::RecursiveMode::NonRecursive);
+            }
+        }
+    }
+
+    /// Files the page read changed on disk. Its own `<style>` elements alone, or a style sheet it
+    /// links to: the new style goes in place, nothing else changes. Anything else (its HTML, a
+    /// script, an image): the page is opened again, keeping its storage, the values of its fields
+    /// and its scroll; whatever else its scripts held is lost.
+    fn files_changed(&mut self, paths: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        let Some(page) = &mut self.page else {
+            // A page that could not be opened is tried again.
+            if paths.contains(&self.real_path) && self.raster.is_some() {
+                self.open(None);
+                cx.notify();
+            }
+            return;
+        };
+        let read: HashSet<PathBuf> = page.files_read().into_iter().collect();
+        let mut again = false;
+        let mut changed = false;
+        for path in &paths {
+            if *path == self.real_path {
+                // Gone between the removal and the rename of an atomic write: the next event.
+                let Ok(html) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                if html == page.html() {
+                    continue;
+                }
+                changed = true;
+                again |= !page.restyle(&html);
+            } else if read.contains(path) {
+                changed = true;
+                let is_css = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("css"));
+                self.reloads += 1;
+                let reloaded = is_css
+                    && Url::from_file_path(path)
+                        .is_ok_and(|url| page.reload_sheet(&url, self.reloads));
+                again |= !reloaded;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if again {
+            let kept = page.keep();
+            self.open(Some(kept));
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// What `prefers-color-scheme` tells the page: dark or light. Its own colours stay its own.
+    pub fn set_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        if let Some(page) = &mut self.page {
+            page.set_dark(dark);
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// Where the page asked to go, told to the application.
+    fn navigate(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        for url in page.take_navigations() {
+            cx.emit(HtmlEvent::Navigate {
+                url,
+                ctrl: self.ctrl,
+            });
         }
     }
 
@@ -141,6 +312,9 @@ impl HtmlView {
             page.poll();
             self.dirty = true;
             changed = true;
+            // What it loads later (an image, a fetch) is followed too.
+            self.watch();
+            self.navigate(cx);
         }
         if let Some(painted) = self.raster.as_ref().and_then(Rasterizer::take) {
             self.in_flight = false;
@@ -213,6 +387,7 @@ impl HtmlView {
             height: f32::from(bounds.size.height).max(1.),
             scale,
         };
+        self.size = size;
         if page.size() == size {
             return false;
         }
@@ -235,11 +410,13 @@ impl HtmlView {
         page.handle(event);
         self.cursor = cursor(page.cursor());
         self.dirty = true;
+        self.navigate(cx);
         cx.notify();
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.ctrl = e.modifiers.control || e.modifiers.platform;
         let Some(page) = &self.page else {
             return;
         };
@@ -307,6 +484,7 @@ impl HtmlView {
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.ctrl = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
         let event = input::key(&e.keystroke, true, e.is_held);
         self.send(UiEventData::KeyDown(event), cx);
         cx.stop_propagation();

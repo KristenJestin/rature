@@ -152,6 +152,8 @@ jobs:
               RATURE_TIMING=1 GPUI_HTML_TIMING=1 dbus-run-session -- "$bin" "$page" > "$out/$name.log" 2>&1 &
             sleep 10
             if [ "$#" -gt 0 ]; then python3 tools/xkeys.py "$@" >> "$out/$name.log" 2>&1; sleep 4; fi
+            # THEN: a change to the page's files once it is shown and clicked.
+            if [ -n "${THEN:-}" ]; then sh -c "$THEN"; sleep 4; fi
             import -window root "$out/window-$name.png" || true
             pkill -f rature-html-view || true
             sleep 2
@@ -161,10 +163,14 @@ jobs:
           # With no window manager the window stands at 212,50 (1180x900, as run 5 showed): the
           # Notes button at the right of the page's header, then the first seed of the list.
           shot clicked v click:1328,121 click:310,260
+          # Its <style> rewritten while it is shown: the header turns blue, the panel the click
+          # opened and the seed picked stay as they are (no script runs again).
+          THEN="sed -i 's/--leaf: oklch(62% 0.17 145);/--leaf: rgb(20, 40, 200);/' '$page'" \
+            shot restyled v click:1328,121 click:310,260
           {
             echo "### In Rature's window (Xvfb 1600x1000, no window manager, lavapipe: Vulkan on the CPU)"
             echo
-            for shot in source page clicked; do
+            for shot in source page clicked restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo
@@ -172,6 +178,12 @@ jobs:
             echo
             echo '```'
             grep -h "gpui-html" "$out/clicked.log" | head -n 20 || true
+            echo '```'
+            echo
+            echo "After its <style> was rewritten (window-restyled.png):"
+            echo
+            echo '```'
+            grep -h "gpui-html" "$out/restyled.log" | tail -n 4 || true
             echo '```'
             echo
             echo "The window's own start-up, and what it said (last lines of the page's capture):"

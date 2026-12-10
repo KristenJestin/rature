@@ -1,9 +1,10 @@
 //! What a page may load: files inside its own folder and `data:` URLs, nothing from the network,
 //! nothing written anywhere.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_vibey_script::{FetchError, ScriptFetcher};
@@ -39,13 +40,29 @@ impl std::fmt::Display for Refused {
 #[derive(Debug)]
 pub struct Sandbox {
     root: PathBuf,
+    /// Each file handed to the page, as its real path: what to watch.
+    read: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl Sandbox {
     pub fn new(root: &Path) -> io::Result<Self> {
         Ok(Self {
             root: root.canonicalize()?,
+            read: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// The real paths of the files handed to the page so far, missing ones included.
+    pub fn files_read(&self) -> Vec<PathBuf> {
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        read.iter().cloned().collect()
+    }
+
+    fn note(&self, path: &Path) {
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        if !read.contains(path) {
+            read.insert(path.to_path_buf());
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -70,6 +87,10 @@ impl Sandbox {
                 let real = match path.canonicalize() {
                     Ok(real) => real,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // Watched too: the page changes once it is made.
+                        if path.starts_with(&self.root) {
+                            self.note(&path);
+                        }
                         return Err(Refused::Missing(path));
                     }
                     Err(e) => return Err(Refused::Unreadable(e.to_string())),
@@ -91,6 +112,7 @@ impl Sandbox {
                         path.display()
                     )));
                 }
+                self.note(&real);
                 std::fs::read(&real).map_err(|e| Refused::Unreadable(e.to_string()))
             }
             _ => Err(Refused::Network(url.to_string())),

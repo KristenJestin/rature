@@ -16,5 +16,5 @@ pub mod page;
 pub mod sandbox;
 mod view;
 
-pub use page::{Page, PageSize};
-pub use view::{FrameCost, HtmlView};
+pub use page::{Kept, Page, PageSize};
+pub use view::{FrameCost, HtmlEvent, HtmlView};
