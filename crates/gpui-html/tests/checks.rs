@@ -412,6 +412,74 @@ fn a_page_rebuilt_by_inner_html_at_each_click() {
     assert!(resting, "the page never came to rest");
 }
 
+/// Background transitions of 2 s, linear, drawn halfway: from which colour to which the cyan of
+/// the table's rows comes.
+#[test]
+fn colour_transitions_halfway() {
+    let size = PageSize {
+        width: 200.,
+        height: 300.,
+        scale: 1.,
+    };
+    let cases = [
+        (
+            "transparent",
+            "color-mix(in oklch, oklch(65% 0.22 25) 20%, #fff)",
+        ),
+        ("transparent", "oklch(0.93 0.044 25)"),
+        ("transparent", "rgb(255, 221, 217)"),
+        ("white", "color-mix(in oklch, oklch(65% 0.22 25) 20%, #fff)"),
+        ("rgba(255, 221, 217, 0)", "oklch(0.93 0.044 25)"),
+        ("oklch(0.93 0.044 25 / 0)", "oklch(0.93 0.044 25)"),
+    ];
+    let mut css = String::from(
+        "body { margin: 0 } div { width: 40px; height: 40px; transition: background 2s linear }",
+    );
+    let mut divs = String::new();
+    for (i, (from, to)) in cases.iter().enumerate() {
+        css.push_str(&format!(
+            " #c{i} {{ background: {from} }} #c{i}.on {{ background: {to} }}"
+        ));
+        divs.push_str(&format!("<div id=c{i}></div>"));
+    }
+    let html = format!("<style>{css}</style>{divs}");
+    let base = Url::from_file_path(folder().join("inline.html")).unwrap();
+    let mut page = Page::from_html(
+        &html,
+        base,
+        Sandbox::new(&folder()).unwrap(),
+        size,
+        false,
+        || {},
+    )
+    .unwrap();
+    page.poll();
+    let (mut whole, mut partial) = rasters();
+    let _ = frames(
+        &mut page,
+        &mut whole,
+        &mut partial,
+        Duration::from_millis(100),
+    );
+    page.eval("document.querySelectorAll('div').forEach(function (d) { d.classList.add('on'); })");
+    let run = frames(
+        &mut page,
+        &mut whole,
+        &mut partial,
+        Duration::from_millis(1000),
+    );
+    for (i, (from, to)) in cases.iter().enumerate() {
+        let drawn = run.at((20., 20. + 40. * i as f32));
+        let computed = ask(
+            &mut page,
+            &format!("getComputedStyle(document.getElementById('c{i}')).backgroundColor"),
+        );
+        println!(
+            "gpui-html check: background from {from} to {to}, about halfway: drawn rgba{drawn:?}, computed {computed}"
+        );
+    }
+}
+
 #[test]
 fn text_as_each_look_draws_it() {
     let size = PageSize {

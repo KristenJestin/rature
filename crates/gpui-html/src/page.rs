@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyrender::{AntiAliasing, ImageRenderer as _, PaintScene as _, Scene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::{Document as _, DocumentConfig};
+use blitz_dom::{Document as _, DocumentConfig, LocalName, Namespace, NodeId, QualName};
 use blitz_paint::paint_scene;
 use blitz_traits::events::{UiEvent, UiEventData};
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
@@ -165,91 +165,7 @@ const PRELUDE: &str = r##"(function () {
   if (typeof globalThis.localStorage === "undefined") { globalThis.localStorage = storage(); }
   if (typeof globalThis.sessionStorage === "undefined") { globalThis.sessionStorage = storage(); }
 
-  function srgb(L, A, B, alpha) {
-    var l = L + 0.3963377774 * A + 0.2158037573 * B;
-    var m = L - 0.1055613458 * A - 0.0638541728 * B;
-    var s = L - 0.0894841775 * A - 1.291485548 * B;
-    l = l * l * l; m = m * m * m; s = s * s * s;
-    var rgb = [
-      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s
-    ].map(function (x) {
-      x = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
-      return Math.round(Math.min(1, Math.max(0, x)) * 255);
-    });
-    return "rgba(" + rgb.join(", ") + ", " + alpha + ")";
-  }
-  function number(p, percent) {
-    if (p === undefined || p === "none") return 0;
-    return p.charAt(p.length - 1) === "%" ? parseFloat(p) / 100 * percent : parseFloat(p);
-  }
-  function legacy(color) {
-    var m = /^(oklch|oklab)\(([^)]*)\)$/i.exec(String(color).trim());
-    if (!m) return null;
-    var parts = m[2].replace("/", " / ").split(/\s+/).filter(Boolean);
-    var alpha = 1, slash = parts.indexOf("/");
-    if (slash >= 0) { alpha = number(parts[slash + 1], 1); parts = parts.slice(0, slash); }
-    var L = number(parts[0], 1);
-    if (m[1].toLowerCase() === "oklab") return srgb(L, number(parts[1], 0.4), number(parts[2], 0.4), alpha);
-    var C = number(parts[1], 0.4), h = number(parts[2], 360) * Math.PI / 180;
-    return srgb(L, C * Math.cos(h), C * Math.sin(h), alpha);
-  }
-  // Blitz hands an inline SVG to usvg as XML: its attributes go, the document's CSS does not
-  // (`svg.icon { fill: none; stroke: currentColor }` would be lost, the icon filled in black),
-  // and its currentColor is written as the CSS colour, which usvg cannot read when it is
-  // oklch(). Stylo has the right style of each of its elements, attributes and CSS together:
-  // written back as attributes, in colours usvg reads. Done again for an icon whose colour,
-  // class, parent's class or content changed.
-  var PAINT = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity",
-    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
-    "stroke-dashoffset"];
-  var NOT_PAINTED = { defs: 1, clippath: 1, mask: 1, lineargradient: 1, radialgradient: 1,
-    stop: 1, pattern: 1, filter: 1, marker: 1, symbol: 1, style: 1, title: 1, desc: 1 };
-  var done = typeof WeakMap === "function" ? new WeakMap() : null;
-  // Each read of a computed style makes vibey style the whole page again once anything changed:
-  // every value is read first, then every attribute written.
-  function read(el, color, writes) {
-    var cs = getComputedStyle(el);
-    if (!cs || typeof cs.getPropertyValue !== "function") return;
-    for (var j = 0; j < PAINT.length; j++) {
-      var v = String(cs.getPropertyValue(PAINT[j]) || "").trim();
-      // A gradient's url() resolved against the page would no longer name it inside the SVG.
-      if (!v || v.indexOf("url(") >= 0) continue;
-      if (v.toLowerCase() === "currentcolor") { v = color || "currentColor"; } else { v = legacy(v) || v; }
-      writes.push([el, PAINT[j], v]);
-    }
-  }
-  globalThis.__gpuiHtmlSvgColors = function () {
-    try {
-      var svgs = document.querySelectorAll("svg");
-      if (!svgs.length) return 0;
-      var writes = [], keys = [];
-      for (var i = 0; i < svgs.length; i++) {
-        var svg = svgs[i];
-        var computed = String(getComputedStyle(svg).color || "");
-        // currentColor written out as the colour itself: the icon follows its text's colour, a
-        // hover's included, without the page's own colour being overridden.
-        var color = legacy(computed) || computed;
-        var all = svg.querySelectorAll("*");
-        var parent = svg.parentNode && svg.parentNode.getAttribute ? svg.parentNode.getAttribute("class") : "";
-        var key = color + "|" + svg.getAttribute("class") + "|" + parent + "|" + all.length;
-        if (done && done.get(svg) === key) continue;
-        read(svg, color, writes);
-        for (var k = 0; k < all.length; k++) {
-          if (!NOT_PAINTED[String(all[k].tagName || "").toLowerCase()]) read(all[k], color, writes);
-        }
-        keys.push([svg, key]);
-      }
-      var changed = 0;
-      for (var w = 0; w < writes.length; w++) {
-        var el = writes[w][0], name = writes[w][1], value = writes[w][2];
-        if (el.getAttribute(name) !== value) { el.setAttribute(name, value); changed++; }
-      }
-      if (done) keys.forEach(function (k) { done.set(k[0], k[1]); });
-      return changed;
-    } catch (e) { return 0; }
-  };
+  // The icons' colours: `icons` in Rust, which reads Stylo's styles directly.
 
   // What a page keeps when its file is rewritten and it is opened again: its storage, and the
   // values of its fields, found again by id, else by name and rank, else by rank.
@@ -347,6 +263,98 @@ const PRELUDE: &str = r##"(function () {
     return count;
   };
 })();"##;
+
+/// The presentation attributes of an icon's elements written from their style.
+const PAINT: [&str; 11] = [
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+];
+
+/// SVG elements that paint nothing themselves.
+const NOT_PAINTED: [&str; 13] = [
+    "defs",
+    "clipPath",
+    "mask",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "pattern",
+    "filter",
+    "marker",
+    "symbol",
+    "style",
+    "title",
+    "desc",
+];
+
+/// What an icon's attributes were last written from.
+const ICON_MARK: &str = "data-gpui-html-paint";
+
+/// An `oklch()` or `oklab()` colour, as Stylo writes it, in `rgba()`, which usvg reads.
+fn legacy_color(color: &str) -> Option<String> {
+    let lower = color.trim().to_ascii_lowercase();
+    let (lab, inner) = if let Some(rest) = lower.strip_prefix("oklch(") {
+        (false, rest)
+    } else if let Some(rest) = lower.strip_prefix("oklab(") {
+        (true, rest)
+    } else {
+        return None;
+    };
+    let inner = inner.strip_suffix(')')?;
+    let (main, alpha) = match inner.split_once('/') {
+        Some((main, alpha)) => (main, number(alpha.trim(), 1.)),
+        None => (inner, 1.),
+    };
+    let parts: Vec<&str> = main.split_whitespace().collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let l = number(parts[0], 1.);
+    let (a, b) = if lab {
+        (number(parts[1], 0.4), number(parts[2], 0.4))
+    } else {
+        let c = number(parts[1], 0.4);
+        let h = number(parts[2], 360.).to_radians();
+        (c * h.cos(), c * h.sin())
+    };
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548 * b;
+    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    let channel = |x: f64| {
+        let x = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1. / 2.4) - 0.055
+        };
+        (x.clamp(0., 1.) * 255.).round() as u8
+    };
+    let r = channel(4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3);
+    let g = channel(-1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3);
+    let bl = channel(-0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701 * s3);
+    Some(format!("rgba({r}, {g}, {bl}, {alpha})"))
+}
+
+/// A CSS number, a percentage of `percent`, or `none`.
+fn number(part: &str, percent: f64) -> f64 {
+    let part = part.trim();
+    if part == "none" {
+        return 0.;
+    }
+    match part.strip_suffix('%') {
+        Some(value) => value.parse::<f64>().unwrap_or(0.) / 100. * percent,
+        None => part.trim_end_matches("deg").parse().unwrap_or(0.),
+    }
+}
 
 /// The size a page is laid out at: in the window's logical pixels, and the window's scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -727,7 +735,7 @@ impl Page {
         }
         let styled = Instant::now();
         // Its colours are known once styled; changed, the page is styled again.
-        let svg_changed = self.ask("__gpuiHtmlSvgColors()").is_some_and(|n| n != "0");
+        let svg_changed = self.icons() > 0;
         let svg_read = Instant::now();
         if svg_changed {
             self.doc.resolve_and_settle(now, Some(&self.waker));
@@ -767,6 +775,107 @@ impl Page {
                 restyle: resolved - svg_read,
             },
         }
+    }
+
+    /// Blitz hands an inline SVG to usvg as XML: its attributes go, the document's CSS does not
+    /// (`svg.icon { fill: none; stroke: currentColor }` would be lost, the icon filled in black),
+    /// and its currentColor is written as the CSS colour, which usvg cannot read when it is
+    /// `oklch()`. Stylo has the right style of each element of an icon, attributes and CSS
+    /// together: written back as attributes, in colours usvg reads, currentColor as the colour
+    /// itself. Read straight from the styled document: through the page's `getComputedStyle`,
+    /// each read styled the page again, hundreds of times for a page rebuilt by `innerHTML`.
+    /// An icon keeps what it was written from in an attribute of its own, and is done again only
+    /// when its colour, its class, its parent's or its content changed. How many attributes
+    /// changed.
+    fn icons(&mut self) -> usize {
+        let mut inner = self.doc.inner_mut();
+        let Ok(svgs) = inner.query_selector_all("svg") else {
+            return 0;
+        };
+        if svgs.is_empty() {
+            return 0;
+        }
+        let class = LocalName::from("class");
+        let mark = LocalName::from(ICON_MARK);
+        let mut writes: Vec<(NodeId, LocalName, String)> = Vec::new();
+        for svg in svgs {
+            let Some(node) = inner.get_node(svg) else {
+                continue;
+            };
+            let Some(element) = node.element_data() else {
+                continue;
+            };
+            let parent_class = node
+                .parent
+                .and_then(|p| inner.get_node(p))
+                .and_then(|p| p.element_data())
+                .and_then(|p| p.attr(class.clone()))
+                .unwrap_or("");
+            let computed = inner.resolved_style_value(svg, "color");
+            let color = legacy_color(&computed).unwrap_or(computed);
+            // Its elements, depth first.
+            let mut elements = Vec::new();
+            let mut stack: Vec<NodeId> = node.children.iter().rev().copied().collect();
+            while let Some(id) = stack.pop() {
+                let Some(child) = inner.get_node(id) else {
+                    continue;
+                };
+                if child.element_data().is_some() {
+                    elements.push(id);
+                    stack.extend(child.children.iter().rev().copied());
+                }
+            }
+            let key = format!(
+                "{color}|{}|{parent_class}|{}",
+                element.attr(class.clone()).unwrap_or(""),
+                elements.len()
+            );
+            if element.attr(mark.clone()) == Some(key.as_str()) {
+                continue;
+            }
+            for id in std::iter::once(svg).chain(elements) {
+                let painted = inner
+                    .get_node(id)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|e| !NOT_PAINTED.contains(&&*e.name.local));
+                if !painted {
+                    continue;
+                }
+                for property in PAINT {
+                    let value = inner.resolved_style_value(id, property);
+                    let value = value.trim();
+                    // A gradient's url() resolved against the page would no longer name it
+                    // inside the SVG.
+                    if value.is_empty() || value.contains("url(") {
+                        continue;
+                    }
+                    let value = if value.eq_ignore_ascii_case("currentcolor") {
+                        color.clone()
+                    } else {
+                        legacy_color(value).unwrap_or_else(|| value.to_string())
+                    };
+                    writes.push((id, LocalName::from(property), value));
+                }
+            }
+            writes.push((svg, mark.clone(), key));
+        }
+        let changed: Vec<_> = writes
+            .into_iter()
+            .filter(|(id, name, value)| {
+                inner
+                    .get_node(*id)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|e| e.attr(name.clone()) != Some(value.as_str()))
+            })
+            .collect();
+        let count = changed.len();
+        if count > 0 {
+            let mut mutator = inner.mutate();
+            for (id, name, value) in changed {
+                mutator.set_attribute(id, QualName::new(None, Namespace::from(""), name), &value);
+            }
+        }
+        count
     }
 
     /// Runs `code` in the page, as a console would.
