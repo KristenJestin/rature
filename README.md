@@ -36,6 +36,9 @@ you read it. Keyboard first, no webview.
 
 **What changed**
 
+Off by default: a Markdown file or a canvas read again shows as it is now, with no mark.
+`changes = true` in the config turns it on.
+
 - Compared block by block with the last time you read the file, or with git `HEAD` (`D`): new
   blocks in green, changed ones in yellow with their changed words, removed ones struck in red.
 - The first opening takes a snapshot. Leaving the file (for another one, or by quitting) marks
@@ -178,7 +181,7 @@ Rature lists the recent files and folders, with buttons to the desktop's file ch
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
 | on the start page: `j` `k`, `Enter` or `l` | move, open |
 
-**What changed**
+**What changed** (with `changes = true`)
 
 | Keys | Action |
 |---|---|
@@ -222,6 +225,7 @@ column = 760             # the reading column's width
 font = "Geist"           # the text; Geist and Geist Mono are bundled
 code_font = "Geist Mono"
 font_size = 16
+changes = false          # true: a file or canvas read again shows what changed since
 ```
 
 ## Where it keeps things

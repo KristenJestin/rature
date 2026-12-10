@@ -1,7 +1,7 @@
 //! What reading a file takes, worked out off the main thread: reading it, parsing it, drawing its
 //! formulas, checking its links, and comparing it to the version it was last read in (or to
-//! git's). The main thread only puts the result in place, and only the result of the latest
-//! request: one asked for meanwhile makes the earlier one stale.
+//! git's) when change marks are on. The main thread only puts the result in place, and only the
+//! result of the latest request: one asked for meanwhile makes the earlier one stale.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -59,6 +59,8 @@ pub enum Against {
     FirstRead,
     /// Not in git, or not committed.
     NoHead,
+    /// Change marks are off: the file is shown as it is now, which is what is read.
+    Latest,
     Old(Old, Changes),
     /// A canvas, and how its board differs from the canvas compared to.
     Canvas(Arc<BoardChanges>),
@@ -75,9 +77,9 @@ pub struct Done {
     pub took: Duration,
 }
 
-/// Reads `path`, its formulas in `ink`, and compares it to `baseline`, reusing `cached` when it
-/// is the version compared to.
-pub fn load(path: PathBuf, ink: String, baseline: Baseline, cached: Option<Old>) -> Done {
+/// Reads `path`, its formulas in `ink`, and compares it to `baseline` (none: change marks are
+/// off), reusing `cached` when it is the version compared to.
+pub fn load(path: PathBuf, ink: String, baseline: Option<Baseline>, cached: Option<Old>) -> Done {
     let started = Instant::now();
     let loaded = formats::load(&path, &ink);
     let (against, prints) = match &loaded {
@@ -100,14 +102,18 @@ pub fn load(path: PathBuf, ink: String, baseline: Baseline, cached: Option<Old>)
     }
 }
 
-/// How `doc`, the file at `path`, differs from its `baseline`.
+/// How `doc`, the file at `path`, differs from its `baseline`. Without one, nothing is read nor
+/// compared.
 pub fn compare(
     path: &Path,
     doc: &Document,
     ink: &str,
-    baseline: Baseline,
+    baseline: Option<Baseline>,
     cached: Option<Old>,
 ) -> Against {
+    let Some(baseline) = baseline else {
+        return Against::Latest;
+    };
     let source = match baseline {
         Baseline::LastRead => match state::last_read(path) {
             Some(source) => source,
@@ -124,8 +130,16 @@ pub fn compare(
 
 /// How the canvas `file`, the file at `path`, differs from its `baseline`, card by card: by id
 /// and by value, so that a canvas another program wrote in its own layout, its keys in another
-/// order, has not changed.
-pub fn compare_canvas(path: &Path, file: &CanvasFile, ink: &str, baseline: Baseline) -> Against {
+/// order, has not changed. Without a baseline, nothing is read nor compared.
+pub fn compare_canvas(
+    path: &Path,
+    file: &CanvasFile,
+    ink: &str,
+    baseline: Option<Baseline>,
+) -> Against {
+    let Some(baseline) = baseline else {
+        return Against::Latest;
+    };
     let source = match baseline {
         Baseline::LastRead => match state::last_read(path) {
             Some(source) => source,
@@ -300,7 +314,7 @@ mod tests {
         let path = files.join("doc.md");
         std::fs::write(&path, "# A\n\nOne.\n\nTwo.\n").unwrap();
         // Not in git: compared to its last commit, it says so.
-        let done = load(path, "#000000".into(), Baseline::Head, None);
+        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
         assert!(matches!(
             done.loaded,
             Ok(Loaded {
@@ -311,6 +325,74 @@ mod tests {
         assert!(matches!(done.against, Against::NoHead));
         assert_eq!(done.prints.len(), 3);
         assert_eq!(done.prints[1], fingerprint("One."));
+        std::fs::remove_dir_all(files).unwrap();
+    }
+
+    /// Runs git in `folder`, away from the user's own settings.
+    fn git(folder: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_file_read_again_shows_no_change_unless_marks_are_on() {
+        let files = folder("marks");
+        let (path, board) = (files.join("doc.md"), files.join("board.canvas"));
+        let card = |text: &str| {
+            format!(
+                r#"{{"nodes":[{{"id":"a","type":"text","text":"{text}","x":0,"y":0,"width":100,"height":50}}],"edges":[]}}"#
+            )
+        };
+        std::fs::write(&path, "# A\n\nOne.\n").unwrap();
+        std::fs::write(&board, card("One.")).unwrap();
+        git(&files, &["init", "-q"]);
+        git(&files, &["add", "doc.md", "board.canvas"]);
+        git(&files, &["commit", "-q", "-m", "first"]);
+        // Rewritten: a paragraph changed, one added; the card's text changed.
+        std::fs::write(&path, "# A\n\nOne, again.\n\nTwo.\n").unwrap();
+        std::fs::write(&board, card("One, again.")).unwrap();
+        // The default config: the files as they are now, nothing compared, nothing marked.
+        let off = crate::config::Config::default()
+            .changes
+            .then_some(Baseline::Head);
+        let done = load(path.clone(), "#000000".into(), off, None);
+        assert!(matches!(done.against, Against::Latest));
+        let done = load(board.clone(), "#000000".into(), off, None);
+        assert!(matches!(done.against, Against::Latest));
+        // On: today's marks, a change and an addition in one run; the card changed.
+        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
+        let Against::Old(_, changes) = done.against else {
+            panic!("not compared");
+        };
+        assert_eq!(changes.stops(), [1]);
+        assert!(matches!(changes.marks[1], diff::Mark::Changed(Some(_))));
+        assert!(matches!(changes.marks[2], diff::Mark::Added));
+        let done = load(board, "#000000".into(), Some(Baseline::Head), None);
+        let Against::Canvas(changes) = done.against else {
+            panic!("canvas not compared");
+        };
+        assert_eq!(changes.count(), 1);
         std::fs::remove_dir_all(files).unwrap();
     }
 
