@@ -14,7 +14,7 @@ use notify::Watcher as _;
 use url::Url;
 
 use crate::input::{self, At};
-use crate::page::{Kept, Page, PageSize, Painted, Rasterizer};
+use crate::page::{Kept, Page, PageSize, Painted, RasterOptions, Rasterizer};
 
 /// What the view tells the application showing it.
 #[derive(Clone, Debug)]
@@ -45,6 +45,8 @@ pub struct FrameCost {
     pub raster: f32,
     pub width: u32,
     pub height: u32,
+    /// The share of the frame drawn again, 0 to 1: the rest was the last frame's.
+    pub drawn: f32,
 }
 
 struct Shown {
@@ -73,6 +75,8 @@ pub struct HtmlView {
     /// The next frame of an animation, waited for.
     ticking: Option<Task<()>>,
     frame_started: Option<std::time::Instant>,
+    /// When the last frame came back from the raster.
+    shown_at: Option<std::time::Instant>,
     failed: Option<String>,
     focus: FocusHandle,
     raster: Option<Rasterizer>,
@@ -137,7 +141,7 @@ impl HtmlView {
             scale: window.scale_factor(),
         };
         let raster_bell = bell.clone();
-        let raster = Rasterizer::spawn(move || {
+        let raster = Rasterizer::spawn(RasterOptions::from_env(), move || {
             let _ = raster_bell.unbounded_send(());
         });
         let (raster, failed) = match raster {
@@ -158,6 +162,7 @@ impl HtmlView {
             reduce: cx.reduce_motion(),
             ticking: None,
             frame_started: None,
+            shown_at: None,
             failed,
             focus: cx.focus_handle(),
             raster,
@@ -365,14 +370,31 @@ impl HtmlView {
             raster: painted.raster.as_secs_f32() * 1000.,
             width: painted.width,
             height: painted.height,
+            drawn: painted.drawn,
         };
+        let now = std::time::Instant::now();
+        let since = self
+            .shown_at
+            .replace(now)
+            .map(|t| (now - t).as_secs_f32() * 1000.);
         if self.timing {
             eprintln!(
-                "gpui-html: frame {} {}x{}: resolve {:.1} ms, paint {:.1} ms, raster {:.1} ms (off the main thread)",
-                painted.generation, cost.width, cost.height, cost.resolve, cost.record, cost.raster
+                "gpui-html: frame {} {}x{}: resolve {:.1} ms, paint {:.1} ms, raster {:.1} ms (off the main thread, {:.0}% of the frame drawn), {} since the last",
+                painted.generation,
+                cost.width,
+                cost.height,
+                cost.resolve,
+                cost.record,
+                cost.raster,
+                cost.drawn * 100.,
+                since.map_or("nothing".into(), |ms| format!("{ms:.1} ms")),
             );
         }
         self.last = Some(cost);
+        // Nothing changed: the frame shown stays.
+        if painted.bgra.is_empty() {
+            return;
+        }
         let Some(pixels) =
             ::image::RgbaImage::from_raw(painted.width, painted.height, painted.bgra)
         else {

@@ -20,6 +20,7 @@ use peniko::kurbo::{Affine, Rect};
 use peniko::{Color, Fill};
 use url::Url;
 
+use crate::damage::{Choice, Damage};
 use crate::sandbox::{PageResources, PageScripts, Sandbox};
 
 /// A loop that runs this many times without returning is stopped: the page stays usable, the
@@ -766,9 +767,36 @@ fn scheme(dark: bool) -> ColorScheme {
     }
 }
 
-/// Turns recorded scenes into pixels, keeping its buffers from one frame to the next.
+/// How a raster draws each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RasterOptions {
+    /// Every frame drawn whole, never only what changed.
+    pub whole: bool,
+    /// vello_cpu's glyph atlas: a glyph's coverage kept from one frame to the next.
+    pub glyph_cache: bool,
+}
+
+impl RasterOptions {
+    /// From the environment: `GPUI_HTML_WHOLE=1`, `GPUI_HTML_GLYPH_CACHE=1`.
+    pub fn from_env() -> Self {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0" && !v.is_empty());
+        Self {
+            whole: set("GPUI_HTML_WHOLE"),
+            glyph_cache: set("GPUI_HTML_GLYPH_CACHE"),
+        }
+    }
+}
+
+/// Turns recorded scenes into pixels, keeping its buffers from one frame to the next, and the
+/// last frame: what did not change since is not drawn again.
 pub struct Raster {
+    options: RasterOptions,
     renderer: Option<(VelloCpuImageRenderer, u32, u32)>,
+    /// The last frame's scene and pixels, 4 bytes each, red first, premultiplied.
+    last: Option<Scene>,
+    frame: Vec<u8>,
+    /// What a frame drawn in part is drawn into, before its damage is copied to `frame`.
+    scratch: Vec<u8>,
 }
 
 impl Default for Raster {
@@ -779,23 +807,93 @@ impl Default for Raster {
 
 impl Raster {
     pub fn new() -> Self {
-        Self { renderer: None }
+        Self::with(RasterOptions::default())
     }
 
-    /// The scene's pixels, 4 bytes each, red first, premultiplied.
-    pub fn rgba(&mut self, recorded: &Recorded) -> Vec<u8> {
-        let (width, height) = (recorded.width.max(1), recorded.height.max(1));
+    pub fn with(options: RasterOptions) -> Self {
+        Self {
+            options,
+            renderer: None,
+            last: None,
+            frame: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn renderer(&mut self, width: u32, height: u32) -> &mut VelloCpuImageRenderer {
         let fits = matches!(&self.renderer, Some((_, w, h)) if (*w, *h) == (width, height));
         if !fits {
-            self.renderer = Some((VelloCpuImageRenderer::new(width, height), width, height));
+            let mut renderer = VelloCpuImageRenderer::new(width, height);
+            renderer.set_glyph_caching(self.options.glyph_cache);
+            self.renderer = Some((renderer, width, height));
         }
-        let (renderer, _, _) = self.renderer.as_mut().expect("made above");
+        &mut self.renderer.as_mut().expect("made above").0
+    }
+
+    /// The scene's pixels, 4 bytes each, red first, premultiplied: drawn whole.
+    pub fn rgba(&mut self, recorded: &Recorded) -> Vec<u8> {
+        let (width, height) = (recorded.width.max(1), recorded.height.max(1));
         let mut pixels = vec![0; width as usize * height as usize * 4];
-        renderer.render(
+        self.renderer(width, height).render(
             |painter| recorded.scene.replay(painter, Affine::IDENTITY),
             &mut pixels,
         );
         pixels
+    }
+
+    /// The frame of `scene`, drawn where it differs from the last one: its pixels, as `rgba`'s,
+    /// and what was drawn.
+    pub fn draw(&mut self, scene: Scene, width: u32, height: u32) -> (&[u8], Damage) {
+        let (width, height) = (width.max(1), height.max(1));
+        let size = width as usize * height as usize * 4;
+        let damage = match &self.last {
+            Some(last) if self.frame.len() == size && !self.options.whole => {
+                crate::damage::between(last, &scene, width, height)
+            }
+            _ => Damage::Full,
+        };
+        match &damage {
+            Damage::None => {}
+            Damage::Full => {
+                let mut frame = std::mem::take(&mut self.frame);
+                frame.resize(size, 0);
+                self.renderer(width, height).render(
+                    |painter| scene.replay(painter, Affine::IDENTITY),
+                    &mut frame,
+                );
+                self.frame = frame;
+            }
+            Damage::Rects(rects) => {
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.resize(size, 0);
+                // Only what reaches into the damage: the rest is the last frame's.
+                self.renderer(width, height).render(
+                    |painter| {
+                        crate::damage::replay_where(&scene, painter, Affine::IDENTITY, |command| {
+                            match crate::damage::bounds(command) {
+                                Some(b) if !crate::damage::touches(b.inflate(2., 2.), rects) => {
+                                    Choice::Skip
+                                }
+                                _ => Choice::Draw,
+                            }
+                        })
+                    },
+                    &mut scratch,
+                );
+                let stride = width as usize * 4;
+                for rect in rects {
+                    let (x0, x1) = (rect.x0 as usize * 4, rect.x1 as usize * 4);
+                    for y in rect.y0 as usize..rect.y1 as usize {
+                        let row = y * stride;
+                        self.frame[row + x0..row + x1]
+                            .copy_from_slice(&scratch[row + x0..row + x1]);
+                    }
+                }
+                self.scratch = scratch;
+            }
+        }
+        self.last = Some(scene);
+        (&self.frame, damage)
     }
 }
 
@@ -805,7 +903,10 @@ pub struct Painted {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    /// Empty when nothing changed since the last frame: that one stays.
     pub bgra: Vec<u8>,
+    /// The share of the frame drawn again, 0 to 1.
+    pub drawn: f32,
     pub animating: bool,
     pub resolve: Duration,
     pub record: Duration,
@@ -821,36 +922,70 @@ pub struct Rasterizer {
 
 impl Rasterizer {
     /// `call` is called, on the raster thread, each time a frame is ready.
-    pub fn spawn(call: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+    pub fn spawn(
+        options: RasterOptions,
+        call: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
         let (jobs, todo) = std::sync::mpsc::channel::<(u64, Recorded)>();
         let done = Arc::new(Mutex::new(None));
         let out = Arc::clone(&done);
         std::thread::Builder::new()
             .name("gpui-html-raster".into())
             .spawn(move || {
-                let mut raster = Raster::new();
+                let mut raster = Raster::with(options);
                 while let Ok(mut job) = todo.recv() {
                     while let Ok(newer) = todo.try_recv() {
                         job = newer;
                     }
                     let (generation, recorded) = job;
                     let started = Instant::now();
-                    let mut bgra = raster.rgba(&recorded);
-                    for pixel in bgra.chunks_exact_mut(4) {
-                        pixel.swap(0, 2);
-                    }
+                    let Recorded {
+                        scene,
+                        width,
+                        height,
+                        scale,
+                        animating,
+                        resolve,
+                        record,
+                    } = recorded;
+                    let (rgba, damage) = raster.draw(scene, width, height);
+                    let (width, height) = (width.max(1), height.max(1));
+                    let drawn = damage.share(width, height) as f32;
+                    let bgra = if damage == Damage::None {
+                        Vec::new()
+                    } else {
+                        let mut bgra = rgba.to_vec();
+                        for pixel in bgra.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+                        bgra
+                    };
                     let painted = Painted {
                         generation,
-                        width: recorded.width.max(1),
-                        height: recorded.height.max(1),
-                        scale: recorded.scale,
+                        width,
+                        height,
+                        scale,
                         bgra,
-                        animating: recorded.animating,
-                        resolve: recorded.resolve,
-                        record: recorded.record,
+                        drawn,
+                        animating,
+                        resolve,
+                        record,
                         raster: started.elapsed(),
                     };
-                    *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(painted);
+                    let mut slot = out.lock().unwrap_or_else(|e| e.into_inner());
+                    // A frame with nothing new never hides one not yet shown.
+                    let painted = match slot.take() {
+                        Some(waiting) if painted.bgra.is_empty() && !waiting.bgra.is_empty() => {
+                            Painted {
+                                bgra: waiting.bgra,
+                                drawn: waiting.drawn,
+                                ..painted
+                            }
+                        }
+                        _ => painted,
+                    };
+                    *slot = Some(painted);
+                    drop(slot);
                     call();
                 }
             })?;

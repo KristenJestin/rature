@@ -11,6 +11,7 @@
 //!
 //! [`Page`] is the page without a window; [`HtmlView`] shows it.
 
+pub mod damage;
 pub mod input;
 pub mod page;
 pub mod sandbox;
