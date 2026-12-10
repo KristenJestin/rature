@@ -16,7 +16,7 @@
 //! process ends on a segmentation fault instead of its exit code.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use dpi::PhysicalSize;
 use euclid::Scale;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use servo::{
     ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, JSValue, LoadStatus,
     NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder,
@@ -133,6 +134,8 @@ enum Command {
     Reload(u64),
     Eval(u64, String),
     Close(u64),
+    /// Files changed in a folder a page read from: it is loaded again if it read one of them.
+    Changed(u64, Vec<PathBuf>),
     /// Every page closed and Servo stopped; the sender is told once it is.
     Shutdown(Sender<()>),
 }
@@ -366,6 +369,7 @@ struct Open {
 
 /// The engine's thread: Servo started, then each command handled and Servo's loop spun.
 fn run(roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
+    let followers = waker.clone();
     let servo = start(waker);
     let mut pages: HashMap<u64, Open> = HashMap::new();
     let mut stopped = None;
@@ -377,7 +381,7 @@ fn run(roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
                 stopped = Some(done);
                 break 'commands;
             }
-            handle(&servo, &roots, &mut pages, command);
+            handle(&servo, &roots, &followers, &mut pages, command);
             next = commands.try_recv().ok();
         }
         servo.spin_event_loop();
@@ -434,12 +438,18 @@ pub(crate) fn debug() -> bool {
     *DEBUG.get_or_init(|| std::env::var_os("GPUI_SERVO_DEBUG").is_some())
 }
 
-fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command: Command) {
+fn handle(
+    servo: &Servo,
+    roots: &Roots,
+    followers: &Sender<Command>,
+    pages: &mut HashMap<u64, Open>,
+    command: Command,
+) {
     match command {
         Command::Wake => {}
         Command::Open(opening) => {
             let id = opening.id;
-            if let Some(open) = open(servo, roots.clone(), *opening) {
+            if let Some(open) = open(servo, roots.clone(), followers, *opening) {
                 pages.insert(id, open);
             }
         }
@@ -456,6 +466,7 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                 | Command::Theme(id, _)
                 | Command::Shown(id)
                 | Command::Reload(id)
+                | Command::Changed(id, _)
                 | Command::Eval(id, _) => *id,
                 Command::Wake | Command::Open(_) | Command::Close(_) | Command::Shutdown(_) => {
                     return;
@@ -487,15 +498,16 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
                         open.delegate.frame(webview);
                     }
                 }
-                Command::Reload(_) => {
-                    let delegate = open.delegate.clone();
-                    webview.evaluate_javascript(SNAPSHOT, move |result| {
-                        let state = match result {
-                            Ok(JSValue::String(state)) => Some(state),
-                            _ => None,
-                        };
-                        delegate.reload_with.replace(Some(state));
-                    });
+                Command::Reload(_) => ask_reload(open),
+                Command::Changed(_, paths) => {
+                    let read = open.delegate.follow.borrow();
+                    if let Some(path) = paths.iter().find(|path| read.files.contains(*path)) {
+                        if debug() {
+                            eprintln!("gpui-servo: page {id}: {} changed", path.display());
+                        }
+                        drop(read);
+                        ask_reload(open);
+                    }
                 }
                 Command::Eval(_, script) => {
                     let events = open.delegate.events.clone();
@@ -509,10 +521,27 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
     }
 }
 
+/// The page's state read, then the page loaded again with it ([`reload`]), once the read is back.
+/// A reload already on its way takes this one in.
+fn ask_reload(open: &Open) {
+    if open.delegate.reloading.replace(true) {
+        return;
+    }
+    let delegate = open.delegate.clone();
+    open.webview.evaluate_javascript(SNAPSHOT, move |result| {
+        let state = match result {
+            Ok(JSValue::String(state)) => Some(state),
+            _ => None,
+        };
+        delegate.reload_with.replace(Some(state));
+    });
+}
+
 /// The page loaded again, its `state` (read by [`SNAPSHOT`]) put back from the head of its
 /// document; without one, as it is on the disk.
 fn reload(roots: &Roots, open: &Open, state: Option<String>) {
     let delegate = &open.delegate;
+    delegate.reloading.set(false);
     if let Some(state) = state {
         // JSON is a script's expression; `<` escaped, it cannot close the element it is in.
         let script = format!("{RESTORE}({});", state.replace('<', "\\u003c"));
@@ -524,7 +553,50 @@ fn reload(roots: &Roots, open: &Open, state: Option<String>) {
     open.webview.reload();
 }
 
-fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
+/// A watcher for the folders `page` reads from: their changes, a burst of them read once, come
+/// back to the engine as [`Command::Changed`].
+fn follower(page: u64, commands: Sender<Command>) -> Option<RecommendedWatcher> {
+    let (paths, changed) = mpsc::channel::<PathBuf>();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !matches!(event.kind, EventKind::Access(_))
+        {
+            for path in event.paths {
+                let _ = paths.send(path);
+            }
+        }
+    });
+    let watcher = match watcher {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            eprintln!("gpui-servo: page {page}: its files are not followed: {error}");
+            return None;
+        }
+    };
+    // Ends with the watcher, whose handler holds the only sender.
+    let spawned = std::thread::Builder::new()
+        .name("gpui-servo-follow".into())
+        .spawn(move || {
+            while let Ok(first) = changed.recv() {
+                let mut burst = vec![first];
+                // An editor's write, an atomic rename: a burst of events, read once.
+                while let Ok(path) = changed.recv_timeout(Duration::from_millis(150)) {
+                    burst.push(path);
+                }
+                if commands.send(Command::Changed(page, burst)).is_err() {
+                    break;
+                }
+            }
+        });
+    spawned.ok().map(|_| watcher)
+}
+
+fn open(
+    servo: &Servo,
+    roots: Roots,
+    followers: &Sender<Command>,
+    opening: Opening,
+) -> Option<Open> {
     let Opening {
         id,
         url,
@@ -553,6 +625,12 @@ fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
         path: url.path().to_owned(),
         roots,
         reload_with: RefCell::new(None),
+        reloading: Cell::new(false),
+        follow: RefCell::new(Follow {
+            watcher: follower(id, followers.clone()),
+            folders: HashSet::new(),
+            files: HashSet::new(),
+        }),
         context: context.clone(),
         events,
         in_flight,
@@ -571,6 +649,14 @@ fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
     Some(Open { webview, delegate })
 }
 
+/// The files a page read, and the folders watched for them: one changed, the page is loaded
+/// again, as a browser's live reload would.
+struct Follow {
+    watcher: Option<RecommendedWatcher>,
+    folders: HashSet<PathBuf>,
+    files: HashSet<PathBuf>,
+}
+
 /// A page's delegate: its frames read and sent, the sandbox's refusals made.
 struct PageDelegate {
     id: u64,
@@ -581,6 +667,9 @@ struct PageDelegate {
     roots: Roots,
     /// A reload asked for, its page's state read (`None`: it could not be): done after the spin.
     reload_with: RefCell<Option<Option<String>>>,
+    /// A reload is on its way: its state is being read.
+    reloading: Cell<bool>,
+    follow: RefCell<Follow>,
     context: Rc<SoftwareRenderingContext>,
     events: UnboundedSender<PageEvent>,
     in_flight: Arc<AtomicBool>,
@@ -591,6 +680,30 @@ struct PageDelegate {
 impl PageDelegate {
     fn send(&self, event: PageEvent) {
         let _ = self.events.unbounded_send(event);
+    }
+
+    /// `file` was read by the page: followed from now on, its folder watched.
+    fn served(&self, file: &Path) {
+        let mut follow = self.follow.borrow_mut();
+        if !follow.files.insert(file.to_path_buf()) {
+            return;
+        }
+        let Some(folder) = file.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if follow.folders.contains(&folder) {
+            return;
+        }
+        let watched = match &mut follow.watcher {
+            Some(watcher) => watcher.watch(&folder, RecursiveMode::NonRecursive),
+            None => return,
+        };
+        match watched {
+            Ok(()) => {
+                follow.folders.insert(folder);
+            }
+            Err(error) => eprintln!("gpui-servo: {}: not followed: {error}", folder.display()),
+        }
     }
 
     /// Whether `url` is one of this page's own files.
@@ -712,6 +825,7 @@ impl WebViewDelegate for PageDelegate {
             if debug() {
                 eprintln!("gpui-servo: {url} -> {}", served.file.display());
             }
+            self.served(&served.file);
             let mut answer = load.intercept(WebResourceResponse::new(url).headers(served.headers));
             answer.send_body_data(served.body);
             answer.finish();

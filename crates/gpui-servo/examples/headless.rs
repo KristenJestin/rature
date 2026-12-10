@@ -33,6 +33,20 @@ struct Run {
 }
 
 impl Run {
+    fn new(page: Page, events: UnboundedReceiver<PageEvent>) -> Run {
+        Run {
+            page,
+            events,
+            costs: Vec::new(),
+            last: None,
+            loaded: false,
+            script: None,
+            refused: Vec::new(),
+            navigated: Vec::new(),
+            failed: None,
+        }
+    }
+
     fn pump(&mut self) {
         while let Ok(Some(event)) = self.events.try_next() {
             match event {
@@ -180,17 +194,7 @@ fn main() {
 
     let started = Instant::now();
     let (page, events) = Engine::get("rature").open(&file, WIDTH, HEIGHT, 1.0);
-    let mut run = Run {
-        page,
-        events,
-        costs: Vec::new(),
-        last: None,
-        loaded: false,
-        script: None,
-        refused: Vec::new(),
-        navigated: Vec::new(),
-        failed: None,
-    };
+    let mut run = Run::new(page, events);
     let shown = run.until(Duration::from_secs(120), |run| {
         run.loaded && run.last.is_some()
     });
@@ -452,6 +456,32 @@ fn main() {
         dark.contains("Boolean(true)") && light.contains("Boolean(false)"),
         format!("dark: {dark}, light: {light}"),
     );
+
+    // A page follows the files it read: its script rewritten, it is loaded again, what was
+    // typed in it kept. Another page, in a folder of its own.
+    let folder = std::env::temp_dir().join(format!("gpui-servo-follow-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&folder);
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).is_ok();
+    let written = write(
+        "follow.html",
+        "<!doctype html><title>follow</title><body><input id=f><script src=follow.js></script>",
+    ) && write("follow.js", "document.body.dataset.v = '1';");
+    let (page, events) = Engine::get("rature").open(&folder.join("follow.html"), 400, 300, 1.0);
+    let mut other = Run::new(page, events);
+    let first = other.until(Duration::from_secs(10), |run| run.loaded);
+    other.eval("document.getElementById('f').value = 'typed'");
+    other.loaded = false;
+    let rewritten = write("follow.js", "document.body.dataset.v = '2';");
+    let again = other.until(Duration::from_secs(10), |run| run.loaded);
+    other.wait(Duration::from_millis(500));
+    let seen = other.eval("document.body.dataset.v + '|' + document.getElementById('f').value");
+    check(
+        "a script rewritten loads the page again, its field kept",
+        written && first && rewritten && again && quoted(&seen) == Some("2|typed"),
+        format!("loaded {first}, again {again}: {seen}"),
+    );
+    drop(other);
+    let _ = std::fs::remove_dir_all(&folder);
 
     // A resize: the next frame comes at the new size.
     run.page.resize(800, 600, 2.0);

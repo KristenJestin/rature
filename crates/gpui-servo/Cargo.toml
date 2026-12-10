@@ -17,6 +17,8 @@ http = "1"
 image = { version = "0.25", default-features = false }
 # `_exit`, for a process whose Servo would not stop.
 libc = "0.2"
+# The files a page read, followed: Rature's own watcher crate.
+notify = { version = "8", default-features = false }
 percent-encoding = "2"
 # No devtools server, no multiprocess, no clipboard: a page is read, offline, in-process.
 servo = { version = "0.8.0", default-features = false, features = ["bundled", "js_jit"] }
