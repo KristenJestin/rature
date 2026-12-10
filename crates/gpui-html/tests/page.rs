@@ -234,10 +234,18 @@ fn a_click_runs_the_page_s_listener_and_the_frame_shows_it() {
     let drawn = before.at(dot);
     assert!(!is_white(drawn), "dot {drawn:?}");
     println!(
-        "gpui-html cost: an inline SVG whose currentColor is oklch(55% 0.2 25) is drawn in rgba{drawn:?} \
-         (a browser: about rgb(190, 40, 45)); with rgb(205, 60, 40): rgba{:?}",
+        "gpui-html cost: an inline SVG whose currentColor is oklch(55% 0.2 25), turned into rgb by the prelude, \
+         is drawn in rgba{drawn:?} (a browser: about rgb(190, 40, 45)); with rgb(205, 60, 40): rgba{:?}",
         [r, g, b, 255]
     );
+    assert!(
+        drawn[0] > drawn[1].saturating_add(40),
+        "oklch dot {drawn:?}"
+    );
+    // A stroked icon in that colour: the left side of the box's rounded square, 4 of 24 units in.
+    let (bx, by) = centre(&mut page, "#icons svg:nth-child(4)");
+    let stroke = before.at((bx - 20. + 40. * 4. / 24., by));
+    assert!(!is_white(stroke), "box stroke {stroke:?}");
 
     let toggle = centre(&mut page, "#toggle");
     click(&mut page, toggle);

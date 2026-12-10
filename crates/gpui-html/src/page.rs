@@ -58,6 +58,48 @@ const PRELUDE: &str = r#"(function () {
   }
   if (typeof globalThis.localStorage === "undefined") { globalThis.localStorage = storage(); }
   if (typeof globalThis.sessionStorage === "undefined") { globalThis.sessionStorage = storage(); }
+
+  function srgb(L, A, B, alpha) {
+    var l = L + 0.3963377774 * A + 0.2158037573 * B;
+    var m = L - 0.1055613458 * A - 0.0638541728 * B;
+    var s = L - 0.0894841775 * A - 1.291485548 * B;
+    l = l * l * l; m = m * m * m; s = s * s * s;
+    var rgb = [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s
+    ].map(function (x) {
+      x = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
+      return Math.round(Math.min(1, Math.max(0, x)) * 255);
+    });
+    return "rgba(" + rgb.join(", ") + ", " + alpha + ")";
+  }
+  function number(p, percent) {
+    if (p === undefined || p === "none") return 0;
+    return p.charAt(p.length - 1) === "%" ? parseFloat(p) / 100 * percent : parseFloat(p);
+  }
+  function legacy(color) {
+    var m = /^(oklch|oklab)\(([^)]*)\)$/i.exec(String(color).trim());
+    if (!m) return null;
+    var parts = m[2].replace("/", " / ").split(/\s+/).filter(Boolean);
+    var alpha = 1, slash = parts.indexOf("/");
+    if (slash >= 0) { alpha = number(parts[slash + 1], 1); parts = parts.slice(0, slash); }
+    var L = number(parts[0], 1);
+    if (m[1].toLowerCase() === "oklab") return srgb(L, number(parts[1], 0.4), number(parts[2], 0.4), alpha);
+    var C = number(parts[1], 0.4), h = number(parts[2], 360) * Math.PI / 180;
+    return srgb(L, C * Math.cos(h), C * Math.sin(h), alpha);
+  }
+  // Blitz hands an inline SVG to usvg with its currentColor written as the CSS colour, and usvg
+  // reads no oklch(): an icon in such a colour would lose its strokes and fill in black.
+  globalThis.__gpuiHtmlSvgColors = function () {
+    try {
+      var svgs = document.querySelectorAll("svg");
+      for (var i = 0; i < svgs.length; i++) {
+        var rgb = legacy(getComputedStyle(svgs[i]).color);
+        if (rgb && svgs[i].style.color !== rgb) svgs[i].style.color = rgb;
+      }
+    } catch (e) {}
+  };
 })();"#;
 
 /// The size a page is laid out at: in the window's logical pixels, and the window's scale.
@@ -249,6 +291,9 @@ impl Page {
     pub fn record(&mut self) -> Recorded {
         let started = Instant::now();
         let now = self.now();
+        self.doc.resolve_and_settle(now, Some(&self.waker));
+        // Its colours are known once styled; changed, the page is styled again.
+        self.doc.eval("__gpuiHtmlSvgColors()");
         self.doc.resolve_and_settle(now, Some(&self.waker));
         let resolved = Instant::now();
         let mut inner = self.doc.inner_mut();
