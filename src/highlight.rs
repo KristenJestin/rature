@@ -61,9 +61,21 @@ fn syntax<'a>(kit: &'a Kit, lang: &str) -> Option<&'a SyntaxReference> {
     if lang.is_empty() {
         return None;
     }
+    let lower = lang.to_lowercase();
     kit.syntaxes
         .find_syntax_by_token(lang)
-        .or_else(|| kit.syntaxes.find_syntax_by_extension(&lang.to_lowercase()))
+        .or_else(|| kit.syntaxes.find_syntax_by_extension(&lower))
+        .or_else(|| kit.syntaxes.find_syntax_by_extension(alias(&lower)?))
+}
+
+/// The extension of the language read for one its syntax does not name: Node's CommonJS and ES
+/// module files are JavaScript, and their TypeScript kin TypeScript.
+fn alias(ext: &str) -> Option<&'static str> {
+    match ext {
+        "cjs" | "mjs" => Some("js"),
+        "cts" | "mts" => Some("ts"),
+        _ => None,
+    }
 }
 
 fn span(style: Style, range: Range<usize>) -> Span {
@@ -264,6 +276,21 @@ mod tests {
         assert!(lines[0].len() > 1);
         assert!(highlight("no-such-language", "x", true).is_none());
         assert!(highlight("toml", "a = 1\n", true).is_some());
+    }
+
+    #[test]
+    fn node_s_module_files_are_coloured_as_their_language() {
+        let js = "const fs = require('fs');\n";
+        for ext in ["cjs", "mjs", "CJS"] {
+            let lines = highlight(ext, js, true).unwrap_or_else(|| panic!("{ext} not coloured"));
+            assert!(lines[0].len() > 1, "{ext}");
+        }
+        for ext in ["cts", "mts"] {
+            assert!(
+                highlight(ext, "const x: number = 1;\n", true).is_some(),
+                "{ext}"
+            );
+        }
     }
 
     struct NoStyles;
