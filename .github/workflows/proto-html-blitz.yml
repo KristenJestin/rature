@@ -158,8 +158,9 @@ jobs:
           }
           shot source
           shot page v
-          # The Notes button, at the right of the page's header, below Rature's bar: a guess.
-          shot clicked v click:1500,75
+          # With no window manager the window stands at 212,50 (1180x900, as run 5 showed): the
+          # Notes button at the right of the page's header, then the first seed of the list.
+          shot clicked v click:1328,121 click:310,260
           {
             echo "### In Rature's window (Xvfb 1600x1000, no window manager, lavapipe: Vulkan on the CPU)"
             echo
