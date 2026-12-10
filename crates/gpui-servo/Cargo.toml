@@ -8,5 +8,21 @@ license = "MPL-2.0"
 publish = false
 
 [dependencies]
+dpi = "0.1"
+euclid = "0.22"
+futures = { version = "0.3", default-features = false, features = ["std"] }
 gpui = { package = "gpui-fast", version = "=0.1.10" }
+http = "1"
+# GPUI's own: a frame is an `image::Frame` in a `RenderImage`.
+image = { version = "0.25", default-features = false }
+percent-encoding = "2"
+# No devtools server, no multiprocess, no clipboard: a page is read, offline, in-process.
 servo = { version = "0.8.0", default-features = false, features = ["bundled", "js_jit"] }
+url = "2"
+
+[dev-dependencies]
+# The headless example's screenshot.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[example]]
+name = "headless"

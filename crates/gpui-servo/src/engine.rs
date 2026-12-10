@@ -1,0 +1,527 @@
+//! Servo on a thread of its own, its pages drawn offscreen by GL and read back as BGRA frames.
+//! Nothing here knows GPUI: [`crate::view`] shows the frames, a test or a tool can as well.
+//!
+//! Servo's options and preferences are the process's own, and its instance is not `Send`: one
+//! engine runs per process, started by the first [`Engine::get`], on a thread that owns Servo,
+//! every page's `WebView` and its GL context. The rest of the program talks to it by commands;
+//! each page answers with [`PageEvent`]s on a channel of its own.
+//!
+//! A page is drawn into a software GL context (Mesa's llvmpipe through EGL, from surfman), each
+//! new frame painted, read back to memory and sent: a copy per frame, which [`Frame`] times. Only
+//! one frame of a page is ever on its way: a frame that comes while the last one is not shown yet
+//! is painted, and read once that one is ([`Page::frame_shown`]).
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use euclid::Scale;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use servo::protocol_handler::ProtocolRegistry;
+use servo::{
+    ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, LoadStatus,
+    NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder,
+    SoftwareRenderingContext, Theme, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+    WebViewDelegate,
+};
+use url::Url;
+
+use crate::sandbox::{PageScheme, Roots};
+
+/// Where Servo's HTTP goes, should a request ever get past the delegate: a port nothing listens
+/// on (discard), on the machine itself. No page reaches the network through it.
+const NOWHERE: &str = "http://127.0.0.1:9";
+
+/// A frame of a page, read back from GL: BGRA, its rows top to bottom, as GPUI's images are.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    /// Servo's paint of the frame into its GL context.
+    pub paint: Duration,
+    /// Its pixels read back to memory (`glReadPixels`, then turned the right way up).
+    pub read: Duration,
+    /// Its bytes put in GPUI's order (RGBA to BGRA).
+    pub convert: Duration,
+}
+
+/// What a page tells the one that shows it.
+pub enum PageEvent {
+    Frame(Frame),
+    /// The page and its resources are loaded.
+    Loaded,
+    Title(Option<String>),
+    Cursor(Cursor),
+    /// A line of the page's console.
+    Console(String),
+    /// A request or a navigation the sandbox refused, and why.
+    Refused(String),
+    /// The page could not be shown at all.
+    Failed(String),
+    /// The result of [`Page::eval`], as Servo describes it.
+    Script(String),
+}
+
+enum Command {
+    Wake,
+    Open(Box<Opening>),
+    Input(u64, InputEvent),
+    Resize(u64, u32, u32, f32),
+    Focus(u64, bool),
+    Theme(u64, bool),
+    Shown(u64),
+    Reload(u64),
+    Eval(u64, String),
+    Close(u64),
+}
+
+struct Opening {
+    id: u64,
+    url: Url,
+    host: String,
+    width: u32,
+    height: u32,
+    scale: f32,
+    events: UnboundedSender<PageEvent>,
+    in_flight: Arc<AtomicBool>,
+}
+
+/// The engine: a handle on Servo's thread, as cheap to clone as a channel.
+#[derive(Clone)]
+pub struct Engine {
+    commands: Sender<Command>,
+    scheme: &'static str,
+    roots: Roots,
+}
+
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
+impl Engine {
+    /// The process's engine, started at the first call. Its pages are served under `scheme`
+    /// (`rature` serves `rature://`); a later call's scheme is not looked at.
+    pub fn get(scheme: &'static str) -> Engine {
+        ENGINE
+            .get_or_init(|| {
+                let (commands, receiver) = mpsc::channel();
+                let roots = Roots::default();
+                let waker = commands.clone();
+                let thread_roots = roots.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("servo".into())
+                    .spawn(move || run(scheme, thread_roots, waker, receiver));
+                if let Err(error) = spawned {
+                    // The pages opened will say it: their commands find no one.
+                    eprintln!("gpui-servo: the engine's thread did not start: {error}");
+                }
+                Engine {
+                    commands,
+                    scheme,
+                    roots,
+                }
+            })
+            .clone()
+    }
+
+    /// Opens the HTML file at `file`, `width` × `height` device pixels at `scale` device pixels
+    /// per CSS pixel. Its folder, and only it, is what the page may read.
+    pub fn open(
+        &self,
+        file: &Path,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> (Page, UnboundedReceiver<PageEvent>) {
+        let id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+        let host = format!("page-{id}");
+        let (events, receiver) = unbounded();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let page = Page {
+            id,
+            engine: self.clone(),
+            in_flight: in_flight.clone(),
+        };
+        let url = match self.page_url(&host, file) {
+            Ok(url) => url,
+            Err(why) => {
+                let _ = events.unbounded_send(PageEvent::Failed(why));
+                return (page, receiver);
+            }
+        };
+        let opening = Opening {
+            id,
+            url,
+            host,
+            width,
+            height,
+            scale,
+            events: events.clone(),
+            in_flight,
+        };
+        if self
+            .commands
+            .send(Command::Open(Box::new(opening)))
+            .is_err()
+        {
+            let _ = events.unbounded_send(PageEvent::Failed("Servo is not running".into()));
+        }
+        (page, receiver)
+    }
+
+    /// The page's address: its host made the root of the file's folder.
+    fn page_url(&self, host: &str, file: &Path) -> Result<Url, String> {
+        let file = file
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
+            return Err(format!("{}: not a file", file.display()));
+        };
+        self.roots
+            .insert(host, folder)
+            .map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut url = Url::parse(&format!("{}://{host}/", self.scheme))
+            .map_err(|e| format!("the page's address: {e}"))?;
+        url.path_segments_mut()
+            .map_err(|()| "the page's address has no path".to_string())?
+            .pop_if_empty()
+            .push(&name.to_string_lossy());
+        Ok(url)
+    }
+
+    fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+}
+
+/// A page open in the engine. Dropped, it is closed.
+pub struct Page {
+    id: u64,
+    engine: Engine,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Page {
+    /// Mouse, wheel, keys and the input method's text, as Servo takes them.
+    pub fn input(&self, event: InputEvent) {
+        self.engine.send(Command::Input(self.id, event));
+    }
+
+    /// The page made `width` × `height` device pixels, at `scale` device pixels per CSS pixel.
+    pub fn resize(&self, width: u32, height: u32, scale: f32) {
+        self.engine
+            .send(Command::Resize(self.id, width.max(1), height.max(1), scale));
+    }
+
+    /// Whether the page has the keyboard: its caret blinks, its `:focus` shows.
+    pub fn focus(&self, focused: bool) {
+        self.engine.send(Command::Focus(self.id, focused));
+    }
+
+    /// The page's `prefers-color-scheme`.
+    pub fn theme(&self, dark: bool) {
+        self.engine.send(Command::Theme(self.id, dark));
+    }
+
+    /// The last frame sent is on the screen: the next one may be read.
+    pub fn frame_shown(&self) {
+        self.in_flight.store(false, Ordering::Release);
+        self.engine.send(Command::Shown(self.id));
+    }
+
+    /// The file read again, from the start.
+    pub fn reload(&self) {
+        self.engine.send(Command::Reload(self.id));
+    }
+
+    /// Runs `script` in the page; its result comes as [`PageEvent::Script`].
+    pub fn eval(&self, script: impl Into<String>) {
+        self.engine.send(Command::Eval(self.id, script.into()));
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.engine.send(Command::Close(self.id));
+    }
+}
+
+/// Servo's waker: it wakes the engine's thread, which spins Servo's event loop.
+struct Waker(Sender<Command>);
+
+impl EventLoopWaker for Waker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(Waker(self.0.clone()))
+    }
+
+    fn wake(&self) {
+        let _ = self.0.send(Command::Wake);
+    }
+}
+
+struct Open {
+    webview: WebView,
+    delegate: Rc<PageDelegate>,
+}
+
+/// The engine's thread: Servo started, then each command handled and Servo's loop spun.
+fn run(scheme: &'static str, roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
+    let servo = start(scheme, roots.clone(), waker);
+    let mut pages: HashMap<u64, Open> = HashMap::new();
+    while let Ok(command) = commands.recv() {
+        let mut next = Some(command);
+        while let Some(command) = next {
+            handle(&servo, &roots, &mut pages, command);
+            next = commands.try_recv().ok();
+        }
+        servo.spin_event_loop();
+    }
+}
+
+fn start(scheme: &'static str, roots: Roots, waker: Sender<Command>) -> Servo {
+    // Nothing kept between runs: no profile folder, storage that ends with the process.
+    let opts = Opts {
+        config_dir: None,
+        temporary_storage: true,
+        multiprocess: false,
+        ..Opts::default()
+    };
+    let mut preferences = Preferences::default();
+    preferences.network_http_proxy_uri = NOWHERE.into();
+    preferences.network_https_proxy_uri = NOWHERE.into();
+    let mut protocols = ProtocolRegistry::default();
+    if let Err(error) = protocols.register(scheme, PageScheme::new(scheme, roots)) {
+        eprintln!("gpui-servo: the scheme {scheme}: could not be registered: {error:?}");
+    }
+    let servo = ServoBuilder::default()
+        .opts(opts)
+        .preferences(preferences)
+        .event_loop_waker(Box::new(Waker(waker)))
+        .protocol_registry(protocols)
+        .build();
+    // Servo's log, to the standard error, when asked for as env_logger is.
+    if std::env::var_os("RUST_LOG").is_some() {
+        servo.setup_logging();
+    }
+    servo
+}
+
+fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command: Command) {
+    match command {
+        Command::Wake => {}
+        Command::Open(opening) => {
+            let id = opening.id;
+            if let Some(open) = open(servo, *opening) {
+                pages.insert(id, open);
+            }
+        }
+        Command::Close(id) => {
+            if let Some(open) = pages.remove(&id) {
+                roots.remove(&open.delegate.host);
+            }
+        }
+        command => {
+            let id = match &command {
+                Command::Input(id, _)
+                | Command::Resize(id, ..)
+                | Command::Focus(id, _)
+                | Command::Theme(id, _)
+                | Command::Shown(id)
+                | Command::Reload(id)
+                | Command::Eval(id, _) => *id,
+                Command::Wake | Command::Open(_) | Command::Close(_) => return,
+            };
+            let Some(open) = pages.get(&id) else {
+                return;
+            };
+            let webview = &open.webview;
+            match command {
+                Command::Input(_, event) => {
+                    webview.notify_input_event(event);
+                }
+                Command::Resize(_, width, height, scale) => {
+                    webview.set_hidpi_scale_factor(Scale::new(scale));
+                    webview.resize(PhysicalSize::new(width, height));
+                }
+                Command::Focus(_, focused) => webview.set_focused(focused),
+                Command::Theme(_, dark) => {
+                    webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light })
+                }
+                Command::Shown(_) => {
+                    if open.delegate.dirty.get() {
+                        open.delegate.frame(webview);
+                    }
+                }
+                Command::Reload(_) => webview.reload(),
+                Command::Eval(_, script) => {
+                    let events = open.delegate.events.clone();
+                    webview.evaluate_javascript(script, move |result| {
+                        let _ = events.unbounded_send(PageEvent::Script(format!("{result:?}")));
+                    });
+                }
+                Command::Wake | Command::Open(_) | Command::Close(_) => {}
+            }
+        }
+    }
+}
+
+fn open(servo: &Servo, opening: Opening) -> Option<Open> {
+    let Opening {
+        id,
+        url,
+        host,
+        width,
+        height,
+        scale,
+        events,
+        in_flight,
+    } = opening;
+    let size = PhysicalSize::new(width.max(1), height.max(1));
+    let context = match SoftwareRenderingContext::new(size) {
+        Ok(context) => Rc::new(context),
+        Err(error) => {
+            let _ = events.unbounded_send(PageEvent::Failed(format!(
+                "no offscreen GL context (Mesa's EGL is needed): {error:?}"
+            )));
+            return None;
+        }
+    };
+    let scheme = url.scheme().to_owned();
+    let delegate = Rc::new(PageDelegate {
+        id,
+        host,
+        scheme,
+        context: context.clone(),
+        events,
+        in_flight,
+        dirty: Cell::new(false),
+    });
+    let webview = WebViewBuilder::new(servo, context)
+        .delegate(delegate.clone())
+        .hidpi_scale_factor(Scale::new(scale))
+        .url(url)
+        .build();
+    Some(Open { webview, delegate })
+}
+
+/// A page's delegate: its frames read and sent, the sandbox's refusals made.
+struct PageDelegate {
+    id: u64,
+    host: String,
+    scheme: String,
+    context: Rc<SoftwareRenderingContext>,
+    events: UnboundedSender<PageEvent>,
+    in_flight: Arc<AtomicBool>,
+    /// A frame was painted and not read: the last one sent was not shown yet.
+    dirty: Cell<bool>,
+}
+
+impl PageDelegate {
+    fn send(&self, event: PageEvent) {
+        let _ = self.events.unbounded_send(event);
+    }
+
+    /// Whether `url` is one of this page's own files.
+    fn own(&self, url: &Url) -> bool {
+        url.scheme() == self.scheme && url.host_str() == Some(self.host.as_str())
+    }
+
+    /// The frame Servo has ready painted, then read and sent unless one is still on its way.
+    fn frame(&self, webview: &WebView) {
+        let started = Instant::now();
+        webview.paint();
+        let paint = started.elapsed();
+        if self.in_flight.load(Ordering::Acquire) {
+            self.dirty.set(true);
+            self.context.present();
+            return;
+        }
+        let started = Instant::now();
+        let size = self.context.size2d().to_i32();
+        let image = self.context.read_to_image(DeviceIntRect::from_size(size));
+        let read = started.elapsed();
+        self.context.present();
+        let Some(image) = image else {
+            return;
+        };
+        let started = Instant::now();
+        let (width, height) = (image.width(), image.height());
+        let mut bgra = image.into_raw();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let convert = started.elapsed();
+        self.dirty.set(false);
+        self.in_flight.store(true, Ordering::Release);
+        self.send(PageEvent::Frame(Frame {
+            width,
+            height,
+            bgra,
+            paint,
+            read,
+            convert,
+        }));
+    }
+}
+
+impl WebViewDelegate for PageDelegate {
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        self.frame(&webview);
+    }
+
+    fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        if matches!(status, LoadStatus::Complete) {
+            self.send(PageEvent::Loaded);
+        }
+    }
+
+    fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
+        self.send(PageEvent::Title(title));
+    }
+
+    fn notify_cursor_changed(&self, _: WebView, cursor: Cursor) {
+        self.send(PageEvent::Cursor(cursor));
+    }
+
+    fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
+        self.send(PageEvent::Console(format!("{level:?}: {message}")));
+    }
+
+    fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
+        self.send(PageEvent::Failed(format!("the page crashed: {reason}")));
+    }
+
+    /// Only the page's own files: a link elsewhere, a form sent out, a `location` changed to
+    /// another address are refused.
+    fn request_navigation(&self, _: WebView, request: NavigationRequest) {
+        if self.own(&request.url) {
+            request.allow();
+        } else {
+            self.send(PageEvent::Refused(format!(
+                "page {}: navigation to {}",
+                self.id, request.url
+            )));
+            request.deny();
+        }
+    }
+
+    /// Every HTTP request, whatever asked for it, is cancelled: a page is read offline.
+    fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
+        let url = load.request().url.clone().into_url();
+        self.send(PageEvent::Refused(format!(
+            "page {}: request to {url}",
+            self.id
+        )));
+        load.intercept(WebResourceResponse::new(url)).cancel();
+    }
+
+    /// No camera, microphone, location, notification or anything else a page may ask for.
+    fn request_permission(&self, _: WebView, request: PermissionRequest) {
+        request.deny();
+    }
+}

@@ -1,0 +1,366 @@
+//! A page rendered without a window: the engine alone, as the view drives it. It measures what
+//! each frame costs, sends a click, keys, the input method's text and the wheel, and checks the
+//! sandbox's refusals. Each result is a line: `MEASURE …`, `CHECK <what>: ok` or `FAIL <what>: …`.
+//!
+//! usage: headless <page.html> [frame.png]
+//! It exits non-zero only when the page shows no frame at all.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::UnboundedReceiver;
+use gpui_servo::servo::{
+    CompositionEvent, CompositionState, DevicePoint, ImeEvent, InputEvent, Key, KeyState,
+    KeyboardEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, WebViewPoint,
+    WheelDelta, WheelEvent, WheelMode,
+};
+use gpui_servo::{Engine, Frame, Page, PageEvent};
+
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 800;
+
+struct Run {
+    page: Page,
+    events: UnboundedReceiver<PageEvent>,
+    costs: Vec<(Duration, Duration, Duration)>,
+    last: Option<Frame>,
+    loaded: bool,
+    script: Option<String>,
+    refused: Vec<String>,
+    failed: Option<String>,
+}
+
+impl Run {
+    fn pump(&mut self) {
+        while let Ok(Some(event)) = self.events.try_next() {
+            match event {
+                PageEvent::Frame(frame) => {
+                    self.costs.push((frame.paint, frame.read, frame.convert));
+                    self.last = Some(frame);
+                    // As the view does once the frame is drawn.
+                    self.page.frame_shown();
+                }
+                PageEvent::Loaded => self.loaded = true,
+                PageEvent::Script(result) => self.script = Some(result),
+                PageEvent::Refused(what) => self.refused.push(what),
+                PageEvent::Failed(why) => self.failed = Some(why),
+                PageEvent::Console(line) => println!("console: {line}"),
+                PageEvent::Title(_) | PageEvent::Cursor(_) => {}
+            }
+        }
+    }
+
+    fn until(&mut self, timeout: Duration, done: impl Fn(&Run) -> bool) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            self.pump();
+            if done(self) {
+                return true;
+            }
+            if Instant::now() > end || self.failed.is_some() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait(&mut self, time: Duration) {
+        self.until(time, |_| false);
+    }
+
+    /// The script's result as Servo describes it (`Ok(String("…"))`), or what went wrong.
+    fn eval(&mut self, script: &str) -> String {
+        self.script = None;
+        self.page.eval(script);
+        if self.until(Duration::from_secs(10), |run| run.script.is_some()) {
+            self.script.take().unwrap_or_default()
+        } else {
+            "no answer in 10 s".into()
+        }
+    }
+
+    /// The centre of the element `selector` selects, in CSS pixels (device pixels at scale 1).
+    fn centre(&mut self, selector: &str) -> Option<(f32, f32)> {
+        let answer = self.eval(&format!(
+            "(() => {{ const r = document.querySelector('{selector}').getBoundingClientRect(); \
+             return (r.x + r.width / 2) + ',' + (r.y + r.height / 2); }})()"
+        ));
+        let inner = quoted(&answer)?;
+        let (x, y) = inner.split_once(',')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    }
+
+    fn click(&self, (x, y): (f32, f32)) {
+        let point = WebViewPoint::Device(DevicePoint::new(x, y));
+        self.page
+            .input(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            self.page
+                .input(InputEvent::MouseButton(MouseButtonEvent::new(
+                    action,
+                    MouseButton::Primary,
+                    point,
+                )));
+        }
+    }
+
+    fn type_text(&self, text: &str) {
+        for c in text.chars() {
+            for state in [KeyState::Down, KeyState::Up] {
+                self.page
+                    .input(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
+                        state,
+                        Key::Character(c.to_string()),
+                    )));
+            }
+        }
+    }
+}
+
+fn quoted(answer: &str) -> Option<&str> {
+    let start = answer.find('"')? + 1;
+    let end = answer.rfind('"')?;
+    (end > start).then(|| &answer[start..end])
+}
+
+fn check(what: &str, ok: bool, detail: impl std::fmt::Display) {
+    if ok {
+        println!("CHECK {what}: ok ({detail})");
+    } else {
+        println!("FAIL {what}: {detail}");
+    }
+}
+
+fn stats(name: &str, mut values: Vec<Duration>) {
+    if values.is_empty() {
+        return;
+    }
+    values.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    let median = values[values.len() / 2];
+    let p95 = values[(values.len() * 95 / 100).min(values.len() - 1)];
+    let max = values[values.len() - 1];
+    println!(
+        "MEASURE {name}: median {:.2} ms, p95 {:.2} ms, max {:.2} ms over {} frames",
+        ms(median),
+        ms(p95),
+        ms(max),
+        values.len()
+    );
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let Some(file) = args.next().map(PathBuf::from) else {
+        eprintln!("usage: headless <page.html> [frame.png]");
+        std::process::exit(2);
+    };
+    let png = args.next().map(PathBuf::from);
+
+    let started = Instant::now();
+    let (page, events) = Engine::get("rature").open(&file, WIDTH, HEIGHT, 1.0);
+    let mut run = Run {
+        page,
+        events,
+        costs: Vec::new(),
+        last: None,
+        loaded: false,
+        script: None,
+        refused: Vec::new(),
+        failed: None,
+    };
+    let shown = run.until(Duration::from_secs(120), |run| {
+        run.loaded && run.last.is_some()
+    });
+    if let Some(why) = &run.failed {
+        println!("FAIL start: {why}");
+        std::process::exit(1);
+    }
+    if !shown {
+        println!(
+            "FAIL start: loaded {}, {} frame(s) in 120 s",
+            run.loaded,
+            run.costs.len()
+        );
+        std::process::exit(1);
+    }
+    println!(
+        "MEASURE first frame: {:.0} ms from the engine's start (Servo started, page loaded and drawn)",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+
+    // The page's clock changes ten times a second: its frames, as they come.
+    run.costs.clear();
+    let counted = Instant::now();
+    run.until(Duration::from_secs(10), |run| run.costs.len() >= 60);
+    let rate = run.costs.len() as f64 / counted.elapsed().as_secs_f64();
+    let frame = run.last.as_ref().expect("a frame was shown");
+    println!(
+        "MEASURE frames: {} in {:.1} s ({rate:.1}/s), {}x{} device px, {:.1} MB each",
+        run.costs.len(),
+        counted.elapsed().as_secs_f64(),
+        frame.width,
+        frame.height,
+        frame.bgra.len() as f64 / 1e6
+    );
+    stats("paint", run.costs.iter().map(|c| c.0).collect());
+    stats("read back", run.costs.iter().map(|c| c.1).collect());
+    stats("RGBA to BGRA", run.costs.iter().map(|c| c.2).collect());
+    stats(
+        "paint + read + convert",
+        run.costs.iter().map(|c| c.0 + c.1 + c.2).collect(),
+    );
+
+    // The page's script built its list and put its icons in.
+    let beds = run.eval("document.querySelectorAll('#beds .card').length");
+    check("script built the list", beds.contains("Number(4"), &beds);
+    let icons = run.eval("document.querySelectorAll('svg').length");
+    check("inline SVG icons", !icons.contains("Number(0"), &icons);
+
+    // A click on the button toggles the page's class.
+    match run.centre("#toggle") {
+        Some(at) => {
+            run.click(at);
+            run.wait(Duration::from_millis(500));
+            let dark = run.eval("document.body.classList.contains('dark')");
+            check(
+                "click toggles a class",
+                dark.contains("Boolean(true)"),
+                &dark,
+            );
+        }
+        None => check("click toggles a class", false, "the button was not found"),
+    }
+
+    // Keys typed into the field, after a click on it, then Enter submits the form.
+    match run.centre("#name") {
+        Some(at) => {
+            run.click(at);
+            run.wait(Duration::from_millis(300));
+            run.type_text("Leeks");
+            run.wait(Duration::from_millis(300));
+            let value = run.eval("document.getElementById('name').value");
+            check("keys typed", quoted(&value) == Some("Leeks"), &value);
+            // The input method composes, then commits.
+            for (state, data) in [
+                (CompositionState::Start, ""),
+                (CompositionState::Update, "e"),
+                (CompositionState::Update, "é"),
+                (CompositionState::End, "é"),
+            ] {
+                run.page
+                    .input(InputEvent::Ime(ImeEvent::Composition(CompositionEvent {
+                        state,
+                        data: data.into(),
+                    })));
+            }
+            run.wait(Duration::from_millis(300));
+            let value = run.eval("document.getElementById('name').value");
+            check("input method", quoted(&value) == Some("Leeksé"), &value);
+            for state in [KeyState::Down, KeyState::Up] {
+                run.page
+                    .input(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
+                        state,
+                        Key::Named(gpui_servo::servo::NamedKey::Enter),
+                    )));
+            }
+            run.wait(Duration::from_millis(500));
+            let beds = run.eval("document.querySelectorAll('#beds .card').length");
+            check("Enter submits the form", beds.contains("Number(5"), &beds);
+        }
+        None => check("keys typed", false, "the field was not found"),
+    }
+    if let (Some(png), Some(frame)) = (&png, &run.last) {
+        save(frame, png);
+    }
+
+    // The wheel scrolls the page.
+    let point = WebViewPoint::Device(DevicePoint::new(640., 400.));
+    let delta = WheelDelta {
+        x: 0.,
+        y: -300.,
+        z: 0.,
+        mode: WheelMode::DeltaPixel,
+    };
+    run.page
+        .input(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+    run.page
+        .input(InputEvent::Wheel(WheelEvent::new(delta, point)));
+    run.wait(Duration::from_millis(800));
+    let scrolled = run.eval("window.scrollY");
+    check(
+        "wheel scrolls",
+        !scrolled.contains("Number(0.0)") && scrolled.contains("Number("),
+        &scrolled,
+    );
+
+    // The sandbox: the network, another scheme, out of the folder, away from the page.
+    run.eval(
+        "window.__probe = 'pending'; \
+         Promise.allSettled([fetch('https://example.com/'), fetch('file:///etc/hostname'), \
+           fetch('proto.js'), fetch('../README.md'), fetch('http://127.0.0.1:9/')]) \
+         .then(r => { window.__probe = r.map(x => x.status).join(','); })",
+    );
+    let mut probe = String::new();
+    for _ in 0..15 {
+        run.wait(Duration::from_secs(1));
+        probe = run.eval("window.__probe");
+        if !probe.contains("pending") {
+            break;
+        }
+    }
+    check(
+        "only the page's own files are fetched",
+        quoted(&probe) == Some("rejected,rejected,fulfilled,rejected,rejected"),
+        &probe,
+    );
+    let before = run.refused.len();
+    run.eval("location.href = 'https://example.com/'");
+    run.wait(Duration::from_secs(2));
+    let here = run.eval("location.href");
+    check(
+        "navigation away refused",
+        quoted(&here).is_some_and(|url| url.starts_with("rature://")),
+        format!("{here}; {} refusal(s) said", run.refused.len() - before),
+    );
+    let csp = run.eval(
+        "(() => { try { const s = document.createElement('iframe'); s.src = 'file:///etc/hostname'; \
+         document.body.append(s); return 'iframe added'; } catch (e) { return String(e); } })()",
+    );
+    println!("note: iframe of file:// -> {csp}");
+    for refusal in run.refused.iter().take(10) {
+        println!("refused: {refusal}");
+    }
+
+    // A resize: the next frame comes at the new size.
+    run.page.resize(800, 600, 2.0);
+    let resized = run.until(Duration::from_secs(10), |run| {
+        run.last
+            .as_ref()
+            .is_some_and(|f| f.width == 800 && f.height == 600)
+    });
+    check(
+        "resize",
+        resized,
+        run.last
+            .as_ref()
+            .map(|f| format!("{}x{}", f.width, f.height))
+            .unwrap_or_default(),
+    );
+
+    // Servo's threads end with the process.
+    std::process::exit(0);
+}
+
+/// The frame as a PNG, its bytes put back in RGBA order.
+fn save(frame: &Frame, png: &std::path::Path) {
+    let mut rgba = frame.bgra.clone();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    match image::RgbaImage::from_raw(frame.width, frame.height, rgba).map(|image| image.save(png)) {
+        Some(Ok(())) => println!("wrote {}", png.display()),
+        Some(Err(error)) => println!("note: {}: {error}", png.display()),
+        None => println!("note: the frame's size is not its bytes'"),
+    }
+}

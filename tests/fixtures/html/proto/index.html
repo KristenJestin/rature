@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Greenhouse planner</title>
+<!-- A fictional prototype, as an agent would write one: inline modern CSS, a classic script
+     beside it that changes the DOM. Used by gpui-servo's headless example and by hand. -->
+<style>
+  :root {
+    --bg: oklch(98% 0.01 145);
+    --ink: oklch(25% 0.03 260);
+    --accent: oklch(62% 0.17 150);
+    --card: oklch(100% 0 0);
+    --line: oklch(88% 0.02 145);
+    --radius: 12px;
+    --gap: 16px;
+  }
+  .dark {
+    --bg: oklch(22% 0.02 260);
+    --ink: oklch(94% 0.01 145);
+    --card: oklch(28% 0.02 260);
+    --line: oklch(38% 0.03 260);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 16px/1.5 system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    transition: background 120ms;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap);
+    padding: 20px 32px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
+  header h1 svg { width: 26px; height: 26px; color: var(--accent); }
+  button {
+    font: inherit;
+    padding: 8px 16px;
+    border: 0;
+    border-radius: var(--radius);
+    background: var(--accent);
+    color: oklch(99% 0 0);
+    cursor: pointer;
+  }
+  button:hover { background: oklch(from var(--accent) calc(l - 0.08) c h); }
+  main {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: var(--gap);
+    padding: 32px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card h2 { margin: 0; font-size: 17px; display: flex; gap: 8px; align-items: center; }
+  .card h2 svg { width: 18px; height: 18px; color: var(--accent); }
+  .meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .meter > span { display: block; height: 100%; background: var(--accent); }
+  #clock { font-variant-numeric: tabular-nums; opacity: 0.7; }
+  form { display: flex; gap: 8px; padding: 0 32px; }
+  input {
+    font: inherit;
+    flex: 1;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--card);
+    color: var(--ink);
+  }
+  input:focus { outline: 2px solid var(--accent); }
+  .log { padding: 16px 32px 600px; opacity: 0.8; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="icon" data-icon="leaf"></span>Greenhouse planner</h1>
+  <span id="clock">00:00.0</span>
+  <button id="toggle" type="button">Night mode</button>
+</header>
+<form id="add">
+  <input id="name" placeholder="A new bed, then Enter" autocomplete="off">
+  <button type="submit">Add</button>
+</form>
+<main id="beds"></main>
+<p class="log" id="log">Nothing planted yet.</p>
+<script src="proto.js"></script>
+</body>
+</html>

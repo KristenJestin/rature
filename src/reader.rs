@@ -83,6 +83,14 @@ actions!(
     ]
 );
 
+// `r`: an HTML file's source, or its page rendered by Servo (`gpui_servo`).
+#[cfg(feature = "html-view")]
+actions!(reader, [ToggleRendered]);
+
+/// The scheme an HTML file's page is served under: its folder, and nothing else.
+#[cfg(feature = "html-view")]
+const PAGE_SCHEME: &str = "rature";
+
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Reader");
     cx.bind_keys([
@@ -130,6 +138,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
         KeyBinding::new("escape", ClearSearch, Some("SearchBar")),
     ]);
+    #[cfg(feature = "html-view")]
+    cx.bind_keys([KeyBinding::new("r", ToggleRendered, at)]);
 }
 
 pub enum ReaderEvent {
@@ -281,6 +291,9 @@ pub struct Reader {
     code: Option<CodeFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// An HTML file's page rendered, while it is shown in place of its source.
+    #[cfg(feature = "html-view")]
+    html: Option<(Entity<gpui_servo::HtmlView>, Subscription)>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -367,6 +380,8 @@ impl Reader {
             editing: None,
             code: None,
             board: None,
+            #[cfg(feature = "html-view")]
+            html: None,
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -405,6 +420,10 @@ impl Reader {
     /// Shows no file: a folder opened without a page to show first.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.put_down(cx);
+        #[cfg(feature = "html-view")]
+        {
+            self.html = None;
+        }
         self.path = None;
         self.watch = None;
         self.before = None;
@@ -448,6 +467,10 @@ impl Reader {
         };
         self.path = Some(path.clone());
         self.code = None;
+        #[cfg(feature = "html-view")]
+        {
+            self.html = None;
+        }
         self.folded.clear();
         // Nothing of the file before is shown while this one is read.
         self.loading = true;
@@ -540,6 +563,11 @@ impl Reader {
         timing::time("  put in place: content set", || {
             self.set_content(content, done.prints, cx)
         });
+        // The page follows its file as it is rewritten.
+        #[cfg(feature = "html-view")]
+        if !opened && let Some((view, _)) = &self.html {
+            view.update(cx, |view, _| view.reload());
+        }
         timing::time("  put in place: compared", || {
             if self.compares.is_current(compare) {
                 self.compared(done.against, cx);
@@ -1879,7 +1907,7 @@ impl Reader {
             Some((Side::Right, button)) => (None, Some(button)),
             None => (None, None),
         };
-        div()
+        let bar = div()
             .flex_none()
             .h(px(44.))
             .px(space::LG)
@@ -1893,16 +1921,27 @@ impl Reader {
             .children(left)
             .children(crumbs)
             .child(div().flex_1())
-            .child(status)
-            .when(!self.searching && hits.is_none(), |d| {
-                d.child(act(
-                    "search",
-                    Icon::Search,
-                    "Search  Ctrl-F",
-                    |this, window, cx| this.search(&Search, window, cx),
-                ))
+            .child(status);
+        #[cfg(feature = "html-view")]
+        let bar = bar.children(self.is_html().then(|| {
+            let (glyph, tip) = if self.html.is_some() {
+                (icons::CODE, "Show the source  r")
+            } else {
+                (icons::IMAGE, "Show the page rendered  r")
+            };
+            act("toggle-rendered", glyph, tip, |this, window, cx| {
+                this.toggle_rendered(&ToggleRendered, window, cx)
             })
-            .children(right)
+        }));
+        bar.when(!self.searching && hits.is_none(), |d| {
+            d.child(act(
+                "search",
+                Icon::Search,
+                "Search  Ctrl-F",
+                |this, window, cx| this.search(&Search, window, cx),
+            ))
+        })
+        .children(right)
     }
 
     /// The item `ix` of the page's list, built only while it is in sight: a block of a Markdown
@@ -2189,6 +2228,81 @@ impl Reader {
     }
 }
 
+/// An HTML file's page rendered by Servo (`gpui_servo`), in place of its source: `r` shows one
+/// or the other. Servo starts at the first page shown. The page has the keyboard once clicked,
+/// until `Esc`. It is read again whenever its file changes.
+#[cfg(feature = "html-view")]
+impl Reader {
+    fn is_html(&self) -> bool {
+        self.path
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+    }
+
+    fn toggle_rendered(&mut self, _: &ToggleRendered, window: &mut Window, cx: &mut Context<Self>) {
+        if self.html.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.path.clone().filter(|_| self.is_html()) else {
+            self.say("Only an HTML file has a page to render", cx);
+            return;
+        };
+        let view = cx.new(|cx| gpui_servo::HtmlView::new(&path, PAGE_SCHEME, window, cx));
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &gpui_servo::HtmlViewEvent, window, cx| match event {
+                gpui_servo::HtmlViewEvent::ReleaseKeyboard => {
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+                gpui_servo::HtmlViewEvent::Refused(what) => {
+                    eprintln!("rature: the page was refused {what}");
+                }
+                gpui_servo::HtmlViewEvent::Console(line) => eprintln!("rature: page: {line}"),
+                gpui_servo::HtmlViewEvent::Title(_) => {}
+            },
+        );
+        self.html = Some((view, events));
+        cx.notify();
+    }
+
+    fn page_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.html.as_ref().is_some_and(|(view, _)| {
+            gpui_servo::gpui::Focusable::focus_handle(view.read(cx), cx)
+                .contains_focused(window, cx)
+        })
+    }
+
+    fn rendered_page(&self) -> Option<AnyElement> {
+        self.html
+            .as_ref()
+            .map(|(view, _)| view.clone().into_any_element())
+    }
+
+    fn rendered_action<E: InteractiveElement>(element: E, cx: &mut Context<Self>) -> E {
+        element.on_action(cx.listener(Self::toggle_rendered))
+    }
+}
+
+#[cfg(not(feature = "html-view"))]
+impl Reader {
+    fn page_has_keys(&self, _: &Window, _: &App) -> bool {
+        false
+    }
+
+    fn rendered_page(&self) -> Option<AnyElement> {
+        None
+    }
+
+    fn rendered_action<E>(element: E, _: &mut Context<Self>) -> E {
+        element
+    }
+}
+
 impl Host for Reader {
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
@@ -2276,7 +2390,10 @@ impl Render for Reader {
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle(cx).contains_focused(window, cx))
             // A canvas card's text typed: the board's keys and the reader's keep off it too.
-            || self.board.as_ref().is_some_and(|board| board.read(cx).typing());
+            || self.board.as_ref().is_some_and(|board| board.read(cx).typing())
+            // A rendered page with the keyboard takes every key itself.
+            || self.page_has_keys(window, cx);
+        let rendered = self.rendered_page();
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
             self.zoomed = self.zoom;
@@ -2362,6 +2479,7 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::zoom_in))
                     .on_action(cx.listener(Self::zoom_out))
                     .on_action(cx.listener(Self::zoom_reset))
+                    .map(|d| Self::rendered_action(d, cx))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2373,9 +2491,11 @@ impl Render for Reader {
                         config.font_size,
                         self.zoom,
                     ))
-                    .map(|d| match code {
+                    .map(|d| match (rendered, code) {
+                        // The page scrolls itself.
+                        (Some(rendered), _) => d.child(rendered),
                         // The editor scrolls itself.
-                        Some(field) => d.pt(space::XL).px_8().child(
+                        (None, Some(field)) => d.pt(space::XL).px_8().child(
                             div()
                                 .key_context("Editing")
                                 .on_action(cx.listener(Self::stop_editing))
@@ -2387,7 +2507,7 @@ impl Render for Reader {
                                 .child(Editor::new(&field)),
                         ),
                         // The page scrolls its list, or its rows, itself.
-                        None => d.child(page),
+                        (None, None) => d.child(page),
                     }),
             )
     }
