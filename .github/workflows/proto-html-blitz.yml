@@ -163,6 +163,8 @@ jobs:
           # With no window manager the window stands at 212,50 (1180x900, as run 5 showed): the
           # Notes button at the right of the page's header, then the first seed of the list.
           shot clicked v click:1328,121 click:310,260
+          # The page's link to other.html: Rature opens that file, as a note's link would.
+          shot link v click:262,328
           # Its <style> rewritten while it is shown: the header turns blue, the panel the click
           # opened and the seed picked stay as they are (no script runs again).
           THEN="sed -i 's/--leaf: oklch(62% 0.17 145);/--leaf: rgb(20, 40, 200);/' '$page'" \
@@ -170,7 +172,7 @@ jobs:
           {
             echo "### In Rature's window (Xvfb 1600x1000, no window manager, lavapipe: Vulkan on the CPU)"
             echo
-            for shot in source page clicked restyled; do
+            for shot in source page clicked link restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo
