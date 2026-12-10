@@ -17,7 +17,8 @@ env:
   RUST_TOOLCHAIN: "1.95"
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
-  PROTO_OUT: ${{ github.workspace }}/../proto-out
+  # Outside the checkout: cargo never sees it. upload-artifact takes no `..`.
+  PROTO_OUT: /home/runner/proto-out
 
 jobs:
   build:
@@ -110,8 +111,11 @@ jobs:
             tests/fixtures/html/proto/index.html > "$PROTO_OUT/strace-run.txt" 2>&1 || true
           grep -E 'O_WRONLY|O_RDWR|O_CREAT|creat\(|mkdir\(|rename\(|unlink\(' "$PROTO_OUT/strace.txt" \
             | grep -vE '"(/dev/|/proc/|/sys/|/tmp/|'"$HOME"'|'"$XDG_RUNTIME_DIR"')' \
-            | grep -oE '"[^"]+"' | sort -u | head -30 > "$PROTO_OUT/writes.txt" || true
-          echo "::notice title=writes::$(grep -c '^DONE' "$PROTO_OUT/strace-run.txt") run(s) done under strace; $(wc -l < "$PROTO_OUT/writes.txt") path(s) opened for writing outside /tmp, /dev and the throwaway home: $(tr '\n' ' ' < "$PROTO_OUT/writes.txt")"
+            | grep -oE '"[^"]+"' | sort -u > "$PROTO_OUT/all-writes.txt" || true
+          # Mesa's own shader cache (the GL driver's, not Servo's) is counted apart.
+          grep -c mesa_shader_cache "$PROTO_OUT/all-writes.txt" > "$PROTO_OUT/mesa-writes.txt" || true
+          grep -v mesa_shader_cache "$PROTO_OUT/all-writes.txt" | head -30 > "$PROTO_OUT/writes.txt" || true
+          echo "::notice title=writes::$(grep -c '^DONE' "$PROTO_OUT/strace-run.txt") run(s) done under strace; $(wc -l < "$PROTO_OUT/writes.txt") path(s) opened for writing outside /tmp, /dev and the throwaway home, Mesa's shader cache apart ($(cat "$PROTO_OUT/mesa-writes.txt") of those): $(tr '\n' ' ' < "$PROTO_OUT/writes.txt")"
       - name: Disk left
         if: always()
         run: df -h /
@@ -119,7 +123,7 @@ jobs:
       - name: Package
         run: |
           set -e
-          touch "$PROTO_OUT/writes.txt"
+          touch "$PROTO_OUT/writes.txt" "$PROTO_OUT/mesa-writes.txt"
           name="rature-proto-html-servo-${GITHUB_RUN_NUMBER}-x86_64-linux"
           mkdir -p "$PROTO_OUT/release/$name"
           cp "$PROTO_OUT/rature-on" "$PROTO_OUT/release/$name/rature"
@@ -133,7 +137,7 @@ jobs:
             echo "Prototype, not a release: Rature with \`--features html-view\` (Servo 0.8 inside GPUI), built from ${GITHUB_SHA:0:12} on \`proto/html-servo\`."
             echo
             echo "Run: \`tar xzf $name.tar.gz && $name/rature path/to/page.html\`, then \`r\` toggles the source and the rendered page; \`Esc\` gives the keyboard back to Rature."
-            echo "It needs what Rature needs, plus Mesa's EGL (libEGL) for Servo's offscreen GL."
+            echo "It needs what Rature needs, plus Mesa's EGL (libEGL) for Servo's offscreen GL. It has a window of its own: a running Rature (without html-view) does not take its files. \`GPUI_SERVO_TIMING=1\` prints each frame's cost on the standard error; \`GPUI_SERVO_DEBUG=1\` what the engine does."
             echo
             echo "| Build (release, this runner) | Time | Binary |"
             echo "|---|---|---|"
@@ -146,7 +150,7 @@ jobs:
             grep -E '^(MEASURE|CHECK|FAIL)' "$PROTO_OUT/headless.txt" || true
             echo '```'
             echo
-            echo "Opened for writing outside /tmp, /dev and a throwaway home: $(wc -l < "$PROTO_OUT/writes.txt") path(s)."
+            echo "Opened for writing under strace, outside /tmp, /dev and a throwaway home: $(wc -l < "$PROTO_OUT/writes.txt") path(s), besides Mesa's shader cache ($(cat "$PROTO_OUT/mesa-writes.txt") path(s), the GL driver's)."
             sed 's/^/- /' "$PROTO_OUT/writes.txt"
           } > "$PROTO_OUT/release/notes.md"
       - uses: actions/upload-artifact@v4
@@ -155,9 +159,49 @@ jobs:
           path: ${{ env.PROTO_OUT }}/release
           retention-days: 3
 
+  # Rature's window, end to end, in a nested headless Weston: the source, `r`, the page rendered
+  # by Servo and drawn by GPUI (Mesa's lavapipe for its Vulkan), a click, keys. Its screenshots go
+  # with the pre-release. A newer Weston than 22.04's; the binary is the one built above.
+  window:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-release
+          path: release
+      - name: Weston, Mesa and the window's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston xwayland dbus libxtst6 mesa-vulkan-drivers libvulkan1 \
+            libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libfontconfig1 fonts-dejavu-core
+      - name: The window
+        run: |
+          mkdir -p out bin
+          tar -C bin --strip-components=1 -xzf release/*.tar.gz
+          tools/proto-html-servo-window.sh bin/rature tests/fixtures/html/proto/index.html out > out/run.txt 2>&1 || true
+          cat out/run.txt out/app.log > out/window.txt 2>/dev/null || true
+          tools/proto-html-servo.sh note notice window out/window.txt
+          mkdir -p shots
+          for f in out/*.png; do [ -e "$f" ] && cp "$f" "shots/window-${GITHUB_RUN_NUMBER}-$(basename "$f")"; done
+          ls shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-window
+          path: shots
+          retention-days: 3
+          if-no-files-found: ignore
+
   # Holds the write token: it runs none of the branch's code, only `gh` on the files built.
   publish:
-    needs: build
+    needs: [build, window]
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,6 +209,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: proto-release
+          path: release
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: proto-window
           path: release
       - name: Pre-release
         env:
