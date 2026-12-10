@@ -10,12 +10,20 @@ repository = "https://github.com/KristenJestin/rature"
 readme = "README.md"
 publish = false
 
+[workspace]
+members = [".", "crates/gpui-html"]
+
+[features]
+# An `.html` file shown as its page, rendered by Blitz with its JavaScript, beside its source.
+html-view = ["dep:gpui-html"]
+
 [dependencies]
 csv = "1.4.0"
 dprint-plugin-markdown = "0.29.0"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 gpui-design-system = { git = "https://github.com/KristenJestin/gpui-design-system", tag = "v0.1.0" }
 gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast"] }
+gpui-html = { path = "crates/gpui-html", optional = true }
 ignore = "0.4.34"
 # GPUI's own, already built: an image's size read from its header, for a canvas's image cards.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
