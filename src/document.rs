@@ -662,6 +662,47 @@ pub fn plain(block: &Block) -> String {
     }
 }
 
+/// An image a block shows, as it is drawn: from `url`, its file `path` when found, inside the
+/// link `link` when it sits in one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shown<'a> {
+    pub url: &'a str,
+    pub alt: &'a str,
+    pub path: Option<&'a Path>,
+    pub link: Option<&'a str>,
+}
+
+/// The images a paragraph or a lone image shows, in order: what stays drawn under the block's
+/// source while it is edited. None for any other block, whose editor shows it otherwise.
+pub fn block_images(block: &Block) -> Vec<Shown<'_>> {
+    match block {
+        Block::Image { url, alt, path } => vec![Shown {
+            url,
+            alt,
+            path: path.as_deref(),
+            link: None,
+        }],
+        Block::Paragraph(inlines) => inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Image {
+                    url,
+                    alt,
+                    path,
+                    marks,
+                } => Some(Shown {
+                    url,
+                    alt,
+                    path: path.as_deref(),
+                    link: marks.link.as_deref(),
+                }),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The sources of the diagrams in `blocks`, at any depth.
 pub fn diagrams(blocks: &[Block], out: &mut Vec<String>) {
     for block in blocks {
@@ -902,6 +943,49 @@ mod tests {
             [("Seedlings".into(), Some(folder.join("a.png")), None)]
         );
         assert_eq!(doc.texts[0], "the greenhouse (north side). seedlings");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_images_kept_under_an_edited_block_are_those_it_shows() {
+        let folder = images_folder("kept");
+        let doc = parse(
+            "**The pump** (east well). ![Valve](a.png) and [![Gauge](b.png)](notes.md)\n\n\
+             ![Tank](a.png)\n\n\
+             Only words here.\n\n\
+             # A title\n",
+            INK,
+            Some(&folder),
+        );
+        let a = folder.join("a.png");
+        assert_eq!(
+            block_images(&doc.blocks[0]),
+            [
+                Shown {
+                    url: "a.png",
+                    alt: "Valve",
+                    path: Some(&a),
+                    link: None,
+                },
+                Shown {
+                    url: "b.png",
+                    alt: "Gauge",
+                    path: None,
+                    link: Some("notes.md"),
+                },
+            ]
+        );
+        assert_eq!(
+            block_images(&doc.blocks[1]),
+            [Shown {
+                url: "a.png",
+                alt: "Tank",
+                path: Some(&a),
+                link: None,
+            }]
+        );
+        assert!(block_images(&doc.blocks[2]).is_empty());
+        assert!(block_images(&doc.blocks[3]).is_empty());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

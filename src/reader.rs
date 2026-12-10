@@ -27,7 +27,7 @@ use crate::kit::focus_frame;
 use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
-use crate::render::{self, Ctx, DataRow, Drawn, Host, Wanted};
+use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
 use crate::start::key_hint;
 use crate::state::{self, State};
 use crate::table::TableEdit;
@@ -266,6 +266,8 @@ pub struct Reader {
     drawn: Drawn,
     /// The link under the last click, followed if Ctrl was held.
     clicked_link: Option<String>,
+    /// The last click fell on an image drawn: its block is not edited for it.
+    clicked_image: bool,
     folded: HashSet<Vec<usize>>,
     /// The lines a JSON or YAML tree shows, its folds left out.
     data_lines: Rc<Vec<DataRow>>,
@@ -359,6 +361,7 @@ impl Reader {
             crumbs: Arrival::default(),
             drawn: Drawn::default(),
             clicked_link: None,
+            clicked_image: false,
             folded: HashSet::new(),
             data_lines: Rc::default(),
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
@@ -2044,7 +2047,30 @@ impl Reader {
                                     .text_size(ctx.size(0.9)),
                                 _ => frame,
                             };
-                            frame.child(field.element()).into_any_element()
+                            let edited = frame.child(field.element());
+                            match render::kept_images(ctx, block) {
+                                // Drawn under the source, as they were read: the page below
+                                // stays where it was.
+                                Some(images) => div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(edited)
+                                    .child(images.id("kept-images").on_click(cx.listener(
+                                        |this, event: &ClickEvent, window, cx| {
+                                            let link = this.clicked_link.take();
+                                            let image = std::mem::take(&mut this.clicked_image);
+                                            let secondary = event.modifiers().secondary();
+                                            if let Click::Follow(link) =
+                                                render::click(link, image, secondary)
+                                            {
+                                                this.follow(&link, window, cx);
+                                            }
+                                        },
+                                    )))
+                                    .into_any_element(),
+                                None => edited.into_any_element(),
+                            }
                         }
                         None => self.block_element(ctx, doc, ix, block, mark, rises, cx),
                     };
@@ -2201,12 +2227,14 @@ impl Reader {
             .id(("block", ix))
             .child(arrived)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if let Some(link) = this.clicked_link.take()
-                    && event.modifiers().secondary()
-                {
-                    return this.follow(&link, window, cx);
+                let link = this.clicked_link.take();
+                let image = std::mem::take(&mut this.clicked_image);
+                match render::click(link, image, event.modifiers().secondary()) {
+                    Click::Follow(link) => this.follow(&link, window, cx),
+                    Click::Edit => this.edit_block(ix, Caret::At(event.position()), window, cx),
+                    // Another block being edited is left, as a click on this one leaves it.
+                    Click::Nothing => this.finish_editing(window, cx),
                 }
-                this.edit_block(ix, Caret::At(event.position()), window, cx);
             }))
             .into_any_element()
     }
@@ -2215,6 +2243,11 @@ impl Reader {
 impl Host for Reader {
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
+    }
+
+    fn image_clicked(&mut self, link: String) {
+        self.clicked_link = Some(link);
+        self.clicked_image = true;
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
