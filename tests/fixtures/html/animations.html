@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Banc d'essai des animations</title>
+<style>
+  :root {
+    --bg: oklch(97% 0.01 260);
+    --card: #fff;
+    --ink: oklch(25% 0.02 260);
+    --mute: oklch(55% 0.02 260);
+    --accent: oklch(60% 0.2 260);
+    --hot: oklch(65% 0.22 25);
+    --ok: oklch(68% 0.17 150);
+    --line: oklch(90% 0.01 260);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: oklch(20% 0.01 260);
+      --card: oklch(26% 0.01 260);
+      --ink: oklch(93% 0.01 260);
+      --mute: oklch(70% 0.02 260);
+      --line: oklch(35% 0.01 260);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font-family: sans-serif; background: var(--bg); color: var(--ink); }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  p.lead { margin: 0 0 20px; color: var(--mute); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; min-height: 150px; }
+  .card h2 { margin: 0 0 4px; font-size: 14px; }
+  .card small { display: block; color: var(--mute); font-size: 12px; margin-bottom: 14px; }
+  .stage { display: flex; align-items: center; justify-content: center; gap: 12px; height: 70px; }
+  button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+
+  /* 1. @keyframes en boucle : rotation */
+  .spin { width: 40px; height: 40px; border: 4px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* 2. @keyframes : pulsation (échelle + opacité) */
+  .pulse { width: 36px; height: 36px; border-radius: 50%; background: var(--hot); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { transform: scale(0.7); opacity: .5; } 50% { transform: scale(1.1); opacity: 1; } }
+
+  /* 3. @keyframes : rebond, trois points décalés */
+  .dots span { display: inline-block; width: 12px; height: 12px; margin: 0 4px; border-radius: 50%; background: var(--accent); animation: bounce .9s ease-in-out infinite; }
+  .dots span:nth-child(2) { animation-delay: .15s; }
+  .dots span:nth-child(3) { animation-delay: .3s; }
+  @keyframes bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-18px); } }
+
+  /* 4. @keyframes : couleur qui tourne */
+  .hue { width: 100%; height: 40px; border-radius: 8px; animation: hue 4s linear infinite; }
+  @keyframes hue { 0% { background: oklch(65% 0.2 0); } 33% { background: oklch(65% 0.2 120); } 66% { background: oklch(65% 0.2 240); } 100% { background: oklch(65% 0.2 360); } }
+
+  /* 5. @keyframes : barre de progression qui se remplit */
+  .bar { width: 100%; height: 10px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--ok); animation: fill 3s ease-in-out infinite; }
+  @keyframes fill { 0% { width: 0; } 70%, 100% { width: 100%; } }
+
+  /* 6. @keyframes : texte qui clignote doucement */
+  .blink { font-size: 20px; font-weight: bold; animation: fade 2s ease-in-out infinite alternate; }
+  @keyframes fade { from { opacity: 1; letter-spacing: 0; } to { opacity: .2; letter-spacing: 4px; } }
+
+  /* 7. Transition au survol : couleur, ombre, soulèvement */
+  .hover { padding: 14px 18px; border-radius: 10px; background: var(--accent); color: #fff; transition: transform .3s ease, background .3s ease, box-shadow .3s ease; }
+  .hover:hover { transform: translateY(-6px) scale(1.05); background: var(--hot); box-shadow: 0 10px 20px rgb(0 0 0 / .25); }
+
+  /* 8. Transition par classe (élément gardé en place) : interrupteur */
+  .switch { width: 52px; height: 28px; border-radius: 99px; background: #c8cbd2; position: relative; cursor: pointer; transition: background .3s; }
+  .switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: left .3s cubic-bezier(.4, 1.6, .6, 1); }
+  .switch.on { background: var(--ok); }
+  .switch.on::after { left: 27px; }
+
+  /* 9. Transition par classe : panneau qui s'ouvre (hauteur + opacité) */
+  .panel { width: 100%; max-height: 0; opacity: 0; overflow: hidden; border-radius: 8px; background: color-mix(in oklch, var(--accent) 15%, var(--card)); transition: max-height .5s ease, opacity .5s ease; font-size: 13px; }
+  .panel.open { max-height: 80px; opacity: 1; }
+  .panel div { padding: 10px; }
+
+  /* 10. Transition par classe : carte retournée (rotation 3D, ou au moins l'échelle) */
+  .flip { width: 70px; height: 50px; border-radius: 8px; background: var(--hot); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: bold; transition: transform .6s ease, background .6s ease; }
+  .flip.turned { transform: rotate(180deg) scale(.8); background: var(--accent); }
+
+  /* 11. Transition déclenchée par le script toutes les 1,5 s : la boîte qui se déplace */
+  .track { width: 100%; height: 34px; position: relative; }
+  .mover { position: absolute; top: 2px; left: 0; width: 30px; height: 30px; border-radius: 6px; background: var(--accent); transition: left 1s ease-in-out, transform 1s ease-in-out, border-radius 1s; }
+  .mover.right { left: calc(100% - 30px); transform: rotate(180deg); border-radius: 50%; }
+
+  /* 12. Liste qui apparaît en cascade (transition-delay) */
+  .stagger li { opacity: 0; transform: translateX(-20px); transition: opacity .4s ease, transform .4s ease; }
+  .stagger.shown li { opacity: 1; transform: none; }
+  .stagger li:nth-child(2) { transition-delay: .1s; }
+  .stagger li:nth-child(3) { transition-delay: .2s; }
+  .stagger li:nth-child(4) { transition-delay: .3s; }
+  .stagger { margin: 0; padding-left: 18px; font-size: 13px; }
+
+  /* 13. Compteur animé par requestAnimationFrame (JS, pas CSS) */
+  .count { font-size: 28px; font-weight: bold; font-variant-numeric: tabular-nums; }
+
+  /* 14. Survol d'une ligne de tableau (transition de fond) */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--line); transition: background .4s; }
+  tr:hover td { background: color-mix(in oklch, var(--hot) 20%, var(--card)); }
+
+  /* 15. Ondulation au clic (élément ajouté par script, animé par @keyframes) */
+  .ripple-box { position: relative; overflow: hidden; width: 100%; height: 60px; border-radius: 8px; background: color-mix(in oklch, var(--ok) 20%, var(--card)); cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 13px; }
+  .ripple { position: absolute; width: 20px; height: 20px; border-radius: 50%; background: var(--ok); opacity: .6; animation: ripple .8s ease-out forwards; }
+  @keyframes ripple { to { transform: scale(12); opacity: 0; } }
+</style>
+</head>
+<body>
+  <h1>Banc d'essai des animations</h1>
+  <p class="lead">Chaque carte dit ce qui doit bouger. Compare avec la même page dans Firefox ou Chrome.</p>
+  <div class="grid">
+    <div class="card"><h2>1. Rotation</h2><small>@keyframes en boucle, transform: rotate</small>
+      <div class="stage"><div class="spin"></div></div></div>
+    <div class="card"><h2>2. Pulsation</h2><small>@keyframes, scale + opacity</small>
+      <div class="stage"><div class="pulse"></div></div></div>
+    <div class="card"><h2>3. Rebond décalé</h2><small>@keyframes + animation-delay</small>
+      <div class="stage dots"><span></span><span></span><span></span></div></div>
+    <div class="card"><h2>4. Couleur qui tourne</h2><small>@keyframes sur background en oklch</small>
+      <div class="stage"><div class="hue"></div></div></div>
+    <div class="card"><h2>5. Progression</h2><small>@keyframes sur width</small>
+      <div class="stage"><div class="bar"><i></i></div></div></div>
+    <div class="card"><h2>6. Fondu du texte</h2><small>@keyframes alternate, opacity + letter-spacing</small>
+      <div class="stage"><div class="blink">Rature</div></div></div>
+    <div class="card"><h2>7. Survol</h2><small>:hover, transition transform + couleur + ombre</small>
+      <div class="stage"><div class="hover">Passe la souris</div></div></div>
+    <div class="card"><h2>8. Interrupteur</h2><small>clic : classe ajoutée, ::after qui glisse</small>
+      <div class="stage"><div class="switch" id="switch"></div></div></div>
+    <div class="card"><h2>9. Panneau</h2><small>clic : max-height + opacity</small>
+      <div class="stage" style="flex-direction:column;height:auto;gap:8px"><button id="open">Ouvrir / fermer</button>
+        <div class="panel" id="panel"><div>Contenu du panneau, qui glisse et apparaît en fondu.</div></div></div></div>
+    <div class="card"><h2>10. Retournement</h2><small>clic : rotate + scale + couleur</small>
+      <div class="stage"><div class="flip" id="flip">A</div></div></div>
+    <div class="card"><h2>11. Aller-retour</h2><small>le script change la classe toutes les 1,5 s</small>
+      <div class="stage"><div class="track"><div class="mover" id="mover"></div></div></div></div>
+    <div class="card"><h2>12. Cascade</h2><small>clic : transition-delay en escalier</small>
+      <div class="stage" style="flex-direction:column;height:auto;align-items:flex-start;gap:6px"><button id="stagger-btn">Montrer / cacher</button>
+        <ul class="stagger" id="stagger"><li>Premier</li><li>Deuxième</li><li>Troisième</li><li>Quatrième</li></ul></div></div>
+    <div class="card"><h2>13. Compteur</h2><small>requestAnimationFrame (JS)</small>
+      <div class="stage"><div class="count" id="count">0</div></div></div>
+    <div class="card"><h2>14. Lignes de tableau</h2><small>tr:hover, transition du fond</small>
+      <table><tr><td>Tomates</td><td>12</td></tr><tr><td>Courges</td><td>4</td></tr><tr><td>Basilic</td><td>9</td></tr></table></div>
+    <div class="card"><h2>15. Ondulation</h2><small>clic : élément ajouté par script, @keyframes</small>
+      <div class="ripple-box" id="ripple">Clique ici</div></div>
+  </div>
+<script>
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  $('switch').addEventListener('click', () => $('switch').classList.toggle('on'));
+  $('open').addEventListener('click', () => $('panel').classList.toggle('open'));
+  $('flip').addEventListener('click', () => {
+    const f = $('flip');
+    f.classList.toggle('turned');
+    f.textContent = f.classList.contains('turned') ? 'B' : 'A';
+  });
+  setInterval(() => $('mover').classList.toggle('right'), 1500);
+  $('stagger-btn').addEventListener('click', () => $('stagger').classList.toggle('shown'));
+  setTimeout(() => $('stagger').classList.add('shown'), 300);
+
+  // Compteur : de 0 à 1000 en 2 s, en boucle
+  let start = null;
+  function tick(t) {
+    if (start === null) start = t;
+    const p = ((t - start) % 2500) / 2000;
+    $('count').textContent = String(Math.round(Math.min(p, 1) * 1000));
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  $('ripple').addEventListener('click', (ev) => {
+    const box = $('ripple');
+    const r = box.getBoundingClientRect();
+    const dot = document.createElement('span');
+    dot.className = 'ripple';
+    dot.style.left = (ev.clientX - r.left - 10) + 'px';
+    dot.style.top = (ev.clientY - r.top - 10) + 'px';
+    box.appendChild(dot);
+    setTimeout(() => dot.remove(), 900);
+  });
+</script>
+</body>
+</html>

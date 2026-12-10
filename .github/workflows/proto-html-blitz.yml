@@ -47,6 +47,13 @@ jobs:
           start=$SECONDS
           cargo test -p gpui-html --release --locked -- --nocapture --test-threads 1 2>&1 | tee "$RUNNER_TEMP/gpui-html-tests.log"
           echo "GPUI_HTML_TESTS_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
+      - name: The raster's bench on fewer processors (vello_cpu takes as many threads as it may use)
+        run: |
+          set -o pipefail
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Flags)' | cut -c1-200 > "$RUNNER_TEMP/cpu.txt" || true
+          for cpus in 0 0-1; do
+            taskset -c "$cpus" cargo test -p gpui-html --release --locked --test bench -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/gpui-html-bench.log"
+          done
       - name: Rature without the feature
         env:
           RATURE_BUILD_VERSION: 0.0.0-proto-html-blitz.${{ github.run_number }}
@@ -96,6 +103,14 @@ jobs:
             echo "### What a frame costs (the runner's CPU, headless)"
             echo
             grep -h "gpui-html cost" "$RUNNER_TEMP/gpui-html-tests.log" | sed 's/^/- /' || echo "- not measured: the tests did not run"
+            echo
+            echo "### A page full of animations (tests/fixtures/html/animations.html), headless"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/cpu.txt" 2>/dev/null || true
+            echo '```'
+            echo
+            grep -h "gpui-html bench" "$RUNNER_TEMP/gpui-html-tests.log" "$RUNNER_TEMP/gpui-html-bench.log" 2>/dev/null | sed 's/^gpui-html bench: /- /' || echo "- not measured"
             echo
             echo "### The tests"
             echo
@@ -149,7 +164,7 @@ jobs:
             mkdir -p "$d"/home "$d"/runtime "$d"/state "$d"/config
             chmod 700 "$d"/*
             HOME=$d/home XDG_RUNTIME_DIR=$d/runtime XDG_STATE_HOME=$d/state XDG_CONFIG_HOME=$d/config \
-              RATURE_TIMING=1 GPUI_HTML_TIMING=1 dbus-run-session -- "$bin" "${PAGE:-$page}" > "$out/$name.log" 2>&1 &
+              RATURE_TIMING=1 GPUI_HTML_TIMING=1 GPUI_HTML_WHOLE=${GPUI_HTML_WHOLE:-} dbus-run-session -- "$bin" "${PAGE:-$page}" > "$out/$name.log" 2>&1 &
             sleep 10
             if [ "$#" -gt 0 ]; then python3 tools/xkeys.py "$@" >> "$out/$name.log" 2>&1; sleep 4; fi
             # THEN: a change to the page's files once it is shown and clicked.
@@ -174,6 +189,9 @@ jobs:
           # Animations: the Boil button starts two 8 s transitions by a class, the first box
           # one on :hover, and an endless @keyframes runs: captured about halfway, then measured.
           PAGE="$PWD/tests/fixtures/html/motion.html" CPU=1 shot motion click:250,530 click:330,150
+          # The page full of animations: drawn where it changed, then whole each frame.
+          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 shot animations
+          PAGE="$PWD/tests/fixtures/html/animations.html" CPU=1 GPUI_HTML_WHOLE=1 shot animations-whole
           shot source v
           # Its source clicked, the editor takes the keys: Alt-v still shows the page.
           shot from-editor v click:400,200 alt+v
@@ -195,7 +213,14 @@ jobs:
             echo
             cat "$out/cpu.md" 2>/dev/null || echo "- not measured"
             echo
-            for shot in page motion source from-editor clicked link restyled; do
+            echo "Frames of animations.html in the window, drawn where it changed (the last 6), then whole (the last 6):"
+            echo
+            echo '```'
+            grep -h "gpui-html: frame" "$out/animations.log" | tail -n 6 || true
+            grep -h "gpui-html: frame" "$out/animations-whole.log" | tail -n 6 || true
+            echo '```'
+            echo
+            for shot in page motion animations animations-whole source from-editor clicked link restyled; do
               if [ -f "$out/window-$shot.png" ]; then echo "- window-$shot.png: captured"; else echo "- window-$shot.png: not captured"; fi
             done
             echo
