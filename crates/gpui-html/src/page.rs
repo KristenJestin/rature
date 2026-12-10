@@ -309,6 +309,8 @@ impl PageSize {
 /// Rung many times before it is answered, it calls once.
 struct Bell {
     rung: AtomicBool,
+    /// A timer is due: answered by a poll alone, never by a frame drawn meanwhile.
+    due: AtomicBool,
     call: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -322,10 +324,12 @@ impl Bell {
 
 impl std::task::Wake for Bell {
     fn wake(self: Arc<Self>) {
+        self.due.store(true, Ordering::SeqCst);
         self.ring();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
+        self.due.store(true, Ordering::SeqCst);
         self.ring();
     }
 }
@@ -439,6 +443,7 @@ impl Page {
         let sandbox = Arc::new(sandbox);
         let bell = Arc::new(Bell {
             rung: AtomicBool::new(false),
+            due: AtomicBool::new(false),
             call: Box::new(call),
         });
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -574,13 +579,16 @@ impl Page {
 
     /// Whether the page rang since it was last polled or drawn, and forgets it.
     pub fn take_rung(&self) -> bool {
-        self.bell.rung.swap(false, Ordering::SeqCst)
+        let rung = self.bell.rung.swap(false, Ordering::SeqCst);
+        let due = self.bell.due.swap(false, Ordering::SeqCst);
+        rung || due
     }
 
     /// Runs the scripts the first time, then the timers due and the events the page queued.
     /// Whether anything ran.
     pub fn poll(&mut self) -> bool {
         self.bell.rung.store(false, Ordering::SeqCst);
+        self.bell.due.store(false, Ordering::SeqCst);
         let ran = self.doc.poll(Some(TaskContext::from_waker(&self.waker)));
         // The first poll ran the scripts, which may have made the fields.
         if let Some(state) = self.fields.take() {
