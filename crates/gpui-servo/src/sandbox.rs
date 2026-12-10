@@ -151,7 +151,11 @@ impl ProtocolHandler for PageScheme {
             return refused("only GET and HEAD are served");
         }
         let host = url.host_str().unwrap_or_default().to_owned();
-        let Some(file) = self.roots.resolve(&host, url.path()) else {
+        let resolved = self.roots.resolve(&host, url.path());
+        if crate::engine::debug() {
+            eprintln!("gpui-servo: {url} -> {resolved:?}");
+        }
+        let Some(file) = resolved else {
             return refused("not a file of the page's folder");
         };
         let Ok(bytes) = std::fs::read(&file) else {

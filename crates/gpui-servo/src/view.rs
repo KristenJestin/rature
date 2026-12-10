@@ -178,7 +178,7 @@ impl HtmlView {
     fn event(&mut self, event: PageEvent, cx: &mut Context<Self>) {
         match event {
             PageEvent::Frame(frame) => self.frame(frame, cx),
-            PageEvent::Loaded => {}
+            PageEvent::Loaded | PageEvent::Status(_) => {}
             PageEvent::Title(title) => cx.emit(HtmlViewEvent::Title(title)),
             PageEvent::Cursor(cursor) => {
                 self.cursor = cursor_style(cursor);

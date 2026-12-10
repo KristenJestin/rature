@@ -41,6 +41,7 @@ impl Run {
                     self.page.frame_shown();
                 }
                 PageEvent::Loaded => self.loaded = true,
+                PageEvent::Status(status) => println!("status: {status}"),
                 PageEvent::Script(result) => self.script = Some(result),
                 PageEvent::Refused(what) => self.refused.push(what),
                 PageEvent::Failed(why) => self.failed = Some(why),
@@ -348,7 +349,9 @@ fn main() {
             .unwrap_or_default(),
     );
 
-    // Servo's threads end with the process.
+    // Servo's threads end with the process; SpiderMonkey may crash as its statics are torn down
+    // under them, which this line tells apart from a failure.
+    println!("DONE");
     std::process::exit(0);
 }
 

@@ -56,6 +56,8 @@ pub enum PageEvent {
     Frame(Frame),
     /// The page and its resources are loaded.
     Loaded,
+    /// Where the load stands, as Servo says it (`Started`, `HeadParsed`, `Complete`).
+    Status(String),
     Title(Option<String>),
     Cursor(Cursor),
     /// A line of the page's console.
@@ -298,6 +300,9 @@ fn start(scheme: &'static str, roots: Roots, waker: Sender<Command>) -> Servo {
     if let Err(error) = protocols.register(scheme, PageScheme::new(scheme, roots)) {
         eprintln!("gpui-servo: the scheme {scheme}: could not be registered: {error:?}");
     }
+    if debug() {
+        eprintln!("gpui-servo: starting Servo, pages under {scheme}://");
+    }
     let servo = ServoBuilder::default()
         .opts(opts)
         .preferences(preferences)
@@ -308,7 +313,16 @@ fn start(scheme: &'static str, roots: Roots, waker: Sender<Command>) -> Servo {
     if std::env::var_os("RUST_LOG").is_some() {
         servo.setup_logging();
     }
+    if debug() {
+        eprintln!("gpui-servo: Servo started");
+    }
     servo
+}
+
+/// `GPUI_SERVO_DEBUG=1`: what the engine does, on the standard error.
+pub(crate) fn debug() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("GPUI_SERVO_DEBUG").is_some())
 }
 
 fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command: Command) {
@@ -401,11 +415,16 @@ fn open(servo: &Servo, opening: Opening) -> Option<Open> {
         in_flight,
         dirty: Cell::new(false),
     });
+    if debug() {
+        eprintln!("gpui-servo: page {id}: {url}, {width}x{height} at {scale}");
+    }
     let webview = WebViewBuilder::new(servo, context)
         .delegate(delegate.clone())
         .hidpi_scale_factor(Scale::new(scale))
         .url(url)
         .build();
+    webview.show();
+    webview.set_focused(false);
     Some(Open { webview, delegate })
 }
 
@@ -471,10 +490,17 @@ impl PageDelegate {
 
 impl WebViewDelegate for PageDelegate {
     fn notify_new_frame_ready(&self, webview: WebView) {
+        if debug() {
+            eprintln!("gpui-servo: page {}: a frame is ready", self.id);
+        }
         self.frame(&webview);
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        if debug() {
+            eprintln!("gpui-servo: page {}: {status:?}", self.id);
+        }
+        self.send(PageEvent::Status(format!("{status:?}")));
         if matches!(status, LoadStatus::Complete) {
             self.send(PageEvent::Loaded);
         }
@@ -510,9 +536,16 @@ impl WebViewDelegate for PageDelegate {
         }
     }
 
-    /// Every HTTP request, whatever asked for it, is cancelled: a page is read offline.
+    /// Every request but for the page's own files is cancelled: a page is read offline.
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let url = load.request().url.clone().into_url();
+        if debug() {
+            eprintln!("gpui-servo: page {}: load of {url}", self.id);
+        }
+        // Left alone, the load goes on: the scheme's handler serves it, or refuses it.
+        if self.own(&url) {
+            return;
+        }
         self.send(PageEvent::Refused(format!(
             "page {}: request to {url}",
             self.id

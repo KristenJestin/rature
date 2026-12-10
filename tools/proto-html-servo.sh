@@ -47,8 +47,16 @@ build() {
   echo "$which $took $size" >> "$out/measures.txt"
 }
 
+# A file as one annotation of `level` (notice, warning, error), its end kept when it is long.
+note() {
+  local level=$1 title=$2 body
+  body=$(tail -c 60000 "$3" | sed 's/%/%25/g; s/\r/%0D/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+  echo "::$level title=$title::$body"
+}
+
 case "${1:-}" in
   build) build "$2" ;;
   annotate) annotate "$2" ;;
-  *) echo "usage: $0 build off|on | annotate <log>" >&2; exit 2 ;;
+  note) note "$2" "$3" "$4" ;;
+  *) echo "usage: $0 build off|on | annotate <log> | note <level> <title> <file>" >&2; exit 2 ;;
 esac

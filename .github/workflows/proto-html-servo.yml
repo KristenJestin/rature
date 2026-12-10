@@ -73,28 +73,45 @@ jobs:
       # The fixture rendered without a window, by Mesa's software GL: the cost of each frame (paint
       # and read back), a click and keys sent, the sandbox's refusals, and every file the engine
       # opened for writing.
+      # Its whole output is one annotation (the API serves those without a sign-in). The process
+      # may crash on its way out, SpiderMonkey's statics torn down under Servo's threads: `DONE`
+      # printed is what tells a finished run.
       - name: The page, headless
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GPUI_SERVO_DEBUG: "1"
+          RUST_LOG: warn
         run: |
           set -o pipefail
           cargo build --release --locked -p gpui-servo --example headless 2>&1 | tee "$PROTO_OUT/example.log" \
             || { tools/proto-html-servo.sh annotate "$PROTO_OUT/example.log"; exit 1; }
-          export LIBGL_ALWAYS_SOFTWARE=1 MESA_SHADER_CACHE_DISABLE=true
           export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
-          status=0
-          xvfb-run -a strace -f -qq -e trace=openat,creat,mkdir,rename,unlink -e status=successful \
-            -o "$PROTO_OUT/strace.txt" target/release/examples/headless \
+          timeout 600 xvfb-run -a target/release/examples/headless \
             tests/fixtures/html/proto/index.html "$PROTO_OUT/headless.png" \
-            > "$PROTO_OUT/headless.txt" 2>&1 || status=$?
-          tail -c 20000 "$PROTO_OUT/headless.txt" | grep -E '^(MEASURE|CHECK|FAIL)' | sed 's/^/::notice title=headless::/' || true
-          # Writes outside the throwaway home, /tmp and /dev: what the page wrote to the disk.
+            > "$PROTO_OUT/headless.txt" 2>&1 || echo "exit status $?" >> "$PROTO_OUT/headless.txt"
+          grep -E '^(MEASURE|CHECK|FAIL)' "$PROTO_OUT/headless.txt" > "$PROTO_OUT/results.txt" || true
+          if grep -q '^DONE' "$PROTO_OUT/headless.txt"; then
+            tools/proto-html-servo.sh note notice headless "$PROTO_OUT/results.txt"
+            tools/proto-html-servo.sh note notice "headless output" "$PROTO_OUT/headless.txt"
+          else
+            tools/proto-html-servo.sh note error "headless output" "$PROTO_OUT/headless.txt"
+            exit 1
+          fi
+      # Again under strace, for the files opened for writing outside /tmp, /dev and a throwaway
+      # home: what Servo would leave on the disk. Slow, and only measured.
+      - name: The page's writes
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+          timeout 900 xvfb-run -a strace -f -qq -e trace=openat,creat,mkdir,rename,unlink \
+            -e status=successful -o "$PROTO_OUT/strace.txt" target/release/examples/headless \
+            tests/fixtures/html/proto/index.html > "$PROTO_OUT/strace-run.txt" 2>&1 || true
           grep -E 'O_WRONLY|O_RDWR|O_CREAT|creat\(|mkdir\(|rename\(|unlink\(' "$PROTO_OUT/strace.txt" \
             | grep -vE '"(/dev/|/proc/|/sys/|/tmp/|'"$HOME"'|'"$XDG_RUNTIME_DIR"')' \
             | grep -oE '"[^"]+"' | sort -u | head -30 > "$PROTO_OUT/writes.txt" || true
-          echo "::notice title=writes::$(wc -l < "$PROTO_OUT/writes.txt") path(s) opened for writing outside /tmp, /dev and the throwaway home: $(tr '\n' ' ' < "$PROTO_OUT/writes.txt")"
-          if [ "$status" -ne 0 ]; then
-            tail -n 40 "$PROTO_OUT/headless.txt" | sed 's/^/::error title=headless::/'
-            exit "$status"
-          fi
+          echo "::notice title=writes::$(grep -c '^DONE' "$PROTO_OUT/strace-run.txt") run(s) done under strace; $(wc -l < "$PROTO_OUT/writes.txt") path(s) opened for writing outside /tmp, /dev and the throwaway home: $(tr '\n' ' ' < "$PROTO_OUT/writes.txt")"
       - name: Disk left
         if: always()
         run: df -h /
@@ -102,6 +119,7 @@ jobs:
       - name: Package
         run: |
           set -e
+          touch "$PROTO_OUT/writes.txt"
           name="rature-proto-html-servo-${GITHUB_RUN_NUMBER}-x86_64-linux"
           mkdir -p "$PROTO_OUT/release/$name"
           cp "$PROTO_OUT/rature-on" "$PROTO_OUT/release/$name/rature"
