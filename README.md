@@ -70,7 +70,8 @@ you read it. Keyboard first, no webview.
 **Navigation and search**
 
 - A folder opens with its tree beside the page (left or right), without what `.gitignore`
-  ignores, and shows its README.
+  ignores, and shows its README. A click on the folder's name at the top of the tree, or its
+  `⋯` button, copies its path or opens it in the file manager.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it. Outside Rature, only
