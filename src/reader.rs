@@ -643,6 +643,13 @@ impl Reader {
         if let Some(board) = &self.board {
             board.update(cx, |board, _| board.restyle());
         }
+        // A page is told the theme's darkness (its `prefers-color-scheme`); its colours stay its
+        // own.
+        #[cfg(feature = "html-view")]
+        if let Some((view, _)) = &self.html {
+            let dark = render::is_dark(cx);
+            view.update(cx, |view, _| view.set_dark(dark));
+        }
         // Only a file read is shown: read again, its formulas in the new ink.
         self.reload(cx);
     }
@@ -2250,7 +2257,12 @@ impl Reader {
             self.say("Only an HTML file has a page to render", cx);
             return;
         };
-        let view = cx.new(|cx| gpui_servo::HtmlView::new(&path, PAGE_SCHEME, window, cx));
+        let dark = render::is_dark(cx);
+        let view = cx.new(|cx| {
+            let mut view = gpui_servo::HtmlView::new(&path, PAGE_SCHEME, window, cx);
+            view.set_dark(dark);
+            view
+        });
         let events = cx.subscribe_in(
             &view,
             window,

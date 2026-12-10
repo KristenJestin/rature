@@ -356,6 +356,20 @@ fn main() {
         println!("refused: {refusal}");
     }
 
+    // The embedder's theme is the page's `prefers-color-scheme`.
+    let query = "matchMedia('(prefers-color-scheme: dark)').matches";
+    run.page.theme(true);
+    run.wait(Duration::from_millis(500));
+    let dark = run.eval(query);
+    run.page.theme(false);
+    run.wait(Duration::from_millis(500));
+    let light = run.eval(query);
+    check(
+        "prefers-color-scheme follows the theme",
+        dark.contains("Boolean(true)") && light.contains("Boolean(false)"),
+        format!("dark: {dark}, light: {light}"),
+    );
+
     // A resize: the next frame comes at the new size.
     run.page.resize(800, 600, 2.0);
     let resized = run.until(Duration::from_secs(10), |run| {
