@@ -10,19 +10,21 @@ set -euo pipefail
 out=${PROTO_OUT:-${RUNNER_TEMP:-/tmp}/proto}
 mkdir -p "$out"
 
-# Each `error` block of a cargo log, up to its blank line, as one annotation: at most 20 of them,
-# each cut at 6000 characters (GitHub keeps no more).
+# Each `error` block of a cargo log, up to the next error or warning, as one annotation, cargo's
+# progress lines left out: at most 20 of them, each cut at 6000 characters (GitHub keeps no
+# more). A build script's failure keeps its end, where its error is.
 annotate() {
   awk '
     function flush() {
       if (!inb) return
-      b = substr(b, 1, 6000)
+      if (length(b) > 6000) b = substr(b, 1, 1500) "\n[...]\n" substr(b, length(b) - 4400)
       gsub(/%/, "%25", b); gsub(/\r/, "%0D", b); gsub(/\n/, "%0A", b)
       print "::error::" b
       inb = 0
     }
-    /^error(\[|:)/ { flush(); if (n < 20) { b = $0; inb = 1; n++ }; next }
-    inb { if ($0 == "") flush(); else b = b "\n" $0 }
+    /^(error|warning)(\[|:)/ { flush(); if ($0 ~ /^error/ && n < 20) { b = $0; inb = 1; n++ }; next }
+    /^ +(Compiling|Downloaded|Downloading|Fresh|Checking|Building|Finished|Running) / { next }
+    inb { b = b "\n" $0 }
     END { flush() }
   ' "$1"
 }

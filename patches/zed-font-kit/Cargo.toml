@@ -3,6 +3,8 @@
 # `links = "freetype"`. The bindings zed-font-kit imports are the same in 0.23 (0.23 made the
 # `FT_IS_*`/`FT_HAS_*` helpers `unsafe` and `size_t` a `usize`; it uses neither). Its examples
 # and tests are left out.
+# 0.23 without `bundled` wants the system's FreeType 2.13.3 or later (Ubuntu 22.04 has 2.11):
+# FreeType is built in, as Servo builds it, with or without Rature's `html-view`.
 
 [package]
 edition = "2018"
@@ -82,6 +84,7 @@ version = "5.0"
 
 [target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios")))'.dependencies.freetype-sys]
 version = "0.23"
+features = ["bundled"]
 
 [target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32", target_env = "ohos")))'.dependencies.yeslogic-fontconfig-sys]
 version = "6.0"
