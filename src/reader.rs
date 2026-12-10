@@ -83,8 +83,25 @@ actions!(
     ]
 );
 
+// An `.html` file shown as its page, or as its source.
+#[cfg(feature = "html-view")]
+actions!(reader, [TogglePage]);
+
+/// Whether a file has a page to show.
+#[cfg(feature = "html-view")]
+fn is_html(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Reader");
+    // From the page itself, which takes the keys once clicked: Alt-v.
+    #[cfg(feature = "html-view")]
+    cx.bind_keys([
+        KeyBinding::new("v", TogglePage, at),
+        KeyBinding::new("alt-v", TogglePage, Some("HtmlPage")),
+    ]);
     cx.bind_keys([
         KeyBinding::new("j", LineDown, at),
         // On a canvas, the arrows move the cards selected (`canvas_view::bind_keys`).
@@ -281,6 +298,12 @@ pub struct Reader {
     code: Option<CodeFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// The page an `.html` file shows, while it is shown rather than its source.
+    #[cfg(feature = "html-view")]
+    html_page: Option<Entity<gpui_html::HtmlView>>,
+    /// The `.html` files shown as their page, until the window closes.
+    #[cfg(feature = "html-view")]
+    pages: HashSet<PathBuf>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -367,6 +390,10 @@ impl Reader {
             editing: None,
             code: None,
             board: None,
+            #[cfg(feature = "html-view")]
+            html_page: None,
+            #[cfg(feature = "html-view")]
+            pages: HashSet::new(),
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -664,10 +691,56 @@ impl Reader {
             }
             (_, None) => None,
         };
+        // The file read again: its page starts again from it, its scripts run again.
+        #[cfg(feature = "html-view")]
+        {
+            self.html_page = None;
+        }
         self.content = content;
         self.prints = prints;
         self.relist(cx);
         cx.notify();
+    }
+
+    /// An `.html` file shown as its page, or as its source again.
+    #[cfg(feature = "html-view")]
+    fn toggle_page(&mut self, _: &TogglePage, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if !is_html(&path) {
+            self.say("Only an HTML file has a page to show", cx);
+            return;
+        }
+        if !self.pages.remove(&path) {
+            self.pages.insert(path);
+        } else {
+            self.html_page = None;
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The page the file shows, made the first time it is asked for.
+    #[cfg(feature = "html-view")]
+    fn html_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<gpui_html::HtmlView>> {
+        let path = self.path.clone().filter(|path| self.pages.contains(path))?;
+        // Not while the file is being read.
+        if !matches!(self.content, Content::Code { .. }) {
+            return None;
+        }
+        if let Some(page) = &self.html_page
+            && page.read(cx).path() == path
+        {
+            return Some(page.clone());
+        }
+        let page = cx.new(|cx| gpui_html::HtmlView::new(&path, window, cx));
+        self.html_page = Some(page.clone());
+        Some(page)
     }
 
     /// The page's blocks changed in number or in height: laid out again, the reading position
@@ -2265,25 +2338,53 @@ fn notice(
     .into_any_element()
 }
 
+/// What the page listens to only when `.html` files can show their page.
+#[cfg(feature = "html-view")]
+fn page_actions<E: InteractiveElement>(d: E, cx: &Context<Reader>) -> E {
+    d.on_action(cx.listener(Reader::toggle_page))
+}
+
+#[cfg(not(feature = "html-view"))]
+fn page_actions<E>(d: E, _: &Context<Reader>) -> E {
+    d
+}
+
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);
-        let code = self.code.as_ref().map(|code| code.field.clone());
+        #[cfg(feature = "html-view")]
+        let html = self.html_page(window, cx).map(|page| {
+            let focus = page.read(cx).focus_handle().clone();
+            (page.into_any_element(), focus)
+        });
+        #[cfg(not(feature = "html-view"))]
+        let html: Option<(AnyElement, FocusHandle)> = None;
+        // An HTML file's page is shown in place of its source.
+        let code = match html {
+            Some(_) => None,
+            None => self.code.as_ref().map(|code| code.field.clone()),
+        };
         let editing = self.editing.is_some()
             || code
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle(cx).contains_focused(window, cx))
             // A canvas card's text typed: the board's keys and the reader's keep off it too.
-            || self.board.as_ref().is_some_and(|board| board.read(cx).typing());
+            || self.board.as_ref().is_some_and(|board| board.read(cx).typing())
+            // The page clicked takes the keys.
+            || html
+                .as_ref()
+                .is_some_and(|(_, focus)| focus.contains_focused(window, cx));
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
             self.zoomed = self.zoom;
             self.list.remeasure();
         }
         let board = self.board.clone();
-        let page: AnyElement = if let Some(board) = &board {
+        let page: AnyElement = if let Some((html, _)) = html {
+            html
+        } else if let Some(board) = &board {
             board.clone().into_any_element()
         } else if self.in_rows() {
             self.rows_view(&config, cx)
@@ -2362,6 +2463,7 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::zoom_in))
                     .on_action(cx.listener(Self::zoom_out))
                     .on_action(cx.listener(Self::zoom_reset))
+                    .map(|d| page_actions(d, cx))
                     .flex_1()
                     .min_h_0()
                     .w_full()
