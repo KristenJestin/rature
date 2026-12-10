@@ -526,6 +526,21 @@ fn css_transitions_and_animations_are_drawn_between_their_ends() {
     let (left, top) = corner(&mut page, "#track");
     let slid_in = halfway.at((left + 200., top + 30.));
     let slid_from = halfway.at((left + 50., top + 30.));
+    // The switch's knob, a ::after moved by `transition: 8s linear`: halfway, 100 px in.
+    let (sx, sy) = corner(&mut page, "#switch");
+    let knob_halfway = halfway.at((sx + 120., sy + 20.));
+    let knob_start = halfway.at((sx + 10., sy + 20.));
+    println!(
+        "gpui-html cost: a ::after knob by a shorthand transition: rgba{knob_start:?} where it was, rgba{knob_halfway:?} halfway"
+    );
+    assert!(
+        knob_halfway[0] < 180 && knob_halfway[1] < 60,
+        "knob not halfway: {knob_halfway:?}"
+    );
+    assert!(
+        knob_start[1] > 180,
+        "knob still at its start: {knob_start:?}"
+    );
     println!(
         "gpui-html cost: {:?} into the transitions: @keyframes rgba{before:?} then rgba{after:?}; \
          opacity by a class rgba{fade:?}; :hover background rgba{hovered:?}; \

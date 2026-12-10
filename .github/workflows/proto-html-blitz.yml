@@ -173,7 +173,7 @@ jobs:
           CPU=1 shot page
           # Animations: the Boil button starts two 8 s transitions by a class, the first box
           # one on :hover, and an endless @keyframes runs: captured about halfway, then measured.
-          PAGE="$PWD/tests/fixtures/html/motion.html" CPU=1 shot motion click:250,475 click:330,150
+          PAGE="$PWD/tests/fixtures/html/motion.html" CPU=1 shot motion click:250,530 click:330,150
           shot source v
           # Its source clicked, the editor takes the keys: Alt-v still shows the page.
           shot from-editor v click:400,200 alt+v
