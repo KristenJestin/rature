@@ -68,7 +68,7 @@ jobs:
       - name: The tests, with html-view
         run: |
           set -o pipefail
-          cargo test --release --locked --features html-view 2>&1 | tee "$PROTO_OUT/test.log" \
+          cargo test --release --locked --workspace --features html-view 2>&1 | tee "$PROTO_OUT/test.log" \
             || { tools/proto-html-servo.sh annotate "$PROTO_OUT/test.log"; grep -E '^(test .* FAILED|failures:|---- )' "$PROTO_OUT/test.log" | head -40 | sed 's/^/::error::/'; exit 1; }
           grep -E '^test result:' "$PROTO_OUT/test.log" | sed 's/^/::notice title=tests::/'
       # The fixture rendered without a window, by Mesa's software GL: the cost of each frame (paint
