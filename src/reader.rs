@@ -2232,8 +2232,8 @@ impl Reader {
                 match render::click(link, image, event.modifiers().secondary()) {
                     Click::Follow(link) => this.follow(&link, window, cx),
                     Click::Edit => this.edit_block(ix, Caret::At(event.position()), window, cx),
-                    // Another block being edited is left, as a click on this one leaves it.
-                    Click::Nothing => this.finish_editing(window, cx),
+                    // Its link is edited where it is written; the image stays drawn under it.
+                    Click::EditImage => this.edit_block(ix, Caret::End, window, cx),
                 }
             }))
             .into_any_element()
