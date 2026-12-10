@@ -27,6 +27,8 @@ struct Run {
     loaded: bool,
     script: Option<String>,
     refused: Vec<String>,
+    /// Where the page would have gone, and the file of its folder that is.
+    navigated: Vec<(String, Option<PathBuf>)>,
     failed: Option<String>,
 }
 
@@ -44,6 +46,7 @@ impl Run {
                 PageEvent::Status(status) => println!("status: {status}"),
                 PageEvent::Script(result) => self.script = Some(result),
                 PageEvent::Refused(what) => self.refused.push(what),
+                PageEvent::Navigate { url, file } => self.navigated.push((url.into(), file)),
                 PageEvent::Failed(why) => self.failed = Some(why),
                 PageEvent::Console(line) => println!("console: {line}"),
                 PageEvent::Title(_) | PageEvent::Cursor(_) => {}
@@ -185,6 +188,7 @@ fn main() {
         loaded: false,
         script: None,
         refused: Vec::new(),
+        navigated: Vec::new(),
         failed: None,
     };
     let shown = run.until(Duration::from_secs(120), |run| {
@@ -338,14 +342,39 @@ fn main() {
         quoted(&probe) == Some("rejected,rejected,fulfilled,rejected,rejected"),
         &probe,
     );
-    let before = run.refused.len();
+    let before = run.navigated.len();
     run.eval("location.href = 'https://example.com/'");
     run.wait(Duration::from_secs(2));
     let here = run.eval("location.href");
     check(
         "navigation away refused",
         quoted(&here).is_some_and(|url| url.starts_with("rature://")),
-        format!("{here}; {} refusal(s) said", run.refused.len() - before),
+        format!(
+            "{here}; {} navigation(s) told",
+            run.navigated.len() - before
+        ),
+    );
+
+    // Links: one to a file of the page's folder, one to the web. The page stays; the embedder
+    // is told where each leads.
+    run.navigated.clear();
+    run.eval("document.getElementById('notes').click()");
+    run.eval("document.getElementById('catalogue').click()");
+    run.until(Duration::from_secs(5), |run| run.navigated.len() >= 2);
+    let told = format!("{:?}", run.navigated);
+    let local = run.navigated.iter().any(|(url, file)| {
+        url.ends_with("/notes.md#watering")
+            && file.as_ref().is_some_and(|f| f.ends_with("notes.md"))
+    });
+    let web = run
+        .navigated
+        .iter()
+        .any(|(url, file)| url == "https://example.com/seeds" && file.is_none());
+    let here = run.eval("location.pathname");
+    check(
+        "links told, the page kept",
+        local && web && quoted(&here) == Some("/index.html"),
+        format!("{told}; at {here}"),
     );
     let csp = run.eval(
         "(() => { try { const s = document.createElement('iframe'); s.src = 'file:///etc/hostname'; \

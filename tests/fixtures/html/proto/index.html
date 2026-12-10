@@ -21,6 +21,14 @@
     --card: oklch(28% 0.02 260);
     --line: oklch(38% 0.03 260);
   }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: oklch(20% 0.02 200);
+      --ink: oklch(92% 0.01 145);
+      --card: oklch(26% 0.02 200);
+      --line: oklch(36% 0.03 200);
+    }
+  }
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -80,6 +88,8 @@
     color: var(--ink);
   }
   input:focus { outline: 2px solid var(--accent); }
+  .links { display: flex; gap: var(--gap); padding: 0 32px; }
+  a { color: var(--accent); }
   .log { padding: 16px 32px 600px; opacity: 0.8; }
 </style>
 </head>
@@ -94,6 +104,10 @@
   <button type="submit">Add</button>
 </form>
 <main id="beds"></main>
+<nav class="links">
+  <a id="notes" href="notes.md#watering">Watering notes</a>
+  <a id="catalogue" href="https://example.com/seeds">The seed catalogue</a>
+</nav>
 <p class="log" id="log">Nothing planted yet.</p>
 <script src="proto.js"></script>
 </body>

@@ -35,8 +35,17 @@ use crate::keys;
 pub enum HtmlViewEvent {
     /// `Esc` was pressed in the page: the keyboard goes back to the embedder.
     ReleaseKeyboard,
-    /// A request or a navigation the sandbox refused.
+    /// A request the sandbox refused.
     Refused(String),
+    /// The page would go elsewhere: a link followed, a form sent, `location` set. It stays where
+    /// it is; the embedder may open `file`, the file of the page's own folder `url` names (at its
+    /// `fragment`), or the address. `ctrl`: Ctrl was held at the last click.
+    Navigate {
+        url: String,
+        file: Option<PathBuf>,
+        fragment: Option<String>,
+        ctrl: bool,
+    },
     Title(Option<String>),
     Console(String),
 }
@@ -75,6 +84,8 @@ pub struct HtmlView {
     /// The input method is composing: its text is marked in the page.
     composing: Option<String>,
     cursor: CursorStyle,
+    /// Ctrl was held at the last click or key: a link it followed opens elsewhere.
+    ctrl: bool,
     status: Status,
     timing: bool,
     _events: Option<Task<()>>,
@@ -124,6 +135,7 @@ impl HtmlView {
             focus,
             composing: None,
             cursor: CursorStyle::Arrow,
+            ctrl: false,
             status: Status::Starting,
             timing: std::env::var_os("GPUI_SERVO_TIMING").is_some(),
             _events: None,
@@ -186,6 +198,12 @@ impl HtmlView {
             }
             PageEvent::Console(line) => cx.emit(HtmlViewEvent::Console(line)),
             PageEvent::Refused(what) => cx.emit(HtmlViewEvent::Refused(what)),
+            PageEvent::Navigate { url, file } => cx.emit(HtmlViewEvent::Navigate {
+                fragment: url.fragment().filter(|f| !f.is_empty()).map(str::to_owned),
+                url: url.into(),
+                file,
+                ctrl: self.ctrl,
+            }),
             PageEvent::Failed(why) => {
                 self.status = Status::Failed(why.into());
                 cx.notify();
@@ -263,6 +281,7 @@ impl HtmlView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.ctrl = event.modifiers.secondary();
         self.button(
             event.button,
             MouseButtonAction::Down,
@@ -326,6 +345,7 @@ impl HtmlView {
         // Stopped here, the key goes neither to the embedder's bindings nor, as text, to the
         // input method's handler below: Servo types it itself.
         cx.stop_propagation();
+        self.ctrl = event.keystroke.modifiers.secondary();
         if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
             self.end_composition();
             cx.emit(HtmlViewEvent::ReleaseKeyboard);

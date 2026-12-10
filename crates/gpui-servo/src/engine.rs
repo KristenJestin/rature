@@ -17,7 +17,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -66,8 +66,15 @@ pub enum PageEvent {
     Cursor(Cursor),
     /// A line of the page's console.
     Console(String),
-    /// A request or a navigation the sandbox refused, and why.
+    /// A request the sandbox refused, and why.
     Refused(String),
+    /// A link followed, a form sent or `location` set to somewhere other than the page itself:
+    /// the page stays where it is, and the embedder decides. `file` is the file of the page's own
+    /// folder it names, if it names one.
+    Navigate {
+        url: Url,
+        file: Option<PathBuf>,
+    },
     /// The page could not be shown at all.
     Failed(String),
     /// The result of [`Page::eval`], as Servo describes it.
@@ -388,7 +395,7 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
         Command::Wake => {}
         Command::Open(opening) => {
             let id = opening.id;
-            if let Some(open) = open(servo, *opening) {
+            if let Some(open) = open(servo, roots.clone(), *opening) {
                 pages.insert(id, open);
             }
         }
@@ -444,7 +451,7 @@ fn handle(servo: &Servo, roots: &Roots, pages: &mut HashMap<u64, Open>, command:
     }
 }
 
-fn open(servo: &Servo, opening: Opening) -> Option<Open> {
+fn open(servo: &Servo, roots: Roots, opening: Opening) -> Option<Open> {
     let Opening {
         id,
         url,
@@ -470,6 +477,8 @@ fn open(servo: &Servo, opening: Opening) -> Option<Open> {
         id,
         host,
         scheme,
+        path: url.path().to_owned(),
+        roots,
         context: context.clone(),
         events,
         in_flight,
@@ -493,6 +502,9 @@ struct PageDelegate {
     id: u64,
     host: String,
     scheme: String,
+    /// The page's own path under its host: a navigation to it is an anchor or a reload.
+    path: String,
+    roots: Roots,
     context: Rc<SoftwareRenderingContext>,
     events: UnboundedSender<PageEvent>,
     in_flight: Arc<AtomicBool>,
@@ -582,18 +594,25 @@ impl WebViewDelegate for PageDelegate {
         self.send(PageEvent::Failed(format!("the page crashed: {reason}")));
     }
 
-    /// Only the page's own files: a link elsewhere, a form sent out, a `location` changed to
-    /// another address are refused.
+    /// Only the page itself, to an anchor or read again: anything else, another file of its
+    /// folder as much as a web address, is refused and told to the embedder, which may open it.
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
-        if self.own(&request.url) {
-            request.allow();
-        } else {
-            self.send(PageEvent::Refused(format!(
-                "page {}: navigation to {}",
-                self.id, request.url
-            )));
-            request.deny();
+        let url = request.url.clone();
+        let own = self.own(&url);
+        if own && url.path() == self.path {
+            return request.allow();
         }
+        request.deny();
+        let file = own
+            .then(|| self.roots.resolve(&self.host, url.path()))
+            .flatten();
+        if debug() {
+            eprintln!(
+                "gpui-servo: page {}: navigation to {url} ({file:?})",
+                self.id
+            );
+        }
+        self.send(PageEvent::Navigate { url, file });
     }
 
     /// Every request but for the page's own files is cancelled: a page is read offline.

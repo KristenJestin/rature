@@ -294,6 +294,10 @@ pub struct Reader {
     /// An HTML file's page rendered, while it is shown in place of its source.
     #[cfg(feature = "html-view")]
     html: Option<(Entity<gpui_servo::HtmlView>, Subscription)>,
+    /// The HTML files shown as their page rather than their source, until the window closes:
+    /// the back key returns to a page as it was shown.
+    #[cfg(feature = "html-view")]
+    pages: HashSet<PathBuf>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -382,6 +386,8 @@ impl Reader {
             board: None,
             #[cfg(feature = "html-view")]
             html: None,
+            #[cfg(feature = "html-view")]
+            pages: HashSet::new(),
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -470,6 +476,9 @@ impl Reader {
         #[cfg(feature = "html-view")]
         {
             self.html = None;
+            if self.pages.contains(&path) {
+                self.show_page(window, cx);
+            }
         }
         self.folded.clear();
         // Nothing of the file before is shown while this one is read.
@@ -2249,12 +2258,24 @@ impl Reader {
 
     fn toggle_rendered(&mut self, _: &ToggleRendered, window: &mut Window, cx: &mut Context<Self>) {
         if self.html.take().is_some() {
+            if let Some(path) = &self.path {
+                self.pages.remove(path);
+            }
             window.focus(&self.focus, cx);
             cx.notify();
             return;
         }
         let Some(path) = self.path.clone().filter(|_| self.is_html()) else {
             self.say("Only an HTML file has a page to render", cx);
+            return;
+        };
+        self.pages.insert(path);
+        self.show_page(window, cx);
+    }
+
+    /// The file shown as its page, Servo started if it is the first.
+    fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone().filter(|_| self.is_html()) else {
             return;
         };
         let dark = render::is_dark(cx);
@@ -2274,12 +2295,60 @@ impl Reader {
                 gpui_servo::HtmlViewEvent::Refused(what) => {
                     eprintln!("rature: the page was refused {what}");
                 }
+                gpui_servo::HtmlViewEvent::Navigate {
+                    url,
+                    file,
+                    fragment,
+                    ctrl,
+                } => this.page_navigates(url, file.clone(), fragment.as_deref(), *ctrl, window, cx),
                 gpui_servo::HtmlViewEvent::Console(line) => eprintln!("rature: page: {line}"),
                 gpui_servo::HtmlViewEvent::Title(_) => {}
             },
         );
         self.html = Some((view, events));
         cx.notify();
+    }
+
+    /// Where a link of the page leads: a file of its folder opens here, the back key returning
+    /// to the page; a web address opens in the browser on a Ctrl-click, as a note's link does.
+    fn page_navigates(
+        &mut self,
+        url: &str,
+        file: Option<PathBuf>,
+        fragment: Option<&str>,
+        ctrl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(file) = file {
+            let jump = match fragment {
+                Some(anchor) => Jump::Anchor(document::decode(anchor)),
+                None => Jump::Top,
+            };
+            // The keyboard back with the reader, which shows the file.
+            window.focus(&self.focus, cx);
+            return self.open_linked(file, jump, window, cx);
+        }
+        match document::target(url) {
+            document::Target::Web if ctrl => cx.open_url(url),
+            document::Target::Web => {
+                self.say(format!("{url}: Ctrl-click opens it in the browser"), cx)
+            }
+            // The page's own scheme, and yet no file of its folder: not there, or out of it.
+            _ if url
+                .strip_prefix(PAGE_SCHEME)
+                .is_some_and(|rest| rest.starts_with(':')) =>
+            {
+                self.fail(
+                    format!("Not opened: {url} is no file of the page's folder"),
+                    cx,
+                )
+            }
+            _ => self.fail(
+                format!("Not opened: {url}. Only http, https and mailto links open from here"),
+                cx,
+            ),
+        }
     }
 
     fn page_has_keys(&self, window: &Window, cx: &App) -> bool {
