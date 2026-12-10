@@ -220,10 +220,13 @@ impl Workspace {
                 };
                 // Drawn a little longer, the time it fades out.
                 let closing = this.picker.as_ref().map(|(p, _)| p.downgrade());
+                let fading = if cx.reduce_motion() {
+                    std::time::Duration::ZERO
+                } else {
+                    gpui_design_system::motion::MODAL
+                };
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(gpui_design_system::motion::MODAL)
-                        .await;
+                    cx.background_executor().timer(fading).await;
                     this.update(cx, |this, cx| {
                         if this.picker.as_ref().map(|(p, _)| p.downgrade()) == closing {
                             this.picker = None;

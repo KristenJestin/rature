@@ -12,14 +12,18 @@ use std::f32::consts::FRAC_PI_2;
 
 use crate::formats::{self, is_markdown};
 use crate::icons;
+use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
-use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
+use gpui_design_system::color::{TEXT_CONTRAST, readable};
 use gpui_design_system::listing::{Item, Listing};
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
 use gpui_design_system::{Icon, Menu, Type, icon, palette, selectable, space};
 
 actions!(tree, [Down, Up, Open, Close, First, Last]);
+
+/// A row's height, which the highlight of the file being read is placed by.
+const ROW: f32 = 28.;
 
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Tree");
@@ -61,6 +65,9 @@ pub struct Tree {
     scroll: ScrollHandle,
     /// The rows as drawn: a folder's rows rise in as it opens and fold away as it closes.
     list: Listing<(Entry, usize)>,
+    /// The background of the file being read, drawn under the rows: it slides from one row to
+    /// the next as another file is opened.
+    highlight: Highlight<PathBuf>,
     /// The folders shown open, each watched alone: the events, and the worker that adds and
     /// removes the watches off the main thread.
     watch: Option<(watch::Folders, Task<()>, Task<()>)>,
@@ -102,6 +109,7 @@ impl Tree {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             list: Listing::default(),
+            highlight: Highlight::default(),
             watch,
             actions,
         };
@@ -445,7 +453,7 @@ impl Tree {
             .flex()
             .items_center()
             .gap(px(6.))
-            .h(px(28.))
+            .h(px(ROW))
             .mx(px(6.))
             .pl(px(6. + 14. * depth as f32))
             .pr(space::SM)
@@ -489,8 +497,9 @@ impl Tree {
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(path.clone(), cx)),
             );
+        // The file being read has the highlight under it, which a hover does not tint.
         selectable(element, current, move |e, hover, chosen| {
-            e.bg(mix(p.hover.opacity(hover), p.sel, chosen))
+            e.bg(p.hover.opacity(hover * (1. - chosen)))
         })
         .into_any_element()
     }
@@ -526,6 +535,43 @@ impl Render for Tree {
                 )
             })
             .collect();
+        // Where the file being read is once the rows that leave are gone.
+        let current = self.current.as_ref().and_then(|current| {
+            shown
+                .iter()
+                .filter(|(.., placement)| !placement.is_gone())
+                .position(|(_, entry, ..)| &entry.path == current)
+        });
+        let highlight = match (current, &self.current) {
+            (Some(at), Some(path)) => {
+                let pad = f32::from(space::SM);
+                let sight = Sight {
+                    scrolled: -f32::from(self.scroll.offset().y),
+                    height: f32::from(self.scroll.bounds().size.height),
+                    row: ROW,
+                };
+                let top = pad + ROW * at as f32;
+                self.highlight.follow(path.clone(), top, sight, now, reduce);
+                let (top, moving) = self.highlight.top(now);
+                if moving {
+                    window.request_animation_frame();
+                }
+                Some(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .left(px(6.))
+                        .right(px(6.))
+                        .h(px(ROW))
+                        .rounded(px(6.))
+                        .bg(p.sel),
+                )
+            }
+            _ => {
+                self.highlight.clear();
+                None
+            }
+        };
         let items: Vec<AnyElement> = shown
             .into_iter()
             .map(|(key, entry, depth, placement)| {
@@ -604,6 +650,7 @@ impl Render for Tree {
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
                     .py(space::SM)
+                    .children(highlight)
                     .children(items),
             )
     }

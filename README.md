@@ -226,7 +226,12 @@ font = "Geist"           # the text; Geist and Geist Mono are bundled
 code_font = "Geist Mono"
 font_size = 16
 changes = false          # true: a file or canvas read again shows what changed since
+motion = true            # false: nothing animates, everything shows in its final state at once
 ```
+
+Opening another file fades its page in as it rises into place, and the tree's highlight slides
+to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
+folders folding, fades and slides. Left on, the desktop's wish for reduced motion is followed.
 
 ## Where it keeps things
 

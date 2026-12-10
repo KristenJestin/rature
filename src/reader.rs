@@ -31,6 +31,7 @@ use crate::render::{self, Ctx, DataRow, Drawn, Host, Wanted};
 use crate::start::key_hint;
 use crate::state::{self, State};
 use crate::table::TableEdit;
+use crate::transition::{self, Arrival, Look};
 use crate::workspace::ToggleTree;
 use crate::{format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
@@ -257,6 +258,10 @@ pub struct Reader {
     /// The fingerprint of each top-level block, and which of them rise into place.
     prints: Vec<u64>,
     entrances: Entrances,
+    /// The page of the file just opened fading in as it rises into place, and its path in the
+    /// bar fading in.
+    page: Arrival,
+    crumbs: Arrival,
     /// The diagrams and code's colours the file shows.
     drawn: Drawn,
     /// The link under the last click, followed if Ctrl was held.
@@ -350,6 +355,8 @@ impl Reader {
             window: window.window_handle(),
             prints: Vec::new(),
             entrances: Entrances::new(now, ENTER),
+            page: Arrival::default(),
+            crumbs: Arrival::default(),
             drawn: Drawn::default(),
             clicked_link: None,
             folded: HashSet::new(),
@@ -421,7 +428,7 @@ impl Reader {
     /// Shows the file at `path`, follows its changes, and puts the reading position where
     /// `jump` says.
     pub fn open(&mut self, path: PathBuf, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
-        if self.path.as_deref() == Some(&path) {
+        if !transition::moves(self.path.as_deref(), &path) {
             self.jump(jump, window, cx);
             return;
         }
@@ -459,7 +466,10 @@ impl Reader {
         self.set_content(Content::Empty, Vec::new(), cx);
         self.list.reset(0);
         self.rows = UniformListScrollHandle::new();
-        self.entrances.opened(cx.background_executor().now());
+        let now = cx.background_executor().now();
+        self.entrances.opened(now);
+        // The path changes now; the page arrives once it is read.
+        self.crumbs.play(now, cx.reduce_motion());
         self.reload(cx);
         // Kept at once: a window killed rather than closed still lists it.
         cx.global_mut::<State>().opened(&path);
@@ -532,6 +542,11 @@ impl Reader {
         self.keep_typed_code(&content, cx);
         self.editable = editable;
         let opened = std::mem::take(&mut self.loading);
+        // Another file: its page arrives. The same one read again is simply there.
+        if opened {
+            self.page
+                .play(cx.background_executor().now(), cx.reduce_motion());
+        }
         // With change marks off, a block another program added is simply there.
         if !opened && self.baseline(cx).is_some() {
             let now = cx.background_executor().now();
@@ -1552,8 +1567,14 @@ impl Reader {
         let (block, field) = (editing.block, editing.field);
         field.close(cx);
         self.keep_built(block, None);
+        // The marks fade out first; without motion they are gone already.
+        let fading = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            MODAL
+        };
         let done = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MODAL).await;
+            cx.background_executor().timer(fading).await;
             this.update(cx, |this, cx| {
                 if let Some(doc) = this.document()
                     && block < doc.blocks.len()
@@ -1741,6 +1762,7 @@ impl Reader {
                 this.update(cx, |this, cx| run(this, window, cx)).ok();
             })
         };
+        let crumbs_shown = self.crumbs.look(cx.background_executor().now()).opacity;
         let crumbs = self.path.as_deref().map(|path| {
             let folder = path
                 .parent()
@@ -1756,6 +1778,7 @@ impl Reader {
                 .gap(space::SM)
                 .min_w_0()
                 .overflow_hidden()
+                .opacity(crumbs_shown)
                 // The file read is a file: its icon by its name, no disk looked at per frame.
                 .child(icon(formats::file_icon(path)).text_color(p.mute))
                 .children(folder.map(|folder| {
@@ -2295,6 +2318,11 @@ impl Render for Reader {
             .size_full()
             .into_any_element()
         };
+        let now = cx.background_executor().now();
+        let look = self.page.look(now);
+        if self.page.is_running(now) || self.crumbs.is_running(now) {
+            window.request_animation_frame();
+        }
         let bar = self.bar(window, cx);
         div()
             .size_full()
@@ -2365,6 +2393,11 @@ impl Render for Reader {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // Drawn lower and fainter while it arrives: its layout and its scroll stay
+                    // the page's own, so the reading position put back is not moved.
+                    .when(look != Look::SETTLED, |d| {
+                        d.relative().top(px(look.below)).opacity(look.opacity)
+                    })
                     .text_color(t.text)
                     .font_family(config.font.clone())
                     .text_size(px(config.font_size * self.zoom))

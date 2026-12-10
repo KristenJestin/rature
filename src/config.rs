@@ -8,7 +8,10 @@
 //! code_font = "Geist Mono"
 //! font_size = 16
 //! changes = false     # true: a file or canvas read again shows what changed since
+//! motion = true       # false: nothing animates, everything shows in its final state at once
 //! ```
+//!
+//! With `motion` left on, the desktop's own wish for reduced motion is followed.
 
 use std::path::PathBuf;
 
@@ -28,6 +31,9 @@ pub struct Config {
     /// Whether a Markdown file or a canvas read again shows what changed since it was last read
     /// (or since git's `HEAD`). Off, it shows it as it is now, with no mark at all.
     pub changes: bool,
+    /// Whether anything animates: a new page, the tree's highlight, blocks and cards arriving,
+    /// fades and slides. Off, everything shows in its final state at once.
+    pub motion: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -48,6 +54,7 @@ impl Default for Config {
             code_font: typography::MONO.into(),
             font_size: 16.,
             changes: false,
+            motion: true,
         }
     }
 }
@@ -123,5 +130,15 @@ mod tests {
         let config: Config = toml::from_str("changes = true\n").unwrap();
         assert!(config.changes);
         assert_eq!(config.font_size, 16.);
+    }
+
+    #[test]
+    fn motion_is_on_unless_turned_off() {
+        assert!(Config::parse("").unwrap().motion);
+        assert!(Config::default().motion);
+        let config = Config::parse("motion = false\n").unwrap();
+        assert!(!config.motion);
+        assert_eq!(config.column, 760.);
+        assert!(Config::parse("motion = true\n").unwrap().motion);
     }
 }
