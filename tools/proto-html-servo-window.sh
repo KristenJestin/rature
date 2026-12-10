@@ -47,6 +47,10 @@ DISPLAY=$DISP RATURE_FOREGROUND=1 GPUI_SERVO_TIMING=1 GPUI_SERVO_DEBUG=1 "$BIN" 
 APID=$!
 sleep "${WAIT:-6}"
 shot 1-source
+# A click on Rature's bar, which does nothing there, gives the window X's keyboard focus first:
+# without it the first key can be lost.
+keys "click:$((W / 2)),20"
+sleep 1
 keys r
 sleep 8
 shot 2-rendered
