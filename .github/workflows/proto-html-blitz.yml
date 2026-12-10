@@ -1,0 +1,150 @@
+# The prototype of an HTML page rendered by Blitz, with its JavaScript, in GPUI (crates/gpui-html):
+# built, tested and measured here, never on a developer's machine, and published as a
+# pre-release `proto-html-blitz-<run>`. Only for its own branch; it touches no other release.
+name: proto-html-blitz
+
+on:
+  push:
+    branches: ["proto/html-blitz"]
+  workflow_dispatch:
+
+concurrency:
+  group: proto-html-blitz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    # The same C library as the releases (ci.yml): the binary runs on current Arch.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The toolchain
+        # Blitz's crates declare Rust 1.96.
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - name: Have the window's system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libvulkan-dev fonts-dejavu-core
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: proto-html-blitz-v1
+      - name: The crate's tests, optimised (the frame costs are measured there)
+        env:
+          GPUI_HTML_SHOTS: ${{ runner.temp }}/out/shots
+        run: |
+          set -o pipefail
+          start=$SECONDS
+          cargo test -p gpui-html --release --locked -- --nocapture --test-threads 1 2>&1 | tee "$RUNNER_TEMP/gpui-html-tests.log"
+          echo "GPUI_HTML_TESTS_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
+      - name: Rature without the feature
+        env:
+          RATURE_BUILD_VERSION: 0.0.0-proto-html-blitz.${{ github.run_number }}
+          RATURE_BUILD_CHANNEL: proto
+        run: |
+          start=$SECONDS
+          cargo build --release --locked
+          echo "PLAIN_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp target/release/rature "$RUNNER_TEMP/out/rature-plain"
+      - name: Rature with html-view
+        env:
+          RATURE_BUILD_VERSION: 0.0.0-proto-html-blitz.${{ github.run_number }}
+          RATURE_BUILD_CHANNEL: proto
+        run: |
+          start=$SECONDS
+          cargo build --release --locked --features html-view
+          echo "HTML_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
+          cp target/release/rature "$RUNNER_TEMP/out/rature-html-view"
+      - name: Rature's own tests, with html-view
+        env:
+          RATURE_BUILD_VERSION: 0.0.0-proto-html-blitz.${{ github.run_number }}
+          RATURE_BUILD_CHANNEL: proto
+        run: cargo test -p rature --release --locked --features html-view
+      - name: The summary and the notes
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          size() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
+          plain=$(size "$out/rature-plain")
+          html=$(size "$out/rature-html-view")
+          mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'; }
+          {
+            echo "## proto-html-blitz, run ${GITHUB_RUN_NUMBER}, ${GITHUB_SHA:0:12}"
+            echo
+            echo "Rust: $(rustc --version). Cache: the rust-cache of earlier runs, when there was one: a build time is that of this run, not a cold build."
+            echo
+            echo "| | build (s) | binary (bytes) | binary (MiB) |"
+            echo "|---|---|---|---|"
+            echo "| rature, without the feature | ${PLAIN_SECONDS:-?} | $plain | $(mb "$plain") |"
+            echo "| rature, \`--features html-view\` (after the one above) | ${HTML_SECONDS:-?} | $html | $(mb "$html") |"
+            echo "| difference | | $((html - plain)) | $(mb $((html - plain))) |"
+            echo
+            echo "The crate's tests, optimised, with their build: ${GPUI_HTML_TESTS_SECONDS:-?} s."
+            echo
+            echo "### What a frame costs (the runner's CPU, headless)"
+            echo
+            grep -h "gpui-html cost" "$RUNNER_TEMP/gpui-html-tests.log" | sed 's/^/- /' || echo "- not measured: the tests did not run"
+            echo
+            echo "### The tests"
+            echo
+            echo '```'
+            grep -h -E "^test |test result|panicked|FAILED" "$RUNNER_TEMP/gpui-html-tests.log" | head -n 60 || true
+            echo '```'
+          } > "$out/notes.md"
+          cat "$out/notes.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proto-html-blitz
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # This job holds the write token: it runs none of the branch's code, only `gh` on the files.
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-html-blitz
+          path: out
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="proto-html-blitz-${GITHUB_RUN_NUMBER}"
+          chmod +x out/rature-html-view out/rature-plain
+          tar -C out -czf "out/rature-html-view-x86_64-linux.tar.gz" rature-html-view
+          files=(out/rature-html-view-x86_64-linux.tar.gz out/rature-html-view out/notes.md)
+          for shot in out/shots/*.png; do [ -f "$shot" ] && files+=("$shot"); done
+          {
+            echo "A prototype, not a release: Rature with \`--features html-view\`, built from ${GITHUB_SHA:0:12} on \`proto/html-blitz\`."
+            echo
+            echo "Quit any Rature already open (one window per user: a second one hands its file to the first), then:"
+            echo
+            echo '```sh'
+            echo "curl -fL -o rature-html-view https://github.com/${GH_REPO}/releases/download/${tag}/rature-html-view"
+            echo "chmod +x rature-html-view"
+            echo "GPUI_HTML_TIMING=1 RATURE_FOREGROUND=1 ./rature-html-view path/to/page.html"
+            echo '```'
+            echo
+            echo "In the window, \`v\` shows the page rendered (Blitz, its scripts on Boa), \`v\` again its source; once the page is clicked it takes the keys, and \`Alt-v\` goes back to the source. \`GPUI_HTML_TIMING=1\` prints each frame's cost."
+            echo
+            cat out/notes.md
+          } > notes.md
+          gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --title "Rature proto: HTML in Blitz, run ${GITHUB_RUN_NUMBER}" --notes-file notes.md --prerelease --latest=false
