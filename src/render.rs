@@ -448,13 +448,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             )
             .into_any_element(),
         // Found on disk when the file was read, not while it is drawn.
-        Block::Image { url, alt, path } => match path {
-            Some(path) => centered(img(path.clone()).max_w_full().into_any_element()),
-            None => div()
-                .text_color(t.mute)
-                .child(format!("[{alt}] {url}"))
-                .into_any_element(),
-        },
+        Block::Image { url, alt, path } => image(ctx, url, alt, path.as_deref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
     }
 }
@@ -464,6 +458,35 @@ pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
         .text_size(ctx.size(heading_scale(level)))
         .font_weight(FontWeight::BOLD)
         .pt(ctx.size(if level <= 2 { 0.6 } else { 0.3 }))
+}
+
+/// An image of the document, as its file was found when the document was read; its address
+/// when it was not, or is on the web. As a link's text, a click on it edits its block, which
+/// follows with Ctrl held the link it sits in (`link`), or else the image itself.
+fn image<H: Host>(
+    ctx: &Ctx<H>,
+    url: &str,
+    alt: &str,
+    path: Option<&Path>,
+    link: Option<&str>,
+) -> AnyElement {
+    let shown = match path {
+        Some(path) => centered(img(path.to_path_buf()).max_w_full().into_any_element()),
+        None => div()
+            .text_color(ctx.theme.mute)
+            .child(format!("[{alt}] {url}"))
+            .into_any_element(),
+    };
+    let host = ctx.cx.entity().downgrade();
+    let link = link.unwrap_or(url).to_string();
+    div()
+        .id(ctx.id("image"))
+        .child(shown)
+        .on_click(move |_, _, cx| {
+            host.update(cx, |this, _| this.link_clicked(link.clone()))
+                .ok();
+        })
+        .into_any_element()
 }
 
 fn centered(element: AnyElement) -> AnyElement {
@@ -566,8 +589,15 @@ pub fn marker(
     }
 }
 
-/// Text wrapped to the column: laid out whole, or word by word when a formula sits in it.
+/// Text wrapped to the column: laid out whole, or word by word when a formula sits in it; an
+/// image among it on a line of its own.
 pub fn flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
+    if inlines
+        .iter()
+        .any(|inline| matches!(inline, Inline::Image { .. }))
+    {
+        return with_images(ctx, inlines);
+    }
     if inlines
         .iter()
         .all(|inline| matches!(inline, Inline::Text(..)))
@@ -575,6 +605,48 @@ pub fn flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         return div().child(text_flow(ctx, inlines));
     }
     word_flow(ctx, inlines)
+}
+
+/// Text with images among it. A line of `StyledText` holds no image, and an image laid out
+/// as a word would wrap the text around it ragged: each image stands between the text before
+/// it and the text after it, as a lone image does.
+fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
+    let mut column = div().flex().flex_col().gap_2();
+    let mut text: Vec<Inline> = Vec::new();
+    for inline in inlines {
+        let Inline::Image {
+            url,
+            alt,
+            path,
+            marks,
+        } = inline
+        else {
+            text.push(inline.clone());
+            continue;
+        };
+        column = column.children(text_between(ctx, std::mem::take(&mut text)));
+        column = column.child(image(ctx, url, alt, path.as_deref(), marks.link.as_deref()));
+    }
+    column.children(text_between(ctx, text))
+}
+
+/// The text between two images, without the spaces and breaks at its ends that only kept it
+/// from them; none when nothing else is left.
+fn text_between<H: Host>(ctx: &Ctx<H>, mut text: Vec<Inline>) -> Option<Div> {
+    let blank = |inline: &Inline| matches!(inline, Inline::Text(t, _) if t.trim().is_empty());
+    while text.first().is_some_and(blank) {
+        text.remove(0);
+    }
+    while text.last().is_some_and(blank) {
+        text.pop();
+    }
+    if let Some(Inline::Text(first, _)) = text.first_mut() {
+        *first = first.trim_start().to_string();
+    }
+    if let Some(Inline::Text(last, _)) = text.last_mut() {
+        *last = last.trim_end().to_string();
+    }
+    (!text.is_empty()).then(|| flow(ctx, &text))
 }
 
 /// Text with no formula in it, laid out whole as the block's editor lays it out: clicked to
@@ -689,6 +761,8 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                     ),
                 );
             }
+            // Laid out by `with_images`, never here.
+            Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
                 row = row.children(formula.take()).child(div().w_full())
             }

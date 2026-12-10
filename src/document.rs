@@ -77,6 +77,15 @@ pub struct Item {
 pub enum Inline {
     Text(String, Marks),
     Math(Picture),
+    /// An image among the text of a paragraph, shown as a lone image is.
+    Image {
+        url: String,
+        alt: String,
+        /// The file it shows, found when the document was read, as `Block::Image`'s.
+        path: Option<PathBuf>,
+        /// The marks of the text around it: its `link` is the link it sits in, if any.
+        marks: Marks,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -225,9 +234,10 @@ impl Reader<'_> {
 
     fn block(&self, node: &Node) -> Option<Block> {
         Some(match node {
-            Node::Heading(h) => {
-                Block::Heading(h.depth, self.inlines(&h.children, &Marks::default()))
-            }
+            Node::Heading(h) => Block::Heading(
+                h.depth,
+                images_as_text(self.inlines(&h.children, &Marks::default())),
+            ),
             Node::Paragraph(p) => match p.children.as_slice() {
                 [Node::Image(image)] => Block::Image {
                     url: image.url.clone(),
@@ -277,10 +287,10 @@ impl Reader<'_> {
                             .into_iter()
                             .flatten()
                             .map(|cell| {
-                                self.inlines(
+                                images_as_text(self.inlines(
                                     cell.children().map(Vec::as_slice).unwrap_or_default(),
                                     &Marks::default(),
-                                )
+                                ))
                             })
                             .collect()
                     })
@@ -327,12 +337,12 @@ impl Reader<'_> {
                     linked.link = Some(l.url.as_str().into());
                     out.extend(self.inlines(&l.children, &linked));
                 }
-                Node::Image(i) => {
-                    let mut linked = marks.clone();
-                    linked.link = Some(i.url.as_str().into());
-                    let alt = if i.alt.is_empty() { "image" } else { &i.alt };
-                    out.push(Inline::Text(format!("[{alt}]"), linked));
-                }
+                Node::Image(i) => out.push(Inline::Image {
+                    url: i.url.clone(),
+                    alt: i.alt.clone(),
+                    path: None,
+                    marks: marks.clone(),
+                }),
                 Node::FootnoteReference(f) => {
                     let label = f.label.clone().unwrap_or_else(|| f.identifier.clone());
                     let mut linked = marks.clone();
@@ -351,6 +361,27 @@ impl Reader<'_> {
         }
         out
     }
+}
+
+/// A heading or a table's cell keeps to one line of text, and an image is drawn on a line of
+/// its own: there, its alt text stands for it, linked to the image.
+fn images_as_text(inlines: Vec<Inline>) -> Vec<Inline> {
+    inlines
+        .into_iter()
+        .map(|inline| match inline {
+            Inline::Image {
+                url,
+                alt,
+                mut marks,
+                ..
+            } => {
+                marks.link = Some(url.as_str().into());
+                let alt = if alt.is_empty() { "image" } else { &alt };
+                Inline::Text(format!("[{alt}]"), marks)
+            }
+            inline => inline,
+        })
+        .collect()
 }
 
 /// `> [!NOTE]` and its kin: the kind, and the quote without its marker.
@@ -429,10 +460,14 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
 fn check_links(block: &mut Block, links: &Links) {
     let check = |inlines: &mut Vec<Inline>| {
         for inline in inlines {
-            if let Inline::Text(_, marks) = inline
-                && let Some(link) = &marks.link
-            {
-                marks.broken = links.broken(link);
+            match inline {
+                Inline::Text(_, marks) => {
+                    if let Some(link) = &marks.link {
+                        marks.broken = links.broken(link);
+                    }
+                }
+                Inline::Image { url, path, .. } => *path = links.image(url),
+                Inline::Math(_) => {}
             }
         }
     };
@@ -446,10 +481,7 @@ fn check_links(block: &mut Block, links: &Links) {
             .iter_mut()
             .flat_map(|item| item.blocks.iter_mut())
             .for_each(|b| check_links(b, links)),
-        Block::Image { url, path, .. } if !url.contains("://") => {
-            let file = links.folder.join(decode(url));
-            *path = links.exists(&file).then_some(file);
-        }
+        Block::Image { url, path, .. } => *path = links.image(url),
         _ => {}
     }
 }
@@ -480,6 +512,15 @@ impl Links {
             return !anchor.is_empty() && !self.anchors.iter().any(|a| a == anchor);
         }
         !self.exists(&self.folder.join(decode(file)))
+    }
+
+    /// The file an image shows, when it is on this disk; never one on the web.
+    fn image(&self, url: &str) -> Option<PathBuf> {
+        if url.contains("://") {
+            return None;
+        }
+        let file = self.folder.join(decode(url));
+        self.exists(&file).then_some(file)
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -583,6 +624,7 @@ pub fn plain_inlines(inlines: &[Inline]) -> String {
         .iter()
         .map(|inline| match inline {
             Inline::Text(text, _) => text.as_str(),
+            Inline::Image { alt, .. } => alt.as_str(),
             Inline::Math(_) => "",
         })
         .collect()
@@ -813,6 +855,132 @@ mod tests {
             .collect();
         assert_eq!(paths, [Some(folder.join("a.png")), None]);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A folder of its own with `a.png` in it, for a test named `name`.
+    fn images_folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), b"png").unwrap();
+        folder
+    }
+
+    /// The images of a paragraph, in order: (alt, file found, link it sits in).
+    fn images(block: &Block) -> Vec<(String, Option<PathBuf>, Option<String>)> {
+        let Block::Paragraph(inlines) = block else {
+            panic!("not a paragraph")
+        };
+        inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Image {
+                    alt, path, marks, ..
+                } => Some((
+                    alt.clone(),
+                    path.clone(),
+                    marks.link.as_deref().map(str::to_string),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_image_after_text_is_an_image_of_its_paragraph() {
+        let folder = images_folder("after-text");
+        let doc = parse(
+            "**The greenhouse** (north side). ![Seedlings](a.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        assert!(matches!(inlines.last(), Some(Inline::Image { .. })));
+        assert_eq!(
+            images(&doc.blocks[0]),
+            [("Seedlings".into(), Some(folder.join("a.png")), None)]
+        );
+        assert_eq!(doc.texts[0], "the greenhouse (north side). seedlings");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn two_images_in_a_paragraph_keep_their_order_and_the_web_is_not_looked_for() {
+        let folder = images_folder("two");
+        let doc = parse(
+            "![a](a.png) then ![b](gone.png) and ![c](https://x.org/c.png)\n",
+            INK,
+            Some(&folder),
+        );
+        assert_eq!(
+            images(&doc.blocks[0]),
+            [
+                ("a".into(), Some(folder.join("a.png")), None),
+                ("b".into(), None, None),
+                ("c".into(), None, None),
+            ]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_in_a_list_item_is_an_image() {
+        let folder = images_folder("list");
+        let doc = parse("- Sow them: ![Trays](a.png)\n", INK, Some(&folder));
+        let Block::List { items, .. } = &doc.blocks[0] else {
+            panic!("not a list")
+        };
+        assert_eq!(
+            images(&items[0].blocks[0]),
+            [("Trays".into(), Some(folder.join("a.png")), None)]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_in_a_link_is_drawn_and_keeps_the_link() {
+        let folder = images_folder("link");
+        let doc = parse(
+            "[![a](a.png)](https://x.org)\n\nSee [![b](a.png)](other.md).\n",
+            INK,
+            Some(&folder),
+        );
+        assert_eq!(
+            images(&doc.blocks[0]),
+            [(
+                "a".into(),
+                Some(folder.join("a.png")),
+                Some("https://x.org".into())
+            )]
+        );
+        assert_eq!(
+            images(&doc.blocks[1]),
+            [(
+                "b".into(),
+                Some(folder.join("a.png")),
+                Some("other.md".into())
+            )]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_in_a_heading_or_a_table_stays_its_alt_text() {
+        let doc = parse(
+            "# Title ![logo](a.png)\n\n| a |\n|---|\n| ![cell](b.png) |\n",
+            INK,
+            None,
+        );
+        assert_eq!(doc.headings[0].text, "Title [logo]");
+        let Block::Table(rows) = &doc.blocks[1] else {
+            panic!("not a table")
+        };
+        let Inline::Text(text, marks) = &rows[1][0][0] else {
+            panic!("not text")
+        };
+        assert_eq!(text, "[cell]");
+        assert_eq!(marks.link.as_deref(), Some("b.png"));
     }
 
     #[test]
