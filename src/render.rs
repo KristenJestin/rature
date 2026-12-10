@@ -34,6 +34,11 @@ pub trait Host: Sized + 'static {
     /// A link was clicked: the click on its block, which comes next, edits the block, or
     /// follows the link with Ctrl held.
     fn link_clicked(&mut self, link: String);
+    /// An image was clicked, `link` what Ctrl follows from it: the click on its block, which
+    /// comes next, leaves the block as it is, or follows the link with Ctrl held.
+    fn image_clicked(&mut self, link: String) {
+        self.link_clicked(link)
+    }
     /// Follows a link, Ctrl-clicked.
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
     /// Puts `text` in the clipboard, and says so with `what`.
@@ -460,9 +465,43 @@ pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
         .pt(ctx.size(if level <= 2 { 0.6 } else { 0.3 }))
 }
 
+/// What a click on a block does, given the link under it (`link`), whether it fell on an image
+/// drawn (`image`) and whether Ctrl was held (`secondary`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Click {
+    Follow(String),
+    Edit,
+    /// An image stays drawn: editing would put its source in its place.
+    Nothing,
+}
+
+pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
+    match link {
+        Some(link) if secondary => Click::Follow(link),
+        _ if image => Click::Nothing,
+        _ => Click::Edit,
+    }
+}
+
+/// The images a block draws, as they are read, to stand under its source while it is edited:
+/// the page below does not move up when the source takes their place. An image not found is
+/// left out, its address no more than its source says. None when none is left.
+pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
+    let mut images = document::block_images(block);
+    images.retain(|shown| shown.path.is_some());
+    (!images.is_empty()).then(|| {
+        div().flex().flex_col().gap_2().children(
+            images
+                .into_iter()
+                .map(|shown| image(ctx, shown.url, shown.alt, shown.path, shown.link)),
+        )
+    })
+}
+
 /// An image of the document, as its file was found when the document was read; its address
-/// when it was not, or is on the web. As a link's text, a click on it edits its block, which
-/// follows with Ctrl held the link it sits in (`link`), or else the image itself.
+/// when it was not, or is on the web. A click on the image leaves its block as it is, and
+/// follows with Ctrl held the link it sits in (`link`), or else the image itself; a click on the
+/// address, as on a link's text, edits the block, which shows what to correct.
 fn image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
@@ -470,6 +509,7 @@ fn image<H: Host>(
     path: Option<&Path>,
     link: Option<&str>,
 ) -> AnyElement {
+    let drawn = path.is_some();
     let shown = match path {
         Some(path) => centered(img(path.to_path_buf()).max_w_full().into_any_element()),
         None => div()
@@ -483,8 +523,14 @@ fn image<H: Host>(
         .id(ctx.id("image"))
         .child(shown)
         .on_click(move |_, _, cx| {
-            host.update(cx, |this, _| this.link_clicked(link.clone()))
-                .ok();
+            host.update(cx, |this, _| {
+                if drawn {
+                    this.image_clicked(link.clone())
+                } else {
+                    this.link_clicked(link.clone())
+                }
+            })
+            .ok();
         })
         .into_any_element()
 }
@@ -1207,7 +1253,9 @@ pub fn image_file(path: &Path) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINE, REM, data_lines, formula_drop, line_height, node_at, one_line};
+    use super::{
+        Click, LINE, REM, click, data_lines, formula_drop, line_height, node_at, one_line,
+    };
     use crate::config::Config;
     use crate::formats::{Kind, Node, Value};
     use gpui_kit::{DefiniteLength, px, rems};
@@ -1221,6 +1269,18 @@ mod tests {
 
     fn line_px(zoom: f32) -> f32 {
         line_under(zoom, REM)
+    }
+
+    #[test]
+    fn a_click_on_an_image_keeps_its_block_and_ctrl_follows_it() {
+        let link = || Some("pump.png".to_string());
+        assert_eq!(click(link(), true, false), Click::Nothing);
+        assert_eq!(click(link(), true, true), Click::Follow("pump.png".into()));
+        // The text around it, a link of it or not, edits as before.
+        assert_eq!(click(None, false, false), Click::Edit);
+        assert_eq!(click(link(), false, false), Click::Edit);
+        assert_eq!(click(link(), false, true), Click::Follow("pump.png".into()));
+        assert_eq!(click(None, false, true), Click::Edit);
     }
 
     #[test]
