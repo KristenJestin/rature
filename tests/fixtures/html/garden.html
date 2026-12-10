@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Seed swap planner</title>
+<style>
+  :root {
+    --bg: oklch(98% 0.01 120);
+    --ink: oklch(25% 0.02 260);
+    --leaf: oklch(62% 0.17 145);
+    --clay: oklch(64% 0.15 40);
+    --line: oklch(88% 0.02 120);
+    --radius: 10px;
+    --gap: 16px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: sans-serif; background: var(--bg); color: var(--ink); }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: var(--gap); padding: 12px 20px; background: var(--leaf); color: white;
+  }
+  header h1 { margin: 0; font-size: 20px; }
+  .tools { display: flex; gap: 8px; }
+  button {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius);
+    background: white; color: var(--ink); font-size: 14px; cursor: pointer;
+  }
+  button svg { width: 16px; height: 16px; }
+  main {
+    display: grid; grid-template-columns: 220px 1fr; gap: var(--gap); padding: 20px;
+  }
+  .card { background: white; border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+  #list { margin: 0; padding-left: 18px; }
+  #list li.picked { color: var(--clay); font-weight: bold; }
+  #panel { display: none; background: var(--clay); color: white; }
+  #panel.open { display: block; }
+  #icons { display: flex; gap: 12px; }
+  #icons svg { width: 40px; height: 40px; color: oklch(55% 0.2 25); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stats div { padding: 8px; border-radius: 6px; background: color-mix(in oklch, var(--leaf) 20%, white); }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Seed swap planner</h1>
+    <div class="tools">
+      <button id="add" type="button"><span>Add a seed</span></button>
+      <button id="toggle" type="button"><span>Notes</span></button>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <h2>Seeds</h2>
+      <ul id="list"></ul>
+    </section>
+    <section>
+      <div id="panel" class="card">Bring labelled envelopes; swaps start at ten.</div>
+      <div class="card">
+        <div id="icons"></div>
+        <p id="status">Loading…</p>
+        <div class="stats"><div id="ticks">0</div><div>Beans</div><div>Squash</div></div>
+      </div>
+    </section>
+  </main>
+  <script src="proto.js"></script>
+</body>
+</html>
