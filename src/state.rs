@@ -154,7 +154,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn folder() -> PathBuf {
+pub(crate) fn folder() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state"))
@@ -163,7 +163,7 @@ fn folder() -> PathBuf {
 
 /// Makes `folder` if it is not there, and leaves it to its owner alone, made by an earlier
 /// version or not.
-fn private_folder(folder: &Path) -> std::io::Result<()> {
+pub(crate) fn private_folder(folder: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

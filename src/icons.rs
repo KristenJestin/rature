@@ -20,6 +20,9 @@ pub const ROW_BELOW: Icon = Icon::Lucide("between-horizontal-end");
 pub const COLUMN_LEFT: Icon = Icon::Lucide("between-vertical-start");
 pub const COLUMN_RIGHT: Icon = Icon::Lucide("between-vertical-end");
 pub const LINK: Icon = Icon::Lucide("link");
+pub const NEW_NOTE: Icon = Icon::Lucide("file-plus");
+pub const DISCARD: Icon = Icon::Lucide("trash");
+pub const SAVE: Icon = Icon::Lucide("save");
 
 gpui_kit::assets::icon_assets!(
     Lucide,
@@ -37,7 +40,10 @@ gpui_kit::assets::icon_assets!(
         BetweenHorizontalEnd,
         BetweenVerticalStart,
         BetweenVerticalEnd,
-        Link
+        Link,
+        FilePlus,
+        Trash,
+        Save
     ]
 );
 
@@ -80,6 +86,9 @@ mod tests {
             COLUMN_LEFT,
             COLUMN_RIGHT,
             LINK,
+            NEW_NOTE,
+            DISCARD,
+            SAVE,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

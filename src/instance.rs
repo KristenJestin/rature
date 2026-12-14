@@ -2,7 +2,8 @@
 //! runtime folder, and exits.
 //!
 //! The protocol is one message per connection: the path's raw bytes, then a NUL (a path never
-//! holds one). A lone NUL asks only for the window.
+//! holds one). A lone NUL asks only for the window; [`NEW`] then a NUL, for a blank note (a path
+//! handed over is absolute: it never starts with that byte).
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -16,6 +17,19 @@ use std::time::{Duration, Instant};
 const MOST: usize = 64 * 1024;
 /// How long a connection may take to say what it asks.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// What asks for a blank note (`rature --new`).
+const NEW: &[u8] = b"\x01new";
+
+/// What another `rature` asks of the running one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// Only the window, brought to the front.
+    Window,
+    /// A file or a folder to open.
+    Open(PathBuf),
+    /// A blank note.
+    New,
+}
 
 /// Where the socket is: in the user's runtime folder ([`runtime_folder`]).
 pub fn socket() -> PathBuf {
@@ -80,34 +94,38 @@ fn is_private(folder: &Path, uid: u32) -> bool {
         .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
 }
 
-/// What a client sends for `path`.
-fn encode(path: Option<&Path>) -> Vec<u8> {
-    let mut message = path
-        .map(|p| p.as_os_str().as_bytes().to_vec())
-        .unwrap_or_default();
+/// What a client sends for `ask`.
+fn encode(ask: &Ask) -> Vec<u8> {
+    let mut message = match ask {
+        Ask::Window => Vec::new(),
+        Ask::Open(path) => path.as_os_str().as_bytes().to_vec(),
+        Ask::New => NEW.to_vec(),
+    };
     message.push(0);
     message
 }
 
-/// The path a whole message asks for (`Some(None)`: only the window); `None` while the message
-/// is not whole.
-fn decode(message: &[u8]) -> Option<Option<PathBuf>> {
+/// What a whole message asks for; `None` while the message is not whole.
+fn decode(message: &[u8]) -> Option<Ask> {
     let end = message.iter().position(|&b| b == 0)?;
-    let bytes = &message[..end];
-    Some((!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))))
+    Some(match &message[..end] {
+        [] => Ask::Window,
+        bytes if bytes == NEW => Ask::New,
+        bytes => Ask::Open(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))),
+    })
 }
 
-/// Brings the running Rature to the front, with `path` in it if any. False when none runs.
-pub fn hand_over(socket: &Path, path: Option<&Path>) -> bool {
+/// Brings the running Rature to the front, with what `ask` says in it. False when none runs.
+pub fn hand_over(socket: &Path, ask: &Ask) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket) else {
         return false;
     };
     let _ = stream.set_write_timeout(Some(PATIENCE));
-    stream.write_all(&encode(path)).is_ok()
+    stream.write_all(&encode(ask)).is_ok()
 }
 
 /// Reads one message from `stream`, giving up after `PATIENCE` or `MOST` bytes.
-fn receive(mut stream: UnixStream) -> Option<Option<PathBuf>> {
+fn receive(mut stream: UnixStream) -> Option<Ask> {
     let deadline = Instant::now() + PATIENCE;
     let mut message = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -165,10 +183,7 @@ fn bind(socket: &Path) -> std::io::Result<UnixListener> {
 }
 
 /// Listens for what other `rature` ask, on a thread of its own.
-pub fn serve(
-    socket: &Path,
-    on_ask: impl Fn(Option<PathBuf>) + Send + 'static,
-) -> std::io::Result<()> {
+pub fn serve(socket: &Path, on_ask: impl Fn(Ask) + Send + 'static) -> std::io::Result<()> {
     let listener = bind(socket)?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -198,18 +213,21 @@ mod tests {
     fn a_second_rature_hands_its_file_to_the_first() {
         let folder = folder("hand");
         let socket = folder.join("rature.sock");
-        assert!(!hand_over(&socket, None), "nobody listens yet");
+        assert!(!hand_over(&socket, &Ask::Window), "nobody listens yet");
+        assert!(!hand_over(&socket, &Ask::New), "nobody listens yet");
 
         let (tx, rx) = mpsc::channel();
-        serve(&socket, move |path| tx.send(path).unwrap()).unwrap();
-        assert!(hand_over(&socket, Some(Path::new("/notes/a.md"))));
-        assert!(hand_over(&socket, None));
+        serve(&socket, move |ask| tx.send(ask).unwrap()).unwrap();
+        assert!(hand_over(&socket, &Ask::Open("/notes/a.md".into())));
+        assert!(hand_over(&socket, &Ask::Window));
+        assert!(hand_over(&socket, &Ask::New));
         let wait = Duration::from_secs(2);
         assert_eq!(
             rx.recv_timeout(wait).unwrap(),
-            Some(PathBuf::from("/notes/a.md"))
+            Ask::Open("/notes/a.md".into())
         );
-        assert_eq!(rx.recv_timeout(wait).unwrap(), None);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::Window);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::New);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -221,9 +239,14 @@ mod tests {
             PathBuf::from("/notes/a:b.md"),
         ];
         for path in odd {
-            assert_eq!(decode(&encode(Some(&path))), Some(Some(path)));
+            let ask = Ask::Open(path);
+            assert_eq!(decode(&encode(&ask)), Some(ask));
         }
-        assert_eq!(decode(&encode(None)), Some(None));
+        assert_eq!(decode(&encode(&Ask::Window)), Some(Ask::Window));
+        assert_eq!(decode(&encode(&Ask::New)), Some(Ask::New));
+        // A file named as the note's word is a path, not the word.
+        let named = Ask::Open("/notes/\x01new".into());
+        assert_eq!(decode(&encode(&named)), Some(named));
         assert_eq!(
             decode(b"/notes/half"),
             None,
@@ -236,13 +259,13 @@ mod tests {
         let folder = folder("silent");
         let socket = folder.join("rature.sock");
         let (tx, rx) = mpsc::channel();
-        serve(&socket, move |path| tx.send(path).unwrap()).unwrap();
+        serve(&socket, move |ask| tx.send(ask).unwrap()).unwrap();
         let _silent = UnixStream::connect(&socket).unwrap();
         let path = PathBuf::from(OsStr::from_bytes(b"/notes/\xff\nb.md"));
-        assert!(hand_over(&socket, Some(&path)));
+        assert!(hand_over(&socket, &Ask::Open(path.clone())));
         assert_eq!(
             rx.recv_timeout(PATIENCE * 3).unwrap(),
-            Some(path),
+            Ask::Open(path),
             "heard once the silent one is let go"
         );
         std::fs::remove_dir_all(folder).unwrap();
