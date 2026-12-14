@@ -32,8 +32,8 @@ use crate::start::key_hint;
 use crate::state::{self, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
-use crate::workspace::ToggleTree;
-use crate::{format, timing, watch};
+use crate::workspace::{DiscardDraft, ToggleTree};
+use crate::{drafts, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -76,6 +76,7 @@ actions!(
         EditBlock,
         StopEditing,
         Save,
+        SaveAs,
         FoldAll,
         UnfoldAll,
         ZoomIn,
@@ -120,6 +121,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", Forward, at),
         KeyBinding::new("i", EditBlock, at),
         KeyBinding::new("ctrl-s", Save, at),
+        KeyBinding::new("ctrl-shift-s", SaveAs, at),
         KeyBinding::new("z shift-m", FoldAll, at),
         KeyBinding::new("z shift-r", UnfoldAll, at),
         KeyBinding::new("ctrl-=", ZoomIn, at),
@@ -129,6 +131,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-enter", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
+        KeyBinding::new("ctrl-shift-s", SaveAs, Some("Editing")),
         KeyBinding::new("escape", ClearSearch, Some("SearchBar")),
     ]);
 }
@@ -227,6 +230,9 @@ type Run = fn(&mut Reader, &mut Window, &mut Context<Reader>);
 
 pub struct Reader {
     path: Option<PathBuf>,
+    /// The file shown is a draft (`drafts`): a blank note not saved yet, which no list of the
+    /// files read keeps and nothing compares.
+    draft: bool,
     /// The ink formulas were drawn in: a theme with another draws them again.
     ink: String,
     content: Content,
@@ -340,6 +346,7 @@ impl Reader {
         let now = cx.background_executor().now();
         Self {
             path: None,
+            draft: false,
             ink: render::ink(cx),
             content: Content::Empty,
             loading: false,
@@ -405,6 +412,11 @@ impl Reader {
         self.path.as_deref()
     }
 
+    /// Whether the page shown is a draft, a blank note not saved yet.
+    pub fn is_draft(&self) -> bool {
+        self.draft
+    }
+
     pub fn document(&self) -> Option<&Document> {
         match &self.content {
             Content::Markdown(doc) => Some(doc),
@@ -416,6 +428,7 @@ impl Reader {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.put_down(cx);
         self.path = None;
+        self.draft = false;
         self.watch = None;
         self.before = None;
         self.old = None;
@@ -437,6 +450,7 @@ impl Reader {
         }
         self.finish_editing(window, cx);
         self.put_down(cx);
+        self.draft = drafts::is_draft(&path);
         let watched = timing::time("  open: watcher made", || watch::file(&path));
         self.watch = match watched {
             Ok((watcher, mut changes)) => {
@@ -474,11 +488,49 @@ impl Reader {
         // The path changes now; the page arrives once it is read.
         self.crumbs.play(now, cx.reduce_motion());
         self.reload(cx);
-        // Kept at once: a window killed rather than closed still lists it.
-        cx.global_mut::<State>().opened(&path);
-        timing::time("  open: state saved", || cx.global::<State>().save());
-        cx.emit(ReaderEvent::Opened(path));
+        // Kept at once: a window killed rather than closed still lists it. A draft is listed
+        // as one, on the start page, never among the files read.
+        if !self.draft {
+            cx.global_mut::<State>().opened(&path);
+            timing::time("  open: state saved", || cx.global::<State>().save());
+            cx.emit(ReaderEvent::Opened(path));
+        }
         self.jump(jump, window, cx);
+    }
+
+    /// Shows the new draft at `path`, its first line edited once it is read.
+    pub fn open_new(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(path, Jump::Top, window, cx);
+        if self.loading {
+            self.pending_edit = Some(0);
+        }
+    }
+
+    /// Throws the draft shown away: what was typed is not written, and the page shows nothing.
+    /// Its path, for the draft to be removed.
+    pub fn drop_draft(&mut self, cx: &mut Context<Self>) -> Option<PathBuf> {
+        if !self.draft {
+            return None;
+        }
+        let path = self.path.clone()?;
+        self.abandon_editing(cx);
+        self.close(cx);
+        self.forget(&path);
+        Some(path)
+    }
+
+    /// The block being edited let go, what was typed in it not written.
+    fn abandon_editing(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.take() {
+            editing.field.close(cx);
+            self.keep_built(editing.block, None);
+        }
+    }
+
+    /// The file at `path` is no more: the back and forward keys do not lead to it.
+    fn forget(&mut self, path: &Path) {
+        self.back.retain(|(p, ..)| p != path);
+        self.forward.retain(|(p, ..)| p != path);
     }
 
     /// Reads the file again, off the main thread: read, parsed, its formulas drawn, its links
@@ -711,7 +763,8 @@ impl Reader {
                 let trailing = self
                     .changes()
                     .is_some_and(|c| c.removed.iter().any(|(before, _)| *before == end));
-                end + usize::from(trailing)
+                // An empty page still has its first line, to write on.
+                (end + usize::from(trailing)).max(1)
             }
             _ => 1,
         }
@@ -794,6 +847,8 @@ impl Reader {
                     self.canvas_changes = Some(Arc::default());
                 }
             }
+            // A draft is nobody else's: nothing of it is kept as read.
+            Against::Latest if self.draft => {}
             // Shown as it is now, with no mark: that is what is read, and the tree's dot goes.
             Against::Latest => {
                 let read = match (&self.content, &self.board) {
@@ -853,7 +908,7 @@ impl Reader {
     /// What a Markdown file or a canvas is compared to: nothing while change marks are off
     /// (`changes` in the config), which then shows it as it is now.
     fn baseline(&self, cx: &App) -> Option<Baseline> {
-        cx.global::<Config>().changes.then_some(self.baseline)
+        (cx.global::<Config>().changes && !self.draft).then_some(self.baseline)
     }
 
     /// What is kept of the file the reader leaves, for the next time it opens: what was typed
@@ -864,6 +919,13 @@ impl Reader {
         };
         self.write_edit(cx);
         self.write_code(cx);
+        // A draft keeps no position, and goes when nothing was written in it.
+        if self.draft {
+            if drafts::drop_if_empty(&path) {
+                self.forget(&path);
+            }
+            return;
+        }
         // A canvas left: what it showed is read, before what was not written yet is written.
         // The write then marks the user's own operations read, never what another program
         // wrote meanwhile, which the board did not show.
@@ -1314,6 +1376,9 @@ impl Reader {
     }
 
     fn mark_read(&mut self, _: &MarkRead, _: &mut Window, cx: &mut Context<Self>) {
+        if self.draft {
+            return;
+        }
         if let (Some(path), Some(board)) = (self.path.clone(), self.board.clone()) {
             state::mark_read(&path, &board.read(cx).as_read());
             // Nothing changed since: what a comparison asked for meanwhile finds is let go.
@@ -1411,10 +1476,17 @@ impl Reader {
         let (Some(path), Content::Markdown(doc)) = (&self.path, &self.content) else {
             return self.say("Only Markdown is edited here: `e` opens nvim", cx);
         };
-        if block >= doc.blocks.len() {
+        // An empty page has its first line to write on.
+        let blank = doc.blocks.is_empty() && block == 0;
+        if block >= doc.blocks.len() && !blank {
             return;
         }
-        let original = doc.source_of(block).to_string();
+        let original = if blank {
+            String::new()
+        } else {
+            doc.source_of(block).to_string()
+        };
+        let kind = doc.blocks.get(block);
         let links = Rc::new(Links::new(
             path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             doc.anchors.keys().cloned().collect(),
@@ -1432,13 +1504,13 @@ impl Reader {
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
             }
         };
-        let (field, events) = if matches!(doc.blocks[block], Block::Table(_)) {
+        let (field, events) = if matches!(kind, Some(Block::Table(_))) {
             let table = cx.new(|cx| TableEdit::new(original.clone(), caret, links, window, cx));
             let events = cx.subscribe_in(&table, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
             });
             (Field::Table(table), events)
-        } else if matches!(doc.blocks[block], Block::List { .. }) {
+        } else if matches!(kind, Some(Block::List { .. })) {
             let list = cx.new(|cx| ListEdit::new(original.clone(), caret, links, window, cx));
             let events = cx.subscribe_in(&list, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
@@ -1522,17 +1594,28 @@ impl Reader {
         }
         let original = editing.original.clone();
         let written = fsio::update(&path, |now| {
+            if original.is_empty() {
+                // An empty page: what is typed is the whole file, while it is still empty.
+                return now.trim().is_empty().then(|| whole_file(&text));
+            }
             (now.matches(original.as_str()).count() == 1)
                 .then(|| now.replacen(original.as_str(), &text, 1))
         });
         match written {
-            Ok(Update::Written { .. }) => {
+            Ok(Update::Written { after, .. }) => {
                 // Your own change is read already: what is shown as new stays what others wrote.
-                if let Some(read) = state::last_read(&path)
-                    && read.matches(original.as_str()).count() == 1
-                {
-                    state::mark_read(&path, &read.replacen(original.as_str(), &text, 1));
-                    cx.emit(ReaderEvent::MarkedRead(path));
+                match state::last_read(&path) {
+                    Some(read) if original.is_empty() && read.trim().is_empty() => {
+                        state::mark_read(&path, &after);
+                        cx.emit(ReaderEvent::MarkedRead(path));
+                    }
+                    Some(read)
+                        if !original.is_empty() && read.matches(original.as_str()).count() == 1 =>
+                    {
+                        state::mark_read(&path, &read.replacen(original.as_str(), &text, 1));
+                        cx.emit(ReaderEvent::MarkedRead(path));
+                    }
+                    _ => {}
                 }
                 // Read again as written, it is back in place: it does not rise into it.
                 self.settled.insert(fingerprint(&text));
@@ -1710,8 +1793,12 @@ impl Reader {
         }
     }
 
-    /// Writes the edit, then formats the whole file as its kind says.
+    /// Writes the edit, then formats the whole file as its kind says. A draft is saved where the
+    /// desktop's dialog says.
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        if self.draft {
+            return self.save_as(cx);
+        }
         match self.content {
             Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
             Content::Image(_) | Content::Canvas(_) | Content::Empty | Content::Message(_) => return,
@@ -1751,6 +1838,108 @@ impl Reader {
         }
     }
 
+    fn save_as_action(&mut self, _: &SaveAs, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(cx);
+    }
+
+    /// Saves the page under the path the desktop's dialog asks for (the XDG portal, which asks
+    /// before it names a file already there): a draft becomes that file and its draft goes; a
+    /// file is copied there. Either way the window follows, as `Ctrl-s` formatted.
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        match self.content {
+            Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
+            _ => return self.say("Only text is saved as another file", cx),
+        }
+        if !self.editable {
+            return self.say(NOT_UTF8, cx);
+        }
+        let draft = self.draft;
+        let (folder, name) = if draft {
+            (save_folder(cx), format!("{}.md", drafts::title(&path)))
+        } else {
+            (
+                path.parent().unwrap_or(Path::new("/")).to_path_buf(),
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        };
+        let chosen = cx.prompt_for_new_path(&folder, Some(&name));
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(target))) = chosen.await else {
+                return;
+            };
+            // What was typed while the dialog was open goes into the file before it is read.
+            let still = this.update(cx, |this, cx| {
+                this.write_edit(cx);
+                this.write_code(cx);
+                this.path.as_deref() == Some(path.as_path())
+            });
+            if !matches!(still, Ok(true)) {
+                return;
+            }
+            let (from, to) = (path.clone(), target.clone());
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&from)?;
+                    if draft {
+                        drafts::save(&from, &text, &to)
+                    } else {
+                        drafts::save_to(&text, &to)
+                    }
+                })
+                .await;
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.saved_as(path, target, draft, written, window, cx)
+                })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The page was saved as `target`, or could not be: the window follows it.
+    fn saved_as(
+        &mut self,
+        from: PathBuf,
+        target: PathBuf,
+        draft: bool,
+        written: std::io::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = written {
+            return self.fail(format!("Cannot save: {error}"), cx);
+        }
+        let target = std::fs::canonicalize(&target).unwrap_or(target);
+        let saved = format!("Saved as {}", target.display());
+        // Left meanwhile: saved all the same.
+        if self.path.as_deref() != Some(from.as_path()) {
+            return self.say(saved, cx);
+        }
+        let (block, within) = self.position();
+        if draft {
+            // Its draft is gone: nothing is left to write in it.
+            self.abandon_editing(cx);
+            for (path, ..) in self.back.iter_mut().chain(self.forward.iter_mut()) {
+                if *path == from {
+                    *path = target.clone();
+                }
+            }
+        } else {
+            self.remember(cx);
+            self.forward.clear();
+        }
+        self.open(target, Jump::Block(block, within), window, cx);
+        self.say(saved, cx);
+    }
+
     /// The bar over the page: where the file is, what changed, and the search.
     fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
@@ -1766,15 +1955,28 @@ impl Reader {
             })
         };
         let crumbs_shown = self.crumbs.look(cx.background_executor().now()).opacity;
+        let draft = self.draft;
         let crumbs = self.path.as_deref().map(|path| {
+            // A draft's folder is Rature's own: it is named for what it is, not where.
             let folder = path
                 .parent()
                 .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned());
-            let file = path
-                .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .filter(|_| !draft);
+            let file = match draft {
+                true => drafts::title(path),
+                false => path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            };
+            let unsaved = draft.then(|| {
+                div()
+                    .flex_none()
+                    .mono(11.5)
+                    .text_color(p.faint)
+                    .child("draft, not saved")
+            });
             div()
                 .flex()
                 .items_center()
@@ -1801,6 +2003,25 @@ impl Reader {
                         .overflow_hidden()
                         .child(file),
                 )
+                .children(unsaved)
+        });
+        let draft_actions = draft.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(act(
+                    "save-draft",
+                    icons::SAVE,
+                    "Save as a file  Ctrl-S",
+                    |this, _, cx| this.save_as(cx),
+                ))
+                .child(act(
+                    "discard-draft",
+                    icons::DISCARD,
+                    "Discard the draft  Shift-Delete",
+                    |_, window, cx| window.dispatch_action(Box::new(DiscardDraft), cx),
+                ))
         });
         let hits = (!self.query.is_empty()).then(|| self.hits().len());
         let status: AnyElement = if self.searching || hits.is_some() {
@@ -1920,6 +2141,7 @@ impl Reader {
             .children(crumbs)
             .child(div().flex_1())
             .child(status)
+            .children(draft_actions)
             .when(!self.searching && hits.is_none(), |d| {
                 d.child(act(
                     "search",
@@ -1997,11 +2219,13 @@ impl Reader {
                         })
                         .map(|gone| render::ghost(ctx, gone))
                         .collect();
+                    let blank = (doc.blocks.is_empty() && ix == 0).then(|| self.blank_line(cx));
                     return wrap(
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .children(blank)
                             .children(trailing)
                             .into_any_element(),
                     );
@@ -2019,18 +2243,7 @@ impl Reader {
                     // A comparison with another version of the file has as many marks as it
                     // has blocks; one not yet replaced has none for this block.
                     let mark = changes.and_then(|(_, c)| c.marks.get(ix));
-                    let live = self
-                        .editing
-                        .as_ref()
-                        .filter(|e| e.block == ix)
-                        .map(|e| e.field.clone())
-                        .or_else(|| {
-                            self.closing
-                                .as_ref()
-                                .filter(|(block, ..)| *block == ix)
-                                .map(|(_, field, _)| field.clone())
-                        });
-                    let shown = match live {
+                    let shown = match self.live_field(ix) {
                         Some(field) => {
                             // In the type the block is read in: only its marks show.
                             let frame = div()
@@ -2238,6 +2451,63 @@ impl Reader {
             }))
             .into_any_element()
     }
+
+    /// The field the block `ix` is edited in, or was until its marks fade out.
+    fn live_field(&self, ix: usize) -> Option<Field> {
+        self.editing
+            .as_ref()
+            .filter(|e| e.block == ix)
+            .map(|e| e.field.clone())
+            .or_else(|| {
+                self.closing
+                    .as_ref()
+                    .filter(|(block, ..)| *block == ix)
+                    .map(|(_, field, _)| field.clone())
+            })
+    }
+
+    /// What an empty page shows: the field its first line is written in, else that line, which
+    /// a click edits.
+    fn blank_line(&self, cx: &Context<Self>) -> AnyElement {
+        if let Some(field) = self.live_field(0) {
+            return div()
+                .key_context("Editing")
+                .on_action(cx.listener(Self::stop_editing))
+                .on_action(cx.listener(Self::save))
+                .child(field.element())
+                .into_any_element();
+        }
+        div()
+            .id("blank-line")
+            .cursor_text()
+            .text_color(palette(cx).faint)
+            .child("Empty. Press i, or click here, to write.")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.edit_block(0, Caret::End, window, cx)
+            }))
+            .into_any_element()
+    }
+}
+
+/// Where a draft's save dialog opens: the folder of what was read last, else the home folder.
+fn save_folder(cx: &App) -> PathBuf {
+    cx.global::<State>()
+        .recent
+        .iter()
+        .find_map(|p| match p.is_dir() {
+            true => Some(p.clone()),
+            false => p.parent().filter(|f| f.is_dir()).map(Path::to_path_buf),
+        })
+        .unwrap_or_else(crate::config::home)
+}
+
+/// A whole file made of `text`, which ends its last line.
+fn whole_file(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    }
 }
 
 impl Host for Reader {
@@ -2418,6 +2688,7 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::go_forward))
                     .on_action(cx.listener(Self::edit_first_block))
                     .on_action(cx.listener(Self::save))
+                    .on_action(cx.listener(Self::save_as_action))
                     .on_action(cx.listener(Self::fold_all))
                     .on_action(cx.listener(Self::unfold_all))
                     .on_action(cx.listener(Self::zoom_in))

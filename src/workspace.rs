@@ -6,16 +6,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::{Config, Side};
+use crate::drafts;
 use crate::formats::is_markdown;
+use crate::instance::Ask;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
 use crate::start::{Start, StartEvent};
 use crate::state::State;
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
-use gpui_design_system::ToastStack;
 use gpui_design_system::motion::PANEL;
-use gpui_design_system::{fade, palette};
+use gpui_design_system::toast::Toast;
+use gpui_design_system::{Confirm, ToastStack};
+use gpui_design_system::{fade, palette, toast};
 
 actions!(
     workspace,
@@ -26,7 +29,9 @@ actions!(
         Outline,
         ToggleTree,
         FocusTree,
-        FocusReader
+        FocusReader,
+        NewNote,
+        DiscardDraft
     ]
 );
 
@@ -49,6 +54,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),
         KeyBinding::new("ctrl-l", FocusReader, Some("Workspace")),
+        // From anywhere in the window, a field being typed in too; a picker keeps its own
+        // `Ctrl-n` (next), being deeper.
+        KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
+        // Not while a block is edited: the page's "Reader" is then left out.
+        KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
+        KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
     ]);
 }
 
@@ -60,6 +71,10 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
+    /// The draft asked to be thrown away, while the dialog that confirms it is open; the last one
+    /// asked, so that the dialog fades out with its name.
+    discarding: Option<PathBuf>,
+    asked: Option<PathBuf>,
     toasts: Entity<ToastStack>,
     _subscriptions: Vec<Subscription>,
 }
@@ -93,6 +108,8 @@ impl Workspace {
             tree_subscription: None,
             picker: None,
             start: None,
+            discarding: None,
+            asked: None,
             toasts: cx.new(ToastStack::new),
             _subscriptions: vec![subscription],
         }
@@ -102,6 +119,92 @@ impl Workspace {
         &self.reader
     }
 
+    /// What the window shows first: what the command line asked for; with nothing asked, the
+    /// draft written last if there is one, else the start page.
+    pub fn launch(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        match ask {
+            Ask::New => self.new_note(window, cx),
+            Ask::Open(path) => self.open(Some(path), window, cx),
+            Ask::Window => {
+                let latest = drafts::list().into_iter().next().map(|(path, _)| path);
+                self.open(latest, window, cx)
+            }
+        }
+    }
+
+    /// A blank note, a new draft, its first line being written. The folder's tree stays.
+    pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = match drafts::create() {
+            Ok(path) => path,
+            Err(error) => {
+                return toast(
+                    Toast::failure(format!("Cannot make a new note: {error}")),
+                    cx,
+                );
+            }
+        };
+        self.start = None;
+        self.reader
+            .update(cx, |reader, cx| reader.open_new(path, window, cx));
+        let focus = self.reader.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.tree_changed(cx);
+        cx.notify();
+    }
+
+    fn new_note_action(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_note(window, cx);
+    }
+
+    /// Asks before the draft shown is thrown away.
+    fn discard_draft(&mut self, _: &DiscardDraft, _: &mut Window, cx: &mut Context<Self>) {
+        let reader = self.reader.read(cx);
+        if self.start.is_none()
+            && reader.is_draft()
+            && let Some(path) = reader.path()
+        {
+            let path = path.to_path_buf();
+            self.ask_discard(path, cx);
+        }
+    }
+
+    fn ask_discard(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.asked = Some(path.clone());
+        self.discarding = Some(path);
+        cx.notify();
+    }
+
+    /// The draft asked about is thrown away; the start page shows if it was the page shown.
+    fn discard_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.discarding.take() else {
+            return;
+        };
+        let shown = self.reader.read(cx).is_draft() && self.reader.read(cx).path() == Some(&path);
+        if shown {
+            self.reader.update(cx, |reader, cx| reader.drop_draft(cx));
+        }
+        if let Err(error) = drafts::discard(&path) {
+            toast(
+                Toast::failure(format!("Cannot discard the draft: {error}")),
+                cx,
+            );
+        }
+        if shown || self.start.is_some() {
+            self.open(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn discard_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discarding = None;
+        let focus = match &self.start {
+            Some((start, _)) => start.read(cx).focus_handle().clone(),
+            None => self.reader.read(cx).focus_handle().clone(),
+        };
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     /// Opens a file, or a folder with its tree and the README it may hold. Nothing: the start
     /// page.
     pub fn open(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -109,13 +212,14 @@ impl Workspace {
         match path {
             None => {
                 let start = cx.new(Start::new);
-                let subscription = cx.subscribe_in(
-                    &start,
-                    window,
-                    |this, _, StartEvent::Open(path), window, cx| {
-                        this.open(Some(path.clone()), window, cx)
-                    },
-                );
+                let subscription =
+                    cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| {
+                        match event {
+                            StartEvent::Open(path) => this.open(Some(path.clone()), window, cx),
+                            StartEvent::New => this.new_note(window, cx),
+                            StartEvent::Discard(path) => this.ask_discard(path.clone(), cx),
+                        }
+                    });
                 let focus = start.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
                 self.start = Some((start, subscription));
@@ -195,15 +299,17 @@ impl Workspace {
         self.tree_subscription = Some(subscription);
     }
 
-    /// The folder searched and listed: the tree's, else the file's.
+    /// The folder searched and listed: the tree's, else the file's; never a draft's, which is
+    /// Rature's own.
     fn root(&self, cx: &App) -> Option<PathBuf> {
+        let reader = self.reader.read(cx);
         self.tree
             .as_ref()
             .map(|t| t.read(cx).root().to_path_buf())
             .or_else(|| {
-                self.reader
-                    .read(cx)
+                reader
                     .path()
+                    .filter(|_| !reader.is_draft())
                     .and_then(Path::parent)
                     .map(Path::to_path_buf)
             })
@@ -396,6 +502,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_tree))
             .on_action(cx.listener(Self::focus_tree))
             .on_action(cx.listener(Self::focus_reader))
+            .on_action(cx.listener(Self::new_note_action))
+            .on_action(cx.listener(Self::discard_draft))
             .size_full()
             .relative()
             .flex()
@@ -408,6 +516,26 @@ impl Render for Workspace {
                 (None, Side::Right) => d.child(reader).children(panel),
             })
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
+            .children(self.asked.as_ref().map(|path| {
+                let (confirmed, cancelled) = (cx.entity().downgrade(), cx.entity().downgrade());
+                Confirm::new(
+                    "discard-draft",
+                    format!("Discard the draft {}?", drafts::title(path)),
+                )
+                .sentence("What it holds is thrown away for good. No file of yours is touched.")
+                .action("Discard draft")
+                .open(self.discarding.is_some())
+                .on_confirm(move |window, cx| {
+                    confirmed
+                        .update(cx, |this, cx| this.discard_confirmed(window, cx))
+                        .ok();
+                })
+                .on_cancel(move |window, cx| {
+                    cancelled
+                        .update(cx, |this, cx| this.discard_cancelled(window, cx))
+                        .ok();
+                })
+            }))
             .child(self.toasts.clone())
             // Under RATURE_TIMING, the last element laid out and painted: it says when they end.
             .when(timing::on(), |d| {

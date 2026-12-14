@@ -1,21 +1,23 @@
-//! What the window shows with nothing open: the files and folders read last, and a way to open
-//! another through the desktop's file chooser.
+//! What the window shows with nothing open: the drafts kept, the files and folders read last, a
+//! blank note, and a way to open another file through the desktop's file chooser.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::formats;
 use crate::picker::shown;
 use crate::render::hex;
 use crate::state::State;
+use crate::workspace::DiscardDraft;
+use crate::{drafts, formats, icons};
 use gpui_design_system::color::mix;
 use gpui_design_system::theme::target_palette;
 use gpui_design_system::{Button, Icon, Palette, Type, enter, icon, palette, selectable, space};
 
-actions!(start, [Next, Previous, Open]);
+actions!(start, [Next, Previous, Open, New]);
 
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Start");
@@ -26,6 +28,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", Previous, at),
         KeyBinding::new("enter", Open, at),
         KeyBinding::new("l", Open, at),
+        KeyBinding::new("n", New, at),
     ]);
 }
 
@@ -34,12 +37,27 @@ const SHOWN: usize = 8;
 
 pub enum StartEvent {
     Open(PathBuf),
+    /// A blank note.
+    New,
+    /// The draft asked to be thrown away, once confirmed.
+    Discard(PathBuf),
 }
 
 impl EventEmitter<StartEvent> for Start {}
 
+/// A line of the page: a draft, or a file or folder read.
+#[derive(Clone)]
+struct Row {
+    path: PathBuf,
+    /// When it was last written (a draft) or opened, in seconds since the epoch.
+    at: Option<u64>,
+    draft: bool,
+}
+
 pub struct Start {
-    recent: Vec<(PathBuf, Option<u64>)>,
+    /// The drafts, the latest first, then the files and folders read last.
+    rows: Vec<Row>,
+    drafts: usize,
     selected: usize,
     focus: FocusHandle,
     /// Rature's mark in the colours of the theme it was drawn for.
@@ -49,15 +67,30 @@ pub struct Start {
 impl Start {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let state = cx.global::<State>();
-        let recent = state
-            .recent
-            .iter()
-            .filter(|p| p.exists())
-            .take(SHOWN)
-            .map(|p| (p.clone(), state.opened_at.get(p).copied()))
+        let mut rows: Vec<Row> = drafts::list()
+            .into_iter()
+            .map(|(path, written)| Row {
+                path,
+                at: written.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
+                draft: true,
+            })
             .collect();
+        let drafts = rows.len();
+        rows.extend(
+            state
+                .recent
+                .iter()
+                .filter(|p| p.exists())
+                .take(SHOWN)
+                .map(|p| Row {
+                    path: p.clone(),
+                    at: state.opened_at.get(p).copied(),
+                    draft: false,
+                }),
+        );
         Self {
-            recent,
+            rows,
+            drafts,
             selected: 0,
             focus: cx.focus_handle(),
             logo: None,
@@ -69,7 +102,7 @@ impl Start {
     }
 
     fn next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selected + 1 < self.recent.len() {
+        if self.selected + 1 < self.rows.len() {
             self.selected += 1;
             cx.notify();
         }
@@ -81,8 +114,19 @@ impl Start {
     }
 
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((path, _)) = self.recent.get(self.selected) {
-            cx.emit(StartEvent::Open(path.clone()));
+        if let Some(row) = self.rows.get(self.selected) {
+            cx.emit(StartEvent::Open(row.path.clone()));
+        }
+    }
+
+    fn new_note(&mut self, _: &New, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(StartEvent::New);
+    }
+
+    /// The draft selected, asked to be thrown away.
+    fn discard(&mut self, _: &DiscardDraft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get(self.selected).filter(|row| row.draft) {
+            cx.emit(StartEvent::Discard(row.path.clone()));
         }
     }
 
@@ -118,15 +162,35 @@ impl Start {
         }
     }
 
-    fn row(&self, ix: usize, path: &Path, at: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let (path, at) = (row.path.as_path(), row.at);
         let p = palette(cx);
         let chosen = ix == self.selected;
         let target = path.to_path_buf();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let place = path.parent().map(shown).unwrap_or_default();
+        let name = match row.draft {
+            true => drafts::title(path),
+            false => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        };
+        // A draft is in Rature's own folder: it is said to be a draft, not where it is.
+        let place = match row.draft {
+            true => "draft, not saved".to_string(),
+            false => path.parent().map(shown).unwrap_or_default(),
+        };
+        let discard = row.draft.then(|| {
+            let doomed = target.clone();
+            Button::icon(
+                ("discard-draft", ix),
+                icons::DISCARD,
+                "Discard the draft  Shift-Delete",
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(StartEvent::Discard(doomed.clone()))
+            }))
+        });
         let element = div()
             .id(("recent", ix))
             .flex()
@@ -167,6 +231,7 @@ impl Start {
                     .text_color(p.faint)
                     .child(at.map(ago).unwrap_or_default()),
             )
+            .children(discard)
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 cx.emit(StartEvent::Open(target.clone()))
             }));
@@ -226,13 +291,30 @@ impl Render for Start {
                         .ok();
                 })
         };
-        let recent = self.recent.clone();
-        let rows: Vec<AnyElement> = recent
+        let listed = self.rows.clone();
+        let mut rows: Vec<AnyElement> = listed
             .iter()
             .enumerate()
-            .map(|(ix, (path, at))| self.row(ix, path, *at, cx))
+            .map(|(ix, row)| self.row(ix, row, cx))
             .collect();
-        let empty = rows.is_empty();
+        let recent = rows.split_off(self.drafts);
+        let drafts = rows;
+        let empty = recent.is_empty();
+        let heading = |label: &'static str| {
+            div()
+                .px(space::MD)
+                .pb(space::SM)
+                .mono(11.)
+                .medium()
+                .text_color(p.faint)
+                .child(label)
+        };
+        let this = cx.entity().downgrade();
+        let new_note = Button::secondary("new-note", "New note")
+            .leading(icons::NEW_NOTE)
+            .on_click(move |_, _, cx| {
+                this.update(cx, |_, cx| cx.emit(StartEvent::New)).ok();
+            });
         let tall = window.viewport_size().height > px(640.);
         div()
             .key_context("Start")
@@ -240,6 +322,8 @@ impl Render for Start {
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::new_note))
+            .on_action(cx.listener(Self::discard))
             .size_full()
             .flex()
             .justify_center()
@@ -283,28 +367,27 @@ impl Render for Start {
                                     ),
                             ),
                     ))
-                    .child(
-                        div()
-                            .px(space::MD)
-                            .pb(space::SM)
-                            .mono(11.)
-                            .medium()
-                            .text_color(p.faint)
-                            .child(if empty { "NOTHING READ YET" } else { "RECENT" }),
-                    )
-                    .children(rows)
+                    .when(!drafts.is_empty(), |d| {
+                        d.child(heading("DRAFTS"))
+                            .children(drafts)
+                            .child(div().h(space::XL))
+                    })
+                    .child(heading(if empty { "NOTHING READ YET" } else { "RECENT" }))
+                    .children(recent)
                     .child(enter(
                         "choosers",
-                        recent.len() + 1,
+                        listed.len() + 1,
                         div()
                             .flex()
                             .items_center()
                             .gap(space::SM)
                             .pt(space::XL)
                             .px(space::MD)
+                            .child(new_note)
                             .child(chooser("open-file", "Open file", Icon::File, false))
                             .child(chooser("open-folder", "Open folder", Icon::Folder, true))
                             .child(div().flex_1())
+                            .child(key_hint("Ctrl-n", "new note", &p))
                             .child(key_hint("f", "type a path", &p)),
                     )),
             )

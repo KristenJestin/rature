@@ -63,6 +63,18 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   not overwritten: a Markdown block is merged into the new text, otherwise what you typed goes to
   the clipboard.
 
+**Blank notes**
+
+- `Ctrl-n` (anywhere in the window), `rature --new`, or the start page's "New note" opens a
+  blank Markdown note tied to no file, "Untitled" (then "Untitled 2"...), ready to type in.
+- `Ctrl-s` saves it where the desktop's save dialog says, `.md` proposed: it becomes that file,
+  followed, listed among the recent ones, like any file you open. `Ctrl-Shift-s` saves any text
+  file as a copy elsewhere, the window following the copy.
+- Until then it is a draft, kept in Rature's state folder as you type (never next to your files)
+  with no question on closing. The draft written last opens again at the next launch, and the
+  start page lists them all above the recent files. An empty one is dropped; a saved one goes.
+  `Shift-Delete`, or the bin in the bar, throws a draft away for good, once confirmed.
+
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
@@ -145,12 +157,14 @@ downloading anything and leaves it alone: remove it, or use `--no-rt`.
 rature notes.md     # a file
 rature docs/        # a folder: its tree and its README
 rt notes.md         # the same, shorter
+rature --new        # a blank note (or -n)
 rature --version    # the version, its channel and its commit
 ```
 
 The window opens and the terminal is given back. There is one window per user: opening another
-file while Rature runs sends it to that window. Started without a file (from the launcher, say),
-Rature lists the recent files and folders, with buttons to the desktop's file chooser.
+file, or a blank note, while Rature runs sends it to that window. Started without a file (from
+the launcher, say), Rature opens the draft written last if one is kept, else lists the drafts and
+the recent files and folders, with a new note and buttons to the desktop's file chooser.
 
 ## Keys
 
@@ -179,7 +193,8 @@ Rature lists the recent files and folders, with buttons to the desktop's file ch
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
-| on the start page: `j` `k`, `Enter` or `l` | move, open |
+| on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
+| `Ctrl-n` | a blank note, from anywhere in the window |
 
 **What changed** (with `changes = true`)
 
@@ -196,7 +211,9 @@ Rature lists the recent files and folders, with buttons to the desktop's file ch
 | `i`, click | edit a block |
 | `Esc`, `Ctrl-Enter` | stop editing |
 | `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
-| `Ctrl-s` | save and format |
+| `Ctrl-s` | save and format; a blank note: save it as a file, through the dialog |
+| `Ctrl-Shift-s` | save as another file, which the window follows |
+| `Shift-Delete` | throw the draft shown (or selected on the start page) away, once confirmed |
 | table: `Tab` `Shift-Tab` | next, previous cell |
 | table: `Alt-Shift` and an arrow | add a row above or below, a column left or right |
 | table: `Alt-Shift-Backspace`, `Alt-Shift-Delete` | delete the row, the column |
@@ -237,12 +254,14 @@ folders folding, fades and slides. Left on, the desktop's wish for reduced motio
 
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
 `$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, recent files
-and folders, and a snapshot of each file as you last read it, which "what changed" compares to.
+and folders, a snapshot of each file as you last read it, which "what changed" compares to, and
+the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
 - It does not grow for ever: snapshots are kept for the 500 most recent files and 90 days at
-  most, reading positions for 1000 files and 90 days.
+  most, reading positions for 1000 files and 90 days. Drafts stay until saved or discarded; an
+  empty one goes.
 
 ## Limits
 

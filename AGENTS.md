@@ -39,7 +39,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 
 | File | What it is |
 |---|---|
-| `main.rs` | The entry: arguments (`--help`, `--version`, `mcp`), the hand-over to a running window, leaving the terminal, starting the window |
+| `main.rs` | The entry: arguments (`--help`, `--version`, `--new`, `mcp`), the hand-over to a running window, leaving the terminal, starting the window |
 | `mcp.rs` | `rature mcp`: an MCP server on stdin and stdout, both eras (2026-07-28 stateless, 2025-11-25 with `initialize`), `canvas_read`, reading and writing only inside its allowed folders; no window |
 | `mcp_edit.rs` | `canvas_edit` and `canvas_create`: a call's operations checked, then applied all or none on the disk's canvas under its lock, written once through `canvas_board` |
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
@@ -62,6 +62,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `load.rs` | Reading a file off the main thread: reading, parsing, formulas, link checks, the comparison; only the latest request's result is kept |
 | `cache.rs` | Results worked out off the main thread (a diagram, a code block's colours), keyed by their source: pending, done or failed |
 | `diff.rs` | "What changed": the file against the file as last read, block by block, word by word inside a changed paragraph |
+| `drafts.rs` | Blank notes not saved yet: a Markdown file each in the state folder's `drafts/`, named "Untitled", "Untitled 2"..., listed, dropped when empty, saved at the path the save dialog gives |
 | `fsio.rs` | Writes of the files Rature shows and keeps: atomic, never over another program's write, through a link to its file |
 | `state.rs` | What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, written by a thread of its own |
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |

@@ -10,6 +10,7 @@ mod config;
 mod diagram;
 mod diff;
 mod document;
+mod drafts;
 mod format;
 mod formats;
 mod fsio;
@@ -35,6 +36,7 @@ mod tree;
 mod watch;
 mod workspace;
 
+use std::ffi::OsString;
 use std::io::IsTerminal as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -43,16 +45,23 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use gpui_kit::*;
 
+use instance::Ask;
+
 /// Set on the copy of Rature that runs the window, so it does not leave the terminal again.
 const FOREGROUND: &str = "RATURE_FOREGROUND";
 
 const USAGE: &str = "usage: rature [file or folder]
+       rature --new
        rature mcp [--allow-dir DIR]...
        rature --version
 
 Reads Markdown (and JSON, YAML, CSV, images, code) and follows its changes.
 `rt` is the same. Keys: see the README, or `f` `s` `o` `t` `Ctrl-f` `]c` `m` `i` `e` `q` in the
 window.
+
+`rature --new` (`-n`), or `Ctrl-n` in the window, opens a blank note tied to no file: `Ctrl-s`
+saves it where the dialog says. Until then it is a draft, kept in Rature's state folder as it is
+typed, opened again at the next launch, and listed on the start page.
 
 `rature mcp` serves MCP on stdin and stdout, to read, lay out and make canvases (`rature mcp
 --help`): no window opens. A file named `mcp` opens as `./mcp`.";
@@ -83,26 +92,25 @@ fn main() {
         // the watcher's, the socket's), so nothing can read the environment concurrently.
         unsafe { std::env::remove_var(FOREGROUND) };
     }
-    let arg = std::env::args_os().nth(1);
-    let path = match arg.as_deref().and_then(|a| a.to_str()) {
-        Some("-h" | "--help") => {
+    let ask = match parse(std::env::args_os().nth(1)) {
+        Command::Help => {
             println!("{USAGE}");
             return;
         }
-        Some("-V" | "--version") => {
+        Command::Version => {
             println!("{}", version());
             return;
         }
-        _ => arg.map(|arg| {
-            let path = PathBuf::from(&arg);
-            std::fs::canonicalize(&path).unwrap_or_else(|error| {
+        Command::Window(Ask::Open(path)) => {
+            Ask::Open(std::fs::canonicalize(&path).unwrap_or_else(|error| {
                 eprintln!("rature: {}: {error}", path.display());
                 std::process::exit(1);
-            })
-        }),
+            }))
+        }
+        Command::Window(ask) => ask,
     };
     let socket = instance::socket();
-    if instance::hand_over(&socket, path.as_deref()) {
+    if instance::hand_over(&socket, &ask) {
         return;
     }
     timing::mark("no other Rature to hand over to");
@@ -111,7 +119,7 @@ fn main() {
         let spawned = std::process::Command::new(
             std::env::current_exe().expect("a running binary has a path"),
         )
-        .args(&path)
+        .args(arguments(&ask))
         .env(FOREGROUND, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -128,7 +136,11 @@ fn main() {
     // Read while GPUI starts its platform, which takes far longer: the window needs it only then.
     let state = std::thread::Builder::new()
         .name("rature-state-load".into())
-        .spawn(state::State::load);
+        .spawn(|| {
+            // Before any draft is open: a note just made is empty too.
+            drafts::prune();
+            state::State::load()
+        });
     let application = gpui_kit::application().with_assets(icons::Assets);
     timing::mark("application created (platform up)");
     application.run(move |cx| {
@@ -192,7 +204,7 @@ fn main() {
                 cx.new(|cx| workspace::Workspace::new(window, cx))
             });
             timing::time("workspace opened its path", || {
-                workspace.update(cx, |workspace, cx| workspace.open(path, window, cx))
+                workspace.update(cx, |workspace, cx| workspace.launch(ask, window, cx))
             });
             let reader = workspace.read(cx).reader().clone();
             // The file asked for is read off the main thread: the timings wait for it too.
@@ -216,17 +228,19 @@ fn main() {
             }
         };
         let (tell, mut asked) = futures::channel::mpsc::unbounded();
-        if let Err(error) = instance::serve(&socket, move |path| {
-            let _ = tell.unbounded_send(path);
+        if let Err(error) = instance::serve(&socket, move |ask| {
+            let _ = tell.unbounded_send(ask);
         }) {
             eprintln!("rature: other windows will open beside this one: {error}");
         }
         cx.spawn(async move |cx| {
-            while let Some(path) = asked.next().await {
+            while let Some(ask) = asked.next().await {
                 let _ = window.update(cx, |_, window, cx| {
-                    if path.is_some() {
-                        workspace.update(cx, |workspace, cx| workspace.open(path, window, cx));
-                    }
+                    workspace.update(cx, |workspace, cx| match ask {
+                        Ask::Window => {}
+                        Ask::Open(path) => workspace.open(Some(path), window, cx),
+                        Ask::New => workspace.new_note(window, cx),
+                    });
                     window.activate_window();
                 });
             }
@@ -235,10 +249,64 @@ fn main() {
     });
 }
 
+/// What the command line asks for, `mcp` put aside.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    Version,
+    /// The window, with what it is asked to show.
+    Window(Ask),
+}
+
+/// What the first argument asks for; a path as it was typed.
+fn parse(arg: Option<OsString>) -> Command {
+    match arg.as_deref().and_then(|a| a.to_str()) {
+        Some("-h" | "--help") => Command::Help,
+        Some("-V" | "--version") => Command::Version,
+        Some("-n" | "--new") => Command::Window(Ask::New),
+        _ => Command::Window(arg.map_or(Ask::Window, |arg| Ask::Open(PathBuf::from(arg)))),
+    }
+}
+
+/// The arguments that ask the window, started on its own, for `ask`.
+fn arguments(ask: &Ask) -> Vec<OsString> {
+    match ask {
+        Ask::Window => Vec::new(),
+        Ask::Open(path) => vec![path.clone().into_os_string()],
+        Ask::New => vec!["--new".into()],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::version;
+    use super::{Ask, Command, arguments, parse, version};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn new_asks_for_a_blank_note_and_is_passed_on_as_it_came() {
+        let parsed = |arg: Option<&str>| parse(arg.map(OsString::from));
+        assert_eq!(parsed(Some("--new")), Command::Window(Ask::New));
+        assert_eq!(parsed(Some("-n")), Command::Window(Ask::New));
+        assert_eq!(parsed(None), Command::Window(Ask::Window));
+        assert_eq!(parsed(Some("-h")), Command::Help);
+        assert_eq!(parsed(Some("--version")), Command::Version);
+        assert_eq!(
+            parsed(Some("notes/a.md")),
+            Command::Window(Ask::Open(PathBuf::from("notes/a.md")))
+        );
+        // A file named like the option is reached as `./--new`.
+        assert_eq!(
+            parsed(Some("./--new")),
+            Command::Window(Ask::Open(PathBuf::from("./--new")))
+        );
+        // The window started on its own is asked the same.
+        for ask in [Ask::New, Ask::Window, Ask::Open("/notes/a.md".into())] {
+            let again = arguments(&ask).into_iter().next();
+            assert_eq!(parse(again), Command::Window(ask));
+        }
+    }
 
     #[test]
     fn the_version_names_its_channel_and_commit() {
