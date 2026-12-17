@@ -36,6 +36,18 @@ fn home_trash_from(data_home: Option<OsString>, home: &Path) -> PathBuf {
         .join("Trash")
 }
 
+/// Whether what is at `path` can go to the trash `trash`: it is on the file system the trash is
+/// (or will be) on. Looked at before asking; [`put`] looks again.
+pub fn reaches(trash: &Path, path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    trash
+        .ancestors()
+        .find_map(|place| fs::metadata(place).ok())
+        .is_some_and(|place| place.dev() == meta.dev())
+}
+
 /// Moves what is named `name` in the folder `folder` is open on to the trash `trash`, and gives
 /// where it went. A `CrossesDevices` error, with nothing written, when it is on another file
 /// system than the trash.
@@ -237,6 +249,8 @@ mod tests {
         let again = put(&trash, &opened, OsStr::new("weather 50%.md")).unwrap();
         assert_eq!(again, trash.join("files/weather 50%.2.md"));
         assert!(trash.join("info/weather 50%.2.md.trashinfo").exists());
+        assert!(reaches(&trash, &notes.join("old plans")));
+        assert!(!reaches(&trash, &notes.join("not there")));
         let plans = put(&trash, &opened, OsStr::new("old plans")).unwrap();
         assert_eq!(fs::read_to_string(plans.join("a.md")).unwrap(), "# A\n");
     }

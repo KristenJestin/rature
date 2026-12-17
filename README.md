@@ -87,6 +87,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - A folder opens with its tree beside the page (left or right), without what `.gitignore`
   ignores, and shows its README. A click on the folder's name at the top of the tree, or its
   `⋯` button, copies its path or opens it in the file manager.
+- New notes, canvases and folders from the tree: its `+` button, or a right click on a folder
+  or under the rows. The name is typed in place (`.md` and `.canvas` are added); a note opens
+  to be written, a canvas as an empty board. A right click on a file or a folder renames it
+  (`F2`) or deletes it (`Delete`): once confirmed, it goes to the desktop's trash, whence it can
+  be restored. On another file system than the trash, the dialog says it is removed for good
+  instead. A renamed file stays open where you were; links to it are not rewritten.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it. Outside Rature, only
@@ -229,6 +235,9 @@ the recent files and folders, with a new note and buttons to the desktop's file 
 | `l`, `Enter`, `Right` | open |
 | `h`, `Left` | close |
 | `gg` `G` | first, last |
+| `F2` | rename the file or folder selected; `Enter` to give the name, `Esc` to leave it |
+| `Delete` | move the file or folder selected to the trash, once confirmed |
+| right click, `+` | a new note, canvas or folder; rename, delete |
 
 ## Config
 
