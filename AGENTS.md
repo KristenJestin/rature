@@ -95,10 +95,11 @@ Besides `src/`:
   - `brand.sh`: the brand's PNGs from its SVGs;
   - `version.sh`, `changelog.sh`, `package.sh`: the version, the notes and the archive of a
     build (`docs/releases.md`);
+  - `commit-message.sh`: the Angular convention of "Commits" checked, on a message or a range;
   - `test-install.sh`: `install.sh` run against fake releases from a local server, in temporary
     `HOME` and XDG folders.
-- `.github/workflows/`: `ci.yml`, `release.yml`, `alpha-cleanup.yml`, `forward.yml`
-  (`docs/releases.md`).
+- `.github/workflows/`: `ci.yml`, `release.yml`, `alpha-cleanup.yml`, `beta-cleanup.yml`,
+  `forward.yml`, `backport.yml` (`docs/releases.md`).
 
 ## Rules of the code
 
@@ -124,7 +125,7 @@ Besides `src/`:
 
 ## Branches and releases (non-negotiable)
 
-See `docs/releases.md`, "Branches", "First publication" and "Releasing".
+See `docs/releases.md`, "Branches", "First publication", "Releasing" and "Stable lines".
 
 - **`dev` is the integration branch and the default branch.** A branch starts from `origin/dev`,
   as `feat/<n>-<topic>` or `fix/<n>-<topic>` (`<n>` the issue), and its pull request targets
@@ -136,10 +137,18 @@ See `docs/releases.md`, "Branches", "First publication" and "Releasing".
   first publication is in `docs/releases.md`, "First publication".
 - **Never commit, merge, rebase, push or force-push on `main` or `dev` directly.** On one of them,
   create a branch first.
-- **Pull requests into `dev` are merged by squash only.** The title is a plain Angular subject,
-  since it becomes the commit; the description ends with `Closes #<n>`.
-- **Each push to a `feat/` or `fix/` branch publishes its alpha, each squash into `dev` a beta.**
-  A branch's alphas are deleted with it.
+- **`dev` is reached by the squash of a pull request only.** The title is a plain Angular
+  subject, since it becomes the commit, and CI checks it with the branch's commits
+  (`tools/commit-message.sh`); the description ends with `Closes #<n>`.
+- **A push to a `feat/` or `fix/` branch runs nothing by itself**: its pull request's run checks
+  it, and publishes its alpha once that run's `verify` passed. Each squash into `dev` publishes a
+  beta. A branch's alphas are deleted with it.
+- **`stable/X.Y` is the fix line of a released `X.Y`** (`docs/releases.md`, "Stable lines"): it
+  takes only fixes already merged into `dev`, brought by the label `backport X.Y` on their pull
+  request (`backport.yml`) or, when that does not apply, by hand on `backport/<pr>-X.Y` from
+  `origin/stable/X.Y`, its pull request merged by squash. Its pushes publish `X.Y.Z-rc.N`;
+  `release.yml`, started from `dev` with `branch=stable/X.Y`, tags its release without moving
+  `main`. `Release-As` is refused there.
 - **`main` gets no squash and no merge commit.** The release pull request `dev → main` is opened
   for review, and the `Release` workflow (`release.yml`, run from `dev`), not the merge button,
   closes it by moving `main` forward to a commit of `dev`.
@@ -155,11 +164,16 @@ See `docs/releases.md`, "Branches", "First publication" and "Releasing".
 
 ## Commits
 
-- The Angular convention: `<type>(<scope>): <subject>`, **the scope required**.
+- The Angular convention: `<type>(<scope>): <subject>`, **the scope required**, the subject
+  starting lowercase, with no final period, 72 characters at most. `tools/commit-message.sh`
+  checks it in CI, on the new commits and the pull request's title.
 - Types: `feat`, `fix`, `refactor`, `perf`, `style`, `test`, `docs`, `chore`, `build`, `ci`.
-- Scopes, as a guide rather than a closed list: `reader`, `edit`, `changes`, `files`, `state`,
-  `theme`, `ui`, `start`, `workspace`, `diagram`, `tools`, `repo`, `brand`, `images`, `readme`,
-  `assets`.
+- Scopes: `reader`, `edit`, `changes`, `files`, `state`, `theme`, `ui`, `start`, `workspace`,
+  `tree`, `picker`, `render`, `code`, `highlight`, `diagram`, `math`, `images`, `canvas`, `mcp`,
+  `drafts`, `instance`, `watch`, `fsio`, `config`, `timing`, `robustness`, `tools`, `install`,
+  `release`, `ci`, `repo`, `brand`, `readme`, `assets`.
+- **The list of scopes is closed**: the commit-message check reads it from the line above. A new
+  scope is added to it in the same pull request as its first commit.
 - **Subjects and bodies are in English**: the release notes are made from them. The history
   before 0.1 is in French; everything from now on is in English.
 - One intent per commit. No `wip` commit. Published history is never rewritten.
