@@ -166,6 +166,21 @@ file, or a blank note, while Rature runs sends it to that window. Started withou
 the launcher, say), Rature opens the draft written last if one is kept, else lists the drafts and
 the recent files and folders, with a new note and buttons to the desktop's file chooser.
 
+`rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
+window: everything the window can do to a canvas has an operation, given by id as a JSON array.
+A change is merged with the file as it is on disk, under the same lock as the window's own writes,
+so an open window shows it at once and neither loses the other's changes.
+
+```sh
+rature canvas read trip.canvas --summary
+rature canvas edit trip.canvas '[{"op":"add_node","type":"text","text":"Day two: the harbour"}]'
+rature canvas create ideas.canvas
+rature canvas --help   # every operation, with an example
+```
+
+It prints JSON; an error goes to stderr with its code (`[stale]`, `[busy]`...) and a non-zero
+exit status.
+
 ## Keys
 
 **Reading**

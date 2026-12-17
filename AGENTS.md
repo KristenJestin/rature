@@ -39,9 +39,9 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 
 | File | What it is |
 |---|---|
-| `main.rs` | The entry: arguments (`--help`, `--version`, `--new`, `mcp`), the hand-over to a running window, leaving the terminal, starting the window |
-| `mcp.rs` | `rature mcp`: an MCP server on stdin and stdout, both eras (2026-07-28 stateless, 2025-11-25 with `initialize`), `canvas_read`, reading and writing only inside its allowed folders; no window |
-| `mcp_edit.rs` | `canvas_edit` and `canvas_create`: a call's operations checked, then applied all or none on the disk's canvas under its lock, written once through `canvas_board` |
+| `main.rs` | The entry: arguments (`--help`, `--version`, `--new`, `canvas`), the hand-over to a running window, leaving the terminal, starting the window |
+| `canvas_cli.rs` | `rature canvas`: a canvas read, changed and made from the command line, no window; its arguments, its `--help` (every operation with an example), `read` with `--ids` and `--summary`; JSON on stdout, an error on stderr ending with its code (`[stale]`), exit 1 (2 for a wrong command line); a regular `.canvas` file only, with the user's rights |
+| `canvas_cli_edit.rs` | `rature canvas edit` and `create`: OPS (a JSON array of operations by id, or stdin) checked before any file is read, then applied all or none on the disk's canvas under its lock, written once through `canvas_board`; an operation for each change the window makes, a group moved carrying the cards inside it; a dropped image's size |
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
 | `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |

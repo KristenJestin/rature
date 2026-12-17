@@ -2,6 +2,8 @@ mod cache;
 mod canvas;
 mod canvas_board;
 mod canvas_changes;
+mod canvas_cli;
+mod canvas_cli_edit;
 mod canvas_edges;
 mod canvas_files;
 mod canvas_ops;
@@ -22,8 +24,6 @@ mod list;
 mod live;
 mod load;
 mod math;
-mod mcp;
-mod mcp_edit;
 mod picker;
 mod reader;
 mod render;
@@ -52,7 +52,7 @@ const FOREGROUND: &str = "RATURE_FOREGROUND";
 
 const USAGE: &str = "usage: rature [file or folder]
        rature --new
-       rature mcp [--allow-dir DIR]...
+       rature canvas read|edit|create FILE ...
        rature --version
 
 Reads Markdown (and JSON, YAML, CSV, images, code) and follows its changes.
@@ -63,8 +63,8 @@ window.
 saves it where the dialog says. Until then it is a draft, kept in Rature's state folder as it is
 typed, opened again at the next launch, and listed on the start page.
 
-`rature mcp` serves MCP on stdin and stdout, to read, lay out and make canvases (`rature mcp
---help`): no window opens. A file named `mcp` opens as `./mcp`.";
+`rature canvas` reads, changes and makes canvases (.canvas) from the command line, in JSON
+(`rature canvas --help`): no window opens. A file named `canvas` opens as `./canvas`.";
 
 /// What `--version` prints: the version, the channel and the commit (`build.rs`).
 fn version() -> String {
@@ -72,10 +72,10 @@ fn version() -> String {
 }
 
 fn main() {
-    // The MCP server: no window, no hand-over to one, the terminal kept.
+    // A canvas read or changed: no window, no hand-over to one, the terminal kept.
     let mut args = std::env::args_os();
-    if args.nth(1).is_some_and(|arg| arg == "mcp") {
-        std::process::exit(mcp::main(args));
+    if args.nth(1).is_some_and(|arg| arg == "canvas") {
+        std::process::exit(canvas_cli::main(args));
     }
     let started = Instant::now();
     let timed = std::env::var_os("RATURE_TIMING").is_some();
@@ -100,6 +100,12 @@ fn main() {
         Command::Version => {
             println!("{}", version());
             return;
+        }
+        Command::Unknown(command) => {
+            eprintln!(
+                "rature: unknown command {command}: canvases are read and changed with `rature canvas` (a file named {command} opens as ./{command})\n{USAGE}"
+            );
+            std::process::exit(2);
         }
         Command::Window(Ask::Open(path)) => {
             Ask::Open(std::fs::canonicalize(&path).unwrap_or_else(|error| {
@@ -249,11 +255,13 @@ fn main() {
     });
 }
 
-/// What the command line asks for, `mcp` put aside.
+/// What the command line asks for, `canvas` put aside.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
     Version,
+    /// A command Rature no longer has.
+    Unknown(&'static str),
     /// The window, with what it is asked to show.
     Window(Ask),
 }
@@ -264,6 +272,8 @@ fn parse(arg: Option<OsString>) -> Command {
         Some("-h" | "--help") => Command::Help,
         Some("-V" | "--version") => Command::Version,
         Some("-n" | "--new") => Command::Window(Ask::New),
+        // The MCP server, which `rature canvas` replaced.
+        Some("mcp") => Command::Unknown("mcp"),
         _ => Command::Window(arg.map_or(Ask::Window, |arg| Ask::Open(PathBuf::from(arg)))),
     }
 }
@@ -292,6 +302,11 @@ mod tests {
         assert_eq!(parsed(None), Command::Window(Ask::Window));
         assert_eq!(parsed(Some("-h")), Command::Help);
         assert_eq!(parsed(Some("--version")), Command::Version);
+        assert_eq!(parsed(Some("mcp")), Command::Unknown("mcp"));
+        assert_eq!(
+            parsed(Some("./mcp")),
+            Command::Window(Ask::Open(PathBuf::from("./mcp")))
+        );
         assert_eq!(
             parsed(Some("notes/a.md")),
             Command::Window(Ask::Open(PathBuf::from("notes/a.md")))
