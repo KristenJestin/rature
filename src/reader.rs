@@ -33,7 +33,7 @@ use crate::state::{self, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::workspace::{DiscardDraft, ToggleTree};
-use crate::{drafts, format, timing, watch};
+use crate::{drafts, files, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -498,7 +498,8 @@ impl Reader {
         self.jump(jump, window, cx);
     }
 
-    /// Shows the new draft at `path`, its first line edited once it is read.
+    /// Shows the new, empty file at `path` (a draft, or a note made in the tree), its first line
+    /// edited once it is read.
     pub fn open_new(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open(path, Jump::Top, window, cx);
         if self.loading {
@@ -517,6 +518,37 @@ impl Reader {
         self.close(cx);
         self.forget(&path);
         Some(path)
+    }
+
+    /// `from` was renamed `to`: the back and forward keys lead to the new path, and the file shown,
+    /// when it is `from` or inside it, is read again there at the same place. What was being
+    /// written in it was written before the rename ([`Reader::put_down`]).
+    pub fn moved(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        for (path, ..) in self.back.iter_mut().chain(self.forward.iter_mut()) {
+            if let Some(new) = files::moved(path, from, to) {
+                *path = new;
+            }
+        }
+        let Some(new) = self.path.as_deref().and_then(|p| files::moved(p, from, to)) else {
+            return;
+        };
+        let (block, within) = self.position();
+        // The old path is not there any more: nothing is put down, nor kept, under it.
+        self.abandon_editing(cx);
+        self.path = None;
+        self.open(new, Jump::Block(block, within), window, cx);
+    }
+
+    /// `gone` was deleted: the back and forward keys do not lead into it, and the file shown, when
+    /// it is `gone` or inside it, is shown no more.
+    pub fn removed(&mut self, gone: &Path, cx: &mut Context<Self>) {
+        self.back.retain(|(p, ..)| !p.starts_with(gone));
+        self.forward.retain(|(p, ..)| !p.starts_with(gone));
+        if self.path.as_deref().is_some_and(|p| p.starts_with(gone)) {
+            self.abandon_editing(cx);
+            self.path = None;
+            self.close(cx);
+        }
     }
 
     /// The block being edited let go, what was typed in it not written.

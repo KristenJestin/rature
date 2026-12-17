@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::{Config, Side};
-use crate::drafts;
+use crate::files::{self, Kind};
 use crate::formats::is_markdown;
 use crate::instance::Ask;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
@@ -15,6 +15,7 @@ use crate::start::{Start, StartEvent};
 use crate::state::State;
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
+use crate::{drafts, state, trash};
 use gpui_design_system::motion::PANEL;
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
@@ -75,6 +76,10 @@ pub struct Workspace {
     /// asked, so that the dialog fades out with its name.
     discarding: Option<PathBuf>,
     asked: Option<PathBuf>,
+    /// The file or folder of the tree asked to be deleted, the last one asked, so that the dialog
+    /// fades out with its name; and whether the dialog is open.
+    delete_asked: Option<Deleting>,
+    deleting: bool,
     toasts: Entity<ToastStack>,
     _subscriptions: Vec<Subscription>,
 }
@@ -110,6 +115,8 @@ impl Workspace {
             start: None,
             discarding: None,
             asked: None,
+            delete_asked: None,
+            deleting: false,
             toasts: cx.new(ToastStack::new),
             _subscriptions: vec![subscription],
         }
@@ -439,8 +446,218 @@ impl Workspace {
     fn tree_event(&mut self, event: &TreeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             TreeEvent::Open(path) => self.open_file(path.clone(), Jump::Restore, window, cx),
+            TreeEvent::Created(path, Kind::Note) => {
+                self.start = None;
+                self.reader
+                    .update(cx, |reader, cx| reader.open_new(path.clone(), window, cx));
+                let focus = self.reader.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+            }
+            TreeEvent::Created(path, _) => {
+                self.start = None;
+                self.open_file(path.clone(), Jump::Restore, window, cx)
+            }
+            TreeEvent::Rename { from, name } => self.rename(from.clone(), name, window, cx),
+            TreeEvent::Delete(path) => self.ask_delete(path.clone(), cx),
         }
     }
+
+    /// Whether the reader shows `path`, or a file inside it.
+    fn reads_inside(&self, path: &Path, cx: &App) -> bool {
+        self.reader
+            .read(cx)
+            .path()
+            .is_some_and(|shown| shown.starts_with(path))
+    }
+
+    /// Renames `from` as the tree asked: what is being written in the file shown, if it is in it,
+    /// is written first; then the reader, its back and forward, and what is kept of it follow.
+    fn rename(&mut self, from: PathBuf, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let root = tree.read(cx).root().to_path_buf();
+        if self.reads_inside(&from, cx) {
+            self.reader.update(cx, |reader, cx| reader.put_down(cx));
+        }
+        match files::rename(&root, &from, name) {
+            Ok(to) => {
+                let moved = cx.global_mut::<State>().moved(&from, &to);
+                state::read_moved(&moved);
+                cx.global::<State>().save();
+                self.reader
+                    .update(cx, |reader, cx| reader.moved(&from, &to, window, cx));
+                tree.update(cx, |tree, cx| tree.renamed(&from, &to, window, cx));
+            }
+            Err(error) => {
+                let why = match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => format!("{name} is there already"),
+                    _ => format!("Not renamed: {error}"),
+                };
+                tree.update(cx, |tree, cx| tree.refuse(why, cx));
+            }
+        }
+    }
+
+    /// Asks before `path` is deleted: moved to the trash, or, on another file system than the
+    /// trash, removed for good, which the dialog says plainly.
+    fn ask_delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return toast(
+                Toast::failure(format!("{} is not there", path.display())),
+                cx,
+            );
+        };
+        self.delete_asked = Some(Deleting {
+            for_good: !trash::reaches(&trash::home_trash(), &path),
+            folder: meta.is_dir(),
+            path,
+        });
+        self.deleting = true;
+        cx.notify();
+    }
+
+    fn delete_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deleting = false;
+        let (Some(asked), Some(tree)) = (self.delete_asked.clone(), &self.tree) else {
+            return;
+        };
+        let root = tree.read(cx).root().to_path_buf();
+        let name = shown_name(&asked.path);
+        if !asked.for_good {
+            // The trash gets the file as it was last typed.
+            if self.reads_inside(&asked.path, cx) {
+                self.reader.update(cx, |reader, cx| reader.put_down(cx));
+            }
+            match files::trash(&root, &asked.path, &trash::home_trash()) {
+                Ok(_) => {
+                    self.deleted(&asked.path, window, cx);
+                    toast(Toast::success(format!("{name} moved to the trash")), cx);
+                }
+                // Moved onto another file system since it was asked: asked again, plainly.
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                    self.delete_asked = Some(Deleting {
+                        for_good: true,
+                        ..asked
+                    });
+                    self.deleting = true;
+                }
+                Err(error) => toast(
+                    Toast::failure(format!("{name} is not moved to the trash: {error}")),
+                    cx,
+                ),
+            }
+            return cx.notify();
+        }
+        // A folder's every file is removed: off the main thread.
+        let path = asked.path.clone();
+        let removed = cx
+            .background_executor()
+            .spawn(async move { files::remove(&root, &path) });
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let removed = removed.await;
+            cx.update_window(handle, |_, window, cx| {
+                this.update(cx, |this, cx| match removed {
+                    Ok(()) => {
+                        this.deleted(&asked.path, window, cx);
+                        toast(Toast::success(format!("{name} deleted for good")), cx);
+                    }
+                    Err(error) => toast(
+                        Toast::failure(format!("{name} is not deleted: {error}")),
+                        cx,
+                    ),
+                })
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn delete_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deleting = false;
+        if let Some(tree) = &self.tree {
+            let focus = tree.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// `gone` is deleted: the reader, the tree and the files read last let go of it.
+    fn deleted(&mut self, gone: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        cx.global_mut::<State>().forget(gone);
+        cx.global::<State>().save();
+        self.reader
+            .update(cx, |reader, cx| reader.removed(gone, cx));
+        if let Some(tree) = &self.tree {
+            tree.update(cx, |tree, cx| tree.removed(gone, cx));
+            let focus = tree.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The dialog that asks before a file or a folder of the tree is deleted.
+    fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Confirm> {
+        let asked = self.delete_asked.as_ref()?;
+        let name = shown_name(&asked.path);
+        let (question, sentence, action) = match (asked.for_good, asked.folder) {
+            (false, false) => (
+                format!("Move {name} to the trash?"),
+                "It can be restored from the trash. Links to it from other files are left as they are.",
+                "Move to trash",
+            ),
+            (false, true) => (
+                format!("Move the folder {name} to the trash?"),
+                "It goes with all it holds, and can be restored from the trash.",
+                "Move to trash",
+            ),
+            (true, false) => (
+                format!("Delete {name} for good?"),
+                "It is on another file system than the trash, so it cannot go there: it is removed for good, and cannot be restored.",
+                "Delete for good",
+            ),
+            (true, true) => (
+                format!("Delete the folder {name} for good?"),
+                "It is on another file system than the trash, so it cannot go there: it is removed for good with all it holds, and cannot be restored.",
+                "Delete for good",
+            ),
+        };
+        let (confirmed, cancelled) = (cx.entity().downgrade(), cx.entity().downgrade());
+        Some(
+            Confirm::new("delete-file", question)
+                .sentence(sentence)
+                .action(action)
+                .open(self.deleting)
+                .on_confirm(move |window, cx| {
+                    confirmed
+                        .update(cx, |this, cx| this.delete_confirmed(window, cx))
+                        .ok();
+                })
+                .on_cancel(move |window, cx| {
+                    cancelled
+                        .update(cx, |this, cx| this.delete_cancelled(window, cx))
+                        .ok();
+                }),
+        )
+    }
+}
+
+/// A file or a folder of the tree asked to be deleted.
+#[derive(Clone)]
+struct Deleting {
+    path: PathBuf,
+    /// It is on another file system than the trash: removed for good.
+    for_good: bool,
+    folder: bool,
+}
+
+/// A path's last name, as a dialog or a toast names it.
+fn shown_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// The page a folder opens on: its README or index, else its only Markdown file.
@@ -536,6 +753,7 @@ impl Render for Workspace {
                         .ok();
                 })
             }))
+            .children(self.delete_dialog(cx))
             .child(self.toasts.clone())
             // Under RATURE_TIMING, the last element laid out and painted: it says when they end.
             .when(timing::on(), |d| {
