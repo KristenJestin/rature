@@ -8,16 +8,22 @@ Flottille's (KristenJestin/flottille, `docs/releases.md`).
 |---|---|---|---|
 | `main` | stable | `0.2.0` | release `v0.2.0`, latest |
 | `dev` | beta | `0.2.0-beta.12` | pre-release `v0.2.0-beta.12` |
+| `next/X.Y` | next (no channel of `install.sh` offers it: `--version`) | `0.3.0-next.7` | a pre-release per push and per merge of `dev` (see "The next version") |
 | `feat/*`, `fix/*` | alpha | `0.2.0-alpha.feat-12-search.4` | a pre-release per push, all deleted with the branch |
 
 Nothing is published anywhere but GitHub's releases of the repository. A published version is
 never replaced, its tag never moved nor its files changed: each build is its own release, an
 alpha's too.
 
+Each line has a pre-release name of its own: `-beta.N` is `dev`'s alone, `-next.N` the next
+version's. The beta channel reads `-beta.` releases only, so a next build never takes it over,
+and the two never publish the same version.
+
 ## Branches
 
 `dev` is the default and integration branch. Branches start from `origin/dev` and reach it by
-squash. `main` only gets releases, and stays an ancestor of `dev`.
+squash. `main` only gets releases, and stays an ancestor of `dev`. `next/X.Y`, when there is
+one, is the version after `dev`'s (see "The next version").
 
 ## First publication
 
@@ -52,10 +58,13 @@ fast-forward), and is then that very commit.
   (`0.2.0-beta.12` releases `0.2.0`). Its changelog lists the commits of `dev` since the previous
   stable tag.
 - A push to `main` that is not a commit of `dev` publishes nothing and fails its run.
+- **A commit of `next/*` is never released**: it is not a commit of `dev`, which `next/X.Y`
+  reaches by a squash only.
 
 ## The version
 
-`tools/version.sh stable|beta|alpha [--branch <name>] [--at <commit>]`, for HEAD by default:
+`tools/version.sh stable|beta|alpha [--branch <name>] [--at <commit>]`, for HEAD and its branch
+by default:
 
 - **It counts from the last release**: the highest stable tag `vX.Y.Z`, compared as versions,
   from its own commit on. Pre-release tags do not count. Without a stable tag, from `0.0.0` and
@@ -75,6 +84,15 @@ fast-forward), and is then that very commit.
   build's own line, a merge being one commit of it.
 - **The beta and alpha numbers** count those commits: each squash into `dev` makes the next beta,
   and the first one after a release is `-beta.1`.
+- **On `next/X.Y`** the beta is `X.Y.0-next.N`, `N` counted as for `dev` (the line's first
+  parents since the last release, a merge of `dev` being one), and refused (exit 1) when `X.Y.0` is
+  not above the version computed as for `dev` on the line's own commits: `next` is always above
+  `dev`. A branch named otherwise (`next/0.2.1`, `next/00.2`) is no line, and computes as `dev`.
+  Once `dev` is released, `N` counts from that release and drops below the numbers already
+  published, which then publish nothing: that lasts only until `next/X.Y` is merged into `dev` and
+  deleted, right after the release. The rule "above `dev`" reads the line's own first parents,
+  `dev`'s commits merged forward left out: a breaking change of `dev` made after the line started
+  is not seen there.
 - **An alpha names its branch**: each byte of the name but ASCII letters, digits and dashes is a
   dash, `feat/12-search` giving `alpha.feat-12-search.<n>`. CI and its cleanup follow that one
   rule; `feat/a_b` and `feat/a-b` share their alphas. A force-push numbers its alpha by the
@@ -90,24 +108,26 @@ the commits' own language.
 `Cargo.toml` keeps its own version. CI gives the computed one to the build
 (`RATURE_BUILD_VERSION` and `RATURE_BUILD_CHANNEL`, read by `build.rs`).
 `rature --version` says the version, the channel and the commit:
-`rature 0.2.0-beta.12 (beta, 3f2a9c1d7b44)`. A build CI did not make is `local`:
+`rature 0.2.0-beta.12 (beta, 3f2a9c1d7b44)`; a build of `next/X.Y` says `next`
+(`rature 0.3.0-next.7 (next, 3f2a9c1d7b44)`). A build CI did not make is `local`:
 `rature 0.1.0 (local, 3f2a9c1d7b44)`.
 
 ## What CI does
 
-`.github/workflows/ci.yml` runs on every pull request, on a push to `main`, `dev`, `feat/**`
-and `fix/**`, and by hand. A newer push cancels the older runs of its ref. On `dev` and `main`,
-whose runs publish, a run that started is never cancelled, but one still waiting is, by GitHub,
+`.github/workflows/ci.yml` runs on every pull request, on a push to `main`, `dev`, `next/*`,
+`feat/**` and `fix/**`, and by hand. A newer push cancels the older runs of its ref. On `dev`,
+`main` and `next/*`, whose runs publish, a run that started is never cancelled, but one still waiting is, by GitHub,
 when a newer one is queued: its commit gets no build, and the newer run publishes the tip.
 
 - **`verify`**: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and
   `cargo test --locked`, on Rust 1.95. No test opens a window.
-- **`build`**, on a push (and on `main` when the `release` workflow starts it): with a token that
-  can only read, on Ubuntu 22.04, old enough a C library (glibc 2.35) that the binary runs on
-  current Arch and Debian stable. It computes the channel (`main` stable, `dev` beta, any other
-  branch alpha) and the version, builds with `cargo build --release --locked`, packages with
+- **`build`**, on a push (and on `main` when the `release` workflow starts it, on `next/X.Y` when
+  `forward.yml` does): with a token that can only read, on Ubuntu 22.04, old enough a C library
+  (glibc 2.35) that the binary runs on current Arch and Debian stable. It computes the channel
+  (`main` stable, `dev` beta, `next/*` next, any other branch alpha) and the version, builds with `cargo build --release --locked`, packages with
   `tools/package.sh` and writes the notes: the version, the channel, the commit, the install
-  line, the window's system libraries and the changelog. A branch whose name holds another
+  line (on `next/X.Y`, of that very version, with `--version`), the window's system libraries
+  and the changelog. A branch whose name holds another
   character than ASCII letters, digits and `._/-` fails the run, and nothing is published: the
   name goes as it is into the notes and the API's addresses.
 - **`publish`**, once `verify` and `build` passed: the only job that writes. It runs no code of
@@ -116,7 +136,45 @@ when a newer one is queued: its commit gets no build, and the newer run publishe
   failed upload is made again. Stable releases are marked latest, the others pre-releases.
 
 `.github/workflows/alpha-cleanup.yml` deletes a branch's alphas, with their tags, when the branch
-is deleted.
+is deleted. `.github/workflows/forward.yml` merges `dev` into `next/*` (see "The next version").
+
+## The next version
+
+- **`next/X.Y` is made from `dev` only when the maintainer starts the version after `dev`'s
+  early.** It receives the pull requests aimed at that version (squash, the same CI) **and every
+  commit of `dev`**, merged forward by `.github/workflows/forward.yml` after each push to `dev`:
+  a merge commit `dev → next/X.Y` (`chore(repo): merge dev into next/X.Y`), never a squash, made
+  through GitHub's API (no checkout, no code of any branch), then `ci.yml` started on `next/X.Y`
+  (a ref moved with the workflow's token starts no push run).
+- **When `dev` does not merge**, the workflow makes the branch `forward/<dev's commit, 12
+  characters>-X.Y` at `dev`'s commit and a pull request from it into `next/X.Y`, and says so in its
+  run. The conflict is left to resolve there: on that branch, the merge of `dev`'s commit made with
+  `next/X.Y` as its first parent (`git switch -C forward/… origin/next/X.Y`, `git merge <dev's
+  commit>`, the conflicts solved, `git push origin HEAD:forward/…`, a push forward since the branch
+  is at `dev`'s commit), then the pull request merged with a merge commit, never a squash.
+  **While a pull request from a `forward/*` branch into `next/X.Y` is open**, a later push to
+  `dev` merges nothing and opens nothing (`dev`'s later commits hold the conflict too): its run
+  says so and waits for that merge; the push to `dev` after it brings them. Run again after a
+  failure, a branch made whose pull request was not is given it.
+- **Its builds** are the pre-releases `vX.Y.0-next.N` (see "The version"), never latest, their
+  notes installing that very version (`--version`): no channel of `install.sh` offers them.
+- **The `release` workflow never releases a commit of `next/*`.**
+- **When `dev`'s version is released**, `next/X.Y` is merged into `dev` once and deleted, and
+  `dev` becomes that version:
+  1. release `dev` (`vX.(Y-1).0`, say), as always;
+  2. open the pull request `next/X.Y → dev`; its squash's body ends with `Release-As: X.Y.0`, so
+     `dev`'s betas are `X.Y.0-beta.N` from it on;
+  3. once merged, delete `next/X.Y` (and any `forward/*-X.Y` left).
+
+## GitHub settings
+
+The workflows cannot set this; the maintainer does, once, in the repository's settings:
+
+- **`next/*`**: a ruleset blocking force-push and deletion, **and nothing else**. Pull requests
+  are not required there: `forward.yml` merges `dev` into it through the API, and requiring pull
+  requests with a bypass for GitHub Actions would let every workflow holding `contents: write`
+  write `next/*`. Its pull requests are reviewed as any other; the forward ones are merged with a
+  merge commit, the others by squash.
 
 ## The archive
 
@@ -132,6 +190,7 @@ curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/main/install.s
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --channel beta
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --channel alpha --branch feat/12-search
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.2.0-beta.12
+curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.3.0-next.7
 ```
 
 `main` has an `install.sh` once the first stable release is out; until then take `dev`'s, or
@@ -148,7 +207,8 @@ last line, so a download cut short runs nothing. It follows Flottille's `install
   - `--channel alpha --branch <name>`: the **highest version** among the branch's alphas,
     `*-alpha.<slug>.<n>` of the 100 newest releases, the slug made as CI makes it and matched
     whole, so `feat-a` never takes `feat-a-b`'s. A branch without one is said.
-  - `--version X.Y.Z[-pre]`: that release exactly, of any channel, checked as a version before it
+  - `--version X.Y.Z[-pre]`: that release exactly, of any channel (a next build's
+    `X.Y.0-next.N` too, which no channel offers), checked as a version before it
     goes into an address, and refused with `--channel` or `--branch`. One that is not there is
     said with up to five close versions.
 
@@ -191,4 +251,7 @@ pull request shown merged, `ci.yml` started on `main`, `v0.1.0` tagged on the co
 and marked latest, its binary starting without Rust; a run from another branch or of a commit
 not on `dev` moving nothing and saying why; GitHub's API answering as `install.sh` reads it, and
 the curl lines installing the stable, a beta and a branch's alpha on a machine without Rust,
-`rature --version` printing each one's version and channel.
+`rature --version` printing each one's version and channel. For the next line: the first push to
+`next/0.2` publishing `v0.2.0-next.N`, a pre-release never latest; the first push to `dev` after
+it merged forward into `next/0.2` and `ci.yml` started there; a conflict opening its
+`forward/` pull request, and a later push waiting for it.

@@ -152,6 +152,7 @@ make_archive 0.2.0-alpha.feat-a-b.3 alpha
 make_archive 0.2.0-alpha.feat-a-b.10 alpha
 make_archive 0.2.0-alpha.feat-a-b-c.20 alpha
 make_archive 0.2.0-alpha.feat-a.30 alpha
+make_archive 0.6.0-next.2 next
 make_archive 0.3.0 stable broken
 make_archive 0.4.0 stable wrong-sum
 
@@ -287,6 +288,21 @@ check "--version of a release not there: nothing downloaded" eval '! grep -q "ra
 # Beta: the last published, not the highest; never a draft.
 install_sh --channel beta
 check "beta: the one published last, not the highest nor the draft" eval 'exited 0 && installed "rature 0.1.2-beta.3 (beta, 0123456789ab)"'
+
+# The next version's builds: published after every other, taken by no channel, installed by
+# --version alone. Kept out of the lists above, whose close versions it would change.
+{
+  echo "0.6.0-next.2 2026-11-11T09:00:00Z"
+  releases
+} | make_api api 0.1.1
+install_sh --channel beta
+check "next: the beta channel never takes a next build" eval 'exited 0 && installed "rature 0.1.2-beta.3 (beta, 0123456789ab)"'
+install_sh
+check "next: the stable channel never takes a next build" eval 'exited 0 && installed "rature 0.1.1 (stable, 0123456789ab)"'
+install_sh --channel alpha --branch next/0.6
+check "next: the alpha channel never takes a next build" eval 'exited 1 && said "there is no alpha release for next/0.6"'
+install_sh --version 0.6.0-next.2
+check "next: --version installs a next build" eval 'exited 0 && installed "rature 0.6.0-next.2 (next, 0123456789ab)"'
 
 # Alpha: the highest of the branch's slug, whole.
 install_sh --channel alpha --branch feat/a_b
