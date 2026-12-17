@@ -45,7 +45,7 @@ pub fn socket() -> PathBuf {
 /// The user's runtime folder, where the socket and the canvases' locks are: the one `variable`
 /// (`XDG_RUNTIME_DIR`) names; without it, the one the system gives the user
 /// (`<user_runs>/<uid>`), when it is a private folder of theirs, so that a Rature started with
-/// its environment cleaned (as an MCP client may start `rature mcp`) meets the others there;
+/// its environment cleaned (as a program may start `rature canvas`) meets the others there;
 /// else a folder of the user's own in `temp`, that no other user can write in.
 fn runtime_folder(
     variable: Option<OsString>,

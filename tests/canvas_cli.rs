@@ -1,0 +1,1615 @@
+//! `rature canvas read | edit | create`, run as a command: what it prints, its errors and their
+//! codes, and, for each change the window can make to a canvas, the operation that makes it.
+//! It runs in folders made for each test, with HOME and XDG folders of their own.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_rature");
+const SAMPLE: &str = include_str!("fixtures/jsoncanvas/sample.canvas");
+
+/// A canvas with fields Rature does not know, a node type it does not know, and a text of two
+/// lines.
+const ODD: &str = r#"{"meta":1,"nodes":[{"id":"a","type":"text","text":"one\ntwo","x":0,"y":0,"width":10,"height":10,"zz":{"k":[1]}},{"id":"b","type":"shape","x":20,"y":0,"width":10,"height":10}],"edges":[{"id":"e","fromNode":"a","toNode":"b","bend":0.5}]}"#;
+
+/// A text card and a file card, both wholly inside a group.
+const THREE: &str = r#"{"nodes":[{"id":"a","type":"text","text":"Alpha beta","x":0,"y":0,"width":250,"height":60,"zz":1},{"id":"f","type":"file","file":"notes.md","x":300,"y":0,"width":400,"height":400},{"id":"g","type":"group","label":"G","x":-50,"y":-50,"width":800,"height":500}],"edges":[{"id":"af","fromNode":"a","toNode":"f"},{"id":"ag","fromNode":"a","toNode":"g","label":"in"}],"meta":{"by":"test"}}"#;
+
+/// A folder of the test's own, removed after it: `work`, where the command runs, and
+/// `elsewhere`, outside it.
+struct Place {
+    root: PathBuf,
+}
+
+/// What a run of the binary did.
+struct Ran {
+    out: String,
+    err: String,
+    code: Option<i32>,
+}
+
+impl Place {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "canvas-cli-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["work", "elsewhere", "home", "xdg"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Self {
+            root: fs::canonicalize(root).unwrap(),
+        }
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    fn elsewhere(&self) -> PathBuf {
+        self.root.join("elsewhere")
+    }
+
+    fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Runs `rature` with these arguments in `work`, `stdin` written to it, and waits for it.
+    fn run(&self, args: &[&str], stdin: &str) -> Ran {
+        let xdg = self.root.join("xdg");
+        let mut child = Command::new(BIN)
+            .args(args)
+            .current_dir(self.work())
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", xdg.join("config"))
+            .env("XDG_DATA_HOME", xdg.join("data"))
+            .env("XDG_STATE_HOME", xdg.join("state"))
+            .env("XDG_CACHE_HOME", xdg.join("cache"))
+            .env("XDG_RUNTIME_DIR", xdg.join("runtime"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary starts");
+        let mut input = child.stdin.take().unwrap();
+        let text = stdin.to_owned();
+        let writer = std::thread::spawn(move || {
+            // It may not read its stdin, and end before it is written.
+            let _ = input.write_all(text.as_bytes());
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let out = std::thread::spawn(move || {
+            let mut text = String::new();
+            stdout.read_to_string(&mut text).unwrap();
+            text
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let err = std::thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("rature {args:?} did not end");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        writer.join().unwrap();
+        Ran {
+            out: out.join().unwrap(),
+            err: err.join().unwrap(),
+            code: status.code(),
+        }
+    }
+
+    /// `rature canvas` with these arguments, which must work: what it printed, as JSON.
+    fn ok(&self, args: &[&str], stdin: &str) -> Value {
+        let ran = self.run(&[&["canvas"], args].concat(), stdin);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.err);
+        assert_eq!(ran.err, "", "{args:?}");
+        assert!(ran.out.ends_with('\n'), "{:?}", ran.out);
+        let output: Value = serde_json::from_str(&ran.out)
+            .unwrap_or_else(|error| panic!("not JSON on stdout ({error}): {:?}", ran.out));
+        let revision = output["revision"].as_str().unwrap();
+        assert_eq!(revision.len(), 32, "{revision}");
+        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        output
+    }
+
+    /// `rature canvas` with these arguments, which must fail with `code`: its message, without
+    /// `rature canvas: ` before it.
+    fn failed(&self, args: &[&str], stdin: &str, code: &str) -> String {
+        let ran = self.run(&[&["canvas"], args].concat(), stdin);
+        let status = if code == "usage" { 2 } else { 1 };
+        assert_eq!(ran.code, Some(status), "{args:?}: {}", ran.err);
+        assert_eq!(ran.out, "", "nothing on stdout: {args:?}");
+        let text = ran
+            .err
+            .strip_prefix("rature canvas: ")
+            .unwrap_or_else(|| panic!("{:?}", ran.err));
+        let text = text
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("{:?}", ran.err));
+        assert!(!text.contains('\n'), "one line: {text:?}");
+        assert!(text.ends_with(&format!(" [{code}]")), "{text}");
+        text.to_owned()
+    }
+
+    fn read(&self, file: &str, options: &[&str]) -> Value {
+        self.ok(&[&["read", file], options].concat(), "")
+    }
+
+    fn read_error(&self, file: &str, options: &[&str], code: &str) -> String {
+        self.failed(&[&["read", file], options].concat(), "", code)
+    }
+
+    /// `rature canvas edit` that worked.
+    fn edit(&self, file: &str, ops: Value) -> Value {
+        let ops = ops.to_string();
+        let output = self.ok(&["edit", file, &ops], "");
+        for key in ["revision", "created", "changed", "deleted"] {
+            assert!(output.get(key).is_some(), "{key}: {output}");
+        }
+        output
+    }
+
+    /// `rature canvas edit` refused: the file is left byte for byte.
+    fn edit_refused(&self, file: &str, ops: Value, code: &str) -> String {
+        self.edit_text_refused(file, &ops.to_string(), code)
+    }
+
+    fn edit_text_refused(&self, file: &str, ops: &str, code: &str) -> String {
+        let path = self.work().join(file);
+        let before = fs::read(&path).unwrap();
+        let text = self.failed(&["edit", file, ops], "", code);
+        assert_eq!(fs::read(&path).unwrap(), before, "written: {text}");
+        text
+    }
+
+    /// `rature canvas create` that worked.
+    fn create(&self, file: &str, ops: Option<Value>) -> Value {
+        let ops = ops.map(|ops| ops.to_string());
+        let mut args = vec!["create", file];
+        args.extend(ops.as_deref());
+        self.ok(&args, "")
+    }
+
+    /// The canvas at `relative` in `work`, as JSON.
+    fn canvas(&self, relative: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.work().join(relative)).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn ids(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect()
+}
+
+/// The node or edge with this id.
+fn by_id<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {list}"))
+}
+
+fn created<'a>(output: &'a Value, name: &str) -> &'a str {
+    output["created"][name]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} not created: {output}"))
+}
+
+/// Where a node is, and its size.
+fn rect(node: &Value) -> [i64; 4] {
+    ["x", "y", "width", "height"].map(|key| node[key].as_i64().unwrap())
+}
+
+/// The cards of a canvas: none overlaps another.
+fn assert_apart(canvas: &Value) {
+    let rects: Vec<(f64, f64, f64, f64, &str)> = canvas["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let f = |k: &str| n[k].as_f64().unwrap();
+            (
+                f("x"),
+                f("y"),
+                f("width"),
+                f("height"),
+                n["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            let overlap = a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
+            assert!(!overlap, "{} overlaps {}: {canvas}", a.4, b.4);
+        }
+    }
+}
+
+/// The lock a canvas's writes take: `canvas-<FNV-1a 64 of its canonical path>.lock` in the
+/// runtime folder's `rature`.
+fn lock_of(place: &Place, canvas: &Path) -> PathBuf {
+    let hash = canvas
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    place
+        .root
+        .join("xdg/runtime/rature")
+        .join(format!("canvas-{hash:016x}.lock"))
+}
+
+// The command line.
+
+#[test]
+fn the_help_shows_every_operation_with_an_example() {
+    let place = Place::new("help");
+    for args in [
+        &["canvas", "--help"][..],
+        &["canvas", "help"],
+        &["canvas", "edit", "-h"],
+    ] {
+        let ran = place.run(args, "");
+        assert_eq!(ran.code, Some(0), "{args:?}");
+        assert!(ran.out.starts_with("usage: rature canvas read"), "{args:?}");
+        for op in [
+            "add_node",
+            "update_node",
+            "delete_node",
+            "add_edge",
+            "update_edge",
+            "delete_edge",
+            "to_front",
+            "to_back",
+        ] {
+            assert!(ran.out.contains(&format!("{{\"op\":\"{op}\"")), "{op}");
+        }
+        for says in ["--if-revision", "--ids", "--summary", "\"alone\"", "stale"] {
+            assert!(ran.out.contains(says), "{says}");
+        }
+        // Who calls it is not Rature's business.
+        let lower = ran.out.to_lowercase();
+        for word in ["agent", " ai ", " ai,", "mcp", "llm"] {
+            assert!(!lower.contains(word), "{word}");
+        }
+    }
+    // `rature --help` names it.
+    let ran = place.run(&["--help"], "");
+    assert_eq!(ran.code, Some(0));
+    assert!(ran.out.contains("rature canvas"), "{}", ran.out);
+}
+
+#[test]
+fn a_wrong_command_line_is_a_usage_error() {
+    let place = Place::new("usage");
+    place.write("work/a.canvas", THREE);
+    for (args, says) in [
+        (&[][..], "a command is required"),
+        (&["move"][..], "unknown command move"),
+        (&["read"][..], "needs a FILE"),
+        (&["read", "a.canvas", "--full"][..], "unknown option --full"),
+        (&["edit", "a.canvas"][..], "needs OPS"),
+        (
+            &["edit", "a.canvas", "[]", "--if-revision"][..],
+            "needs a value",
+        ),
+    ] {
+        let text = place.failed(args, "", "usage");
+        assert!(text.contains(says), "{args:?}: {text}");
+        assert!(text.contains("rature canvas --help"), "{text}");
+    }
+    assert_eq!(
+        fs::read_to_string(place.work().join("a.canvas")).unwrap(),
+        THREE
+    );
+}
+
+#[test]
+fn rature_mcp_is_an_unknown_command() {
+    let place = Place::new("mcp");
+    let ran = place.run(&["mcp"], "");
+    assert_eq!(ran.code, Some(2));
+    assert_eq!(ran.out, "");
+    assert!(ran.err.contains("unknown command mcp"), "{}", ran.err);
+    assert!(ran.err.contains("rature canvas"), "{}", ran.err);
+}
+
+// rature canvas read.
+
+#[test]
+fn read_gives_every_node_and_edge_whole_in_the_files_order() {
+    let place = Place::new("full");
+    let sample = place.write("work/sample.canvas", SAMPLE);
+    let output = place.read("sample.canvas", &[]);
+    assert_eq!(
+        ids(&output["nodes"]),
+        [
+            "754a8ef995f366bc",
+            "8132d4d894c80022",
+            "7efdbbe0c4742315",
+            "59e896bc8da20699",
+            "0ba565e7f30e0652",
+        ]
+    );
+    assert_eq!(ids(&output["edges"]), ["6fa11ab87f90b8af"]);
+    let nodes = output["nodes"].as_array().unwrap();
+    assert_eq!(nodes[0]["type"], "group");
+    assert_eq!(nodes[1]["color"], "6");
+    assert_eq!(output["edges"][0]["fromSide"], "right");
+    assert_eq!(nodes[0]["label"], "JSON Canvas");
+    assert!(
+        nodes[3]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Learn more:\n\n- [Apps]")
+    );
+    // An absolute path reads the same file.
+    let absolute = place.read(sample.to_str().unwrap(), &[]);
+    assert_eq!(absolute, output);
+
+    place.write("work/odd.canvas", ODD);
+    let odd = place.read("odd.canvas", &[]);
+    assert_eq!(ids(&odd["nodes"]), ["a", "b"]);
+    assert_eq!(odd["nodes"][0]["zz"], json!({"k": [1]}));
+    assert_eq!(odd["nodes"][0]["text"], "one\ntwo");
+    assert_eq!(odd["nodes"][1]["type"], "shape");
+    assert_eq!(
+        odd["edges"],
+        json!([{"id": "e", "fromNode": "a", "toNode": "b", "bend": 0.5}])
+    );
+    assert_ne!(odd["revision"], output["revision"]);
+}
+
+#[test]
+fn the_revision_follows_the_files_text() {
+    let place = Place::new("revision");
+    place.write("work/a.canvas", ODD);
+    let first = place.read("a.canvas", &[])["revision"].clone();
+    let again = place.read("a.canvas", &[])["revision"].clone();
+    assert_eq!(first, again);
+    place.write("work/a.canvas", &format!("{ODD}\n"));
+    let changed = place.read("a.canvas", &[])["revision"].clone();
+    assert_ne!(first, changed);
+}
+
+#[test]
+fn a_summary_gives_the_first_line_of_each_text_only_when_asked() {
+    let place = Place::new("summary");
+    place.write("work/odd.canvas", ODD);
+    let summary = place.read("odd.canvas", &["--summary"]);
+    let full = place.read("odd.canvas", &[]);
+    assert_eq!(summary["nodes"][0]["text"], "one");
+    assert_eq!(summary["nodes"][0]["zz"], json!({"k": [1]}));
+    assert_eq!(summary["nodes"][1], full["nodes"][1]);
+    assert_eq!(summary["edges"], full["edges"]);
+    assert_eq!(summary["revision"], full["revision"]);
+
+    // A large canvas is given whole all the same.
+    let body = "word ".repeat(100);
+    let nodes: Vec<Value> = (0..150)
+        .map(|n| {
+            json!({"id": format!("n{n}"), "type": "text", "text": format!("Card {n}\n{body}"),
+                "x": n * 10, "y": 0, "width": 100, "height": 100})
+        })
+        .collect();
+    let canvas = json!({"nodes": nodes, "edges": []}).to_string();
+    assert!(canvas.len() > 60_000);
+    place.write("work/large.canvas", &canvas);
+    let full = place.read("large.canvas", &[]);
+    assert!(full.get("truncated").is_none(), "{}", full["truncated"]);
+    assert_eq!(full["nodes"][7]["text"], format!("Card 7\n{body}"));
+    let summary = place.read("large.canvas", &["--summary"]);
+    assert_eq!(summary["nodes"][7]["text"], "Card 7");
+}
+
+#[test]
+fn ids_keep_the_nodes_and_edges_named_and_an_unknown_one_is_not_found() {
+    let place = Place::new("ids");
+    place.write("work/odd.canvas", ODD);
+    let some = place.read("odd.canvas", &["--ids", "e,b"]);
+    assert_eq!(ids(&some["nodes"]), ["b"]);
+    assert_eq!(ids(&some["edges"]), ["e"]);
+    let none = place.read("odd.canvas", &["--ids="]);
+    assert_eq!(none["nodes"], json!([]));
+    assert_eq!(none["edges"], json!([]));
+    let text = place.read_error("odd.canvas", &["--ids", "a,zzz,yyy"], "not_found");
+    assert!(text.contains("yyy, zzz"), "{text}");
+    assert!(text.contains("read the canvas again"), "{text}");
+}
+
+#[test]
+fn only_a_regular_canvas_file_is_read() {
+    let place = Place::new("invalid");
+    place.write("work/notes.md", "# Notes\n");
+    fs::create_dir_all(place.work().join("folder.canvas")).unwrap();
+    let text = place.read_error("notes.md", &[], "invalid");
+    assert!(text.contains(".canvas file"), "{text}");
+    let text = place.read_error("folder.canvas", &[], "invalid");
+    assert!(text.contains("a folder"), "{text}");
+}
+
+#[test]
+fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+    let place = Place::new("fifo");
+    let fifo = place.work().join("pipe.canvas");
+    let made = Command::new("mkfifo").arg(&fifo).status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("mkfifo is missing: not tested");
+        return;
+    }
+    let text = place.read_error("pipe.canvas", &[], "invalid");
+    assert!(text.contains("not a regular file"), "{text}");
+    // Not read here either: that would wait for a writer.
+    let text = place.failed(
+        &["edit", "pipe.canvas", r#"[{"op":"to_back","id":"a"}]"#],
+        "",
+        "invalid",
+    );
+    assert!(text.contains("not a regular file"), "{text}");
+}
+
+#[test]
+fn a_file_that_is_not_a_canvas_says_where_it_breaks() {
+    let place = Place::new("broken");
+    place.write("work/broken.canvas", "{\n\t\"nodes\":[\n");
+    let text = place.read_error("broken.canvas", &[], "not_a_canvas");
+    assert!(text.contains("line"), "{text}");
+    fs::write(
+        place.work().join("latin1.canvas"),
+        b"{\"nodes\":[],\"x\":\"\xe9\"}",
+    )
+    .unwrap();
+    let text = place.read_error("latin1.canvas", &[], "not_a_canvas");
+    assert!(text.contains("UTF-8"), "{text}");
+}
+
+#[test]
+fn a_canvas_with_flaws_is_read_with_its_problems() {
+    let place = Place::new("flaws");
+    place.write(
+        "work/twice.canvas",
+        r#"{"nodes":[{"id":"a","type":"text","text":"x"},{"id":"a","type":"text","text":"y"}],"edges":[{"id":"e","fromNode":"a","toNode":"gone"}]}"#,
+    );
+    let output = place.read("twice.canvas", &[]);
+    assert_eq!(ids(&output["nodes"]), ["a", "a"]);
+    assert_eq!(ids(&output["edges"]), ["e"]);
+    let problems: Vec<&str> = output["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with("The node id a"), "{problems:?}");
+    assert!(problems[1].contains("gone"), "{problems:?}");
+    assert!(problems.iter().all(|p| p.ends_with('.')), "{problems:?}");
+    // A file that holds JSON, but no canvas: nothing in it, and why.
+    place.write("work/list.canvas", "[1]");
+    let output = place.read("list.canvas", &[]);
+    assert_eq!(output["nodes"], json!([]));
+    assert_eq!(output["problems"].as_array().unwrap().len(), 1);
+    // A sound canvas has none.
+    place.write("work/odd.canvas", ODD);
+    let output = place.read("odd.canvas", &[]);
+    assert!(output.get("problems").is_none(), "{output}");
+}
+
+#[test]
+fn a_missing_file_is_the_systems_error() {
+    let place = Place::new("io");
+    let text = place.read_error("missing.canvas", &[], "io");
+    assert!(text.contains("No such file"), "{text}");
+}
+
+#[test]
+fn any_path_is_followed_with_the_users_rights_its_links_kept() {
+    let place = Place::new("links");
+    let out = place.write("elsewhere/out.canvas", THREE);
+    std::os::unix::fs::symlink(&out, place.work().join("link.canvas")).unwrap();
+    std::os::unix::fs::symlink(place.elsewhere(), place.work().join("linked")).unwrap();
+    for path in [
+        out.to_str().unwrap(),
+        "../elsewhere/out.canvas",
+        "link.canvas",
+        "linked/out.canvas",
+    ] {
+        let output = place.read(path, &[]);
+        assert_eq!(ids(&output["nodes"]), ["a", "f", "g"], "{path}");
+    }
+    // Written through the link: the link stays one, its file changes.
+    place.edit(
+        "link.canvas",
+        json!([{"op": "update_node", "id": "a", "x": 1}]),
+    );
+    assert!(
+        fs::symlink_metadata(place.work().join("link.canvas"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_ne!(fs::read_to_string(&out).unwrap(), THREE);
+    place.create("linked/new.canvas", None);
+    assert!(place.elsewhere().join("new.canvas").is_file());
+}
+
+// rature canvas edit.
+
+#[test]
+fn add_node_adds_each_type_of_card_and_add_edge_joins_them_by_ref() {
+    let place = Place::new("add");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "ref": "t", "type": "text", "text": "# New\n\nA card.", "color": "4"},
+            {"op": "add_node", "ref": "file", "type": "file", "file": "notes.md", "subpath": "#Part", "near": "t"},
+            {"op": "add_node", "ref": "l", "type": "link", "url": "https://example.org", "x": 2000.4, "y": -10, "width": 300, "height": 200},
+            {"op": "add_node", "type": "group", "label": "Later"},
+            {"op": "add_edge", "ref": "e", "from": "t", "to": "a", "fromSide": "left", "toSide": "right", "toEnd": "none", "label": "see", "color": "#00FF80"},
+            {"op": "add_edge", "from": "file", "to": "l"}
+        ]),
+    );
+    let t = created(&output, "t");
+    let file = created(&output, "file");
+    let l = created(&output, "l");
+    let group = created(&output, "ops[3]");
+    let e = created(&output, "e");
+    let fl = created(&output, "ops[5]");
+    for id in [t, file, l, group, e, fl] {
+        assert_eq!(id.len(), 16, "{id}");
+    }
+    assert_eq!(output["changed"], json!([]));
+    assert_eq!(output["deleted"], json!([]));
+
+    let canvas = place.canvas("a.canvas");
+    let card = by_id(&canvas["nodes"], t);
+    assert_eq!(card["type"], "text");
+    assert_eq!(card["text"], "# New\n\nA card.");
+    assert_eq!(card["color"], "4");
+    // Right of all the cards: the group reaches 750.
+    assert!(card["x"].as_f64().unwrap() >= 750., "{card}");
+    let keys: Vec<&str> = card
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["id", "type", "text", "x", "y", "width", "height", "color"]
+    );
+    let file_card = by_id(&canvas["nodes"], file);
+    assert_eq!(file_card["file"], "notes.md");
+    assert_eq!(file_card["subpath"], "#Part");
+    // Right of its neighbour.
+    assert!(
+        file_card["x"].as_f64().unwrap()
+            > card["x"].as_f64().unwrap() + card["width"].as_f64().unwrap()
+    );
+    let link = by_id(&canvas["nodes"], l);
+    assert_eq!(link["url"], "https://example.org");
+    assert_eq!(rect(link), [2000, -10, 300, 200]);
+    assert_eq!(by_id(&canvas["nodes"], group)["label"], "Later");
+    let edge = by_id(&canvas["edges"], e);
+    assert_eq!(
+        edge,
+        &json!({"id": e, "fromNode": t, "fromSide": "left", "toNode": "a", "toSide": "right", "toEnd": "none", "color": "#00FF80", "label": "see"})
+    );
+    assert_eq!(
+        by_id(&canvas["edges"], fl),
+        &json!({"id": fl, "fromNode": file, "toNode": l})
+    );
+    // New cards on top, in order; what Rature does not know kept.
+    assert_eq!(ids(&canvas["nodes"]), ["a", "f", "g", t, file, l, group]);
+    assert_eq!(canvas["meta"], json!({"by": "test"}));
+    assert_eq!(by_id(&canvas["nodes"], "a")["zz"], 1);
+    // The revision given is the file's, as read gives it.
+    let read = place.read("a.canvas", &[]);
+    assert_eq!(read["revision"], output["revision"]);
+    // Written as Rature writes a canvas: one card a line.
+    let text = fs::read_to_string(place.work().join("a.canvas")).unwrap();
+    assert!(
+        text.starts_with("{\n\t\"nodes\":[\n\t\t{\"id\":\"a\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_operations_can_come_from_stdin() {
+    let place = Place::new("stdin");
+    place.write("work/a.canvas", THREE);
+    let output = place.ok(
+        &["edit", "a.canvas", "-"],
+        r#"[{"op": "update_node", "id": "a", "x": 5}]"#,
+    );
+    assert_eq!(output["changed"], json!(["a"]));
+    assert_eq!(by_id(&place.canvas("a.canvas")["nodes"], "a")["x"], 5);
+    let output = place.ok(
+        &["create", "b.canvas", "-"],
+        r#"[{"op": "add_node", "ref": "n", "type": "text", "text": "N"}]"#,
+    );
+    assert_eq!(
+        ids(&place.canvas("b.canvas")["nodes"]),
+        [created(&output, "n")]
+    );
+}
+
+#[test]
+fn update_node_sets_only_the_fields_it_names() {
+    let place = Place::new("update");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "a", "x": 10.6, "color": "#ABCDEF"},
+            {"op": "update_node", "id": "f", "width": 420, "height": 380, "file": "other.md", "subpath": "#Top"},
+            {"op": "update_node", "id": "g", "label": null, "y": -60, "alone": true},
+            // Nothing changes: not said to be changed.
+            {"op": "update_node", "id": "a", "text": "Alpha beta"}
+        ]),
+    );
+    assert_eq!(output["changed"], json!(["a", "f", "g"]));
+    let canvas = place.canvas("a.canvas");
+    let a = by_id(&canvas["nodes"], "a");
+    assert_eq!((a["x"].clone(), a["y"].clone()), (json!(11), json!(0)));
+    assert_eq!(a["color"], "#ABCDEF");
+    assert_eq!(a["text"], "Alpha beta");
+    assert_eq!(a["zz"], 1);
+    let f = by_id(&canvas["nodes"], "f");
+    assert_eq!(rect(f), [300, 0, 420, 380]);
+    assert_eq!(
+        (f["file"].clone(), f["subpath"].clone()),
+        (json!("other.md"), json!("#Top"))
+    );
+    let g = by_id(&canvas["nodes"], "g");
+    assert!(g.get("label").is_none(), "{g}");
+    assert_eq!(g["y"], -60);
+    // The colour removed.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "color": null}]),
+    );
+    assert_eq!(output["changed"], json!(["a"]));
+    assert!(
+        by_id(&place.canvas("a.canvas")["nodes"], "a")
+            .get("color")
+            .is_none()
+    );
+
+    // A link card's address, a text card's text.
+    place.write("work/b.canvas", r#"{"nodes":[{"id":"l","type":"link","url":"https://a.example","x":0,"y":0,"width":400,"height":300},{"id":"t","type":"text","text":"x","x":500,"y":0,"width":250,"height":60}],"edges":[]}"#);
+    place.edit(
+        "b.canvas",
+        json!([
+            {"op": "update_node", "id": "l", "url": "https://b.example"},
+            {"op": "update_node", "id": "t", "text": "y"}
+        ]),
+    );
+    let canvas = place.canvas("b.canvas");
+    assert_eq!(by_id(&canvas["nodes"], "l")["url"], "https://b.example");
+    assert_eq!(by_id(&canvas["nodes"], "t")["text"], "y");
+
+    // A field of another type of card.
+    for (op, says) in [
+        (
+            json!({"op": "update_node", "id": "a", "url": "https://x.example"}),
+            "`url` is a field of a link card, and a is a text card",
+        ),
+        (
+            json!({"op": "update_node", "id": "f", "text": "x"}),
+            "`text` is a field of a text card",
+        ),
+        (
+            json!({"op": "update_node", "id": "a", "label": "x"}),
+            "group card",
+        ),
+        (
+            json!({"op": "update_node", "id": "g", "replace": {"old": "G", "new": "H"}}),
+            "`replace` changes a text card's text",
+        ),
+    ] {
+        let text = place.edit_refused("a.canvas", json!([op]), "invalid");
+        assert!(text.contains(says), "{text}");
+        assert!(text.starts_with("ops[0] (update_node): "), "{text}");
+    }
+}
+
+#[test]
+fn replace_changes_words_only_when_they_are_there_once() {
+    let place = Place::new("replace");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "replace": {"old": "beta", "new": "gamma"}}]),
+    );
+    assert_eq!(output["changed"], json!(["a"]));
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["nodes"], "a")["text"],
+        "Alpha gamma"
+    );
+    // Not there any more: changed meanwhile.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "replace": {"old": "beta", "new": "delta"}}]),
+        "not_found",
+    );
+    assert!(text.contains("is not in the text of a"), "{text}");
+    // There twice, or more.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "replace": {"old": "a", "new": "o"}}]),
+        "invalid",
+    );
+    assert!(text.contains("more than once"), "{text}");
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "text": "x", "replace": {"old": "Alpha", "new": "o"}}]),
+        "invalid",
+    );
+    assert!(text.contains("not both"), "{text}");
+    // `new` empty deletes the words.
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "replace": {"old": " gamma", "new": ""}}]),
+    );
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["nodes"], "a")["text"],
+        "Alpha"
+    );
+}
+
+#[test]
+fn delete_node_takes_its_edges_and_delete_edge_one_edge() {
+    let place = Place::new("delete");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "g", "x": 0, "alone": true},
+            {"op": "delete_node", "id": "g"}
+        ]),
+    );
+    assert_eq!(output["deleted"], json!(["g", "ag"]));
+    assert_eq!(output["changed"], json!([]), "changed, then deleted");
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(ids(&canvas["nodes"]), ["a", "f"]);
+    assert_eq!(ids(&canvas["edges"]), ["af"]);
+    let output = place.edit("a.canvas", json!([{"op": "delete_edge", "id": "af"}]));
+    assert_eq!(output["deleted"], json!(["af"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(ids(&canvas["nodes"]), ["a", "f"]);
+    assert_eq!(canvas["edges"], json!([]));
+    // Deleted: not found after.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "delete_node", "id": "g"}]),
+        "not_found",
+    );
+    assert!(text.contains("no node has the id g"), "{text}");
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "delete_edge", "id": "af"}]),
+        "not_found",
+    );
+    assert!(text.contains("no edge has the id af"), "{text}");
+    // A node is not an edge, nor the other way.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "delete_edge", "id": "a"}]),
+        "invalid",
+    );
+    assert!(text.contains("a node, and takes an edge"), "{text}");
+}
+
+#[test]
+fn update_edge_sets_its_fields_and_never_an_end_to_no_node() {
+    let place = Place::new("update-edge");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "ref": "n", "type": "text", "text": "N"},
+            {"op": "update_edge", "id": "af", "to": "n", "fromEnd": "arrow", "color": "2"},
+            {"op": "update_edge", "id": "ag", "label": null, "from": "f"}
+        ]),
+    );
+    let n = created(&output, "n");
+    assert_eq!(output["changed"], json!(["af", "ag"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(
+        by_id(&canvas["edges"], "af"),
+        &json!({"id": "af", "fromNode": "a", "toNode": n, "fromEnd": "arrow", "color": "2"})
+    );
+    assert_eq!(
+        by_id(&canvas["edges"], "ag"),
+        &json!({"id": "ag", "fromNode": "f", "toNode": "g"})
+    );
+    // An end to no node, or to an edge: refused, nothing written.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "to": "zzz"}]),
+        "not_found",
+    );
+    assert!(text.contains("`to`: no node has the id zzz"), "{text}");
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "from": "ag"}]),
+        "invalid",
+    );
+    assert!(text.contains("an edge, and takes a node"), "{text}");
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "from": null}]),
+        "invalid",
+    );
+    assert!(text.contains("cannot be removed"), "{text}");
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "add_edge", "from": "a", "to": "nope"}]),
+        "not_found",
+    );
+    assert!(text.contains("nope"), "{text}");
+    // A node deleted earlier in the call is no end.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "delete_node", "id": "f"}, {"op": "add_edge", "from": "a", "to": "f"}]),
+        "not_found",
+    );
+    assert!(text.starts_with("ops[1] (add_edge): "), "{text}");
+}
+
+#[test]
+fn to_front_and_to_back_change_the_drawing_order() {
+    let place = Place::new("order");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "to_back", "id": "g"},
+            {"op": "to_front", "id": "a"},
+            // There already: nothing to say.
+            {"op": "to_front", "id": "a"}
+        ]),
+    );
+    assert_eq!(output["changed"], json!(["g", "a"]));
+    assert_eq!(ids(&place.canvas("a.canvas")["nodes"]), ["g", "f", "a"]);
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "to_front", "id": "af"}]),
+        "invalid",
+    );
+    assert!(text.contains("an edge, and takes a node"), "{text}");
+}
+
+#[test]
+fn the_operations_go_all_or_none_and_the_error_names_the_one_that_failed() {
+    let place = Place::new("atomic");
+    place.write("work/a.canvas", THREE);
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "type": "text", "text": "kept?"},
+            {"op": "update_node", "id": "a", "x": 99},
+            {"op": "update_node", "id": "missing", "x": 1}
+        ]),
+        "not_found",
+    );
+    assert!(text.starts_with("ops[2] (update_node): "), "{text}");
+    assert!(text.contains("Nothing was applied."), "{text}");
+    assert!(text.contains("rature canvas read"), "{text}");
+}
+
+#[test]
+fn bad_json_is_refused_with_nothing_written() {
+    let place = Place::new("bad-json");
+    place.write("work/a.canvas", THREE);
+    for (ops, says) in [
+        ("[{\"op\":", "OPS is not JSON"),
+        ("", "OPS is not JSON"),
+        (
+            "{\"op\": \"to_back\", \"id\": \"a\"}",
+            "OPS must be a JSON array",
+        ),
+        ("[]", "OPS is empty"),
+    ] {
+        let text = place.edit_text_refused("a.canvas", ops, "invalid");
+        assert!(text.contains(says), "{ops}: {text}");
+        assert!(text.contains("Nothing was applied."), "{text}");
+    }
+    let text = place.failed(&["edit", "a.canvas", "-"], "[1, ", "invalid");
+    assert!(text.contains("OPS is not JSON"), "{text}");
+    assert_eq!(
+        fs::read_to_string(place.work().join("a.canvas")).unwrap(),
+        THREE
+    );
+}
+
+#[test]
+fn invalid_operations_say_what_is_allowed_before_the_file_is_read() {
+    let place = Place::new("edit-invalid");
+    place.write("work/a.canvas", THREE);
+    place.write("work/notes.md", "# Notes\n");
+    let text = place.failed(
+        &["edit", "notes.md", r#"[{"op":"to_back","id":"a"}]"#],
+        "",
+        "invalid",
+    );
+    assert!(text.contains(".canvas file"), "{text}");
+    for (ops, says) in [
+        (json!([1]), "ops[0]: an operation must be an object"),
+        (json!([{"op": "move"}]), "`op` must be one of add_node"),
+        (json!([{"id": "a"}]), "not nothing"),
+        (
+            json!([{"op": "add_node", "text": "x"}]),
+            "`type` is required",
+        ),
+        (
+            json!([{"op": "add_node", "type": "shape"}]),
+            "`type` must be one of text, file, link, group",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text"}]),
+            "`text` is required",
+        ),
+        (
+            json!([{"op": "add_node", "type": "file"}]),
+            "`file` is required",
+        ),
+        (
+            json!([{"op": "add_node", "type": "link"}]),
+            "`url` is required",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "url": "u"}]),
+            "`url` is a field of a link card",
+        ),
+        (
+            json!([{"op": "add_node", "type": "file", "file": "a.md", "subpath": "Part"}]),
+            "`subpath` must begin with #",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "x": 1}]),
+            "both `x` and `y`",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "x": 1, "y": 1, "near": "a"}]),
+            "`near` places a card",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "width": 0}]),
+            "`width` must be 1 or more",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "x": "1", "y": 1}]),
+            "`x` must be a number",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "color": "red"}]),
+            "`color` must be \"1\" to \"6\"",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "ref": "a b"}]),
+            "`ref` must be 1 to 64",
+        ),
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "ref": "r"}, {"op": "add_edge", "ref": "r", "from": "a", "to": "f"}]),
+            "the ref r is given twice",
+        ),
+        (
+            json!([{"op": "add_edge", "from": "a", "to": "f", "toSide": "up"}]),
+            "`toSide` must be one of top, right, bottom, left",
+        ),
+        (
+            json!([{"op": "add_edge", "from": "a", "to": "f", "toEnd": "dot"}]),
+            "`toEnd` must be one of none, arrow",
+        ),
+        (json!([{"op": "add_edge", "from": "a"}]), "`to` is required"),
+        (
+            json!([{"op": "update_node", "id": "a"}]),
+            "nothing to change",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "alone": true}]),
+            "nothing to change",
+        ),
+        (
+            json!([{"op": "update_node", "id": "g", "x": 1, "alone": "yes"}]),
+            "`alone` must be true or false",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "x": null}]),
+            "`x` must be a number",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "text": null}]),
+            "`text` cannot be removed",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "replace": {"old": "a"}}]),
+            "`new` is required",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "replace": "a"}]),
+            "`replace` must be an object",
+        ),
+        (
+            json!([{"op": "update_node", "id": "a", "x": 1, "from": "a"}]),
+            "`from` is not a field of update_node",
+        ),
+        (
+            json!([{"op": "update_edge", "id": "af"}]),
+            "nothing to change",
+        ),
+        (json!([{"op": "delete_node"}]), "`id` is required"),
+        (
+            json!([{"op": "delete_node", "id": "a", "x": 1}]),
+            "`x` is not a field of delete_node",
+        ),
+        (
+            json!([{"op": "to_back", "id": ""}]),
+            "`id` must not be empty",
+        ),
+        // Checked against the canvas: a ref that is an id already.
+        (
+            json!([{"op": "add_node", "type": "text", "text": "x", "ref": "a"}]),
+            "the ref a is the id of a node",
+        ),
+    ] {
+        let text = place.edit_refused("a.canvas", ops.clone(), "invalid");
+        assert!(text.contains(says), "{ops}: {text}");
+    }
+    assert_eq!(
+        fs::read_to_string(place.work().join("a.canvas")).unwrap(),
+        THREE
+    );
+}
+
+#[test]
+fn if_revision_refuses_a_canvas_changed_since_as_stale() {
+    let place = Place::new("stale");
+    place.write("work/a.canvas", THREE);
+    let revision = place.read("a.canvas", &[])["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let op = json!([{"op": "update_node", "id": "a", "x": 1}]).to_string();
+    let output = place.ok(&["edit", "a.canvas", &op, "--if-revision", &revision], "");
+    let now = output["revision"].as_str().unwrap().to_owned();
+    assert_ne!(now, revision);
+    // The revision read before that write is stale now.
+    let before = fs::read(place.work().join("a.canvas")).unwrap();
+    let op = json!([{"op": "update_node", "id": "a", "x": 2}]).to_string();
+    let text = place.failed(
+        &[
+            "edit",
+            "a.canvas",
+            &op,
+            &format!("--if-revision={revision}"),
+        ],
+        "",
+        "stale",
+    );
+    assert!(text.contains(&now), "the current revision: {text}");
+    assert!(text.contains("Nothing was applied"), "{text}");
+    assert_eq!(fs::read(place.work().join("a.canvas")).unwrap(), before);
+}
+
+#[test]
+fn an_edit_while_the_lock_is_held_waits_then_applies() {
+    let place = Place::new("wait");
+    let file = place.write("work/a.canvas", THREE);
+    let lock = lock_of(&place, &file);
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let edit = scope.spawn(|| {
+            place.edit(
+                "a.canvas",
+                json!([{"op": "update_node", "id": "a", "x": 7}]),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            THREE,
+            "written while the lock is held"
+        );
+        drop(held);
+        let output = edit.join().unwrap();
+        assert_eq!(output["changed"], json!(["a"]));
+    });
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert_eq!(by_id(&place.canvas("a.canvas")["nodes"], "a")["x"], 7);
+}
+
+#[test]
+fn a_canvas_another_process_is_writing_is_busy() {
+    let place = Place::new("busy");
+    let file = place.write("work/a.canvas", THREE);
+    let lock = lock_of(&place, &file);
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    // A new canvas's lock is its path's.
+    let new = fs::File::create(lock_of(&place, &place.work().join("new.canvas"))).unwrap();
+    new.lock().unwrap();
+    let started = Instant::now();
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "x": 1}]),
+        "busy",
+    );
+    assert!(started.elapsed() >= Duration::from_secs(2), "waited for it");
+    assert!(text.contains("Try again"), "{text}");
+    let text = place.failed(&["create", "new.canvas"], "", "busy");
+    assert!(text.contains("new.canvas"), "{text}");
+    assert!(!place.work().join("new.canvas").exists());
+    drop((held, new));
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "x": 1}]),
+    );
+    place.create("new.canvas", None);
+}
+
+#[test]
+fn a_canvas_with_flaws_or_not_json_is_never_written() {
+    let place = Place::new("edit-broken");
+    place.write(
+        "work/twice.canvas",
+        r#"{"nodes":[{"id":"a","type":"text","text":"x"},{"id":"a","type":"text","text":"y"}],"edges":[]}"#,
+    );
+    let op = json!([{"op": "add_node", "type": "text", "text": "z"}]);
+    let text = place.edit_refused("twice.canvas", op.clone(), "not_a_canvas");
+    assert!(text.contains("the node id a is already"), "{text}");
+    place.write("work/broken.canvas", "{\"nodes\":[");
+    let text = place.edit_refused("broken.canvas", op.clone(), "not_a_canvas");
+    assert!(text.contains("not JSON"), "{text}");
+    fs::write(
+        place.work().join("latin1.canvas"),
+        b"{\"nodes\":[],\"x\":\"\xe9\"}",
+    )
+    .unwrap();
+    let text = place.edit_refused("latin1.canvas", op, "not_a_canvas");
+    assert!(text.contains("UTF-8"), "{text}");
+}
+
+#[test]
+fn cards_placed_by_rature_never_overlap() {
+    let place = Place::new("placement");
+    place.write("work/a.canvas", SAMPLE);
+    let texts = [
+        "Short",
+        "A card with a longer line of text, long enough to be wrapped once or twice.",
+        "# Title\n\n- one\n- two\n- three\n- four",
+        "",
+    ];
+    // In several calls, as cards are added one after the other.
+    for round in 0..4 {
+        let mut ops = Vec::new();
+        for (n, text) in texts.iter().enumerate() {
+            let mut op =
+                json!({"op": "add_node", "ref": format!("c{n}"), "type": "text", "text": text});
+            match (round + n) % 3 {
+                0 => op["near"] = json!("59e896bc8da20699"),
+                1 if n > 0 => op["near"] = json!(format!("c{}", n - 1)),
+                _ => {}
+            }
+            ops.push(op);
+        }
+        ops.push(json!({"op": "add_node", "type": "file", "file": "readme.md", "near": "8132d4d894c80022"}));
+        ops.push(json!({"op": "add_node", "type": "group", "label": "Later", "near": "754a8ef995f366bc"}));
+        place.edit("a.canvas", Value::Array(ops));
+    }
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(canvas["nodes"].as_array().unwrap().len(), 5 + 4 * 6);
+    // The sample's own cards do not overlap, but its group holds three: leave them out.
+    let mut placed = canvas.clone();
+    placed["nodes"] = canvas["nodes"].as_array().unwrap()[1..].to_vec().into();
+    assert_apart(&placed);
+}
+
+// rature canvas create.
+
+#[test]
+fn create_makes_a_canvas_with_its_cards_placed_apart() {
+    let place = Place::new("create");
+    let output = place.create(
+        "plan.canvas",
+        Some(json!([
+            {"op": "add_node", "ref": "idea", "type": "text", "text": "# Idea\n\nSomething worth a card of its own, with a few lines of text to make it taller than the others."},
+            {"op": "add_node", "ref": "why", "type": "text", "text": "Why", "near": "idea"},
+            {"op": "add_node", "ref": "how", "type": "text", "text": "How", "near": "idea"},
+            {"op": "add_node", "ref": "doc", "type": "file", "file": "notes.md"},
+            {"op": "add_node", "type": "link", "url": "https://example.org", "near": "why"},
+            {"op": "add_edge", "ref": "e1", "from": "idea", "to": "why"},
+            {"op": "add_edge", "from": "idea", "to": "how", "toSide": "left"}
+        ])),
+    );
+    assert_eq!(output["changed"], json!([]));
+    assert_eq!(output["deleted"], json!([]));
+    let created: Vec<&str> = output["created"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        created,
+        ["idea", "why", "how", "doc", "ops[4]", "e1", "ops[6]"]
+    );
+    let canvas = place.canvas("plan.canvas");
+    assert_eq!(canvas["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(canvas["edges"].as_array().unwrap().len(), 2);
+    assert_apart(&canvas);
+    let idea = by_id(
+        &canvas["nodes"],
+        output["created"]["idea"].as_str().unwrap(),
+    );
+    assert_eq!((idea["x"].clone(), idea["y"].clone()), (json!(0), json!(0)));
+    let read = place.read("plan.canvas", &[]);
+    assert_eq!(read["revision"], output["revision"]);
+    assert!(read.get("problems").is_none());
+
+    // An empty one, with no OPS or an empty array.
+    for name in ["empty.canvas", "empty2.canvas"] {
+        let ops = (name == "empty2.canvas").then(|| json!([]));
+        let output = place.create(name, ops);
+        assert_eq!(output["created"], json!({}));
+        assert_eq!(
+            fs::read_to_string(place.work().join(name)).unwrap(),
+            "{\n\t\"nodes\":[],\n\t\"edges\":[]\n}"
+        );
+    }
+}
+
+#[test]
+fn create_never_writes_over_a_file_nor_makes_a_folder() {
+    let place = Place::new("create-refused");
+    place.write("work/a.canvas", THREE);
+    let text = place.failed(&["create", "a.canvas"], "", "exists");
+    assert!(text.contains("rature canvas edit"), "{text}");
+    std::os::unix::fs::symlink("nowhere.canvas", place.work().join("dangling.canvas")).unwrap();
+    place.failed(&["create", "dangling.canvas"], "", "exists");
+    assert!(!place.work().join("nowhere.canvas").exists());
+    assert_eq!(
+        fs::read_to_string(place.work().join("a.canvas")).unwrap(),
+        THREE
+    );
+
+    let text = place.failed(&["create", "new/plan.canvas"], "", "io");
+    assert!(text.contains("makes no folder"), "{text}");
+    assert!(!place.work().join("new").exists());
+
+    for (args, says) in [
+        (&["create", "plan.md"][..], ".canvas file"),
+        (&["create", "a.canvas/x.canvas"][..], "not a folder"),
+        (
+            &["create", "p.canvas", "{}"][..],
+            "OPS must be a JSON array",
+        ),
+        (&["create", "p.canvas", "[{"][..], "OPS is not JSON"),
+        (
+            &["create", "p.canvas", r#"[{"op":"add_node","type":"text"}]"#][..],
+            "ops[0] (add_node): `text` is required",
+        ),
+        (
+            &[
+                "create",
+                "p.canvas",
+                r#"[{"op":"add_edge","from":"x","to":"y","bend":1}]"#,
+            ][..],
+            "ops[0] (add_edge): `bend` is not a field of add_edge",
+        ),
+    ] {
+        let text = place.failed(args, "", "invalid");
+        assert!(text.contains(says), "{args:?}: {text}");
+    }
+    let text = place.failed(
+        &[
+            "create",
+            "p.canvas",
+            r#"[{"op":"add_node","ref":"a","type":"text","text":"A"},{"op":"add_edge","from":"a","to":"b"}]"#,
+        ],
+        "",
+        "not_found",
+    );
+    assert!(text.starts_with("ops[1] (add_edge): `to`"), "{text}");
+    assert!(!place.work().join("p.canvas").exists());
+}
+
+// Each change the window makes to a canvas, and the operation that makes it.
+
+#[test]
+fn window_a_double_click_makes_a_text_card_add_node() {
+    let place = Place::new("window-card");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "new", "type": "text", "text": "", "x": 900, "y": 40}]),
+    );
+    let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "new")).clone();
+    assert_eq!(card["text"], "");
+    assert_eq!(
+        (card["x"].clone(), card["y"].clone()),
+        (json!(900), json!(40))
+    );
+}
+
+#[test]
+fn window_typing_a_cards_text_update_node_text() {
+    let place = Place::new("window-type");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "text": "# Alpha\n\nTyped."}]),
+    );
+    assert_eq!(output["changed"], json!(["a"]));
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["nodes"], "a")["text"],
+        "# Alpha\n\nTyped."
+    );
+}
+
+#[test]
+fn window_cards_dragged_or_nudged_update_node_x_y() {
+    let place = Place::new("window-move");
+    place.write("work/a.canvas", THREE);
+    // Two cards dragged together, then one nudged by a pixel.
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "a", "x": 30, "y": 20},
+            {"op": "update_node", "id": "f", "x": 330, "y": 20},
+            {"op": "update_node", "id": "a", "x": 31}
+        ]),
+    );
+    assert_eq!(output["changed"], json!(["a", "f"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(rect(by_id(&canvas["nodes"], "a")), [31, 20, 250, 60]);
+    assert_eq!(rect(by_id(&canvas["nodes"], "f")), [330, 20, 400, 400]);
+    // A card moved is no group: the group around it stays.
+    assert_eq!(rect(by_id(&canvas["nodes"], "g")), [-50, -50, 800, 500]);
+}
+
+#[test]
+fn window_a_group_moved_carries_the_cards_inside_it_update_node() {
+    let place = Place::new("window-group");
+    place.write(
+        "work/g.canvas",
+        r#"{"nodes":[
+            {"id":"G","type":"group","label":"Outer","x":0,"y":0,"width":500,"height":400},
+            {"id":"in1","type":"text","text":"one","x":20,"y":20,"width":100,"height":50},
+            {"id":"in2","type":"group","label":"Inner","x":200,"y":200,"width":200,"height":150},
+            {"id":"in3","type":"text","text":"three","x":220,"y":250,"width":50,"height":50},
+            {"id":"half","type":"text","text":"half out","x":450,"y":350,"width":100,"height":100},
+            {"id":"far","type":"text","text":"far","x":900,"y":0,"width":100,"height":100}
+        ],"edges":[]}"#,
+    );
+    let at = |id: &str| rect(by_id(&place.canvas("g.canvas")["nodes"], id));
+    // The group, what lies wholly inside it, nested groups and their cards too; a card only
+    // partly inside stays, as in the window.
+    let output = place.edit(
+        "g.canvas",
+        json!([{"op": "update_node", "id": "G", "x": 100, "y": -50}]),
+    );
+    assert_eq!(output["changed"], json!(["G", "in1", "in2", "in3"]));
+    assert_eq!(at("G"), [100, -50, 500, 400]);
+    assert_eq!(at("in1"), [120, -30, 100, 50]);
+    assert_eq!(at("in2"), [300, 150, 200, 150]);
+    assert_eq!(at("in3"), [320, 200, 50, 50]);
+    assert_eq!(at("half"), [450, 350, 100, 100]);
+    assert_eq!(at("far"), [900, 0, 100, 100]);
+    // A nested group carries its own cards only.
+    let output = place.edit(
+        "g.canvas",
+        json!([{"op": "update_node", "id": "in2", "x": 310}]),
+    );
+    assert_eq!(output["changed"], json!(["in2", "in3"]));
+    assert_eq!(at("in3"), [330, 200, 50, 50]);
+    assert_eq!(at("in1"), [120, -30, 100, 50]);
+    // `alone`: the group without them.
+    let output = place.edit(
+        "g.canvas",
+        json!([{"op": "update_node", "id": "G", "x": 0, "y": 0, "alone": true}]),
+    );
+    assert_eq!(output["changed"], json!(["G"]));
+    assert_eq!(at("G"), [0, 0, 500, 400]);
+    assert_eq!(at("in1"), [120, -30, 100, 50]);
+    // Resized, a group carries nothing.
+    let output = place.edit(
+        "g.canvas",
+        json!([{"op": "update_node", "id": "G", "width": 600, "height": 500}]),
+    );
+    assert_eq!(output["changed"], json!(["G"]));
+}
+
+#[test]
+fn window_a_card_resized_update_node_width_height() {
+    let place = Place::new("window-resize");
+    place.write("work/a.canvas", THREE);
+    // From its bottom-right corner, then from its top-left one, the other corner kept.
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "width": 300, "height": 90}]),
+    );
+    assert_eq!(
+        rect(by_id(&place.canvas("a.canvas")["nodes"], "a")),
+        [0, 0, 300, 90]
+    );
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "x": -20, "y": -10, "width": 320, "height": 100}]),
+    );
+    assert_eq!(
+        rect(by_id(&place.canvas("a.canvas")["nodes"], "a")),
+        [-20, -10, 320, 100]
+    );
+}
+
+#[test]
+fn window_cards_deleted_with_their_edges_delete_node() {
+    let place = Place::new("window-delete");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "delete_node", "id": "a"}, {"op": "delete_node", "id": "f"}]),
+    );
+    assert_eq!(output["deleted"], json!(["a", "af", "ag", "f"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(ids(&canvas["nodes"]), ["g"]);
+    assert_eq!(canvas["edges"], json!([]));
+}
+
+#[test]
+fn window_an_edge_drawn_from_a_side_to_a_card_add_edge() {
+    let place = Place::new("window-edge");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_edge", "ref": "e", "from": "f", "fromSide": "bottom", "to": "a", "toSide": "top"}]),
+    );
+    let e = created(&output, "e");
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["edges"], e),
+        &json!({"id": e, "fromNode": "f", "fromSide": "bottom", "toNode": "a", "toSide": "top"})
+    );
+}
+
+#[test]
+fn window_an_edges_label_typed_or_cleared_update_edge_label() {
+    let place = Place::new("window-label");
+    place.write("work/a.canvas", THREE);
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "label": "goes to"}]),
+    );
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["edges"], "af")["label"],
+        "goes to"
+    );
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "label": null}]),
+    );
+    assert!(
+        by_id(&place.canvas("a.canvas")["edges"], "af")
+            .get("label")
+            .is_none()
+    );
+}
+
+#[test]
+fn window_an_edges_colour_set_or_removed_update_edge_color() {
+    let place = Place::new("window-colour");
+    place.write("work/a.canvas", THREE);
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "color": "5"}]),
+    );
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["edges"], "af")["color"],
+        "5"
+    );
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "color": null}]),
+    );
+    assert!(
+        by_id(&place.canvas("a.canvas")["edges"], "af")
+            .get("color")
+            .is_none()
+    );
+}
+
+#[test]
+fn window_an_edges_arrows_update_edge_ends() {
+    let place = Place::new("window-ends");
+    place.write("work/a.canvas", THREE);
+    let ends = |place: &Place| {
+        let edge = by_id(&place.canvas("a.canvas")["edges"], "af").clone();
+        (edge["fromEnd"].clone(), edge["toEnd"].clone())
+    };
+    // Both, plain, then one again.
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "fromEnd": "arrow", "toEnd": "arrow"}]),
+    );
+    assert_eq!(ends(&place), (json!("arrow"), json!("arrow")));
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "fromEnd": "none", "toEnd": "none"}]),
+    );
+    assert_eq!(ends(&place), (json!("none"), json!("none")));
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_edge", "id": "af", "fromEnd": null, "toEnd": null}]),
+    );
+    assert_eq!(ends(&place), (Value::Null, Value::Null));
+}
+
+#[test]
+fn window_an_edge_deleted_delete_edge() {
+    let place = Place::new("window-delete-edge");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit("a.canvas", json!([{"op": "delete_edge", "id": "ag"}]));
+    assert_eq!(output["deleted"], json!(["ag"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(ids(&canvas["edges"]), ["af"]);
+    assert_eq!(ids(&canvas["nodes"]), ["a", "f", "g"]);
+}
+
+#[test]
+fn window_an_image_dropped_add_node_file_sized_as_the_window_sizes_it() {
+    let place = Place::new("window-image");
+    place.write("work/a.canvas", THREE);
+    place.write(
+        "work/photos/harbour.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#,
+    );
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "img", "type": "file", "file": "photos/harbour.svg", "x": 0, "y": 600}]),
+    );
+    let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "img")).clone();
+    assert_eq!(card["file"], "photos/harbour.svg");
+    // 400 wide, as high as the image's aspect makes it.
+    assert_eq!(rect(&card), [0, 600, 400, 200]);
+}

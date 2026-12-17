@@ -1,4 +1,4 @@
-//! `canvas_edit` and `canvas_create`, the tools of `rature mcp` that write.
+//! `rature canvas edit` and `rature canvas create`: a canvas changed, or made, by operations.
 //!
 //! A call's operations are checked first as they are given (their fields and their values),
 //! then, under the canvas's lock, against the canvas as the disk holds it: one after the other,
@@ -6,22 +6,25 @@
 //! before it leave. All of them go through, or none: the first that cannot is named in the
 //! error, and nothing is written. The result is written once, by [`canvas_board::update_in`] (or
 //! [`canvas_board::create_in`]): the window's own write, under the same lock, so that the window
-//! and the server never lose each other's changes; through the canvas's folder opened and
-//! checked, so that a folder swapped for a link meanwhile leads nowhere else.
+//! and the command line never lose each other's changes; through the canvas's folder opened, its
+//! lock named after the path that folder has, as the window names it.
 //!
 //! An operation names a node or an edge by its `id`, or by the `ref` an earlier operation of
 //! the call gave the one it added. It touches only the fields it names, set on the canvas as it
 //! is when it is written: what the user changed elsewhere meanwhile stays.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
 use crate::canvas::{self, Canvas, Color, Edge, Node, NodeKind, revision};
 use crate::canvas_board;
+use crate::canvas_cli::{self, Failure};
+use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
-use crate::fsio::Update;
-use crate::mcp::{self, Folders, ToolError};
+use crate::formats;
+use crate::fsio::{self, Update};
 
 const OPS: [&str; 8] = [
     "add_node",
@@ -39,9 +42,9 @@ const ADD_NODE: [&str; 13] = [
     "ref", "type", "text", "file", "subpath", "url", "label", "x", "y", "width", "height", "color",
     "near",
 ];
-const UPDATE_NODE: [&str; 12] = [
+const UPDATE_NODE: [&str; 13] = [
     "id", "x", "y", "width", "height", "color", "text", "replace", "label", "url", "file",
-    "subpath",
+    "subpath", "alone",
 ];
 const ADD_EDGE: [&str; 9] = [
     "ref", "from", "to", "fromSide", "toSide", "fromEnd", "toEnd", "label", "color",
@@ -71,6 +74,8 @@ enum Edit {
         fields: Vec<(&'static str, Option<Value>)>,
         /// `old` and `new`.
         replace: Option<(String, String)>,
+        /// A group moved without the cards inside it.
+        alone: bool,
     },
     DeleteNode {
         id: String,
@@ -104,6 +109,9 @@ struct NewNode {
     height: Option<f64>,
     color: Option<String>,
     near: Option<String>,
+    /// A file card's size when its file is an image and no size is given: as wide as a card the
+    /// window makes from an image dropped on it, as high as the image's aspect makes it.
+    image: Option<(f64, f64)>,
 }
 
 #[derive(Debug)]
@@ -123,14 +131,14 @@ struct Step {
 }
 
 impl Step {
-    fn fail(&self, code: &'static str, what: String) -> ToolError {
+    fn fail(&self, code: &'static str, what: String) -> Failure {
         fail(&self.label, code, what)
     }
 }
 
 /// An operation's failure: `what` is a sentence or more.
-fn fail(label: &str, code: &'static str, what: String) -> ToolError {
-    ToolError::new(code, format!("{label}: {what} Nothing was applied."))
+fn fail(label: &str, code: &'static str, what: String) -> Failure {
+    Failure::new(code, format!("{label}: {what} Nothing was applied."))
 }
 
 /// What the operations did, as the tools give it.
@@ -169,54 +177,92 @@ impl Applied {
     }
 }
 
-pub(crate) fn canvas_edit(
-    folders: &Folders,
-    arguments: &Map<String, Value>,
-) -> Result<Value, ToolError> {
-    mcp::only(
-        arguments,
-        "canvas_edit",
-        &["path", "ops", "if_revision"],
-        "`path`, `ops` and `if_revision`",
-    )?;
-    let path = mcp::path_argument(folders, arguments)?;
-    let ops = match arguments.get("ops") {
-        Some(Value::Array(ops)) if !ops.is_empty() => ops,
-        Some(Value::Array(_)) => {
-            return Err(ToolError::invalid(
-                "`ops` is empty: give at least one operation.".into(),
-            ));
-        }
-        None | Some(Value::Null) => {
-            return Err(ToolError::invalid(format!(
-                "`ops` is required: a list of operations, each an object with `op`, one of {}.",
-                OPS.join(", ")
+/// The operations of OPS, read and checked, before any file is: `empty` says whether none at
+/// all is allowed.
+fn parse_ops(text: &str, empty: bool) -> Result<Vec<Step>, Failure> {
+    let ops = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Array(ops)) => ops,
+        Ok(other) => {
+            return Err(Failure::invalid(format!(
+                "OPS must be a JSON array of operations, each an object with `op` (`rature canvas --help` lists them), not {}. Nothing was applied.",
+                kind_of(&other)
             )));
         }
-        Some(other) => {
-            return Err(ToolError::invalid(format!(
-                "`ops` must be a list of operations, not {other}."
+        Err(error) => {
+            return Err(Failure::invalid(format!(
+                "OPS is not JSON ({error}): give a JSON array of operations, each an object with `op` (`rature canvas --help` lists them). Nothing was applied."
             )));
         }
     };
-    let if_revision = match arguments.get("if_revision") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(asked)) => Some(asked.as_str()),
-        Some(other) => {
-            return Err(ToolError::invalid(format!(
-                "`if_revision` must be a string, the `revision` canvas_read gave, not {other}."
-            )));
-        }
-    };
+    if ops.is_empty() && !empty {
+        return Err(Failure::invalid(
+            "OPS is empty: give at least one operation. Nothing was applied.".into(),
+        ));
+    }
     let mut names = HashSet::new();
-    let steps = ops
-        .iter()
+    ops.iter()
         .enumerate()
         .map(|(index, op)| parse_op(index, op, &mut names))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
 
-    let real = folders.canvas_file(path)?;
-    let (folder, name) = folders.open_folder(&real, path)?;
+/// What a JSON value is, for an error.
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Gives each file card added without a size whose file is an image (png, jpeg, svg) the size
+/// the window gives one dropped on it. Its file is found from `folder`, the canvas's own, and
+/// read here, before the canvas's lock is taken: a file that cannot be read as an image keeps a
+/// file card's size.
+fn size_images(steps: &mut [Step], folder: &Path) {
+    for step in steps {
+        let Edit::AddNode(new) = &mut step.edit else {
+            continue;
+        };
+        if new.kind != "file" || (new.width.is_some() && new.height.is_some()) {
+            continue;
+        }
+        let Some(file) = new
+            .content
+            .iter()
+            .find(|(key, _)| *key == "file")
+            .and_then(|(_, file)| file.as_str())
+        else {
+            continue;
+        };
+        let path = canvas::resolve(folder, file);
+        // A pipe would hold the read waiting.
+        let regular = std::fs::metadata(&path).is_ok_and(|meta| fsio::not_a_file(&meta).is_none());
+        if !formats::is_card_image(&path) || !regular {
+            continue;
+        }
+        if let Ok(picture) = canvas_files::picture(&path) {
+            new.image = Some(canvas::image_card_size(
+                f64::from(picture.width),
+                f64::from(picture.height),
+            ));
+        }
+    }
+}
+
+/// `rature canvas edit FILE OPS [--if-revision REV]`.
+pub(crate) fn edit(asked: &Path, ops: &str, if_revision: Option<&str>) -> Result<Value, Failure> {
+    let mut steps = parse_ops(ops, false)?;
+    let real = canvas_cli::canvas_file(asked)?;
+    let (folder, name) = canvas_cli::open_folder(&real, asked)?;
+    if let Some(parent) = real.parent() {
+        size_images(&mut steps, parent);
+    }
+    let path = asked.display().to_string();
+    let path = path.as_str();
     // What the last try found: the file is read again when it changed meanwhile.
     let mut found = None;
     let locks = canvas_board::runtime_locks();
@@ -245,14 +291,14 @@ fn edit_text(
     path: &str,
     if_revision: Option<&str>,
     steps: &[Step],
-) -> Result<(Applied, Option<String>), ToolError> {
+) -> Result<(Applied, Option<String>), Failure> {
     if let Some(asked) = if_revision {
         let current = revision(now);
         if asked != current {
-            return Err(ToolError::new(
+            return Err(Failure::new(
                 "stale",
                 format!(
-                    "{path} changed since revision {asked}: its revision is {current} now. Read it again with canvas_read and make the operations on what it holds, or leave `if_revision` out to have them replayed by id on the file as it is. Nothing was applied."
+                    "{path} changed since revision {asked}: its revision is {current} now. Read it again with `rature canvas read` and make the operations on what it holds, or leave --if-revision out to have them replayed by id on the file as it is. Nothing was applied."
                 ),
             ));
         }
@@ -260,7 +306,7 @@ fn edit_text(
     let mut canvas = Canvas::read(now);
     let problems = canvas.problems();
     if !problems.is_empty() {
-        return Err(ToolError::new(
+        return Err(Failure::new(
             "not_a_canvas",
             format!(
                 "{path} cannot be changed while it is not a valid canvas: {}. Mend the file first. Nothing was applied.",
@@ -273,73 +319,34 @@ fn edit_text(
     Ok((applied, (text != now).then_some(text)))
 }
 
-pub(crate) fn canvas_create(
-    folders: &Folders,
-    arguments: &Map<String, Value>,
-) -> Result<Value, ToolError> {
-    mcp::only(
-        arguments,
-        "canvas_create",
-        &["path", "nodes", "edges"],
-        "`path`, `nodes` and `edges`",
-    )?;
-    let path = mcp::path_argument(folders, arguments)?;
-    let mut names = HashSet::new();
-    let mut steps = Vec::new();
-    for (key, op) in [("nodes", "add_node"), ("edges", "add_edge")] {
-        let entries = match arguments.get(key) {
-            None | Some(Value::Null) => continue,
-            Some(Value::Array(entries)) => entries,
-            Some(other) => {
-                return Err(ToolError::invalid(format!(
-                    "`{key}` must be a list of {op} operations (without `op`), not {other}."
-                )));
-            }
-        };
-        for (index, entry) in entries.iter().enumerate() {
-            let label = format!("{key}[{index}]");
-            let Value::Object(fields) = entry else {
-                return Err(fail(
-                    &label,
-                    "invalid",
-                    format!("each entry of `{key}` must be an object, as {op} takes it."),
-                ));
-            };
-            if fields.get("op").is_some_and(|given| given != op) {
-                return Err(fail(
-                    &label,
-                    "invalid",
-                    format!("an entry of `{key}` is an {op}: leave `op` out."),
-                ));
-            }
-            let args = Args {
-                label: &label,
-                fields,
-            };
-            let edit = match op {
-                "add_node" => Edit::AddNode(add_node(&args, &mut names)?),
-                _ => Edit::AddEdge(add_edge(&args, &mut names)?),
-            };
-            steps.push(Step { label, edit });
-        }
+/// `rature canvas create FILE [OPS]`: the operations applied to an empty canvas.
+pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> {
+    let mut steps = match ops {
+        Some(ops) => parse_ops(ops, true)?,
+        None => Vec::new(),
+    };
+    let real = canvas_cli::new_canvas_file(asked)?;
+    let (folder, name) = canvas_cli::open_folder(&real, asked)?;
+    if let Some(parent) = real.parent() {
+        size_images(&mut steps, parent);
     }
-
-    let real = folders.new_canvas_file(path)?;
-    let (folder, name) = folders.open_folder(&real, path)?;
+    let path = asked.display().to_string();
     let mut canvas = Canvas::default();
     let applied = apply(&mut canvas, &steps)?;
-    let text = written(&canvas, path)?;
+    let text = written(&canvas, &path)?;
     match canvas_board::create_in(&folder, name, &canvas_board::runtime_locks(), &text) {
-        Ok(Update::Busy) => Err(busy(path)),
+        Ok(Update::Busy) => Err(busy(&path)),
         Ok(_) => Ok(applied.output(&text)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(mcp::exists(path)),
-        Err(error) => Err(ToolError::io_doing(path, "written", &error)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(canvas_cli::exists(asked))
+        }
+        Err(error) => Err(Failure::io_doing(asked, "written", &error)),
     }
 }
 
-fn written(canvas: &Canvas, path: &str) -> Result<String, ToolError> {
+fn written(canvas: &Canvas, path: &str) -> Result<String, Failure> {
     canvas.write().map_err(|problems| {
-        ToolError::invalid(format!(
+        Failure::invalid(format!(
             "The operations would leave {path} an invalid canvas: {}. Nothing was applied.",
             said(&problems)
         ))
@@ -354,8 +361,8 @@ fn said(problems: &[canvas::Problem]) -> String {
         .join("; ")
 }
 
-fn busy(path: &str) -> ToolError {
-    ToolError::new(
+fn busy(path: &str) -> Failure {
+    Failure::new(
         "busy",
         format!(
             "{path} was being written by another program at each try: nothing was applied. Try again."
@@ -363,14 +370,14 @@ fn busy(path: &str) -> ToolError {
     )
 }
 
-fn write_error(path: &str, error: &std::io::Error) -> ToolError {
+fn write_error(path: &str, error: &std::io::Error) -> Failure {
     if error.kind() == std::io::ErrorKind::InvalidData {
-        return ToolError::new(
+        return Failure::new(
             "not_a_canvas",
             format!("{path} is not a canvas: it is not UTF-8 text. Nothing was applied."),
         );
     }
-    ToolError::io_doing(path, "written", error)
+    Failure::io_doing(Path::new(path), "written", error)
 }
 
 /// The fields of one operation, read with errors that name it.
@@ -380,12 +387,12 @@ struct Args<'a> {
 }
 
 impl Args<'_> {
-    fn invalid(&self, what: String) -> ToolError {
+    fn invalid(&self, what: String) -> Failure {
         fail(self.label, "invalid", what)
     }
 
     /// Refuses a field the operation does not take.
-    fn only(&self, op: &str, allowed: &[&str]) -> Result<(), ToolError> {
+    fn only(&self, op: &str, allowed: &[&str]) -> Result<(), Failure> {
         match self
             .fields
             .keys()
@@ -408,7 +415,7 @@ impl Args<'_> {
     }
 
     /// A string; `null` or left out, `None`.
-    fn string(&self, key: &str) -> Result<Option<String>, ToolError> {
+    fn string(&self, key: &str) -> Result<Option<String>, Failure> {
         match self.fields.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -417,7 +424,7 @@ impl Args<'_> {
     }
 
     /// A string that is not empty: an id, a ref, a path, an address.
-    fn name(&self, key: &str) -> Result<Option<String>, ToolError> {
+    fn name(&self, key: &str) -> Result<Option<String>, Failure> {
         match self.string(key)? {
             Some(name) if name.is_empty() => {
                 Err(self.invalid(format!("`{key}` must not be empty.")))
@@ -426,12 +433,12 @@ impl Args<'_> {
         }
     }
 
-    fn required(&self, key: &str, what: &str) -> Result<String, ToolError> {
+    fn required(&self, key: &str, what: &str) -> Result<String, Failure> {
         self.name(key)?
             .ok_or_else(|| self.invalid(format!("`{key}` is required: {what}.")))
     }
 
-    fn number(&self, key: &str) -> Result<Option<f64>, ToolError> {
+    fn number(&self, key: &str) -> Result<Option<f64>, Failure> {
         match self.fields.get(key) {
             None => Ok(None),
             Some(value) => value.as_f64().map(Some).ok_or_else(|| {
@@ -443,7 +450,7 @@ impl Args<'_> {
     }
 
     /// A width or a height: a whole number of pixels, one at least.
-    fn size(&self, key: &str) -> Result<Option<f64>, ToolError> {
+    fn size(&self, key: &str) -> Result<Option<f64>, Failure> {
         match self.number(key)? {
             Some(size) if size.round() < 1. => Err(self.invalid(format!(
                 "`{key}` must be 1 or more (canvas pixels), not {size}."
@@ -452,7 +459,7 @@ impl Args<'_> {
         }
     }
 
-    fn color(&self) -> Result<Option<String>, ToolError> {
+    fn color(&self) -> Result<Option<String>, Failure> {
         match self.string("color")? {
             Some(color) if matches!(Color::parse(&color), Color::Other(_)) => {
                 Err(self.invalid(format!("`color` must be {COLOR}, not {color:?}.")))
@@ -462,7 +469,7 @@ impl Args<'_> {
     }
 
     /// One of `allowed`.
-    fn one_of(&self, key: &str, allowed: &[&str]) -> Result<Option<String>, ToolError> {
+    fn one_of(&self, key: &str, allowed: &[&str]) -> Result<Option<String>, Failure> {
         match self.string(key)? {
             Some(value) if !allowed.contains(&value.as_str()) => Err(self.invalid(format!(
                 "`{key}` must be one of {}, not {value:?}.",
@@ -472,7 +479,7 @@ impl Args<'_> {
         }
     }
 
-    fn subpath(&self) -> Result<Option<String>, ToolError> {
+    fn subpath(&self) -> Result<Option<String>, Failure> {
         match self.string("subpath")? {
             Some(subpath) if !subpath.starts_with('#') => Err(self.invalid(format!(
                 "`subpath` must begin with # (a heading or a block of the file: \"#Heading\"), not {subpath:?}."
@@ -482,7 +489,7 @@ impl Args<'_> {
     }
 
     /// The `ref` an addition is given, once in the call.
-    fn reference(&self, names: &mut HashSet<String>) -> Result<Option<String>, ToolError> {
+    fn reference(&self, names: &mut HashSet<String>) -> Result<Option<String>, Failure> {
         let Some(name) = self.name("ref")? else {
             return Ok(None);
         };
@@ -507,9 +514,9 @@ impl Args<'_> {
     fn set_or_remove(
         &self,
         key: &'static str,
-        read: impl Fn(&Self) -> Result<Option<String>, ToolError>,
+        read: impl Fn(&Self) -> Result<Option<String>, Failure>,
         fields: &mut Vec<(&'static str, Option<Value>)>,
-    ) -> Result<(), ToolError> {
+    ) -> Result<(), Failure> {
         if self.has(key) {
             fields.push((key, read(self)?.map(Value::from)));
         }
@@ -520,10 +527,10 @@ impl Args<'_> {
     fn set(
         &self,
         key: &'static str,
-        read: impl Fn(&Self) -> Result<Option<String>, ToolError>,
+        read: impl Fn(&Self) -> Result<Option<String>, Failure>,
         fields: &mut Vec<(&'static str, Option<Value>)>,
         what: &str,
-    ) -> Result<(), ToolError> {
+    ) -> Result<(), Failure> {
         if self.has(key) {
             let value = read(self)?
                 .ok_or_else(|| self.invalid(format!("`{key}` cannot be removed: give {what}.")))?;
@@ -534,7 +541,7 @@ impl Args<'_> {
 }
 
 /// Reads operation `index` of `ops`.
-fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Step, ToolError> {
+fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Step, Failure> {
     let at = format!("ops[{index}]");
     let Value::Object(fields) = op else {
         return Err(fail(
@@ -565,7 +572,7 @@ fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Ste
         label: &label,
         fields,
     };
-    let id = |args: &Args| -> Result<String, ToolError> {
+    let id = |args: &Args| -> Result<String, Failure> {
         args.only(name, &["id"])?;
         args.required(
             "id",
@@ -585,7 +592,7 @@ fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Ste
     Ok(Step { label, edit })
 }
 
-fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, ToolError> {
+fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, Failure> {
     args.only("add_node", &ADD_NODE)?;
     let types = CONTENT.map(|(kind, _)| kind);
     let kind = match args.string("type")? {
@@ -664,10 +671,11 @@ fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, ToolErr
         height: args.size("height")?,
         color: args.color()?,
         near,
+        image: None,
     })
 }
 
-fn update_node(args: &Args) -> Result<Edit, ToolError> {
+fn update_node(args: &Args) -> Result<Edit, Failure> {
     args.only("update_node", &UPDATE_NODE)?;
     let id = args.required("id", "the id of the node, or the ref of one added before")?;
     let mut fields = Vec::new();
@@ -715,10 +723,17 @@ fn update_node(args: &Args) -> Result<Edit, ToolError> {
         return Err(args
             .invalid("give `text` (the whole text) or `replace` (words in it), not both.".into()));
     }
+    let alone = match args.fields.get("alone") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(alone)) => *alone,
+        Some(other) => {
+            return Err(args.invalid(format!("`alone` must be true or false, not {other}.")));
+        }
+    };
     if fields.is_empty() && replace.is_none() {
         return Err(args.invalid(format!(
             "nothing to change: give at least one of {}.",
-            UPDATE_NODE[1..]
+            UPDATE_NODE[1..UPDATE_NODE.len() - 1]
                 .iter()
                 .map(|f| format!("`{f}`"))
                 .collect::<Vec<_>>()
@@ -729,10 +744,11 @@ fn update_node(args: &Args) -> Result<Edit, ToolError> {
         id,
         fields,
         replace,
+        alone,
     })
 }
 
-fn add_edge(args: &Args, names: &mut HashSet<String>) -> Result<NewEdge, ToolError> {
+fn add_edge(args: &Args, names: &mut HashSet<String>) -> Result<NewEdge, Failure> {
     args.only("add_edge", &ADD_EDGE)?;
     let from = args.required(
         "from",
@@ -756,7 +772,7 @@ fn add_edge(args: &Args, names: &mut HashSet<String>) -> Result<NewEdge, ToolErr
     })
 }
 
-type Read = fn(&Args) -> Result<Option<String>, ToolError>;
+type Read = fn(&Args) -> Result<Option<String>, Failure>;
 
 /// An edge's fields besides its ends, in the order Obsidian writes them (after `fromNode` and
 /// `toNode` for the sides).
@@ -771,7 +787,7 @@ fn edge_fields() -> [(&'static str, Read); 6] {
     ]
 }
 
-fn update_edge(args: &Args) -> Result<Edit, ToolError> {
+fn update_edge(args: &Args) -> Result<Edit, Failure> {
     args.only("update_edge", &UPDATE_EDGE)?;
     let id = args.required("id", "the id of the edge, or the ref of one added before")?;
     let mut ends = [None, None];
@@ -812,7 +828,7 @@ type Refs = HashMap<String, (Target, String)>;
 
 /// Applies each step to `canvas`, in order; the first that cannot be is the error, and the
 /// canvas is then to be dropped.
-fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
+fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
     let mut refs = Refs::new();
     let mut applied = Applied::default();
     for step in steps {
@@ -830,7 +846,9 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
                     .iter()
                     .find(|(key, _)| *key == "text")
                     .and_then(|(_, text)| text.as_str());
-                let (width, height) = canvas::default_size(kind, text);
+                let (width, height) = new
+                    .image
+                    .unwrap_or_else(|| canvas::default_size(kind, text));
                 let (width, height) = (new.width.unwrap_or(width), new.height.unwrap_or(height));
                 let (x, y) = match new.place {
                     Some(place) => place,
@@ -864,6 +882,7 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
                 id,
                 fields,
                 replace,
+                alone,
             } => {
                 let id = node_id(canvas, &refs, step, "id", id)?;
                 let node = canvas.node(&id).expect("a node found");
@@ -898,7 +917,7 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
                             return Err(step.fail(
                                 "not_found",
                                 format!(
-                                    "`replace`: {old:?} is not in the text of {id} now (the user may have changed it). Read it again with canvas_read and its `ids`."
+                                    "`replace`: {old:?} is not in the text of {id} now (it may have been changed meanwhile). Read it again with `rature canvas read --ids`."
                                 ),
                             ));
                         }
@@ -913,9 +932,20 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
                         }
                     }
                 }
+                let carried = if kind == "group" && !alone {
+                    carried(canvas, &id, &fields)
+                } else {
+                    Vec::new()
+                };
                 if let Some(op) = Op::set(canvas, Target::Node, &id, fields) {
                     run(canvas, step, op)?;
                     applied.changed(&id);
+                }
+                for (inner, x, y) in carried {
+                    if let Some(op) = Op::move_node(canvas, &inner, x, y) {
+                        run(canvas, step, op)?;
+                        applied.changed(&inner);
+                    }
                 }
             }
             Edit::DeleteNode { id } => {
@@ -994,9 +1024,47 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, ToolError> {
     Ok(applied)
 }
 
+/// Where the cards lying wholly inside the group `id` go when `fields` move it, as a drag of
+/// it in the window carries them: by as much as the group, rounded to the pixel.
+fn carried(canvas: &Canvas, id: &str, fields: &[(&str, Option<Value>)]) -> Vec<(String, f64, f64)> {
+    let Some(group) = canvas.node(id).and_then(Node::rect) else {
+        return Vec::new();
+    };
+    let to = |key: &str, now: f64| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, value)| value.as_ref()?.as_f64())
+            .unwrap_or(now)
+    };
+    let (dx, dy) = (to("x", group.x) - group.x, to("y", group.y) - group.y);
+    if dx == 0. && dy == 0. {
+        return Vec::new();
+    }
+    canvas
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            let inner = node.id().filter(|inner| *inner != id)?;
+            let rect = node.rect()?;
+            let within = rect.x >= group.x
+                && rect.y >= group.y
+                && rect.x + rect.width <= group.x + group.width
+                && rect.y + rect.height <= group.y + group.height;
+            within.then(|| {
+                (
+                    inner.to_owned(),
+                    (rect.x + dx).round(),
+                    (rect.y + dy).round(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// A new id for an addition, once its ref is known to be no id of the canvas: `from` and `to`
 /// would not know which they name.
-fn free_ref(canvas: &Canvas, step: &Step, name: Option<&str>) -> Result<String, ToolError> {
+fn free_ref(canvas: &Canvas, step: &Step, name: Option<&str>) -> Result<String, Failure> {
     if let Some(name) = name
         && is_taken(canvas, name)
     {
@@ -1031,7 +1099,7 @@ fn added(
 
 /// Applies an operation made against `canvas` itself: nothing in it can conflict, and what
 /// it could not do was checked before; said all the same, rather than written half done.
-fn run(canvas: &mut Canvas, step: &Step, op: Op) -> Result<(), ToolError> {
+fn run(canvas: &mut Canvas, step: &Step, op: Op) -> Result<(), Failure> {
     let mut report = Report::default();
     op.apply(canvas, &mut report);
     if report.is_clean() {
@@ -1062,7 +1130,7 @@ fn node_id(
     step: &Step,
     field: &str,
     name: &str,
-) -> Result<String, ToolError> {
+) -> Result<String, Failure> {
     let id = match refs.get(name) {
         Some((Target::Edge, _)) => {
             return Err(step.fail(
@@ -1085,13 +1153,13 @@ fn node_id(
     Err(step.fail(
         "not_found",
         format!(
-            "`{field}`: no node has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with canvas_read to see its ids."
+            "`{field}`: no node has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
         ),
     ))
 }
 
 /// The id of the edge `name` names (an id, or a ref of this call).
-fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<String, ToolError> {
+fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<String, Failure> {
     let id = match refs.get(name) {
         Some((Target::Node, _)) => {
             return Err(step.fail(
@@ -1114,7 +1182,7 @@ fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<Stri
     Err(step.fail(
         "not_found",
         format!(
-            "`id`: no edge has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with canvas_read to see its ids."
+            "`id`: no edge has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
         ),
     ))
 }
@@ -1145,153 +1213,6 @@ fn occurrences(text: &str, old: &str) -> usize {
     count
 }
 
-const OUTPUT: &str = r#"{
-    "type": "object",
-    "properties": {
-        "revision": {"type": "string", "description": "A hash of the file's text, once written."},
-        "created": {
-            "type": "object",
-            "additionalProperties": {"type": "string"},
-            "description": "Each ref given, or for an addition without one its place (\"ops[2]\", \"nodes[0]\"), with the id of the node or edge added."
-        },
-        "changed": {"type": "array", "items": {"type": "string"}, "description": "The ids of the nodes and edges changed."},
-        "deleted": {"type": "array", "items": {"type": "string"}, "description": "The ids of the nodes and edges deleted, the edges of a node deleted included."}
-    },
-    "required": ["revision", "created", "changed", "deleted"]
-}"#;
-
-fn output_schema() -> Value {
-    serde_json::from_str(OUTPUT).expect("the output schema is JSON")
-}
-
-/// The properties of an operation, `op` aside: an add_node's for canvas_create's `nodes`, an
-/// add_edge's for its `edges`, all of them for canvas_edit's `ops`.
-fn op_properties(fields: &[&str]) -> Map<String, Value> {
-    let all = json!({
-        "id": {"type": "string", "description": "update_*, delete_*, to_front, to_back: the node or edge, by its id or the ref of one added before in this call."},
-        "ref": {"type": "string", "description": "add_*: a name of your choosing (letters, digits, _ - . :) for what is added, by which the operations after it name it; `created` gives its id."},
-        "type": {"type": "string", "enum": ["text", "file", "link", "group"], "description": "add_node: the card's type."},
-        "text": {"type": "string", "description": "A text card's Markdown."},
-        "replace": {
-            "type": "object",
-            "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
-            "required": ["old", "new"],
-            "additionalProperties": false,
-            "description": "update_node: changes the words `old` of a text card into `new`, only if `old` is in its text once. The safe way to correct a card the user may be editing."
-        },
-        "file": {"type": "string", "description": "A file card's file, relative to the canvas's folder, or absolute."},
-        "subpath": {"type": ["string", "null"], "description": "A file card's heading or block, beginning with #."},
-        "url": {"type": "string", "description": "A link card's address."},
-        "label": {"type": ["string", "null"], "description": "A group's label, or an edge's."},
-        "x": {"type": "number", "description": "The card's left, in canvas pixels. add_node without x and y: Rature places the card where it overlaps none."},
-        "y": {"type": "number", "description": "The card's top; y grows downwards."},
-        "width": {"type": "number", "description": "add_node without it: a width that fits the text."},
-        "height": {"type": "number", "description": "add_node without it: a height that fits the text."},
-        "color": {"type": ["string", "null"], "description": format!("{COLOR}; null removes it.")},
-        "near": {"type": "string", "description": "add_node without x and y: the node (id or ref) to put the card right of, rather than right of all the cards."},
-        "from": {"type": "string", "description": "An edge's start: a node's id or ref."},
-        "to": {"type": "string", "description": "An edge's end: a node's id or ref."},
-        "fromSide": {"type": ["string", "null"], "enum": ["top", "right", "bottom", "left", null]},
-        "toSide": {"type": ["string", "null"], "enum": ["top", "right", "bottom", "left", null]},
-        "fromEnd": {"type": ["string", "null"], "enum": ["none", "arrow", null], "description": "none unless said."},
-        "toEnd": {"type": ["string", "null"], "enum": ["none", "arrow", null], "description": "arrow unless said."},
-    });
-    let Value::Object(all) = all else {
-        unreachable!("an object")
-    };
-    all.into_iter()
-        .filter(|(key, _)| fields.contains(&key.as_str()))
-        .collect()
-}
-
-pub(crate) fn canvas_edit_tool() -> Value {
-    let mut fields: Vec<&str> = ADD_NODE.into();
-    fields.extend(UPDATE_NODE);
-    fields.extend(ADD_EDGE);
-    let mut properties = op_properties(&fields);
-    properties.shift_insert(
-        0,
-        "op".into(),
-        json!({"type": "string", "enum": OPS, "description": "What the operation does."}),
-    );
-    json!({
-        "name": "canvas_edit",
-        "title": "Change a canvas",
-        "description": "Changes a canvas by operations on ids, applied in order, all or none, in one write. Each touches only the fields it names, on the file as it is when written: what the user changed elsewhere meanwhile stays. Operations, each an object with `op`:\n- add_node {type, text | file, subpath? | url | label?, x?, y?, width?, height?, color?, near?, ref?}: without x and y, Rature places the card right of `near` (or of all the cards) where it overlaps none; without a size, one that fits its text. Prefer that to placing cards yourself.\n- update_node {id, x?, y?, width?, height?, color?, text? | replace?: {old, new}, label?, url?, file?, subpath?}: to correct words, prefer `replace` to `text`.\n- delete_node {id}: its edges go with it.\n- add_edge {from, to, fromSide?, toSide?, fromEnd?, toEnd?, label?, color?, ref?}; update_edge {id, from?, to?, fromSide?, toSide?, fromEnd?, toEnd?, label?, color?}; delete_edge {id}.\n- to_front {id}, to_back {id}: a node drawn above, or below, all the others.\n`ref` names what an operation adds, for the operations after it (in `id`, `from`, `to`, `near`). null removes an optional field (color, label, subpath, sides, ends). With `if_revision`, the call is refused if the file changed since that revision.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": mcp::path_schema("The .canvas file"),
-                "ops": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "properties": properties,
-                        "required": ["op"],
-                        "additionalProperties": false,
-                    },
-                    "description": "The operations, applied in order: all of them, or none.",
-                },
-                "if_revision": {
-                    "type": "string",
-                    "description": "The `revision` canvas_read gave: the call is refused, as stale, if the file changed since. Left out, the operations are replayed by id on the file as it is.",
-                },
-            },
-            "required": ["path", "ops"],
-            "additionalProperties": false,
-        },
-        "outputSchema": output_schema(),
-        "annotations": {
-            "readOnlyHint": false,
-            "destructiveHint": true,
-            "idempotentHint": false,
-            "openWorldHint": false,
-        },
-    })
-}
-
-pub(crate) fn canvas_create_tool() -> Value {
-    let entry = |fields: &[&str], required: &[&str]| {
-        json!({
-            "type": "object",
-            "properties": op_properties(fields),
-            "required": required,
-            "additionalProperties": false,
-        })
-    };
-    json!({
-        "name": "canvas_create",
-        "title": "Make a canvas",
-        "description": "Makes a new canvas file, with cards and edges. Refused if the file exists (change it with canvas_edit), or if its folder does not (no folder is made). `nodes` are add_node operations and `edges` add_edge ones, as canvas_edit takes them, without `op`; an edge names its nodes by their `ref`. Cards without x and y are placed by Rature where they overlap none, each right of `near` or of all the cards before it; without a size, one that fits its text.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": mcp::path_schema("The new .canvas file"),
-                "nodes": {
-                    "type": "array",
-                    "items": entry(&ADD_NODE, &["type"]),
-                    "description": "The cards, the first drawn below the others.",
-                },
-                "edges": {
-                    "type": "array",
-                    "items": entry(&ADD_EDGE, &["from", "to"]),
-                    "description": "The edges between the cards, named by their `ref`.",
-                },
-            },
-            "required": ["path"],
-            "additionalProperties": false,
-        },
-        "outputSchema": output_schema(),
-        "annotations": {
-            "readOnlyHint": false,
-            "destructiveHint": false,
-            "idempotentHint": false,
-            "openWorldHint": false,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,37 +1224,5 @@ mod tests {
         assert_eq!(occurrences("aaa", "aa"), 2);
         assert_eq!(occurrences("éé é", "é é"), 1);
         assert_eq!(occurrences("a b a b a", "a"), 2);
-    }
-
-    #[test]
-    fn the_schemas_are_json() {
-        for tool in [canvas_edit_tool(), canvas_create_tool()] {
-            assert_eq!(
-                tool["outputSchema"]["required"].as_array().unwrap().len(),
-                4
-            );
-            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        }
-        let ops = &canvas_edit_tool()["inputSchema"]["properties"]["ops"]["items"]["properties"];
-        assert_eq!(ops.as_object().unwrap().keys().next().unwrap(), "op");
-        for field in ADD_NODE.iter().chain(&UPDATE_NODE).chain(&UPDATE_EDGE) {
-            assert!(ops.get(*field).is_some(), "{field}");
-        }
-    }
-
-    /// A file card's path is found from the canvas's folder (`canvas::resolve`): the schema
-    /// says so, and names no vault.
-    #[test]
-    fn a_file_cards_path_is_said_relative_to_the_canvass_folder() {
-        let create = canvas_create_tool();
-        let edit = canvas_edit_tool();
-        for file in [
-            &edit["inputSchema"]["properties"]["ops"]["items"]["properties"]["file"],
-            &create["inputSchema"]["properties"]["nodes"]["items"]["properties"]["file"],
-        ] {
-            let said = file["description"].as_str().unwrap();
-            assert!(said.contains("relative to the canvas's folder"), "{said}");
-            assert!(!said.contains("vault"), "{said}");
-        }
     }
 }
