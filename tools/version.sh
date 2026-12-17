@@ -3,21 +3,27 @@
 # typed (docs/releases.md):
 #   tools/version.sh stable [--branch <name>] [--at <rev>] X.Y.Z
 #   tools/version.sh beta [--branch <name>] [--at <rev>]   X.Y.Z-beta.N, the branch's pre-release:
-#                                                         X.Y.0-next.N on next/X.Y
+#                                                         X.Y.Z-rc.N on stable/X.Y, X.Y.0-next.N
+#                                                         on next/X.Y
 #   tools/version.sh alpha [--branch <name>] [--at <rev>]  X.Y.Z-alpha.<branch>.N
 # The three exit 3, printing nothing, when nothing was committed since the release: the commit
 # is the release's own, and no channel publishes it again.
-#   tools/version.sh base [--at <rev>]                    <tag> <commit> the versions count from
+#   tools/version.sh base [--branch <name>] [--at <rev>]   <tag> <commit> the versions count from
 # `--at` is the commit to compute for, HEAD by default, and `--branch` the branch it is built
-# on, HEAD's by default. The last release is the highest stable
-# tag `vX.Y.Z`, wherever it is, and the versions count from its own commit, the commit of dev it
+# on, HEAD's by default. The last release is the highest stable tag `vX.Y.Z` that a stable line
+# did not make, wherever it is, and the versions count from its own commit, the commit of dev it
 # released. `feat` bumps the minor from 1.0 on and the patch before it, `fix` and `perf` the
 # patch, `!` or a `BREAKING CHANGE:` footer the major (the minor before 1.0), and nothing that
 # bumps is the next patch. A `Release-As: X.Y.Z` footer in a commit of the line sets the next
 # version when it is above the computed one, and is refused (exit 1, naming the commit) when it
-# is below or not X.Y.Z. The stable version is the beta's without its pre-release. N counts the
-# commits since the release. On `next/X.Y`, the version after dev's, the version is X.Y.0,
-# refused (exit 1) unless it is above the one computed as for dev.
+# is below or not X.Y.Z. The version is always above every release of a stable line: the next
+# minor above the highest one, when it would not be. The stable version is the beta's without its
+# pre-release. N counts the commits since the release.
+# On a stable line `stable/X.Y`, the last release is the highest `vX.Y.*` tag of its own history,
+# only the patch moves, above every `vX.Y.*` tag wherever it is, and `Release-As` is refused; a
+# line's release is the annotated tag the `release` workflow makes, its message naming the line.
+# On `next/X.Y`, the version after dev's, the version is X.Y.0, refused (exit 1) unless it is
+# above the one computed as for dev.
 set -euo pipefail
 
 channel=${1:-}
@@ -41,13 +47,35 @@ while [ $# -gt 0 ]; do
 done
 at=$(git rev-parse --verify "$at^{commit}")
 if [ -z "$branch" ]; then branch=$(git rev-parse --abbrev-ref HEAD); fi
-upcoming=
+
+# The stable tags, and apart those the lines made: an annotated tag whose message names the line
+# of its version.
+stable=() lines=()
+while read -r tag type subject; do
+  [[ $tag =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || continue
+  if [ "$type" = tag ] && [ "$subject" = "stable/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" ]; then
+    lines+=("$tag")
+  else
+    stable+=("$tag")
+  fi
+done < <(git for-each-ref --format='%(refname:short) %(objecttype) %(contents:subject)' 'refs/tags/v*')
+
+maintenance= upcoming=
 if [[ $branch =~ ^next/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
   upcoming=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0
 fi
-
-# The highest stable tag, compared as versions, and its commit.
-base=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+if [[ $branch =~ ^stable/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  maintenance=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
+  # The highest of the line's own history: it started from one of dev's releases of X.Y.
+  base=$(git tag --merged "$at" --list "v$maintenance.*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+  if [ -z "$base" ]; then
+    echo "version.sh: $branch holds no v$maintenance.* tag to start from" >&2
+    exit 1
+  fi
+else
+  # The highest stable tag but the lines', compared as versions.
+  base=$(printf '%s\n' "${stable[@]}" | grep . | sort -V | tail -n 1 || true)
+fi
 since=
 if [ -n "$base" ]; then
   since=$(git rev-parse --verify "$base^{commit}")
@@ -103,12 +131,34 @@ done < <(git log -z --first-parent --no-merges --format=%H%n%B "$range")
 
 # Before 1.0, everything bumps one level less: a breaking change the minor, a feature the patch.
 if [ "$major" -eq 0 ] && [ "$bump" -gt 0 ]; then bump=$((bump - 1)); fi
+# A line takes fixes only: whatever they say, the next patch, above a release of X.Y made out of
+# its history (dev's), so that the two never share a version.
+if [ -n "$maintenance" ]; then
+  bump=0
+  highest=$(git tag --list "v$maintenance.*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+  highest=${highest##*.}
+  if [ "$highest" -gt "$patch" ]; then patch=$highest; fi
+fi
 case "$bump" in
   3) major=$((major + 1)) minor=0 patch=0 ;;
   2) minor=$((minor + 1)) patch=0 ;;
   *) patch=$((patch + 1)) ;;
 esac
 next="$major.$minor.$patch"
+
+if [ -n "$maintenance" ] && [ "${#requested[@]}" -gt 0 ]; then
+  echo "version.sh: commit ${requested_by[0]} says Release-As on $branch, where only the patch moves" >&2
+  exit 1
+fi
+# Above every release of a line, made beside dev's: the next minor above the highest of them.
+if [ -z "$maintenance" ] && [ "${#lines[@]}" -gt 0 ]; then
+  highest=$(printf '%s\n' "${lines[@]}" | sort -V | tail -n 1)
+  highest=${highest#v}
+  if [ "$(printf '%s\n%s\n' "$next" "$highest" | sort -V | tail -n 1)" = "$highest" ]; then
+    IFS=. read -r major minor _ <<<"$highest"
+    next="$major.$((minor + 1)).0"
+  fi
+fi
 
 # The highest of the requested versions wins, each of them above (or as high as) the computed one.
 for i in "${!requested[@]}"; do
@@ -140,7 +190,9 @@ case "$channel" in
   # A pre-release name per line, so that a channel reading one takes no other's: the beta
   # channel reads `-beta.` alone (install.sh).
   beta)
-    if [ -n "$upcoming" ]; then
+    if [ -n "$maintenance" ]; then
+      echo "$next-rc.$count"
+    elif [ -n "$upcoming" ]; then
       echo "$next-next.$count"
     else
       echo "$next-beta.$count"
