@@ -279,6 +279,8 @@ pub struct Reader {
     data_lines: Rc<Vec<DataRow>>,
     /// The folder's tree, if there is one: the side it stands on and whether it is shown.
     tree: Option<(Side, bool)>,
+    /// The window's "Open" menu, drawn in the bar beside the path.
+    open_menu: Option<AnyView>,
     /// The page's blocks, of which only those in sight are built.
     list: ListState,
     /// The rows of a CSV file or of a JSON or YAML tree, all as high.
@@ -379,6 +381,7 @@ impl Reader {
             forward: Vec::new(),
             search_field,
             tree: None,
+            open_menu: None,
             searching: false,
             query: String::new(),
             editing: None,
@@ -406,6 +409,10 @@ impl Reader {
     pub fn set_tree(&mut self, tree: Option<(Side, bool)>, cx: &mut Context<Self>) {
         self.tree = tree;
         cx.notify();
+    }
+
+    pub fn set_open_menu(&mut self, menu: AnyView) {
+        self.open_menu = Some(menu);
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -2170,6 +2177,7 @@ impl Reader {
             .bg(p.bg)
             .ui_text()
             .children(left)
+            .children(self.open_menu.clone())
             .children(crumbs)
             .child(div().flex_1())
             .child(status)

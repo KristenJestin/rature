@@ -9,6 +9,7 @@ use crate::config::{Config, Side};
 use crate::files::{self, Kind};
 use crate::formats::is_markdown;
 use crate::instance::Ask;
+use crate::open_menu::OpenMenu;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
 use crate::start::{Start, StartEvent};
@@ -37,6 +38,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    crate::open_menu::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("f", FindFile, Some("Start")),
         KeyBinding::new("shift-o", OpenPath, Some("Start")),
@@ -55,8 +57,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),
         KeyBinding::new("ctrl-l", FocusReader, Some("Workspace")),
-        // From anywhere in the window, a field being typed in too; a picker keeps its own
-        // `Ctrl-n` (next), being deeper.
+        // From anywhere in the window, a field being typed in too; a picker and the open menu
+        // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
@@ -81,6 +83,8 @@ pub struct Workspace {
     delete_asked: Option<Deleting>,
     deleting: bool,
     toasts: Entity<ToastStack>,
+    /// The bar's "Open" menu, which the reader draws.
+    _open_menu: Entity<OpenMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,6 +110,24 @@ impl Workspace {
                 }
             }
         });
+        let shown = reader.downgrade();
+        let page = reader.read(cx).focus_handle().clone();
+        let open_menu = cx.new(|cx| {
+            OpenMenu::new(
+                move |cx| {
+                    let reader = shown.upgrade()?;
+                    reader.read(cx).path().map(Path::to_path_buf)
+                },
+                page,
+                cx,
+            )
+        });
+        let picked = cx.subscribe_in(&open_menu, window, |this, _, event, window, cx| {
+            this.start_event(event, window, cx)
+        });
+        reader.update(cx, |reader, _| {
+            reader.set_open_menu(open_menu.clone().into())
+        });
         Self {
             reader,
             tree: None,
@@ -118,7 +140,8 @@ impl Workspace {
             delete_asked: None,
             deleting: false,
             toasts: cx.new(ToastStack::new),
-            _subscriptions: vec![subscription],
+            _open_menu: open_menu,
+            _subscriptions: vec![subscription, picked],
         }
     }
 
@@ -157,6 +180,15 @@ impl Workspace {
         window.focus(&focus, cx);
         self.tree_changed(cx);
         cx.notify();
+    }
+
+    /// What the start page, or the bar's menu that offers the same, asks.
+    fn start_event(&mut self, event: &StartEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            StartEvent::Open(path) => self.open(Some(path.clone()), window, cx),
+            StartEvent::New => self.new_note(window, cx),
+            StartEvent::Discard(path) => self.ask_discard(path.clone(), cx),
+        }
     }
 
     fn new_note_action(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -221,11 +253,7 @@ impl Workspace {
                 let start = cx.new(Start::new);
                 let subscription =
                     cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| {
-                        match event {
-                            StartEvent::Open(path) => this.open(Some(path.clone()), window, cx),
-                            StartEvent::New => this.new_note(window, cx),
-                            StartEvent::Discard(path) => this.ask_discard(path.clone(), cx),
-                        }
+                        this.start_event(event, window, cx)
                     });
                 let focus = start.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
