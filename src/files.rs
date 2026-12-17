@@ -138,6 +138,17 @@ pub fn remove(root: &Path, path: &Path) -> io::Result<()> {
     fsio::remove_in(&opened, name)
 }
 
+/// Where `path` is once `from` is renamed `to`: `to` itself, or a path inside it when `from` is a
+/// folder that holds `path`; `None` when the rename does not touch it.
+pub fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
 /// `name` once it is a name [`check_name`] lets by, as it is.
 fn one_name(name: &str) -> io::Result<&OsStr> {
     match check_name(name) {
@@ -231,6 +242,21 @@ mod tests {
     }
 
     #[test]
+    fn a_path_follows_its_file_or_its_folder_renamed() {
+        let p = Path::new;
+        assert_eq!(
+            moved(p("/n/plan.md"), p("/n/plan.md"), p("/n/goals.md")),
+            Some("/n/goals.md".into())
+        );
+        assert_eq!(
+            moved(p("/n/specs/a/b.md"), p("/n/specs"), p("/n/design")),
+            Some("/n/design/a/b.md".into())
+        );
+        assert_eq!(moved(p("/n/specsheet.md"), p("/n/specs"), p("/n/x")), None);
+        assert_eq!(moved(p("/n/other.md"), p("/n/plan.md"), p("/n/x.md")), None);
+    }
+
+    #[test]
     fn a_note_ends_in_md_and_a_canvas_in_canvas() {
         assert_eq!(file_name(Kind::Note, "plan"), "plan.md");
         assert_eq!(file_name(Kind::Note, "plan.md"), "plan.md");
@@ -250,7 +276,10 @@ mod tests {
         assert!(new_name(Kind::Note, &root.0, "plan").is_err());
         assert!(new_name(Kind::Note, &root.0, "dangling").is_err());
         assert!(new_name(Kind::Folder, &root.0, "specs").is_err());
-        assert_eq!(new_name(Kind::Canvas, &root.0, " plan "), Ok("plan.canvas".into()));
+        assert_eq!(
+            new_name(Kind::Canvas, &root.0, " plan "),
+            Ok("plan.canvas".into())
+        );
         assert_eq!(rename_to(&root.0.join("plan.md"), "plan.md"), Ok(None));
         assert!(rename_to(&root.0.join("plan.md"), "specs").is_err());
         assert_eq!(
@@ -328,7 +357,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         let error = rename(&root, &root.join("plan.md"), "specs").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read_to_string(root.join("goals.md")).unwrap(), "# Goals\n");
+        assert_eq!(
+            fs::read_to_string(root.join("goals.md")).unwrap(),
+            "# Goals\n"
+        );
         let error = rename(&root, &root.join("plan.md"), "../plan.md").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
@@ -343,7 +375,11 @@ mod tests {
         fs::write(top.0.join("outside.md"), "out\n").unwrap();
         symlink(top.0.join("outside.md"), root.join("link.md")).unwrap();
         rename(&root, &root.join("link.md"), "moved.md").unwrap();
-        assert!(fs::symlink_metadata(root.join("moved.md")).unwrap().is_symlink());
+        assert!(
+            fs::symlink_metadata(root.join("moved.md"))
+                .unwrap()
+                .is_symlink()
+        );
         assert!(top.0.join("outside.md").is_file());
         // A file reached through a folder that is a link out: refused.
         fs::create_dir(top.0.join("elsewhere")).unwrap();
