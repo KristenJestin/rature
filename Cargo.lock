@@ -6141,6 +6141,7 @@ dependencies = [
  "gpui-kit",
  "ignore",
  "image",
+ "libc",
  "markdown",
  "merman",
  "notify",
