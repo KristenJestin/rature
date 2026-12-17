@@ -1,9 +1,10 @@
-//! One window: a second `rature` hands its file to the running one, over a socket in the
-//! runtime folder, and exits.
+//! One process per user: a second `rature` hands what it asks for to the running one, over a
+//! socket in the runtime folder, and exits; the running one opens a window for it
+//! (`windows`).
 //!
 //! The protocol is one message per connection: the path's raw bytes, then a NUL (a path never
-//! holds one). A lone NUL asks only for the window; [`NEW`] then a NUL, for a blank note (a path
-//! handed over is absolute: it never starts with that byte).
+//! holds one). A lone NUL asks for a new window; [`NEW`] then a NUL, for a new window on a blank
+//! note (a path handed over is absolute: it never starts with that byte).
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -23,11 +24,11 @@ const NEW: &[u8] = b"\x01new";
 /// What another `rature` asks of the running one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// Only the window, brought to the front.
+    /// A new window, nothing named (`rature` alone).
     Window,
-    /// A file or a folder to open.
+    /// A file or a folder: the window that shows it, else a new one.
     Open(PathBuf),
-    /// A blank note.
+    /// A new window on a blank note.
     New,
 }
 
@@ -229,6 +230,19 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::Window);
         assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::New);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What asks for a window is fixed: a running Rature of another build reads it alike.
+    #[test]
+    fn a_window_is_asked_for_in_a_few_fixed_bytes() {
+        assert_eq!(encode(&Ask::Window), b"\0");
+        assert_eq!(encode(&Ask::New), b"\x01new\0");
+        assert_eq!(encode(&Ask::Open("/notes/a.md".into())), b"/notes/a.md\0");
+        assert_eq!(decode(b"\0"), Some(Ask::Window));
+        assert_eq!(decode(b"\x01new\0"), Some(Ask::New));
+        // What follows the NUL is not read.
+        assert_eq!(decode(b"\0/notes/a.md\0"), Some(Ask::Window));
+        assert_eq!(decode(b""), None);
     }
 
     #[test]
