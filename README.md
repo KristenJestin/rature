@@ -73,7 +73,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - Until then it is a draft, kept in Rature's state folder as you type (never next to your files)
   with no question on closing. The draft written last opens again at the next launch, and the
   start page lists them all above the recent files. An empty one is dropped; a saved one goes.
-  `Shift-Delete`, or the bin in the bar, throws a draft away for good, once confirmed.
+  `Shift-Delete`, or the bin in the bar, throws a draft away for good, once confirmed. A draft
+  picked on the start page while another window shows it brings that window forward instead.
 
 **Other formats**
 
@@ -92,7 +93,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   to be written, a canvas as an empty board. A right click on a file or a folder renames it
   (`F2`) or deletes it (`Delete`): once confirmed, it goes to the desktop's trash, whence it can
   be restored. On another file system than the trash, the dialog says it is removed for good
-  instead. A renamed file stays open where you were; links to it are not rewritten.
+  instead. A renamed file stays open where you were, in every window that shows it; a deleted
+  one leaves them all. Links to it are not rewritten.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it. Outside Rature, only
@@ -167,10 +169,17 @@ rature --new        # a blank note (or -n)
 rature --version    # the version, its channel and its commit
 ```
 
-The window opens and the terminal is given back. There is one window per user: opening another
-file, or a blank note, while Rature runs sends it to that window. Started without a file (from
-the launcher, say), Rature opens the draft written last if one is kept, else lists the drafts and
-the recent files and folders, with a new note and buttons to the desktop's file chooser.
+The window opens and the terminal is given back. Every window runs in one Rature process per
+user: while it runs, another `rature notes.md` opens a new window on that file, unless a window
+shows it already, which is then asked to come to the front (on Wayland the compositor decides,
+and may only mark it as asking for attention). `rature` alone, `rature --new` and `Ctrl-Shift-n`
+open a new window too, on the start page or a blank note. Each window has its own file, tree,
+history and canvas camera; closing the last one ends Rature. The windows are not opened again at
+the next launch.
+
+Started without a file (from the launcher, say), Rature opens the draft written last if one is
+kept, else lists the drafts and the recent files and folders, with a new note and buttons to the
+desktop's file chooser.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
 window: everything the window can do to a canvas has an operation, given by id as a JSON array.
@@ -203,7 +212,7 @@ exit status.
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
-| `q` | quit |
+| `q` | close the window (the last one quits) |
 
 **Search and open**
 
@@ -216,6 +225,7 @@ exit status.
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
+| `Ctrl-Shift-n` | a new window, on the start page |
 
 **What changed** (with `changes = true`)
 
@@ -289,7 +299,7 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
 
 ## Limits
 
-- Linux only: one window per user through a Unix socket, the XDG file chooser, nvim through
+- Linux only: one process per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text
   shifts by their width. `Enter` splits a block only once it is saved.

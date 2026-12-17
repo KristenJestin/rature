@@ -36,6 +36,7 @@ mod transition;
 mod trash;
 mod tree;
 mod watch;
+mod windows;
 mod workspace;
 
 use std::ffi::OsString;
@@ -58,7 +59,8 @@ const USAGE: &str = "usage: rature [file or folder]
        rature --version
 
 Reads Markdown (and JSON, YAML, CSV, images, code) and follows its changes.
-`rt` is the same. Keys: see the README, or `f` `s` `o` `t` `Ctrl-f` `]c` `m` `i` `e` `q` in the
+`rt` is the same. While Rature runs, each `rature` opens a new window in it, or brings forward
+the window that shows the file already; `Ctrl-Shift-n` opens one from the window. Keys: see the README, or `f` `s` `o` `t` `Ctrl-f` `]c` `m` `i` `e` `q` in the
 window.
 
 `rature --new` (`-n`), or `Ctrl-n` in the window, opens a blank note tied to no file: `Ctrl-s`
@@ -188,14 +190,9 @@ fn main() {
             start::bind_keys(cx);
             workspace::bind_keys(cx);
         });
-        let bounds = Bounds::centered(None, size(px(1180.), px(900.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            app_id: Some("rature".into()),
-            ..Default::default()
-        };
+        windows::init(cx);
         timing::mark("open_window called");
-        let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        let opened = windows::open(ask, true, cx, |window| {
             timing::mark("window created");
             if timed {
                 window.on_next_frame(move |window, _| {
@@ -208,49 +205,24 @@ fn main() {
                     });
                 });
             }
-            let workspace = timing::time("workspace made", || {
-                cx.new(|cx| workspace::Workspace::new(window, cx))
-            });
-            timing::time("workspace opened its path", || {
-                workspace.update(cx, |workspace, cx| workspace.launch(ask, window, cx))
-            });
-            let reader = workspace.read(cx).reader().clone();
-            // The file asked for is read off the main thread: the timings wait for it too.
-            timing::expect(1 + usize::from(reader.read(cx).path().is_some()));
-            window.on_window_should_close(cx, move |_, cx| {
-                reader.update(cx, |reader, cx| reader.put_down(cx));
-                cx.global::<state::State>().save();
-                state::flush();
-                cx.quit();
-                true
-            });
-            workspace
         });
         timing::mark("open_window returned (its first draw done)");
-        let (window, workspace) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                eprintln!("rature: the window cannot open: {error}");
-                cx.quit();
-                return;
-            }
+        let Some((_, workspace)) = opened else {
+            cx.quit();
+            return;
         };
+        // The file asked for is read off the main thread: the timings wait for it too.
+        let reading = workspace.read(cx).reader().read(cx).path().is_some();
+        timing::expect(1 + usize::from(reading));
         let (tell, mut asked) = futures::channel::mpsc::unbounded();
         if let Err(error) = instance::serve(&socket, move |ask| {
             let _ = tell.unbounded_send(ask);
         }) {
-            eprintln!("rature: other windows will open beside this one: {error}");
+            eprintln!("rature: another `rature` will open a process of its own: {error}");
         }
         cx.spawn(async move |cx| {
             while let Some(ask) = asked.next().await {
-                let _ = window.update(cx, |_, window, cx| {
-                    workspace.update(cx, |workspace, cx| match ask {
-                        Ask::Window => {}
-                        Ask::Open(path) => workspace.open(Some(path), window, cx),
-                        Ask::New => workspace.new_note(window, cx),
-                    });
-                    window.activate_window();
-                });
+                cx.update(|cx| windows::ask(ask, cx));
             }
         })
         .detach();

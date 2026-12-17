@@ -15,6 +15,7 @@ use crate::start::{Start, StartEvent};
 use crate::state::State;
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
+use crate::windows::{self, Shown};
 use crate::{drafts, state, trash};
 use gpui_design_system::motion::PANEL;
 use gpui_design_system::toast::Toast;
@@ -32,6 +33,7 @@ actions!(
         FocusTree,
         FocusReader,
         NewNote,
+        NewWindow,
         DiscardDraft
     ]
 );
@@ -58,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         // From anywhere in the window, a field being typed in too; a picker keeps its own
         // `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-n", NewWindow, Some("Workspace")),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
@@ -127,16 +130,39 @@ impl Workspace {
     }
 
     /// What the window shows first: what the command line asked for; with nothing asked, the
-    /// draft written last if there is one, else the start page.
-    pub fn launch(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+    /// start page, or in the `first` window of the process the draft written last if there is
+    /// one: no other window shows it yet.
+    pub fn launch(&mut self, ask: Ask, first: bool, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::New => self.new_note(window, cx),
             Ask::Open(path) => self.open(Some(path), window, cx),
-            Ask::Window => {
+            Ask::Window if first => {
                 let latest = drafts::list().into_iter().next().map(|(path, _)| path);
                 self.open(latest, window, cx)
             }
+            Ask::Window => self.open(None, window, cx),
         }
+    }
+
+    /// What the window shows, for the process to route a file to it: nothing while the start
+    /// page is up.
+    pub fn shown(&self, cx: &App) -> Shown {
+        Shown {
+            file: self
+                .start
+                .is_none()
+                .then(|| self.reader.read(cx).path().map(Path::to_path_buf))
+                .flatten(),
+            folder: self.tree.as_ref().map(|t| t.read(cx).root().to_path_buf()),
+        }
+    }
+
+    /// A new window, on the start page.
+    fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        // Once this window's update is over: the new one is made from the app alone.
+        cx.defer(|cx| {
+            windows::open(Ask::Window, false, cx, |_| {});
+        });
     }
 
     /// A blank note, a new draft, its first line being written. The folder's tree stays.
@@ -196,6 +222,9 @@ impl Workspace {
                 cx,
             );
         }
+        each_other(window, cx, |other, window, cx| {
+            other.gone(&path, window, cx)
+        });
         if shown || self.start.is_some() {
             self.open(None, window, cx);
         }
@@ -222,7 +251,17 @@ impl Workspace {
                 let subscription =
                     cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| {
                         match event {
-                            StartEvent::Open(path) => this.open(Some(path.clone()), window, cx),
+                            StartEvent::Open(path) => {
+                                // A draft typed in another window is not typed in two.
+                                let here = window.window_handle().window_id();
+                                if drafts::is_draft(path)
+                                    && let Some(there) = windows::showing_elsewhere(path, here, cx)
+                                {
+                                    windows::activate(there, cx);
+                                } else {
+                                    this.open(Some(path.clone()), window, cx)
+                                }
+                            }
                             StartEvent::New => this.new_note(window, cx),
                             StartEvent::Discard(path) => this.ask_discard(path.clone(), cx),
                         }
@@ -477,9 +516,8 @@ impl Workspace {
             return;
         };
         let root = tree.read(cx).root().to_path_buf();
-        if self.reads_inside(&from, cx) {
-            self.reader.update(cx, |reader, cx| reader.put_down(cx));
-        }
+        self.put_down_inside(&from, cx);
+        each_other(window, cx, |other, _, cx| other.put_down_inside(&from, cx));
         match files::rename(&root, &from, name) {
             Ok(to) => {
                 let moved = cx.global_mut::<State>().moved(&from, &to);
@@ -488,6 +526,12 @@ impl Workspace {
                 self.reader
                     .update(cx, |reader, cx| reader.moved(&from, &to, window, cx));
                 tree.update(cx, |tree, cx| tree.renamed(&from, &to, window, cx));
+                // Another window follows as its reader does; its tree sees the folder change.
+                each_other(window, cx, |other, window, cx| {
+                    other
+                        .reader
+                        .update(cx, |reader, cx| reader.moved(&from, &to, window, cx))
+                });
             }
             Err(error) => {
                 let why = match error.kind() {
@@ -525,10 +569,11 @@ impl Workspace {
         let root = tree.read(cx).root().to_path_buf();
         let name = shown_name(&asked.path);
         if !asked.for_good {
-            // The trash gets the file as it was last typed.
-            if self.reads_inside(&asked.path, cx) {
-                self.reader.update(cx, |reader, cx| reader.put_down(cx));
-            }
+            // The trash gets the file as it was last typed, in any window.
+            self.put_down_inside(&asked.path, cx);
+            each_other(window, cx, |other, _, cx| {
+                other.put_down_inside(&asked.path, cx)
+            });
             match files::trash(&root, &asked.path, &trash::home_trash()) {
                 Ok(_) => {
                     self.deleted(&asked.path, window, cx);
@@ -584,7 +629,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `gone` is deleted: the reader, the tree and the files read last let go of it.
+    /// `gone` is deleted: the reader, the tree and the files read last let go of it, here and in
+    /// the other windows.
     fn deleted(&mut self, gone: &Path, window: &mut Window, cx: &mut Context<Self>) {
         cx.global_mut::<State>().forget(gone);
         cx.global::<State>().save();
@@ -594,6 +640,32 @@ impl Workspace {
             tree.update(cx, |tree, cx| tree.removed(gone, cx));
             let focus = tree.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
+        }
+        each_other(window, cx, |other, window, cx| other.gone(gone, window, cx));
+        cx.notify();
+    }
+
+    /// What is being written in the file shown is written, when it is `path` or inside it: it is
+    /// about to be renamed or trashed.
+    fn put_down_inside(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.reads_inside(path, cx) {
+            self.reader.update(cx, |reader, cx| reader.put_down(cx));
+        }
+    }
+
+    /// `gone` was deleted from another window: the reader and the tree let go of it. A window
+    /// left with nothing to show, and no tree, shows the start page.
+    fn gone(&mut self, gone: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.start.is_none() && self.reads_inside(gone, cx);
+        self.reader
+            .update(cx, |reader, cx| reader.removed(gone, cx));
+        if let Some(tree) = &self.tree
+            && gone.starts_with(tree.read(cx).root())
+        {
+            tree.update(cx, |tree, cx| tree.removed(gone, cx));
+        }
+        if shown && self.tree.is_none() {
+            self.open(None, window, cx);
         }
         cx.notify();
     }
@@ -641,6 +713,21 @@ impl Workspace {
                         .ok();
                 }),
         )
+    }
+}
+
+/// Runs `each` on the workspace of every window but `this` one, in its own window.
+fn each_other(
+    this: &Window,
+    cx: &mut App,
+    mut each: impl FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
+    for (handle, workspace) in windows::others(this.window_handle().window_id(), cx) {
+        handle
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| each(workspace, window, cx))
+            })
+            .ok();
     }
 }
 
@@ -720,6 +807,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_tree))
             .on_action(cx.listener(Self::focus_reader))
             .on_action(cx.listener(Self::new_note_action))
+            .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::discard_draft))
             .size_full()
             .relative()

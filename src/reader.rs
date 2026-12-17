@@ -1291,12 +1291,11 @@ impl Reader {
         }
         cx.notify();
     }
+    /// Closes the window; the last one ends Rature.
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_editing(window, cx);
         self.put_down(cx);
-        cx.global::<State>().save();
-        state::flush();
-        cx.quit();
+        crate::windows::close(window, cx);
     }
 
     /// Opens the file in nvim, in the desktop's terminal.

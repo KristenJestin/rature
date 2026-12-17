@@ -42,8 +42,9 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `main.rs` | The entry: arguments (`--help`, `--version`, `--new`, `canvas`), the hand-over to a running window, leaving the terminal, starting the window |
 | `canvas_cli.rs` | `rature canvas`: a canvas read, changed and made from the command line, no window; its arguments, its `--help` (every operation with an example), `read` with `--ids` and `--summary`; JSON on stdout, an error on stderr ending with its code (`[stale]`), exit 1 (2 for a wrong command line); a regular `.canvas` file only, with the user's rights |
 | `canvas_cli_edit.rs` | `rature canvas edit` and `create`: OPS (a JSON array of operations by id, or stdin) checked before any file is read, then applied all or none on the disk's canvas under its lock, written once through `canvas_board`; an operation for each change the window makes, a group moved carrying the cards inside it; a dropped image's size |
-| `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
-| `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
+| `instance.rs` | One process per user: a second `rature` hands what it asks for to the running one over a socket in the runtime folder, and exits |
+| `windows.rs` | The process's windows: which one shows which file or folder, a path routed to the window showing it or to a new one, a window opened, brought forward, closed (the last ends the process) |
+| `workspace.rs` | A window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state, in every window |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
