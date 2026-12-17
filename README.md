@@ -204,6 +204,7 @@ and folders (the one shown left out), a new note, and a file or a folder through
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser; close |
+| in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
 **What changed** (with `changes = true`)
 

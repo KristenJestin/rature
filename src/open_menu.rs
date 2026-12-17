@@ -12,7 +12,36 @@ use gpui_kit::*;
 use crate::start::{self, Row, StartEvent};
 use crate::state::State;
 use crate::{drafts, formats, icons};
-use gpui_design_system::{Align, Dropdown, Icon, MenuItem, Type, palette, space, tipped};
+use gpui_design_system::{
+    Align, Dropdown, Icon, MenuItem, Type, palette, selectable, space, tipped,
+};
+
+actions!(open_menu, [Next, Previous, Choose, Dismiss]);
+
+/// The keys of the open menu, the pickers' own: deeper than the window's, its `Ctrl-n` moves the
+/// selection while the menu is open and makes a blank note everywhere else.
+pub fn bind_keys(cx: &mut App) {
+    let at = Some("OpenMenu");
+    cx.bind_keys([
+        KeyBinding::new("down", Next, at),
+        KeyBinding::new("j", Next, at),
+        KeyBinding::new("ctrl-n", Next, at),
+        KeyBinding::new("up", Previous, at),
+        KeyBinding::new("k", Previous, at),
+        KeyBinding::new("ctrl-p", Previous, at),
+        KeyBinding::new("enter", Choose, at),
+        KeyBinding::new("escape", Dismiss, at),
+    ]);
+}
+
+/// The entry selected after a move down (`forward`) or up from `selected`, among `len`: it stops
+/// at either end, as the start page's rows do.
+pub fn moved(selected: usize, len: usize, forward: bool) -> usize {
+    match forward {
+        true => (selected + 1).min(len.saturating_sub(1)),
+        false => selected.saturating_sub(1),
+    }
+}
 
 /// What an entry does once chosen.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,21 +122,31 @@ pub struct OpenMenu {
     entries: Vec<Entry>,
     /// The file shown now, left out of the lists.
     shown: Shown,
-    /// The menu holds the keys while it is open, for Escape; what had them gets them back.
+    /// The entry the keys move and `Enter` chooses.
+    selected: usize,
+    /// The menu holds the keys while it is open; what had them gets them back, the page if
+    /// nothing had them.
     focus: FocusHandle,
     before: Option<FocusHandle>,
+    page: FocusHandle,
 }
 
 impl EventEmitter<StartEvent> for OpenMenu {}
 
 impl OpenMenu {
-    pub fn new(shown: impl Fn(&App) -> Option<PathBuf> + 'static, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        shown: impl Fn(&App) -> Option<PathBuf> + 'static,
+        page: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             open: false,
             entries: Vec::new(),
             shown: Rc::new(shown),
+            selected: 0,
             focus: cx.focus_handle(),
             before: None,
+            page,
         }
     }
 
@@ -116,6 +155,7 @@ impl OpenMenu {
         let (drafts, recent) =
             start::listed(drafts::list(), cx.global::<State>(), shown.as_deref());
         self.entries = entries(drafts, recent);
+        self.selected = 0;
         self.open = true;
         self.before = window.focused(cx);
         window.focus(&self.focus, cx);
@@ -127,12 +167,31 @@ impl OpenMenu {
             return;
         }
         self.open = false;
-        if let Some(before) = self.before.take()
-            && self.focus.is_focused(window)
-        {
-            window.focus(&before, cx);
+        let back = self.before.take().unwrap_or_else(|| self.page.clone());
+        if self.focus.is_focused(window) {
+            window.focus(&back, cx);
         }
         cx.notify();
+    }
+
+    fn next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = moved(self.selected, self.entries.len(), true);
+        cx.notify();
+    }
+
+    fn previous(&mut self, _: &Previous, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected = moved(self.selected, self.entries.len(), false);
+        cx.notify();
+    }
+
+    fn choose(&mut self, _: &Choose, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get(self.selected) {
+            self.pick(entry.pick.clone(), window, cx);
+        }
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(window, cx);
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -193,7 +252,13 @@ impl OpenMenu {
                     this.update(cx, |this, cx| this.pick(pick.clone(), window, cx))
                         .ok();
                 });
-            items.push(item.into_any_element());
+            // The selection's ground moves from row to row as the other lists' does.
+            let row = div().id(("open-menu-row", ix)).rounded(px(6.)).child(item);
+            let chosen = ix == self.selected;
+            items.push(
+                selectable(row, chosen, move |e, _, chosen| e.bg(p.sel.opacity(chosen)))
+                    .into_any_element(),
+            );
         }
         items
     }
@@ -215,13 +280,12 @@ impl Render for OpenMenu {
         let trigger = div().id("open-menu-tip").child(dropdown);
         div()
             .flex_none()
+            .when(self.open, |d| d.key_context("OpenMenu"))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.open && event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close(window, cx);
-                }
-            }))
+            .on_action(cx.listener(Self::next))
+            .on_action(cx.listener(Self::previous))
+            .on_action(cx.listener(Self::choose))
+            .on_action(cx.listener(Self::dismiss))
             .child(tipped(
                 trigger,
                 "Open a draft, a recent file, a new note, a file or a folder",
@@ -239,7 +303,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Icon, Pick, Row, Section, StartEvent, State, entries, start};
+    use super::{Icon, Pick, Row, Section, StartEvent, State, entries, moved, start};
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -324,6 +388,24 @@ mod tests {
         assert_eq!(entries[5].note.as_deref(), Some("Ctrl-n"));
         assert_eq!(entries[6].note, None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_keys_move_the_selection_and_stop_at_either_end() {
+        let menu = entries(Vec::new(), vec![row(Path::new("/notes/a.md"), false)]);
+        let len = menu.len();
+        assert_eq!(len, 4);
+        assert_eq!(moved(0, len, false), 0);
+        let mut selected = 0;
+        for _ in 0..2 {
+            selected = moved(selected, len, true);
+        }
+        // Enter chooses the entry selected: two down from the recent file, the chooser.
+        assert_eq!(menu[selected].pick, Pick::Choose(false));
+        selected = moved(selected, len, true);
+        assert_eq!(moved(selected, len, true), len - 1);
+        assert_eq!(moved(selected, len, false), 2);
+        assert_eq!(moved(0, 0, true), 0);
     }
 
     #[test]

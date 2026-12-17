@@ -38,6 +38,7 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    crate::open_menu::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("f", FindFile, Some("Start")),
         KeyBinding::new("shift-o", OpenPath, Some("Start")),
@@ -56,8 +57,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),
         KeyBinding::new("ctrl-l", FocusReader, Some("Workspace")),
-        // From anywhere in the window, a field being typed in too; a picker keeps its own
-        // `Ctrl-n` (next), being deeper.
+        // From anywhere in the window, a field being typed in too; a picker and the open menu
+        // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
@@ -110,12 +111,14 @@ impl Workspace {
             }
         });
         let shown = reader.downgrade();
+        let page = reader.read(cx).focus_handle().clone();
         let open_menu = cx.new(|cx| {
             OpenMenu::new(
                 move |cx| {
                     let reader = shown.upgrade()?;
                     reader.read(cx).path().map(Path::to_path_buf)
                 },
+                page,
                 cx,
             )
         });
