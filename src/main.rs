@@ -25,6 +25,7 @@ mod load;
 mod math;
 mod mcp;
 mod mcp_edit;
+mod open_menu;
 mod picker;
 mod reader;
 mod render;
