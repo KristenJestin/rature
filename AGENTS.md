@@ -97,7 +97,8 @@ Besides `src/`:
     build (`docs/releases.md`);
   - `test-install.sh`: `install.sh` run against fake releases from a local server, in temporary
     `HOME` and XDG folders.
-- `.github/workflows/`: `ci.yml`, `release.yml`, `alpha-cleanup.yml` (`docs/releases.md`).
+- `.github/workflows/`: `ci.yml`, `release.yml`, `alpha-cleanup.yml`, `forward.yml`
+  (`docs/releases.md`).
 
 ## Rules of the code
 
@@ -142,6 +143,10 @@ See `docs/releases.md`, "Branches", "First publication" and "Releasing".
 - **`main` gets no squash and no merge commit.** The release pull request `dev → main` is opened
   for review, and the `Release` workflow (`release.yml`, run from `dev`), not the merge button,
   closes it by moving `main` forward to a commit of `dev`.
+- **`next/X.Y` is the version after `dev`'s** (`docs/releases.md`, "The next version"): work
+  aimed at it starts from `origin/next/X.Y` and its pull request targets `next/X.Y`, merged by
+  squash; `dev` reaches it by `forward.yml` alone, and a `forward/*` pull request is merged with a
+  merge commit. A commit of `next/*` is never released.
 - **No tag is pushed by hand**: CI makes them.
 - **The version is computed from the commits' types**: `feat` bumps the minor, `fix` and `perf`
   the patch, a `!` after the type or a `BREAKING CHANGE:` footer the major, each one level less

@@ -1,5 +1,6 @@
 # A release (docs/releases.md): main moves forward to a commit of dev, never a squash nor a merge
-# of its own, then ci.yml builds and publishes it as the stable release.
+# of its own, then ci.yml builds and publishes it as the stable release. A commit of next/X.Y is
+# never released (docs/releases.md, "The next version").
 name: release
 
 on:
@@ -49,7 +50,8 @@ jobs:
           main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           commit=$COMMIT
           if [ "$commit" = dev ]; then commit=$dev; fi
-          # On dev: dev is the commit, or ahead of it.
+          # On dev: dev is the commit, or ahead of it. A commit of next/X.Y is not, and is refused
+          # here: next reaches dev by a squash only, a commit of its own.
           if ! status=$(gh api "repos/$GH_REPO/compare/$commit...$dev" --jq .status); then
             echo "::error::$commit is not a commit of $GH_REPO: nothing was released."
             exit 1

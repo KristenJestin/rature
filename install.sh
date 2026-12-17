@@ -5,6 +5,7 @@
 #   … | sh -s -- --channel beta
 #   … | sh -s -- --channel alpha --branch feat/12-search
 #   … | sh -s -- --version 0.2.0-beta.12
+#   … | sh -s -- --version 0.3.0-next.4   a build of the next version, next/X.Y: no channel offers it
 #   ./install.sh [options]            the same from a clone
 # The archive's SHA-256 sum is checked before anything is installed; `rt` is a link to `rature`.
 # The launcher's entry and icon go to $XDG_DATA_HOME. `RATURE_RELEASES` names another place of
@@ -20,7 +21,8 @@ application launcher. Run it again to update.
   install.sh                                  the latest stable release
   install.sh --channel beta                   the beta published last
   install.sh --channel alpha --branch <name>  the highest alpha of a branch
-  install.sh --version X.Y.Z[-pre]            that release exactly, of any channel
+  install.sh --version X.Y.Z[-pre]            that release exactly, of any channel, or a build
+                                              of the next version (X.Y.0-next.N)
   install.sh --no-rt                          without the rt link
   install.sh --uninstall                      remove what it installed (config and state are kept)
   install.sh --help                           this help
