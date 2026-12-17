@@ -3,17 +3,18 @@ name: ci
 on:
   pull_request:
   push:
-    # A feature branch's pushes are verified, then published as its alpha (`publish`).
-    branches: [main, dev, "feat/**", "fix/**"]
+    # A feature branch's pushes are verified, then published as its alpha (`publish`); the next
+    # version's (next/X.Y) as its pre-release, -next.N.
+    branches: [main, dev, "next/*", "feat/**", "fix/**"]
   workflow_dispatch:
 
 # A push makes the runs of the same ref's older pushes useless: they are cancelled, so that the
-# queue holds only what is current. Not on dev and main, whose runs publish: a run there is never
-# cancelled once it runs. One still waiting is, by GitHub, when a newer run of the ref is queued:
+# queue holds only what is current. Not on dev, main and a next line, whose runs publish a version
+# that follows the line: a run there is never cancelled once it runs. One still waiting is, by GitHub, when a newer run of the ref is queued:
 # its commit gets no build, and the newer run publishes the branch's tip.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/next/') }}
 
 env:
   # The crate's rust-version (Cargo.toml).
@@ -61,9 +62,10 @@ jobs:
   # `build` runs the branch's code with a token that can only read; `publish`, once `verify`
   # passed on the pushed commit, runs none of it and alone may write the releases and the tags.
   # main is built when the `release` workflow (release.yml) starts this one on it: the ref it
-  # moved with its own token started no push run.
+  # moved with its own token started no push run. So is next/X.Y once forward.yml merged dev into
+  # it.
   build:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/next/')))
     # Old enough a C library (glibc 2.35) that the binary runs on current Arch and Debian stable.
     runs-on: ubuntu-22.04
     permissions:
@@ -102,10 +104,15 @@ jobs:
               fi
               ;;
             dev) channel=beta ;;
+            # The version after dev's says its own channel; its version is computed as a
+            # pre-release, the "beta" of version.sh, which names it -next.N on next/X.Y.
+            next/*) channel=next ;;
             *) channel=alpha ;;
           esac
+          computed=$channel
+          if [ "$channel" = next ]; then computed=beta; fi
           status=0
-          version=$(tools/version.sh "$channel" --branch "$GITHUB_REF_NAME" --at "$at") || status=$?
+          version=$(tools/version.sh "$computed" --branch "$GITHUB_REF_NAME" --at "$at") || status=$?
           # 3, on every channel: nothing was committed since the last stable release, whose own
           # commit this is (its stable run again, or dev or a branch still at it).
           [ "$status" -ne 3 ] || skip "$GITHUB_SHA is the last stable release's own commit, nothing was committed since"
@@ -149,6 +156,10 @@ jobs:
           # The install.sh of this very commit.
           install="curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh | sh -s -- --channel $CHANNEL"
           if [ "$CHANNEL" = alpha ]; then install="$install --branch '$GITHUB_REF_NAME'"; fi
+          # No channel offers the next version's builds: this very version.
+          if [ "$CHANNEL" = next ]; then
+            install="curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh | sh -s -- --version $VERSION"
+          fi
           {
             echo "Rature $VERSION, $CHANNEL, built from ${GITHUB_SHA:0:12}."
             echo
