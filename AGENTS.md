@@ -43,7 +43,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `canvas_cli.rs` | `rature canvas`: a canvas read, changed and made from the command line, no window; its arguments, its `--help` (every operation with an example), `read` with `--ids` and `--summary`; JSON on stdout, an error on stderr ending with its code (`[stale]`), exit 1 (2 for a wrong command line); a regular `.canvas` file only, with the user's rights |
 | `canvas_cli_edit.rs` | `rature canvas edit` and `create`: OPS (a JSON array of operations by id, or stdin) checked before any file is read, then applied all or none on the disk's canvas under its lock, written once through `canvas_board`; an operation for each change the window makes, a group moved carrying the cards inside it; a dropped image's size |
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
-| `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them |
+| `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
@@ -63,10 +63,12 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `cache.rs` | Results worked out off the main thread (a diagram, a code block's colours), keyed by their source: pending, done or failed |
 | `diff.rs` | "What changed": the file against the file as last read, block by block, word by word inside a changed paragraph |
 | `drafts.rs` | Blank notes not saved yet: a Markdown file each in the state folder's `drafts/`, named "Untitled", "Untitled 2"..., listed, dropped when empty, saved at the path the save dialog gives |
-| `fsio.rs` | Writes of the files Rature shows and keeps: atomic, never over another program's write, through a link to its file |
+| `fsio.rs` | Writes of the files Rature shows and keeps: atomic, never over another program's write, through a link to its file; a file or folder made, renamed (`renameat2`, never over a name) or removed through the folder it is in, opened |
+| `files.rs` | What the tree makes, renames and deletes: a name checked and refused in place, then written through its folder opened and checked to be inside the folder shown, never over anything, never on a pipe or a device |
+| `trash.rs` | The freedesktop home trash (`$XDG_DATA_HOME/Trash`): `files/` and `info/*.trashinfo`; on another file system, refused so that the window asks before deleting for good |
 | `state.rs` | What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, written by a thread of its own |
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |
-| `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files |
+| `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files; its `+` button and right-click menu, a name typed in place, `F2` and `Delete` |
 | `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open |
 | `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional |
