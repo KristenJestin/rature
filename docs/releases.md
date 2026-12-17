@@ -7,23 +7,33 @@ Flottille's (KristenJestin/flottille, `docs/releases.md`).
 | Branch | Channel | Version (example) | Published as |
 |---|---|---|---|
 | `main` | stable | `0.2.0` | release `v0.2.0`, latest |
-| `dev` | beta | `0.2.0-beta.12` | pre-release `v0.2.0-beta.12` |
+| `dev` | beta | `0.2.0-beta.12` | pre-release `v0.2.0-beta.12`, the last ten of a version kept |
+| `stable/X.Y` | rc (no channel of `install.sh` offers it: `--version`) | `0.2.1-rc.1`, then `0.2.1` | a pre-release per push; its release on a tag, latest when above the latest (see "Stable lines") |
 | `next/X.Y` | next (no channel of `install.sh` offers it: `--version`) | `0.3.0-next.7` | a pre-release per push and per merge of `dev` (see "The next version") |
-| `feat/*`, `fix/*` | alpha | `0.2.0-alpha.feat-12-search.4` | a pre-release per push, all deleted with the branch |
+| `feat/*`, `fix/*` | alpha | `0.2.0-alpha.feat-12-search.4` | a pre-release per push to its pull request, once that run's `verify` passed, all deleted with the branch |
 
 Nothing is published anywhere but GitHub's releases of the repository. A published version is
 never replaced, its tag never moved nor its files changed: each build is its own release, an
 alpha's too.
 
-Each line has a pre-release name of its own: `-beta.N` is `dev`'s alone, `-next.N` the next
-version's. The beta channel reads `-beta.` releases only, so a next build never takes it over,
-and the two never publish the same version.
+Each line has a pre-release name of its own: `-beta.N` is `dev`'s alone, `-rc.N` a stable
+line's (a release candidate), `-next.N` the next version's. The beta channel reads `-beta.`
+releases only, so a line's build never takes it over, and two lines never publish the same
+version. `rature --version` says the line's own channel, `rc` or `next`.
 
 ## Branches
 
-`dev` is the default and integration branch. Branches start from `origin/dev` and reach it by
-squash. `main` only gets releases, and stays an ancestor of `dev`. `next/X.Y`, when there is
-one, is the version after `dev`'s (see "The next version").
+| Branch | What it is |
+|---|---|
+| `main` | the latest stable released |
+| `stable/X.Y` | the fix line of a released `X.Y` (see "Stable lines") |
+| `dev` | the default and integration branch, the next version |
+| `next/X.Y` | the version after `dev`'s, started early (see "The next version") |
+| `feat/<n>-<topic>`, `fix/<n>-<topic>` | an issue, from the branch its pull request targets; no push run of its own: its pull request's run judges it and publishes its alphas |
+
+Branches start from `origin/dev` and reach it by squash of a pull request, the only way into
+`dev`. `main` only gets releases, and stays an ancestor of `dev`. `stable/*` takes pull requests
+only, merged by squash; `next/*` too, but for the merges forward of `dev`.
 
 ## First publication
 
@@ -46,18 +56,39 @@ fast-forward), and is then that very commit.
   (`gh workflow run release.yml --ref dev`, or "Run workflow" from `dev`), with the commit of
   `dev` to release as its input, a full SHA or `dev` for its head (the default). Once `main` is
   the pull request's head, GitHub shows it merged.
-- **What it checks**: it runs from `dev` only; the input is a full SHA or `dev`; the commit is on
-  `dev`; `main` is its ancestor. Then it moves `main` through GitHub's API, not forced, so GitHub
-  refuses anything but a fast-forward. Any of these refused, nothing moves and the run fails,
-  saying why. Its job runs no code of any branch: no checkout, no git, only `gh`.
+- **What it checks**: it runs from `dev` only; its input `branch` is `dev` (the default) or a
+  stable line `stable/X.Y`, never `next/*`; the commit is a full SHA or that branch's name; the
+  commit is on that branch; for `dev`, `main` is its ancestor. Then it moves `main` through
+  GitHub's API, not forced, so GitHub refuses anything but a fast-forward. Any of these refused,
+  nothing moves and the run fails, saying why. Its job runs no code of any branch: no checkout, no
+  git, only `gh`, the inputs reaching its script through its environment only.
 - **Then the stable build**: a ref moved with the workflow's own token starts no `push` run, so
   the `release` workflow starts `ci.yml` on `main` itself. Run again when `main` is already the
   commit, it moves nothing and builds again, which publishes nothing already published.
+- **`main` is not verified twice.** The commit released is a commit of `dev`, whose own push run
+  verified it already: on `main`, the job `verified-on-dev` asks GitHub's API, with a token that
+  can only read, for a run of `ci.yml` on that very commit, pushed to `dev`, that succeeded (a run
+  succeeds only when its `verify` passed). Found, `verify` is skipped on `main`. Not found (no such
+  run, a failed one, an error of the API), `verify` runs on `main` itself. `publish` runs only
+  when `verify` passed in the run, or was skipped because that run on `dev` was found: never on a
+  commit no `verify` passed on.
+- **A stable line's commit** (`gh workflow run release.yml --ref dev -f branch=stable/0.2 -f
+  commit=stable/0.2`, or a full SHA of the line) **is tagged, and `main` does not move**. The
+  version is the one of that commit's release candidate, which CI published on its push once its
+  `verify` passed (`v0.2.1-rc.1` releases `0.2.1`): a commit without one is refused, and so is a
+  commit that is the candidate of two versions. The workflow makes the annotated tag `v0.2.1` on
+  it, its message naming the line (`stable/0.2`), through GitHub's API (a ref made, never one
+  moved: a tag of that name on another commit is refused), then starts `ci.yml` on the tag, which
+  builds and publishes it (see "What CI does"). Run again when the tag is there on that commit, it
+  makes nothing and starts the build again. On the tag, `verified-on-dev` asks for the successful
+  push run of that commit on its line.
 - **The tag `vX.Y.Z` is put on the released commit**, the same on `main` and on `dev`.
 - **The stable version is the one `dev` already had**: its beta's without the pre-release
   (`0.2.0-beta.12` releases `0.2.0`). Its changelog lists the commits of `dev` since the previous
   stable tag.
-- A push to `main` that is not a commit of `dev` publishes nothing and fails its run.
+- A push to `main` that is not a commit of `dev` publishes nothing and fails its run. So does a
+  run on a tag `vX.Y.Z` whose commit is not on `stable/X.Y`, or has no release candidate of
+  `X.Y.Z` (`-rc.N`).
 - **A commit of `next/*` is never released**: it is not a commit of `dev`, which `next/X.Y`
   reaches by a squash only.
 
@@ -67,7 +98,8 @@ fast-forward), and is then that very commit.
 by default:
 
 - **It counts from the last release**: the highest stable tag `vX.Y.Z`, compared as versions,
-  from its own commit on. Pre-release tags do not count. Without a stable tag, from `0.0.0` and
+  but the releases of the stable lines (below), from its own commit on. Pre-release tags do not
+  count. Without a stable tag, from `0.0.0` and
   the first commit. When nothing was committed since, the commit is the release's own: every
   channel exits 3, printing nothing, and CI publishes nothing (a beta or an alpha of it would be
   the next version, on the commit already released).
@@ -80,6 +112,20 @@ by default:
   value below it, or not `X.Y.Z`, makes `tools/version.sh` exit 1 naming the commit, and so fails
   the build. The squash that brought CI into `dev` ends with `Release-As: 0.1.0`: the first
   release is `0.1.0`.
+- **Above every stable line.** A version of `dev` (and of its branches) is never at or below a
+  release a stable line made: when it would be, it is the next minor above the highest of them,
+  so a `v0.2.1` made on `stable/0.2` never makes `dev` compute `0.2.x`. A stable line's releases
+  are told from `dev`'s by their tag, annotated and naming the line (`release.yml` makes it so);
+  `dev`'s are the lightweight tags `publish` makes.
+- **On a stable line `stable/X.Y`**, it counts from the highest `vX.Y.*` tag of the line's own
+  history (the one it started from, or its latest release), and only the patch moves, whatever
+  the commits say: `X.Y.(P+1)-rc.N`, then `X.Y.(P+1)`. The patch is also above every `vX.Y.*`
+  tag out of its history (a `v0.2.1` that `dev` released makes the line `0.2.2`), so a line never
+  takes a version `dev` released. `Release-As` is refused there (exit 1, naming the commit). A
+  branch named `stable/X.Y` with no `vX.Y.*` tag in its history is refused (exit 1). **A line with
+  no commit since its tag publishes nothing**: just cut, or right after its release, every
+  channel exits 3, and CI's push run skips. A branch named otherwise (`stable/0.2.1`) is no
+  line, and computes as `dev`.
 - **First parents only**: the commits counted, the types that bump and the changelog follow the
   build's own line, a merge being one commit of it.
 - **The beta and alpha numbers** count those commits: each squash into `dev` makes the next beta,
@@ -101,42 +147,142 @@ by default:
   commits as before, or as few as an earlier push), nothing is published: the release stays the
   former commit's until a push gives a version not yet published.
 
-`tools/changelog.sh [--at <rev> | <range>]` lists the Angular commits since the last release,
-grouped (breaking changes, features, fixes, performance, other), `- **<scope>**: <subject>`, in
-the commits' own language.
+`tools/changelog.sh [--at <rev>] [--branch <name>] | <range>` lists the Angular commits since
+the last release (of the line, with `--branch stable/X.Y`), grouped (breaking changes, features,
+fixes, performance, other), `- **<scope>**: <subject>`, in the commits' own language.
+
+`tools/commit-message.sh <file>` checks one message, its first line not a comment (a pull
+request's title); `tools/commit-message.sh --range <a..b|sha> [<rev-list argument>...]` every
+commit `git rev-list` gives. The rule is AGENTS.md's ("Commits"): `<type>(<scope>): <subject>`, a
+type of its list, a scope of its closed list always (read from its `- Scopes:` line: a new scope
+is added there in the same pull request), `!` for a breaking change, the subject starting
+lowercase, ending without a period, 72 characters at most. Git's own `Merge …` and `Revert …`
+pass. Only new commits are checked: the history before it stays as it is. As in Flottille, the
+length counts the ` (#n)` GitHub adds to a squash's subject on `dev`, so a title within six
+characters of the limit makes the push run of `dev` fail its `commit-messages` (and `main` then
+runs `verify` itself): keep titles a little shorter.
 
 `Cargo.toml` keeps its own version. CI gives the computed one to the build
 (`RATURE_BUILD_VERSION` and `RATURE_BUILD_CHANNEL`, read by `build.rs`).
 `rature --version` says the version, the channel and the commit:
-`rature 0.2.0-beta.12 (beta, 3f2a9c1d7b44)`; a build of `next/X.Y` says `next`
-(`rature 0.3.0-next.7 (next, 3f2a9c1d7b44)`). A build CI did not make is `local`:
+`rature 0.2.0-beta.12 (beta, 3f2a9c1d7b44)`; a build of `stable/X.Y` says `rc`
+(`rature 0.2.1-rc.1 (rc, 3f2a9c1d7b44)`), one of `next/X.Y` says `next`
+(`rature 0.3.0-next.7 (next, 3f2a9c1d7b44)`), a line's release `stable`. A build CI did not make is `local`:
 `rature 0.1.0 (local, 3f2a9c1d7b44)`.
 
 ## What CI does
 
-`.github/workflows/ci.yml` runs on every pull request, on a push to `main`, `dev`, `next/*`,
-`feat/**` and `fix/**`, and by hand. A newer push cancels the older runs of its ref. On `dev`,
-`main` and `next/*`, whose runs publish, a run that started is never cancelled, but one still waiting is, by GitHub,
-when a newer one is queued: its commit gets no build, and the newer run publishes the tip.
+`.github/workflows/ci.yml` runs on every pull request, on a push to `main`, `dev`, `stable/*`
+and `next/*`, and by hand (the `release`, `forward` and `backport` workflows start it). **A push
+to a `feat/**` or `fix/**` branch runs nothing**: its pull request's run is its run, so that a
+commit is judged once. A newer push cancels the older runs of its ref. On `dev`, `main`,
+`stable/*`, `next/*` and a line's release tag, whose runs publish, a run that started is never
+cancelled, but one still waiting is, by GitHub, when a newer one is queued: its commit gets no
+build, and the newer run publishes the tip.
 
-- **`verify`**: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and
-  `cargo test --locked`, on Rust 1.95. No test opens a window.
-- **`build`**, on a push (and on `main` when the `release` workflow starts it, on `next/X.Y` when
-  `forward.yml` does): with a token that can only read, on Ubuntu 22.04, old enough a C library
+### What CI checks
+
+- **`commit-messages`**: on a pull request, its commits and its title (which its squash takes
+  as its subject) by `tools/commit-message.sh`; on a push to `dev`, `stable/*` or `next/*`, the
+  commits pushed (`before..after`). The first push of a branch, which has no `before`, checks the
+  commits it holds that no other branch of the repository holds, rather than the whole history,
+  two of whose earliest subjects start with a capital. Not on `main`, nor on a pull request into
+  it, nor on a run started by hand or by a workflow: what they build was judged on its push.
+- **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
+  -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
+  runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy
+  --all-targets` compiles whole already, tests included, so running only the tests a pull request
+  touches would save the tests' run, not their build. Flottille's selection of tests
+  (`.github/scripts/pr-tests.sh`) serves its many crates and test binaries, which Rature has not.
+  A pull request reads the caches the pushes write and writes none (`save-if`): its own would be
+  read by it alone and evict theirs from the repository's 10 GB.
+- **`verified-on-dev`**, on `main` and on a line's release tag only (see "Releasing"): `verify` is
+  skipped there when the same commit's push run on `dev` (or on `stable/X.Y`, for its tag)
+  succeeded.
+
+### What CI publishes
+
+On a push to `dev`, `stable/*` or `next/*`, on `main` or a line's release tag when the `release`
+workflow starts it, and on `next/X.Y` when `forward.yml` does, `ci.yml` runs two jobs beside its
+checks. **A pull request from a branch of this repository named `feat/…` or `fix/…` runs them
+too**, for its alpha, on the pull request's **head** commit and branch, not on the merge commit
+GitHub makes for the tests (`alpha` decides it: a fork's token cannot write, and a branch of
+another name, `ci/…` or `backport/…`, has no alpha). As in Flottille, the alpha is built from
+the head while the run's `verify` judged GitHub's merge of it with the base, so an alpha whose
+base moved since is not exactly the code verified.
+
+- **`build`**: with a token that can only read, on Ubuntu 22.04, old enough a C library
   (glibc 2.35) that the binary runs on current Arch and Debian stable. It computes the channel
-  (`main` stable, `dev` beta, `next/*` next, any other branch alpha) and the version, builds with `cargo build --release --locked`, packages with
-  `tools/package.sh` and writes the notes: the version, the channel, the commit, the install
-  line (on `next/X.Y`, of that very version, with `--version`), the window's system libraries
-  and the changelog. A branch whose name holds another
-  character than ASCII letters, digits and `._/-` fails the run, and nothing is published: the
-  name goes as it is into the notes and the API's addresses.
-- **`publish`**, once `verify` and `build` passed: the only job that writes. It runs no code of
-  the repository, no git, only `gh`. It reads the branch's tip again first: a branch that moved
-  or was deleted publishes nothing. A version already published stays as it is; a draft left by a
-  failed upload is made again. Stable releases are marked latest, the others pre-releases.
+  (`main` stable, `dev` beta, `stable/*` rc, `next/*` next, a pull request's branch alpha, a
+  line's release tag stable) and the version, builds with `cargo build --release --locked`,
+  packages with `tools/package.sh` and writes the notes: the version, the channel, the commit,
+  the install line (on `stable/X.Y`, `next/X.Y` and a line's release, of that very version, with
+  `--version`), the window's system libraries and the changelog. A branch whose name holds
+  another character than ASCII letters, digits and `._/-` fails the run, and nothing is
+  published: the name goes as it is into the notes and the API's addresses. On a line's release
+  tag `vX.Y.Z`, it checks that the commit is on `stable/X.Y` and holds a release candidate of
+  `X.Y.Z`, and its changelog lists the line's commits since the line's previous tag.
+- **`publish`**, the only job that writes, once `build` passed and `verify` passed in the run, or
+  was skipped because `verified-on-dev` found the commit's successful push run: **never on a
+  commit no `verify` passed on**; for an alpha, the pull request's own `verify`. It runs no code of
+  the repository, no git, only `gh`. It reads the branch's tip (or the tag's commit) again first:
+  a branch that moved or was deleted publishes nothing. A version already published stays as it
+  is; a draft left by a failed upload is made again. `main`'s release is marked latest; **a line's
+  release is marked latest when its version is above the release marked latest** (the newest
+  line's fix reaches the stable channel), never when below (an older line's would take the channel
+  back); when the API does not say which is latest, nothing is published and the run fails: run
+  it again. Every other build is a pre-release, never latest.
 
 `.github/workflows/alpha-cleanup.yml` deletes a branch's alphas, with their tags, when the branch
 is deleted. `.github/workflows/forward.yml` merges `dev` into `next/*` (see "The next version").
+
+**The betas are pruned**: one is published per squash into `dev`.
+`.github/workflows/beta-cleanup.yml`, a workflow of its own, keeps the **last ten betas of each
+version** (`vX.Y.Z-beta.N`, by `N`) and deletes the older, each with its tag (`gh release delete
+--cleanup-tag`). It is never a job of `ci.yml`: a failure (a deletion the settings refuse) or a
+cancellation there would fail the push run of `dev` that `verified-on-dev` reads. It runs every six
+hours and by hand, and **deletes at most thirty betas per run, two seconds apart** (each is two
+writes, and GitHub's secondary rate limit refuses a burst), so a pile drains over a few runs. It
+holds the token that deletes releases and nothing else (no checkout, no action, nothing of a
+branch), and names the pre-releases whose tag is `v<X.Y.Z>-beta.<N>` and no other: **a release, a
+release candidate, a next build or an alpha is never deleted by it**. A version is counted from
+the commits, not from the tags, so pruning moves no number.
+
+## Stable lines
+
+- **`stable/X.Y` is made from the tag `vX.Y.0` (or the latest `vX.Y.*`) only when a fix must
+  reach a released `X.Y`**: `git push origin vX.Y.0^{commit}:refs/heads/stable/X.Y`, by the
+  maintainer. The tag must hold this `ci.yml`: a line runs its own commit's workflows, and an
+  older `ci.yml` builds a line's push as an alpha and no tag at all. Only the latest line is
+  meant to be kept: it is deleted when `X.(Y+1).0` is released. The machinery counts several
+  lines at once right; the policy is what keeps one.
+- **It receives only backports of fixes already merged into `dev`**: nothing reaches a line
+  that is not in `dev`. Its versions and its release: "The version" and "Releasing" above.
+- **A backport by label.** A pull request into `dev` labelled `backport X.Y`, once merged, is
+  brought by `.github/workflows/backport.yml`, started by the push of its squash to `dev`, which
+  finds the pull request of that commit and reads its labels; a label added after the merge is
+  brought by starting it by hand, `gh workflow run backport.yml --ref dev -f pr=<number>`. It does
+  not use `pull_request_target`, which would run with a write token on a pull request's event, and
+  which GitHub blocks in a public repository unless an Actions policy allows it. It makes the
+  cherry-pick of the squash (`-x`: its message ends with where it was picked from) on
+  `backport/<pr>-X.Y` from `stable/X.Y`, and a pull request into the line, titled as the one it
+  brings, merged by squash. A pull request opened with the workflow's token starts no run of its
+  own, so the workflow starts `ci.yml` on the branch, whose `verify` and `commit-messages` are the
+  checks of the pull request's head. When the pick does not apply, a comment on the pull request
+  merged says so, and nothing is opened. Run again after a failure, it finishes what was left: a
+  branch made whose pull request was not is given it, and the work branch
+  `backport-work/<pr>-X.Y` of a run cut short is deleted first. Its job holds a token that writes
+  the repository and runs no code of any branch: no checkout, no git, the cherry-pick made through
+  GitHub's API (a commit with the line's files on the squash's parent, the squash merged into it,
+  the files that gives put on the line's tip), the pull request's number, squash, title and labels
+  read from the API, never from the event.
+- **A backport by hand**, when the pick does not apply: `git switch -c backport/<pr>-X.Y
+  origin/stable/X.Y`, `git cherry-pick -x <squash>`, the conflicts solved, `git push -u origin
+  backport/<pr>-X.Y`, and a pull request into `stable/X.Y`, titled as the one it brings, merged by
+  squash.
+- **Releasing the line**: once the pull request is merged and the push run of `stable/X.Y`
+  published its `-rc.N` (its `verify` passed), `gh workflow run release.yml --ref dev -f
+  branch=stable/X.Y -f commit=stable/X.Y` (see "Releasing").
 
 ## The next version
 
@@ -168,13 +314,34 @@ is deleted. `.github/workflows/forward.yml` merges `dev` into `next/*` (see "The
 
 ## GitHub settings
 
-The workflows cannot set this; the maintainer does, once, in the repository's settings:
+The workflows cannot set these; the maintainer does, once, in the repository's settings
+(Settings → Rules → Rulesets, each one *Active*, its bypass list the repository's admin only):
 
-- **`next/*`**: a ruleset blocking force-push and deletion, **and nothing else**. Pull requests
-  are not required there: `forward.yml` merges `dev` into it through the API, and requiring pull
-  requests with a bypass for GitHub Actions would let every workflow holding `contents: write`
-  write `next/*`. Its pull requests are reviewed as any other; the forward ones are merged with a
-  merge commit, the others by squash.
+- **`main`** (target `main`): *Restrict deletions* and *Block force pushes*, nothing else. It
+  moves forward by the `release` workflow alone, never by a pull request: requiring pull requests
+  there would refuse that move.
+- **`dev`** (target `dev`): *Restrict deletions*, *Block force pushes*, *Require a pull request
+  before merging* with *Allowed merge methods* squash only, and *Require status checks to pass*:
+  `verify` and `commit-messages`.
+- **`stable/*`** (target pattern `stable/*`): the same as `dev`: deletion (a line ends by being
+  deleted by the maintainer, as admin) and force-push blocked, pull requests required, squash
+  only, `verify` and `commit-messages` required.
+- **`next/*`** (target pattern `next/*`): *Restrict deletions* and *Block force pushes*, **and
+  nothing else**. Pull requests are not required there: `forward.yml` merges `dev` into it
+  through the API, and requiring pull requests with a bypass for GitHub Actions would let every
+  workflow holding `contents: write` write `next/*`. Its pull requests are reviewed as any other;
+  the forward ones are merged with a merge commit, the others by squash.
+- **Tags `v*`, but the alphas' and the betas'** (a tag ruleset, target `refs/tags/v*`, excluding
+  `refs/tags/v*-alpha.*` and `refs/tags/v*-beta.*`): *Restrict updates* and *Restrict
+  deletions*. The exclusions are the tags the workflows delete: `alpha-cleanup.yml` a branch's
+  alphas, `beta-cleanup.yml` the betas beyond the last ten of a version; a release, a release
+  candidate and a next build stay protected. **Creating a tag is not restricted**: a personal
+  repository cannot give GitHub Actions a bypass, and CI creates the tags of every build (and
+  `release.yml` a line's).
+- **Labels** `backport X.Y`, one per line kept (`gh label create 'backport 0.2'`), made with the
+  line.
+- **Settings → General → Pull Requests**: *Allow squash merging* on, and *Allow merge commits* on
+  for the forward pull requests into `next/*` (the rulesets keep `dev` and `stable/*` squash only).
 
 ## The archive
 
@@ -191,6 +358,7 @@ curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --channel alpha --branch feat/12-search
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.2.0-beta.12
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.3.0-next.7
+curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.2.1-rc.1
 ```
 
 `main` has an `install.sh` once the first stable release is out; until then take `dev`'s, or
@@ -208,8 +376,8 @@ last line, so a download cut short runs nothing. It follows Flottille's `install
     `*-alpha.<slug>.<n>` of the 100 newest releases, the slug made as CI makes it and matched
     whole, so `feat-a` never takes `feat-a-b`'s. A branch without one is said.
   - `--version X.Y.Z[-pre]`: that release exactly, of any channel (a next build's
-    `X.Y.0-next.N` too, which no channel offers), checked as a version before it
-    goes into an address, and refused with `--channel` or `--branch`. One that is not there is
+    `X.Y.0-next.N` and a line's release candidate `X.Y.Z-rc.N` too, which no channel offers),
+    checked as a version before it goes into an address, and refused with `--channel` or `--branch`. One that is not there is
     said with up to five close versions.
 
   `--branch` goes with `--channel alpha` only. An option without its value, or an unknown one,
@@ -244,8 +412,8 @@ shell).
 
 The version and changelog scripts were tried by hand on throwaway repositories, no test of them
 is committed; the archive is made from a binary, and `install.sh` runs against a fake API. What
-cannot run off GitHub is the workflows themselves: a `feat/` push publishing an alpha, a second
-one the next beside it; deleting the branch removing them; the first squash into `dev`
+cannot run off GitHub is the workflows themselves: deleting a branch removing its alphas; the
+first squash into `dev`
 publishing `0.1.0-beta.N`; the first `release` run moving `main` with the workflow's token, the
 pull request shown merged, `ci.yml` started on `main`, `v0.1.0` tagged on the commit released
 and marked latest, its binary starting without Rust; a run from another branch or of a commit
@@ -255,3 +423,19 @@ the curl lines installing the stable, a beta and a branch's alpha on a machine w
 `next/0.2` publishing `v0.2.0-next.N`, a pre-release never latest; the first push to `dev` after
 it merged forward into `next/0.2` and `ci.yml` started there; a conflict opening its
 `forward/` pull request, and a later push waiting for it.
+
+For the pull requests: a push to a `feat/` branch running nothing; its pull request's run
+checking the commits and the title, and publishing the alpha from `pull_request` with the job's
+token, from the head commit, only once its `verify` passed; a second push publishing the next
+alpha beside the first; a fork's pull request and a `ci/` branch's publishing none. For
+`verified-on-dev`: the first release finding the push run of `dev` through the API and skipping
+`verify` on `main`, and a commit without one running it. For a stable line: its first push
+publishing nothing (no commit since its tag), the push of a backport publishing `-rc.1`; the
+first `release` run on a line making the annotated tag through the API, starting `ci.yml` on the
+tag, `verified-on-dev` finding the line's run, the release marked latest only when above. For the
+backports: the first label `backport X.Y` bringing the squash on its push, the cherry-pick through
+the API, its pull request and the `ci.yml` it starts taken as that pull request's checks, a pick
+that does not apply commented on. For the betas: `beta-cleanup.yml` deleting with the job's token
+under the tag ruleset, which must let it. The rulesets themselves are the maintainer's to set
+("GitHub settings"). The version, changelog and commit-message scripts, and `ci.yml`'s version
+step, were run by hand on throwaway repositories for this; none of these checks is committed.
