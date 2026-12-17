@@ -170,7 +170,9 @@ rature --version    # the version, its channel and its commit
 The window opens and the terminal is given back. There is one window per user: opening another
 file, or a blank note, while Rature runs sends it to that window. Started without a file (from
 the launcher, say), Rature opens the draft written last if one is kept, else lists the drafts and
-the recent files and folders, with a new note and buttons to the desktop's file chooser.
+the recent files and folders, with a new note and buttons to the desktop's file chooser. With a
+file open, the bar's "Open" menu, beside the path, offers the same: the drafts, the recent files
+and folders (the one shown left out), a new note, and a file or a folder through the chooser.
 
 ## Keys
 
@@ -201,6 +203,7 @@ the recent files and folders, with a new note and buttons to the desktop's file 
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
+| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser; close |
 
 **What changed** (with `changes = true`)
 
