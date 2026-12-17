@@ -1,5 +1,9 @@
 //! A folder's tree, beside the reader: what `.gitignore` hides is not there, it follows the
 //! folder as files come and go, and a dot marks a Markdown file changed since it was last read.
+//!
+//! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
+//! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
+//! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,17 +14,32 @@ use gpui_kit::*;
 
 use std::f32::consts::FRAC_PI_2;
 
+use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
 use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
+use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing};
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
-use gpui_design_system::{Icon, Menu, Type, icon, palette, selectable, space};
+use gpui_design_system::{Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space};
+use gpui_kit::base::input::{Input, InputEvent, InputState};
 
-actions!(tree, [Down, Up, Open, Close, First, Last]);
+actions!(
+    tree,
+    [
+        Down, Up, Open, Close, First, Last, Rename, Delete, CancelName
+    ]
+);
+
+/// What the "+" button and a right click on a folder make, in that order.
+const NEW: [(&str, &str, Icon, Kind); 3] = [
+    ("new-note", "New note", icons::NEW_NOTE, Kind::Note),
+    ("new-canvas", "New canvas", icons::NEW_CANVAS, Kind::Canvas),
+    ("new-folder", "New folder", icons::NEW_FOLDER, Kind::Folder),
+];
 
 /// A row's height, which the highlight of the file being read is placed by.
 const ROW: f32 = 28.;
@@ -39,11 +58,51 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", Close, at),
         KeyBinding::new("g g", First, at),
         KeyBinding::new("shift-g", Last, at),
+        KeyBinding::new("f2", Rename, at),
+        KeyBinding::new("delete", Delete, at),
+        // The field's own Escape lets go of nothing first: the name typed is then let go.
+        KeyBinding::new("escape", CancelName, Some("TreeName")),
     ]);
 }
 
 pub enum TreeEvent {
     Open(PathBuf),
+    /// A note or a canvas was made: to be opened, a note to be written in.
+    Created(PathBuf, Kind),
+    /// `from` is to be named `name`: the window lets go of what it writes in it first, then
+    /// renames it and tells the tree ([`Tree::renamed`], [`Tree::refuse`]).
+    Rename {
+        from: PathBuf,
+        name: String,
+    },
+    /// `path` is to be deleted, once the window has asked.
+    Delete(PathBuf),
+}
+
+/// What a name is being typed for.
+#[derive(Clone)]
+enum Named {
+    /// A new note, canvas or folder, in this folder.
+    New(Kind, PathBuf),
+    Rename(PathBuf),
+}
+
+/// A name typed in place, in the tree's rows, and why it cannot be one, if it cannot.
+struct Naming {
+    named: Named,
+    field: Entity<InputState>,
+    error: Option<String>,
+    /// The field lost the keys to a click elsewhere: what follows leaves them there.
+    blurred: bool,
+    _subscription: Subscription,
+}
+
+/// What a menu entry of the tree does.
+#[derive(Clone)]
+enum Act {
+    New(Kind, PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
 }
 
 impl EventEmitter<TreeEvent> for Tree {}
@@ -74,6 +133,11 @@ pub struct Tree {
     /// What can be done with the folder itself, from the header: its "⋯" button, or a click on
     /// its name.
     actions: Entity<Menu>,
+    /// The header's "+": a note, a canvas or a folder made in the folder selected.
+    add: Entity<Menu>,
+    /// The menu a right click opened: where, and on which row (none: the folder shown).
+    context: Option<(Point<Pixels>, Option<Entry>)>,
+    naming: Option<Naming>,
 }
 
 impl Tree {
@@ -99,6 +163,8 @@ impl Tree {
             }
         };
         let actions = cx.new(|cx| folder_actions(&root, cx));
+        let tree = cx.entity().downgrade();
+        let add = cx.new(|cx| add_menu(tree, cx));
         let mut tree = Self {
             root: root.clone(),
             children: HashMap::new(),
@@ -112,6 +178,9 @@ impl Tree {
             highlight: Highlight::default(),
             watch,
             actions,
+            add,
+            context: None,
+            naming: None,
         };
         tree.load(&root, cx);
         tree.follow_open();
@@ -330,6 +399,288 @@ impl Tree {
         self.follow_open();
         cx.notify();
     }
+
+    /// The folder a new item goes in: the one selected, or the selected file's, else the folder
+    /// shown.
+    fn target_folder(&self) -> PathBuf {
+        let folder = self.selected.as_ref().and_then(|path| {
+            let dir = self.is_folder(path);
+            if dir {
+                Some(path.as_path())
+            } else {
+                path.parent()
+            }
+        });
+        match folder {
+            Some(folder) if folder.starts_with(&self.root) => folder.to_path_buf(),
+            _ => self.root.clone(),
+        }
+    }
+
+    /// Whether the tree lists `path` as a folder.
+    fn is_folder(&self, path: &Path) -> bool {
+        path == self.root
+            || path.parent().is_some_and(|parent| {
+                self.children
+                    .get(parent)
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e.dir && e.path == path)
+            })
+    }
+
+    fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        self.context = None;
+        match act {
+            Act::New(kind, folder) => self.start_naming(Named::New(kind, folder), window, cx),
+            Act::Rename(path) => self.start_naming(Named::Rename(path), window, cx),
+            Act::Delete(path) => cx.emit(TreeEvent::Delete(path)),
+        }
+        cx.notify();
+    }
+
+    fn rename_selected(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone().filter(|p| *p != self.root) {
+            self.start_naming(Named::Rename(path), window, cx);
+        }
+    }
+
+    fn delete_selected(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone().filter(|p| *p != self.root) {
+            cx.emit(TreeEvent::Delete(path));
+        }
+    }
+
+    /// A field in the rows for the name: empty for a new item, in the folder it goes in, opened;
+    /// the name it has for a rename, all but its extension selected.
+    fn start_naming(&mut self, named: Named, window: &mut Window, cx: &mut Context<Self>) {
+        self.context = None;
+        let (value, placeholder) = match &named {
+            Named::New(kind, folder) => {
+                if !self.open.contains(folder) {
+                    self.load(folder, cx);
+                    self.open.insert(folder.clone());
+                    self.follow_open();
+                }
+                (String::new(), format!("Name of the new {}", kind.noun()))
+            }
+            Named::Rename(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (name, "New name".to_string())
+            }
+        };
+        let chosen = match &named {
+            Named::Rename(path) if !self.is_folder(path) => Path::new(&value)
+                .file_stem()
+                .map_or(value.len(), |stem| stem.len()),
+            _ => value.len(),
+        };
+        let field = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder(placeholder);
+            follow_theme(&mut field, cx);
+            field.set_value(value.as_str(), window, cx);
+            field.set_selected_range(0..chosen, cx);
+            field
+        });
+        let subscription = cx.subscribe_in(
+            &field,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.check_naming(cx),
+                InputEvent::PressEnter { .. } => this.commit_naming(window, cx),
+                InputEvent::Blur => this.blurred(window, cx),
+                InputEvent::Focus => {}
+            },
+        );
+        let focus = field.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.naming = Some(Naming {
+            named,
+            field,
+            error: None,
+            blurred: false,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// What the name typed would do: the name to write (none: the one it has already), or why
+    /// it cannot be.
+    fn verdict(&self, cx: &App) -> Option<Result<Option<String>, String>> {
+        let naming = self.naming.as_ref()?;
+        let typed = naming.field.read(cx).value().to_string();
+        Some(match &naming.named {
+            Named::New(kind, folder) => files::new_name(*kind, folder, &typed).map(Some),
+            Named::Rename(path) => files::rename_to(path, &typed),
+        })
+    }
+
+    /// Said as the name is typed; an empty one only once it is given.
+    fn check_naming(&mut self, cx: &mut Context<Self>) {
+        let verdict = self.verdict(cx);
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        let empty = naming.field.read(cx).value().trim().is_empty();
+        naming.error = verdict.and_then(Result::err).filter(|_| !empty);
+        cx.notify();
+    }
+
+    /// Enter: the item is made, or the rename asked of the window; nothing is written while the
+    /// name is refused, which is said under it.
+    fn commit_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(verdict) = self.verdict(cx) else {
+            return;
+        };
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        let name = match verdict {
+            Err(why) => {
+                naming.error = Some(why);
+                return cx.notify();
+            }
+            Ok(None) => return self.end_naming(window, cx),
+            Ok(Some(name)) => name,
+        };
+        match naming.named.clone() {
+            Named::Rename(from) => cx.emit(TreeEvent::Rename { from, name }),
+            Named::New(kind, folder) => match files::create(&self.root, &folder, kind, &name) {
+                Ok(path) => {
+                    self.end_naming(window, cx);
+                    self.load(&folder, cx);
+                    self.selected = Some(path.clone());
+                    if kind == Kind::Folder {
+                        self.load(&path, cx);
+                        self.open.insert(path);
+                        self.follow_open();
+                    } else {
+                        cx.emit(TreeEvent::Created(path, kind));
+                    }
+                    self.show_selected();
+                }
+                Err(error) => self.refuse(failure(&name, &error), cx),
+            },
+        }
+        cx.notify();
+    }
+
+    /// Clicked away, as a file manager does: a name that can be given is, one that cannot is let
+    /// go with nothing written and nothing said.
+    fn blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let given = matches!(self.verdict(cx), Some(Ok(Some(_))));
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        naming.blurred = true;
+        if given {
+            self.commit_naming(window, cx);
+        }
+        // Not given, or not written: nothing is left of it.
+        if self
+            .naming
+            .as_ref()
+            .is_some_and(|n| !given || n.error.is_some())
+        {
+            self.naming = None;
+        }
+        cx.notify();
+    }
+
+    fn cancel_name(&mut self, _: &CancelName, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_naming(window, cx);
+    }
+
+    /// The field goes; the keys come back to the tree, unless the field had let go of them
+    /// already for a click elsewhere, which keeps them.
+    fn end_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.take().is_some_and(|n| !n.blurred) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The name typed could not be given: why, under it, the field left open; a field clicked
+    /// away from goes, nothing said.
+    pub fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
+        match &mut self.naming {
+            Some(naming) if naming.blurred => self.naming = None,
+            Some(naming) => naming.error = Some(why),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// `from` was renamed `to`: the rows, the folders open, the selection and the file being read
+    /// follow, listed again from the disk.
+    pub fn renamed(&mut self, from: &Path, to: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let follow = |path: &PathBuf| files::moved(path, from, to).unwrap_or(path.clone());
+        self.open = self.open.iter().map(follow).collect();
+        self.changed = self.changed.iter().map(follow).collect();
+        self.selected = self.selected.as_ref().map(follow);
+        self.current = self.current.as_ref().map(follow);
+        self.children.retain(|folder, _| !folder.starts_with(from));
+        if let Some(parent) = to.parent() {
+            self.load(parent, cx);
+        }
+        let inside: Vec<PathBuf> = self
+            .open
+            .iter()
+            .filter(|f| f.starts_with(to))
+            .cloned()
+            .collect();
+        for folder in inside {
+            self.load(&folder, cx);
+        }
+        self.follow_open();
+        self.end_naming(window, cx);
+        self.show_selected();
+    }
+
+    /// `gone` was deleted: its rows go, and the selection to its folder.
+    pub fn removed(&mut self, gone: &Path, cx: &mut Context<Self>) {
+        self.children.retain(|folder, _| !folder.starts_with(gone));
+        self.open.retain(|folder| !folder.starts_with(gone));
+        self.changed.retain(|path| !path.starts_with(gone));
+        if self.current.as_ref().is_some_and(|p| p.starts_with(gone)) {
+            self.current = None;
+        }
+        if let Some(parent) = gone.parent() {
+            if self.selected.as_ref().is_some_and(|p| p.starts_with(gone)) {
+                self.selected = (parent != self.root).then(|| parent.to_path_buf());
+            }
+            self.load(parent, cx);
+        }
+        self.follow_open();
+        cx.notify();
+    }
+}
+
+/// What a write of the tree that failed is said as, under the name typed.
+fn failure(name: &str, error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{name} is there already"),
+        _ => format!("Not written: {error}"),
+    }
+}
+
+/// The header's "+": a note, a canvas or a folder made where the tree says.
+fn add_menu(tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
+    let mut menu = Menu::new("tree-add", "New note, canvas or folder", cx).glyph(Icon::Plus);
+    for (id, label, glyph, kind) in NEW {
+        let tree = tree.clone();
+        menu = menu.entry(id, label, Some(glyph), move |window, cx| {
+            tree.update(cx, |tree, cx| {
+                let folder = tree.target_folder();
+                tree.act(Act::New(kind, folder), window, cx);
+            })
+            .ok();
+        });
+    }
+    menu
 }
 
 /// The menu of the folder a tree shows: entries are added here, each its own icon.
@@ -448,6 +799,29 @@ impl Tree {
             (false, _) => formats::file_icon(&entry.path),
         };
         let path = entry.path.clone();
+        let pointed = entry.clone();
+        let renaming = self.naming.as_ref().filter(
+            |naming| matches!(&naming.named, Named::Rename(renamed) if *renamed == entry.path),
+        );
+        let label = match renaming {
+            Some(naming) => self.name_field(naming, cx),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(if current {
+                    open_ink
+                } else if entry.dir {
+                    p.text
+                } else {
+                    p.mute
+                })
+                .when(current, |d| d.medium())
+                .child(name)
+                .into_any_element(),
+        };
         let element = div()
             .id(id)
             .flex()
@@ -474,35 +848,210 @@ impl Tree {
                     .children(chevron),
             )
             .child(icon(glyph).text_color(if current { open_ink } else { p.faint }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(if current {
-                        open_ink
-                    } else if entry.dir {
-                        p.text
-                    } else {
-                        p.mute
-                    })
-                    .when(current, |d| d.medium())
-                    .child(name),
-            )
+            .child(label)
             .when(changed, |d| {
                 d.child(div().flex_none().size(px(6.)).rounded_full().bg(p.wait))
             })
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.activate(path.clone(), cx)),
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.naming.is_none() {
+                    this.activate(path.clone(), cx)
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.selected = Some(pointed.path.clone());
+                    this.context = Some((event.position, Some(pointed.clone())));
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
             );
+        // While it is renamed, the row is its field: under it, why the name is refused.
+        if let Some(error) = renaming.and_then(|n| n.error.clone()) {
+            return div()
+                .flex()
+                .flex_col()
+                .child(element)
+                .child(refusal(error, depth, &p))
+                .into_any_element();
+        }
         // The file being read has the highlight under it, which a hover does not tint.
         selectable(element, current, move |e, hover, chosen| {
             e.bg(p.hover.opacity(hover * (1. - chosen)))
         })
         .into_any_element()
     }
+}
+
+impl Tree {
+    /// The field a name is typed in, in a row's place for its name.
+    fn name_field(&self, naming: &Naming, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        div()
+            .key_context("TreeName")
+            .on_action(cx.listener(Self::cancel_name))
+            .flex_1()
+            .min_w_0()
+            .text_color(p.text)
+            .child(Input::new(&naming.field))
+            .into_any_element()
+    }
+
+    /// The row of a new item's name, at the top of the folder it goes in.
+    fn new_row(&self, kind: Kind, depth: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let naming = self.naming.as_ref()?;
+        let p = palette(cx);
+        let glyph = match kind {
+            Kind::Note => Icon::Text,
+            Kind::Canvas => icons::NEW_CANVAS,
+            Kind::Folder => Icon::Folder,
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(ROW))
+                        .mx(px(6.))
+                        .pl(px(6. + 14. * depth as f32))
+                        .pr(space::SM)
+                        .child(div().w(px(12.)).flex_none())
+                        .child(icon(glyph).text_color(p.faint))
+                        .child(self.name_field(naming, cx)),
+                )
+                .children(naming.error.clone().map(|e| refusal(e, depth, &p)))
+                .into_any_element(),
+        )
+    }
+
+    /// The menu of a right click: on a folder, what can be made in it and done with it; on a
+    /// file, what can be done with it; under the rows, what can be made in the folder shown.
+    fn context_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (at, on) = self.context.clone()?;
+        let p = palette(cx);
+        let tree = cx.entity().downgrade();
+        let item = |id: &'static str, label: &'static str, glyph: Icon, act: Act| {
+            let tree = tree.clone();
+            MenuItem::new(id, label)
+                .leading(glyph)
+                .on_click(move |window, cx| {
+                    tree.update(cx, |tree, cx| tree.act(act.clone(), window, cx))
+                        .ok();
+                })
+        };
+        let folder = match &on {
+            None => Some(self.root.clone()),
+            Some(entry) if entry.dir => Some(entry.path.clone()),
+            Some(_) => None,
+        };
+        let mut items: Vec<AnyElement> = folder
+            .into_iter()
+            .flat_map(|folder| {
+                NEW.map(|(id, label, glyph, kind)| {
+                    item(id, label, glyph, Act::New(kind, folder.clone())).into_any_element()
+                })
+            })
+            .collect();
+        if let Some(entry) = &on {
+            items.push(
+                item(
+                    "rename",
+                    "Rename",
+                    Icon::Edit,
+                    Act::Rename(entry.path.clone()),
+                )
+                .note("F2")
+                .into_any_element(),
+            );
+            items.push(
+                div()
+                    .h(px(1.))
+                    .mx(px(2.))
+                    .my(px(4.))
+                    .bg(p.line)
+                    .into_any_element(),
+            );
+            items.push(
+                item(
+                    "delete",
+                    "Delete",
+                    Icon::Trash,
+                    Act::Delete(entry.path.clone()),
+                )
+                .note("Delete")
+                .danger()
+                .into_any_element(),
+            );
+        }
+        let viewport = window.viewport_size();
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.context = None;
+            cx.notify();
+        });
+        let close_right = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.context = None;
+            cx.notify();
+        });
+        // Over the whole window, it takes the click that closes the menu.
+        let backdrop = anchored().position(point(px(0.), px(0.))).child(
+            div()
+                .id("tree-context-backdrop")
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, close)
+                .on_mouse_down(MouseButton::Right, close_right),
+        );
+        let panel = div()
+            .id("tree-context-menu")
+            .occlude()
+            .min_w(px(180.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line2)
+            .shadow(vec![BoxShadow {
+                color: p.shadow.opacity(0.5),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .ui_text()
+            .text_color(p.text)
+            .flex()
+            .flex_col()
+            .children(items);
+        Some(
+            deferred(
+                div()
+                    .child(backdrop)
+                    .child(anchored().position(at).child(panel)),
+            )
+            .priority(layer::LIST)
+            .into_any_element(),
+        )
+    }
+}
+
+/// Why a name typed is refused, under its field.
+fn refusal(why: String, depth: usize, p: &gpui_design_system::Palette) -> AnyElement {
+    div()
+        .mx(px(6.))
+        .pl(px(6. + 14. * depth as f32 + 18.))
+        .pr(space::SM)
+        .pb(px(4.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(p.fail)
+        .child(why)
+        .into_any_element()
 }
 
 impl Render for Tree {
@@ -542,8 +1091,13 @@ impl Render for Tree {
                 .filter(|(.., placement)| !placement.is_gone())
                 .position(|(_, entry, ..)| &entry.path == current)
         });
+        // A new item's row pushes those under it: the highlight waits for it to go.
+        let adding = self.naming.as_ref().and_then(|naming| match &naming.named {
+            Named::New(kind, folder) => Some((*kind, folder.clone())),
+            Named::Rename(_) => None,
+        });
         let highlight = match (current, &self.current) {
-            (Some(at), Some(path)) => {
+            (Some(at), Some(path)) if adding.is_none() => {
                 let pad = f32::from(space::SM);
                 let sight = Sight {
                     scrolled: -f32::from(self.scroll.offset().y),
@@ -572,19 +1126,31 @@ impl Render for Tree {
                 None
             }
         };
-        let items: Vec<AnyElement> = shown
-            .into_iter()
-            .map(|(key, entry, depth, placement)| {
-                let row = self.row(&entry, depth, focused, window, cx);
+        let mut items: Vec<AnyElement> = Vec::new();
+        if let Some((kind, folder)) = &adding
+            && *folder == self.root
+        {
+            items.extend(self.new_row(*kind, 0, cx));
+        }
+        for (key, entry, depth, placement) in shown {
+            let row = self.row(&entry, depth, focused, window, cx);
+            items.push(
                 Item::new(
                     ElementId::Name(format!("tree-{key}").into()),
                     placement,
                     row,
                 )
                 .rising()
-                .into_any_element()
-            })
-            .collect();
+                .into_any_element(),
+            );
+            if let Some((kind, folder)) = &adding
+                && *folder == entry.path
+            {
+                items.extend(self.new_row(*kind, depth + 1, cx));
+            }
+        }
+        let context = self.context_menu(window, cx);
+        let naming = self.naming.is_some();
         div()
             .size_full()
             .flex()
@@ -633,12 +1199,14 @@ impl Render for Tree {
                                 }),
                             ),
                     )
+                    .child(self.add.clone())
                     .child(self.actions.clone()),
             )
             .child(
                 div()
                     .id("tree")
-                    .key_context("Tree")
+                    // While a name is typed, the keys are the field's: `f` is a letter of it.
+                    .when(!naming, |d| d.key_context("Tree"))
                     .track_focus(&self.focus)
                     .on_action(cx.listener(Self::down))
                     .on_action(cx.listener(Self::up))
@@ -646,6 +1214,24 @@ impl Render for Tree {
                     .on_action(cx.listener(Self::last))
                     .on_action(cx.listener(Self::open_selected))
                     .on_action(cx.listener(Self::close))
+                    .on_action(cx.listener(Self::rename_selected))
+                    .on_action(cx.listener(Self::delete_selected))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if this.context.is_some() && event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.context = None;
+                            cx.notify();
+                        }
+                    }))
+                    // Under the rows: what can be made in the folder shown.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.context = Some((event.position, None));
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    )
                     .flex_1()
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
@@ -653,6 +1239,7 @@ impl Render for Tree {
                     .children(highlight)
                     .children(items),
             )
+            .children(context)
     }
 }
 
