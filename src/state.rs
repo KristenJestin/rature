@@ -87,6 +87,50 @@ impl State {
         self.opened_at.retain(|p, _| recent.contains(p));
     }
 
+    /// `from` was renamed `to`: what is kept of it, and of what it holds when it is a folder,
+    /// follows. Gives each path known here that moved, and where to, for [`read_moved`].
+    pub fn moved(&mut self, from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let follow = |path: &Path| crate::files::moved(path, from, to);
+        let mut known: Vec<PathBuf> = vec![from.to_path_buf()];
+        known.extend(self.recent.iter().cloned());
+        known.extend(self.positions.keys().cloned());
+        known.extend(self.cameras.keys().cloned());
+        known.sort();
+        known.dedup();
+        let pairs = known
+            .into_iter()
+            .filter_map(|old| follow(&old).map(|new| (old, new)))
+            .collect();
+        for path in &mut self.recent {
+            if let Some(new) = follow(path) {
+                *path = new;
+            }
+        }
+        fn rekey<V>(map: &mut HashMap<PathBuf, V>, follow: impl Fn(&Path) -> Option<PathBuf>) {
+            let moving: Vec<PathBuf> = map
+                .keys()
+                .filter(|p| follow(p).is_some())
+                .cloned()
+                .collect();
+            for old in moving {
+                if let (Some(value), Some(new)) = (map.remove(&old), follow(&old)) {
+                    map.insert(new, value);
+                }
+            }
+        }
+        rekey(&mut self.opened_at, follow);
+        rekey(&mut self.positions, follow);
+        rekey(&mut self.positioned_at, follow);
+        rekey(&mut self.cameras, follow);
+        pairs
+    }
+
+    /// `gone` was deleted: it, and what it held, leave the files opened last.
+    pub fn forget(&mut self, gone: &Path) {
+        self.recent.retain(|p| !p.starts_with(gone));
+        self.opened_at.retain(|p, _| !p.starts_with(gone));
+    }
+
     /// Keeps where `path` was read up to.
     pub fn set_position(&mut self, path: &Path, position: (usize, f32)) {
         self.positions.insert(path.to_path_buf(), position);
@@ -196,6 +240,17 @@ fn last_read_in(folder: &Path, path: &Path) -> Option<String> {
         return Some(source.to_string());
     }
     std::fs::read_to_string(file).ok()
+}
+
+/// Each file renamed keeps its copy as it was last read, under its new path: "what changed"
+/// still compares to it. Only the files `pairs` names: the copies are named after a path's hash,
+/// which no folder's listing gives back.
+pub fn read_moved(pairs: &[(PathBuf, PathBuf)]) {
+    for (old, new) in pairs {
+        if let Some(read) = last_read(old) {
+            mark_read(new, &read);
+        }
+    }
 }
 
 /// Keeps `source` as the file at `path` was read, written off the main thread; `last_read` has
@@ -320,6 +375,48 @@ mod tests {
     fn a_path_has_one_name_and_two_paths_two() {
         assert_eq!(name(Path::new("/a/b.md")), name(Path::new("/a/b.md")));
         assert_ne!(name(Path::new("/a/b.md")), name(Path::new("/a/c.md")));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_file_follows_it_renamed_with_its_folder() {
+        let p = PathBuf::from;
+        let mut state = State::default();
+        state.opened(Path::new("/n/specs/a.md"));
+        state.opened(Path::new("/n/specs"));
+        state.opened(Path::new("/n/other.md"));
+        state.set_position(Path::new("/n/specs/a.md"), (3, 1.5));
+        state.set_camera(Path::new("/n/specs/b.canvas"), [1., 2., 1.]);
+        let mut pairs = state.moved(Path::new("/n/specs"), Path::new("/n/design"));
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            [
+                (p("/n/specs"), p("/n/design")),
+                (p("/n/specs/a.md"), p("/n/design/a.md")),
+                (p("/n/specs/b.canvas"), p("/n/design/b.canvas")),
+            ]
+        );
+        assert_eq!(
+            state.recent,
+            [p("/n/other.md"), p("/n/design"), p("/n/design/a.md")]
+        );
+        assert!(state.opened_at.contains_key(Path::new("/n/design/a.md")));
+        assert_eq!(
+            state.positions.get(Path::new("/n/design/a.md")),
+            Some(&(3, 1.5))
+        );
+        assert!(
+            state
+                .positioned_at
+                .contains_key(Path::new("/n/design/a.md"))
+        );
+        assert_eq!(
+            state.camera(Path::new("/n/design/b.canvas")),
+            Some([1., 2., 1.])
+        );
+        assert!(state.positions.keys().all(|k| !k.starts_with("/n/specs")));
+        state.forget(Path::new("/n/design"));
+        assert_eq!(state.recent, [p("/n/other.md")]);
     }
 
     #[test]

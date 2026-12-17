@@ -23,6 +23,8 @@ pub const LINK: Icon = Icon::Lucide("link");
 pub const NEW_NOTE: Icon = Icon::Lucide("file-plus");
 pub const DISCARD: Icon = Icon::Lucide("trash");
 pub const SAVE: Icon = Icon::Lucide("save");
+pub const NEW_CANVAS: Icon = Icon::Lucide("layout-dashboard");
+pub const NEW_FOLDER: Icon = Icon::Lucide("folder-plus");
 
 gpui_kit::assets::icon_assets!(
     Lucide,
@@ -43,7 +45,9 @@ gpui_kit::assets::icon_assets!(
         Link,
         FilePlus,
         Trash,
-        Save
+        Save,
+        LayoutDashboard,
+        FolderPlus
     ]
 );
 
@@ -89,6 +93,8 @@ mod tests {
             NEW_NOTE,
             DISCARD,
             SAVE,
+            NEW_CANVAS,
+            NEW_FOLDER,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

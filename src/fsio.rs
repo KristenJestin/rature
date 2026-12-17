@@ -2,9 +2,10 @@
 //! old one), never over what another program wrote since the file was read, and through a link
 //! to the file it points to rather than in its place.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
@@ -195,6 +196,87 @@ fn in_folder(folder: &File, name: &OsStr) -> io::Result<PathBuf> {
 /// (as [`update_in`] writes).
 pub fn create_in(folder: &File, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     create(&in_folder(folder, name)?, bytes)
+}
+
+/// The folder at `path`, opened to be written in through what was opened ([`create_in`],
+/// [`create_dir_in`], [`rename_in`]). Anything but a folder is refused, a pipe too, before it is
+/// opened rather than waited on.
+pub fn open_folder(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Makes the folder `name` in the folder `folder` is open on, never over anything there: an
+/// `AlreadyExists` error when anything is (a link too, even one to nothing).
+pub fn create_dir_in(folder: &File, name: &OsStr) -> io::Result<()> {
+    let path = in_folder(folder, name)?;
+    fs::create_dir(&path)?;
+    sync_folder(&path);
+    Ok(())
+}
+
+/// Gives what is named `from` in the folder `from_folder` is open on the name `to` in the folder
+/// `to_folder` is open on, never over anything there: an `AlreadyExists` error when anything is.
+/// A link is moved, never what it leads to. Across two file systems nothing moves: a
+/// `CrossesDevices` error.
+pub fn rename_in(from_folder: &File, from: &OsStr, to_folder: &File, to: &OsStr) -> io::Result<()> {
+    let (source, target) = (in_folder(from_folder, from)?, in_folder(to_folder, to)?);
+    let (from_name, to_name) = (CString::new(from.as_bytes())?, CString::new(to.as_bytes())?);
+    // SAFETY: both names are NUL-terminated strings that outlive the call, and both folders are
+    // open for as long as it lasts.
+    let renamed = unsafe {
+        libc::renameat2(
+            from_folder.as_raw_fd(),
+            from_name.as_ptr(),
+            to_folder.as_raw_fd(),
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        sync_folder(&source);
+        sync_folder(&target);
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // A file system that cannot promise it (some FUSE ones): looked at just before. Only
+        // another program's name made in that instant can be lost.
+        Some(libc::EINVAL | libc::ENOSYS) if fs::symlink_metadata(&source).is_ok() => {
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is there already", Path::new(to).display()),
+                ));
+            }
+            fs::rename(&source, &target)?;
+            sync_folder(&source);
+            sync_folder(&target);
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
+/// The metadata of what is named `name` in the folder `folder` is open on, a link itself rather
+/// than what it leads to.
+pub fn look_in(folder: &File, name: &OsStr) -> io::Result<Metadata> {
+    fs::symlink_metadata(in_folder(folder, name)?)
+}
+
+/// Removes what is named `name` in the folder `folder` is open on, for good: a folder with all it
+/// holds, a link and never what it leads to.
+pub fn remove_in(folder: &File, name: &OsStr) -> io::Result<()> {
+    let path = in_folder(folder, name)?;
+    if fs::symlink_metadata(&path)?.is_dir() {
+        fs::remove_dir_all(&path)?;
+    } else {
+        fs::remove_file(&path)?;
+    }
+    sync_folder(&path);
+    Ok(())
 }
 
 /// Writes a new file at `path`, whole, never over what is there: an `AlreadyExists` error when
