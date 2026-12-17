@@ -165,11 +165,15 @@ See `docs/releases.md`, "Branches", "First publication", "Releasing" and "Stable
 ## Commits
 
 - The Angular convention: `<type>(<scope>): <subject>`, **the scope required**, the subject
-  starting lowercase, with no final period. `tools/commit-message.sh` checks it in CI.
+  starting lowercase, with no final period, 72 characters at most. `tools/commit-message.sh`
+  checks it in CI, on the new commits and the pull request's title.
 - Types: `feat`, `fix`, `refactor`, `perf`, `style`, `test`, `docs`, `chore`, `build`, `ci`.
-- Scopes, as a guide rather than a closed list: `reader`, `edit`, `changes`, `files`, `state`,
-  `theme`, `ui`, `start`, `workspace`, `diagram`, `tools`, `repo`, `brand`, `images`, `readme`,
-  `assets`.
+- Scopes: `reader`, `edit`, `changes`, `files`, `state`, `theme`, `ui`, `start`, `workspace`,
+  `tree`, `picker`, `render`, `code`, `highlight`, `diagram`, `math`, `images`, `canvas`, `mcp`,
+  `drafts`, `instance`, `watch`, `fsio`, `config`, `timing`, `robustness`, `tools`, `install`,
+  `release`, `ci`, `repo`, `brand`, `readme`, `assets`.
+- **The list of scopes is closed**: the commit-message check reads it from the line above. A new
+  scope is added to it in the same pull request as its first commit.
 - **Subjects and bodies are in English**: the release notes are made from them. The history
   before 0.1 is in French; everything from now on is in English.
 - One intent per commit. No `wip` commit. Published history is never rewritten.

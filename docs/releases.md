@@ -154,9 +154,13 @@ fixes, performance, other), `- **<scope>**: <subject>`, in the commits' own lang
 `tools/commit-message.sh <file>` checks one message, its first line not a comment (a pull
 request's title); `tools/commit-message.sh --range <a..b|sha> [<rev-list argument>...]` every
 commit `git rev-list` gives. The rule is AGENTS.md's ("Commits"): `<type>(<scope>): <subject>`, a
-type of its list, a scope always but of any lowercase name (its list is a guide), `!` for a
-breaking change, the subject starting lowercase and ending without a period. Git's own `Merge
-…` and `Revert …` pass.
+type of its list, a scope of its closed list always (read from its `- Scopes:` line: a new scope
+is added there in the same pull request), `!` for a breaking change, the subject starting
+lowercase, ending without a period, 72 characters at most. Git's own `Merge …` and `Revert …`
+pass. Only new commits are checked: the history before it stays as it is. As in Flottille, the
+length counts the ` (#n)` GitHub adds to a squash's subject on `dev`, so a title within six
+characters of the limit makes the push run of `dev` fail its `commit-messages` (and `main` then
+runs `verify` itself): keep titles a little shorter.
 
 `Cargo.toml` keeps its own version. CI gives the computed one to the build
 (`RATURE_BUILD_VERSION` and `RATURE_BUILD_CHANNEL`, read by `build.rs`).

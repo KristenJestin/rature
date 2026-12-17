@@ -5,20 +5,32 @@
 #                                               commit-msg hook, a pull request's title)
 #   tools/commit-message.sh --range <a..b|sha> [<rev-list argument>...]
 #                                               every commit git rev-list gives for them
-# `<type>(<scope>): <subject>`: a type of AGENTS.md's list, a scope always (its list there is a
-# guide, not a closed one: any lowercase word with digits and dashes), `!` for a breaking change,
-# and a subject that starts lowercase and ends without a period.
+# `<type>(<scope>): <subject>`: a type of AGENTS.md's list, a scope of its closed list always, `!`
+# for a breaking change, and a subject that starts lowercase, ends without a period, and holds 72
+# characters at most.
 set -euo pipefail
 
 TYPES='feat|fix|refactor|perf|style|test|docs|chore|build|ci'
-PATTERN="^($TYPES)\([a-z0-9]+(-[a-z0-9]+)*\)!?: ([^A-Z. ]|[^A-Z ].*[^. ])$"
+# The scopes are the ones AGENTS.md lists (its "- Scopes:" line, which may run on over the next
+# indented lines): one list, read where people read it, so that it cannot drift from this check.
+AGENTS="$(dirname "${BASH_SOURCE[0]}")/../AGENTS.md"
+SCOPES=$(awk '/^- Scopes:/ {on=1; print; next} on && /^  / {print; next} {on=0}' "$AGENTS" | grep -o '`[a-z0-9-]*`' | tr -d '`' | paste -sd'|')
+[ -n "$SCOPES" ] || {
+  echo "commit-message.sh: no scopes found in $AGENTS (its \"- Scopes:\" line)" >&2
+  exit 1
+}
+PATTERN="^($TYPES)\(($SCOPES)\)!?: ([^A-Z. ]|[^A-Z ].*[^. ])$"
 
 check() { # <subject> <where>
   local subject=$1 where=$2
   # What git writes itself, and a squash's or a pick's own marks, are not a commit's subject.
   case "$subject" in Merge\ * | Revert\ * | fixup!* | squash!* | amend!*) return 0 ;; esac
   if ! [[ $subject =~ $PATTERN ]]; then
-    echo "$where: \"$subject\" is not <type>(<scope>): <subject> (types: ${TYPES//|/, }; the scope required, lowercase; the subject starting lowercase, no final period)" >&2
+    echo "$where: \"$subject\" is not <type>(<scope>): <subject> (types: ${TYPES//|/, }; scopes: ${SCOPES//|/, }, AGENTS.md's list; the scope required; the subject starting lowercase, no final period)" >&2
+    return 1
+  fi
+  if [ "${#subject}" -gt 72 ]; then
+    echo "$where: the subject is ${#subject} characters, 72 at most" >&2
     return 1
   fi
 }
