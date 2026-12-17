@@ -92,6 +92,8 @@ struct Naming {
     named: Named,
     field: Entity<InputState>,
     error: Option<String>,
+    /// The field lost the keys to a click elsewhere: what follows leaves them there.
+    blurred: bool,
     _subscription: Subscription,
 }
 
@@ -489,11 +491,7 @@ impl Tree {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.check_naming(cx),
                 InputEvent::PressEnter { .. } => this.commit_naming(window, cx),
-                // Clicked away: what was typed is let go, nothing written.
-                InputEvent::Blur => {
-                    this.naming = None;
-                    cx.notify();
-                }
+                InputEvent::Blur => this.blurred(window, cx),
                 InputEvent::Focus => {}
             },
         );
@@ -503,6 +501,7 @@ impl Tree {
             named,
             field,
             error: None,
+            blurred: false,
             _subscription: subscription,
         });
         cx.notify();
@@ -569,21 +568,48 @@ impl Tree {
         cx.notify();
     }
 
+    /// Clicked away, as a file manager does: a name that can be given is, one that cannot is let
+    /// go with nothing written and nothing said.
+    fn blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let given = matches!(self.verdict(cx), Some(Ok(Some(_))));
+        let Some(naming) = &mut self.naming else {
+            return;
+        };
+        naming.blurred = true;
+        if given {
+            self.commit_naming(window, cx);
+        }
+        // Not given, or not written: nothing is left of it.
+        if self
+            .naming
+            .as_ref()
+            .is_some_and(|n| !given || n.error.is_some())
+        {
+            self.naming = None;
+        }
+        cx.notify();
+    }
+
     fn cancel_name(&mut self, _: &CancelName, window: &mut Window, cx: &mut Context<Self>) {
         self.end_naming(window, cx);
     }
 
+    /// The field goes; the keys come back to the tree, unless the field had let go of them
+    /// already for a click elsewhere, which keeps them.
     fn end_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.naming.take().is_some() {
+        if self.naming.take().is_some_and(|n| !n.blurred) {
             window.focus(&self.focus, cx);
         }
         cx.notify();
     }
 
-    /// The name typed could not be given: why, under it, the field left open.
+    /// The name typed could not be given: why, under it, the field left open; a field clicked
+    /// away from goes, nothing said.
     pub fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
-        if let Some(naming) = &mut self.naming {
-            naming.error = Some(why);
+        match &mut self.naming {
+            Some(naming) if naming.blurred => self.naming = None,
+            Some(naming) => naming.error = Some(why),
+            None => {}
         }
         cx.notify();
     }

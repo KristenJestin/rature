@@ -235,7 +235,7 @@ the recent files and folders, with a new note and buttons to the desktop's file 
 | `l`, `Enter`, `Right` | open |
 | `h`, `Left` | close |
 | `gg` `G` | first, last |
-| `F2` | rename the file or folder selected; `Enter` to give the name, `Esc` to leave it |
+| `F2` | rename the file or folder selected; `Enter` or a click elsewhere gives the name, `Esc` leaves it |
 | `Delete` | move the file or folder selected to the trash, once confirmed |
 | right click, `+` | a new note, canvas or folder; rename, delete |
 
