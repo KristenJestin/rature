@@ -137,7 +137,7 @@ pub struct Rect {
 }
 
 /// The side of a card an edge leaves or reaches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Top,
     Right,
