@@ -216,6 +216,16 @@ impl Field {
         }
     }
 
+    /// The caret at the block's start or its end: a table's first cell or last, a list's first
+    /// line or last, out of the one that had it. A paragraph's own move put it there already.
+    fn enter_edge(&self, end: bool, window: &mut Window, cx: &mut App) {
+        match self {
+            Field::Text(_) => {}
+            Field::Table(table) => table.update(cx, |table, cx| table.enter_edge(end, window, cx)),
+            Field::List(list) => list.update(cx, |list, cx| list.enter_edge(end, window, cx)),
+        }
+    }
+
     fn element(&self) -> AnyElement {
         match self {
             Field::Text(field) => field.clone().into_any_element(),
@@ -1585,6 +1595,9 @@ impl Reader {
         let (Some(path), Content::Markdown(doc)) = (&self.path, &self.content) else {
             return self.say("Only Markdown is edited here: `e` opens nvim", cx);
         };
+        // A line typed over the whole note is a paragraph, whatever the file read before or
+        // after the write says block 0 is.
+        let typed_over = written.is_some();
         let (original, kind) = match written {
             Some(written) => (written, None),
             None => {
@@ -1610,7 +1623,7 @@ impl Reader {
                        window: &mut Window,
                        cx: &mut Context<Self>| {
             match event {
-                LiveEvent::Change => this.changed(block, window, cx),
+                LiveEvent::Change => this.changed(block, typed_over, window, cx),
                 LiveEvent::Blur => this.finish_editing(window, cx),
                 LiveEvent::Leave(edge) => this.leave(block, *edge, window, cx),
                 // A paragraph breaks its own lines; tables and lists take these themselves.
@@ -1666,8 +1679,14 @@ impl Reader {
     }
 
     /// The block being edited changed. A paragraph given a bullet is a list: written, it is
-    /// edited again as one.
-    fn changed(&mut self, block: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// edited again as one. `typed_over`: the block is a line typed over the whole note.
+    fn changed(
+        &mut self,
+        block: usize,
+        typed_over: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Changed by a key the whole note's selection did not take (a list's Tab, a row
         // added): what it selected is not the note any more.
         self.drop_whole(cx);
@@ -1679,9 +1698,10 @@ impl Reader {
         else {
             return;
         };
-        let paragraph = self
-            .document()
-            .is_some_and(|doc| matches!(doc.blocks.get(block), Some(Block::Paragraph(_))));
+        let paragraph = typed_over
+            || self
+                .document()
+                .is_some_and(|doc| matches!(doc.blocks.get(block), Some(Block::Paragraph(_))));
         if paragraph && list::is_item(text.read(cx).value()) {
             self.finish_editing(window, cx);
             // Edited again once the file is read again, as the list it is now.
@@ -1852,13 +1872,19 @@ impl Reader {
         match effect {
             Effect::Copy(note) => cx.write_to_clipboard(ClipboardItem::new_string(note)),
             Effect::Drop => {}
-            // The block being edited put its own caret at its start or end already.
-            Effect::Leave { block, end } => {
-                if self.editing.as_ref().is_some_and(|e| e.block != block) {
+            Effect::Leave { block, end } => match self.editing.as_ref().map(|e| e.block == block) {
+                // The note's first or last block is the one edited: its caret goes to its edge.
+                Some(true) => {
+                    if let Some(editing) = &self.editing {
+                        editing.field.enter_edge(end, window, cx);
+                    }
+                }
+                Some(false) => {
                     let caret = if end { Caret::End } else { Caret::Start };
                     self.edit_block(block, caret, window, cx);
                 }
-            }
+                None => {}
+            },
             Effect::Replace {
                 clipboard,
                 replaced,
@@ -1918,29 +1944,27 @@ impl Reader {
     /// Ctrl-z with nothing left to undo in the block: the note last replaced whole is written
     /// back, unless the file changed since, and read as it was.
     fn undo_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(path), Some((replaced, _))) = (self.path.clone(), &self.replaced) else {
+        let (Some(path), Some(editing), Some((replaced, _))) =
+            (self.path.clone(), &self.editing, &self.replaced)
+        else {
             return;
         };
-        // The note as it is, what the block holds put in: unless it is still what replaced
-        // it, the block stays edited and the undo can come later.
-        let file = std::fs::read_to_string(&path).ok();
-        let undoable = file
-            .zip(self.editing.as_ref())
-            .and_then(|(file, e)| Whole::select(&file, &e.original, &e.field.value(cx)))
-            .is_some_and(|now| replaced.undo(now.note()).is_some());
-        if !undoable {
-            return self.say(
-                "The note changed since it was replaced: nothing to undo",
-                cx,
-            );
-        }
-        let Some((replaced, read)) = self.replaced.take() else {
-            return;
-        };
-        // What the block holds is written first: the file is then what the undo compares.
-        self.finish_editing(window, cx);
-        match fsio::update(&path, |now| replaced.undo(now)) {
+        let (original, typed, replaced) = (
+            editing.original.clone(),
+            editing.field.value(cx),
+            replaced.clone(),
+        );
+        // The note as it is, what the block holds put in: written back over only while it is
+        // still what replaced it, checked and written at once.
+        let undone = fsio::update(&path, |now| {
+            Whole::select(now, &original, &typed).and_then(|now| replaced.undo(now.note()))
+        });
+        match undone {
             Ok(Update::Written { .. }) => {
+                let read = self.replaced.take().and_then(|(_, read)| read);
+                // What the block held went with the note it was typed in.
+                self.abandon_editing(cx);
+                window.focus(&self.focus, cx);
                 if let Some(read) = read {
                     state::mark_read(&path, &read);
                     cx.emit(ReaderEvent::MarkedRead(path));
@@ -1948,10 +1972,15 @@ impl Reader {
                 self.pending_edit = Some((usize::MAX, Caret::End));
                 self.reload(cx);
             }
-            Ok(Update::Left(_) | Update::Busy) => self.say(
-                "The note changed since it was replaced: nothing to undo",
-                cx,
-            ),
+            Ok(Update::Left(_)) => {
+                // Said once: the next Ctrl-z with nothing to undo does nothing, as before.
+                self.replaced = None;
+                self.say(
+                    "The note changed since it was replaced: nothing to undo",
+                    cx,
+                )
+            }
+            Ok(Update::Busy) => self.fail("The file kept changing: nothing undone yet", cx),
             Err(error) => self.fail(format!("Cannot write: {error}"), cx),
         }
     }

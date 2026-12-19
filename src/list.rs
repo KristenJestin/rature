@@ -215,6 +215,16 @@ impl ListEdit {
         }
     }
 
+    /// Gives the caret to the first line at its start, or to the last at its end.
+    pub fn enter_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (ix, at) = if end {
+            (self.lines.len().saturating_sub(1), usize::MAX)
+        } else {
+            (0, 0)
+        };
+        self.enter(ix, at, window, cx);
+    }
+
     fn enter(&mut self, ix: usize, at: usize, window: &mut Window, cx: &mut App) {
         self.at = ix;
         self.lines[ix]

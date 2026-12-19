@@ -218,6 +218,12 @@ impl TableEdit {
         }
     }
 
+    /// Gives the caret to the first cell at its start, or to the last at its end.
+    pub fn enter_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let last = (self.cells.len() - 1, self.cells[0].len() - 1);
+        self.enter(if end { last } else { (0, 0) }, end, window, cx);
+    }
+
     /// Gives the caret to the cell `(r, c)`, at its start or its end.
     fn enter(&mut self, (r, c): (usize, usize), end: bool, window: &mut Window, cx: &mut App) {
         self.at = (r, c);
