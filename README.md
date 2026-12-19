@@ -250,6 +250,18 @@ exit status.
 | table: `Alt-Shift-Backspace`, `Alt-Shift-Delete` | delete the row, the column |
 | list: `Tab` `Shift-Tab` | nest, un-nest the item |
 
+**Canvas**
+
+| Keys | Action |
+|---|---|
+| drag, `Alt` drag | move or resize cards on the grid, freely |
+| arrows, `Shift` and an arrow | nudge the cards selected a step of the grid, five steps |
+| `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
+| arrows, with nothing selected | pan |
+| `Enter`, `Esc` | type the card's text, stop |
+| `Delete` | delete the cards or the edge selected |
+| `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
+
 **Folder tree**
 
 | Keys | Action |
@@ -278,11 +290,17 @@ code_font = "Geist Mono"
 font_size = 16
 changes = false          # true: a file or canvas read again shows what changed since
 motion = true            # false: nothing animates, everything shows in its final state at once
+canvas_grid = "dots"     # or "lines", or "none": a canvas's grid, which cards snap to
 ```
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
 to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
 folders folding, fades and slides. Left on, the desktop's wish for reduced motion is followed.
+
+A canvas's grid has a step of 20, a stronger line every 5; it thins out as the board zooms out.
+Cards moved, resized or nudged on the board snap to it (`Alt` held while dragging, or `Ctrl`
+with the arrows, places them freely); with `canvas_grid = "none"` nothing snaps. The grid is the
+window's alone: `rature canvas` writes positions as they are given.
 
 ## Where it keeps things
 

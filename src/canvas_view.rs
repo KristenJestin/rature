@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_design_system::color::mix;
+use gpui_design_system::motion::{Motion, PRESS};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Icon, Palette, icon, palette, toast};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -50,8 +51,9 @@ use crate::canvas_board::{self, Board, Saved, Written};
 use crate::canvas_changes::{self, BoardChanges, OnBoard};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
+use crate::canvas_grid as grid;
 use crate::canvas_ops::{Op, Report, Target};
-use crate::config::Config;
+use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
@@ -87,9 +89,16 @@ const REACH: f32 = 6.;
 const SLOP: f32 = 3.;
 /// The smallest a card is resized to, in the canvas's pixels (unless it was smaller).
 const MIN_SIZE: f32 = 40.;
-/// A nudge, and one with Shift, in the canvas's pixels.
+/// A nudge off the grid (with Ctrl, or no grid), and one with Shift, in the canvas's pixels. On
+/// the grid, a nudge is a step of it, and one with Shift a strong step.
 const NUDGE: f32 = 1.;
 const NUDGE_FAR: f32 = 10.;
+/// How long a card takes to slide to where the grid puts it: the design system's shortest, so
+/// that a card dragged keeps up with the pointer.
+const GLIDE: Duration = PRESS;
+/// The grid's ink, from the board's background toward its muted text: a step, a strong one.
+const GRID_INK: f32 = 0.22;
+const GRID_STRONG_INK: f32 = 0.4;
 /// What an arrow pans with nothing selected, on screen: a line of the reader.
 const PAN_LINE: f32 = 64.;
 /// How long nudges rest before they are written, as the reader's autosave.
@@ -108,6 +117,14 @@ actions!(
         NudgeRightFar,
         NudgeUpFar,
         NudgeDownFar,
+        FreeLeft,
+        FreeRight,
+        FreeUp,
+        FreeDown,
+        FreeLeftFar,
+        FreeRightFar,
+        FreeUpFar,
+        FreeDownFar,
         DeleteSelection,
         Undo,
         Redo,
@@ -126,6 +143,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", NudgeRightFar, at),
         KeyBinding::new("shift-up", NudgeUpFar, at),
         KeyBinding::new("shift-down", NudgeDownFar, at),
+        // Off the grid with Ctrl: Alt, which frees a drag, goes back and forward with the arrows.
+        KeyBinding::new("ctrl-left", FreeLeft, at),
+        KeyBinding::new("ctrl-right", FreeRight, at),
+        KeyBinding::new("ctrl-up", FreeUp, at),
+        KeyBinding::new("ctrl-down", FreeDown, at),
+        KeyBinding::new("ctrl-shift-left", FreeLeftFar, at),
+        KeyBinding::new("ctrl-shift-right", FreeRightFar, at),
+        KeyBinding::new("ctrl-shift-up", FreeUpFar, at),
+        KeyBinding::new("ctrl-shift-down", FreeDownFar, at),
         KeyBinding::new("delete", DeleteSelection, at),
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
@@ -156,22 +182,37 @@ actions!(
 pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) -> E {
     fn nudge<A: Action>(
         board: &Entity<CanvasView>,
-        dx: f32,
-        dy: f32,
+        (dx, dy): (i32, i32),
+        far: bool,
+        free: bool,
     ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
         let board = board.clone();
-        move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, cx))
+        move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, far, free, cx))
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
+    let alt = board.clone();
+    let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
-        .on_action(nudge::<NudgeLeft>(board, -NUDGE, 0.))
-        .on_action(nudge::<NudgeRight>(board, NUDGE, 0.))
-        .on_action(nudge::<NudgeUp>(board, 0., -NUDGE))
-        .on_action(nudge::<NudgeDown>(board, 0., NUDGE))
-        .on_action(nudge::<NudgeLeftFar>(board, -NUDGE_FAR, 0.))
-        .on_action(nudge::<NudgeRightFar>(board, NUDGE_FAR, 0.))
-        .on_action(nudge::<NudgeUpFar>(board, 0., -NUDGE_FAR))
-        .on_action(nudge::<NudgeDownFar>(board, 0., NUDGE_FAR))
+        .on_action(nudge::<NudgeLeft>(board, left, false, false))
+        .on_action(nudge::<NudgeRight>(board, right, false, false))
+        .on_action(nudge::<NudgeUp>(board, up, false, false))
+        .on_action(nudge::<NudgeDown>(board, down, false, false))
+        .on_action(nudge::<NudgeLeftFar>(board, left, true, false))
+        .on_action(nudge::<NudgeRightFar>(board, right, true, false))
+        .on_action(nudge::<NudgeUpFar>(board, up, true, false))
+        .on_action(nudge::<NudgeDownFar>(board, down, true, false))
+        .on_action(nudge::<FreeLeft>(board, left, false, true))
+        .on_action(nudge::<FreeRight>(board, right, false, true))
+        .on_action(nudge::<FreeUp>(board, up, false, true))
+        .on_action(nudge::<FreeDown>(board, down, false, true))
+        .on_action(nudge::<FreeLeftFar>(board, left, true, true))
+        .on_action(nudge::<FreeRightFar>(board, right, true, true))
+        .on_action(nudge::<FreeUpFar>(board, up, true, true))
+        .on_action(nudge::<FreeDownFar>(board, down, true, true))
+        // Alt pressed or let go while a card is held, the pointer still: it snaps, or not, at once.
+        .on_modifiers_changed(move |event, _, cx| {
+            alt.update(cx, |board, cx| board.hold_alt(event.modifiers.alt, cx))
+        })
         .on_action(move |_: &DeleteSelection, _, cx| {
             deleted.update(cx, |board, cx| board.delete(cx))
         })
@@ -744,6 +785,33 @@ pub struct CanvasView {
     changes: OnBoard,
     /// The files the file cards show.
     files: Files,
+    /// Alt is held: what the pointer holds goes where it has it, off the grid.
+    free: bool,
+    /// Where the pointer last was while it held something, in the window.
+    pointer: Option<Point<Pixels>>,
+    /// The cards sliding to where the grid puts them, by id.
+    glides: HashMap<String, Glide>,
+}
+
+/// A card sliding from where it was drawn to where the grid puts it.
+struct Glide {
+    from: Area,
+    to: Area,
+    /// How far it went, 0 to 1.
+    gone: Motion,
+}
+
+impl Glide {
+    fn at(&self, now: Instant) -> Area {
+        let t = self.gone.value(now);
+        let between = |from: f32, to: f32| from + (to - from) * t;
+        Area {
+            x: between(self.from.x, self.to.x),
+            y: between(self.from.y, self.to.y),
+            width: between(self.from.width, self.to.width),
+            height: between(self.from.height, self.to.height),
+        }
+    }
 }
 
 /// The files the file cards show, by path, and the watch on their folders.
@@ -851,10 +919,12 @@ struct Typing {
 
 /// What the pointer holds.
 enum Held {
-    /// Cards, from where they were when pressed, moved by `by` in the canvas's pixels.
+    /// Cards, from where they were when pressed, moved by `by` in the canvas's pixels; `anchor`
+    /// the top left corner of the card pressed, which the grid takes.
     Moving {
         from: Point<Pixels>,
         start: Vec<(String, Area)>,
+        anchor: (f32, f32),
         by: (f32, f32),
         going: bool,
     },
@@ -928,6 +998,9 @@ impl CanvasView {
             labels: Rc::default(),
             changes: OnBoard::new(cx.background_executor().now()),
             files: Files::default(),
+            free: false,
+            pointer: None,
+            glides: HashMap::new(),
         };
         view.set_file(file, cx);
         view
@@ -947,6 +1020,7 @@ impl CanvasView {
         }
         self.file = file;
         self.read_again(cx);
+        self.keep_glides();
         self.want_files(cx);
         self.fill_drawn(cx);
         cx.notify();
@@ -1067,6 +1141,7 @@ impl CanvasView {
         if self.press_typing(event, window, cx) {
             return;
         }
+        self.pointer = None;
         if self.space || self.press_selection(event, cx) {
             self.panning = Some(event.position);
             cx.notify();
@@ -1090,6 +1165,7 @@ impl CanvasView {
             return;
         }
         if event.pressed_button == Some(MouseButton::Left) {
+            self.free = event.modifiers.alt;
             self.drag(event.position, cx);
         } else {
             self.release(cx);
@@ -1504,12 +1580,13 @@ impl CanvasView {
         match hit {
             Hit::Handle(id, corner) => {
                 if let Some(card) = self.file.cards.iter().find(|card| card.id == id) {
+                    let start = self.glides.get(&id).map_or(card.area, |glide| glide.to);
                     edits.held = Some(Held::Resizing {
                         from: at,
                         id,
-                        start: card.area,
+                        start,
                         corner,
-                        now: card.area,
+                        now: start,
                         going: false,
                     });
                 }
@@ -1522,26 +1599,26 @@ impl CanvasView {
                         cx.notify();
                         return false;
                     }
-                    edits.selected.push(id);
+                    edits.selected.push(id.clone());
                 } else if edits.selected.contains(&id) {
                     // A drag moves the whole selection; a click selects this card alone.
                     edits.click = Some(Click {
                         at,
-                        pick: Pick::Only(id),
+                        pick: Pick::Only(id.clone()),
                     });
                 } else {
-                    edits.selected = vec![id];
+                    edits.selected = vec![id.clone()];
                 }
-                self.hold_selection(at);
+                self.hold_selection(at, &id);
                 cx.notify();
                 false
             }
             Hit::Group(id) if !shift && edits.selected.contains(&id) => {
                 edits.click = Some(Click {
                     at,
-                    pick: Pick::Only(id),
+                    pick: Pick::Only(id.clone()),
                 });
-                self.hold_selection(at);
+                self.hold_selection(at, &id);
                 false
             }
             Hit::Group(id) => {
@@ -1558,20 +1635,128 @@ impl CanvasView {
         }
     }
 
-    /// The selection held, with what its groups hold.
-    fn hold_selection(&mut self, at: Point<Pixels>) {
-        let start = carried(&self.file.cards, &self.edits.selected);
+    /// The selection held by the card `pressed`, with what its groups hold, from where they are
+    /// going if they slide.
+    fn hold_selection(&mut self, at: Point<Pixels>, pressed: &str) {
+        let start = self.settled(carried(&self.file.cards, &self.edits.selected));
+        let anchor = start
+            .iter()
+            .find(|(id, _)| id == pressed)
+            .or(start.first())
+            .map_or((0., 0.), |(_, area)| (area.x, area.y));
         self.edits.held = (!start.is_empty()).then_some(Held::Moving {
             from: at,
             start,
+            anchor,
             by: (0., 0.),
             going: false,
+        });
+    }
+
+    /// Whether what is moved now snaps to the grid: there is one, and Alt is not held.
+    fn snaps(&self, cx: &App) -> bool {
+        !self.free && cx.global::<Config>().canvas_grid != Grid::None
+    }
+
+    /// Alt pressed or let go: what the pointer holds goes on or off the grid where it is.
+    pub fn hold_alt(&mut self, alt: bool, cx: &mut Context<Self>) {
+        if self.free == alt {
+            return;
+        }
+        self.free = alt;
+        if self.edits.held.is_some()
+            && let Some(at) = self.pointer
+        {
+            self.drag_held(at, cx);
+        }
+    }
+
+    /// `held` where each is going: a card sliding is taken where its slide ends.
+    fn settled(&self, held: Vec<(String, Area)>) -> Vec<(String, Area)> {
+        held.into_iter()
+            .map(|(id, area)| {
+                let to = self.glides.get(&id).map_or(area, |glide| glide.to);
+                (id, to)
+            })
+            .collect()
+    }
+
+    /// Where the cards `ids` are drawn now.
+    fn drawn_at(&self, ids: &[String]) -> Vec<(String, Area)> {
+        self.file
+            .cards
+            .iter()
+            .filter(|card| !card.id.is_empty() && ids.contains(&card.id))
+            .map(|card| (card.id.clone(), card.area))
+            .collect()
+    }
+
+    /// The cards that were drawn at `shown` slide from there to where the board has them now; a
+    /// card already sliding there goes on. Without motion, they are there at once.
+    fn glide(&mut self, shown: &[(String, Area)], cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let reduce = cx.reduce_motion();
+        for (id, from) in shown {
+            let Some(to) = self.file.cards.iter().find(|card| card.id == *id) else {
+                continue;
+            };
+            let to = to.area;
+            if self.glides.get(id).is_some_and(|glide| glide.to == to) {
+                continue;
+            }
+            if reduce || *from == to {
+                self.glides.remove(id);
+                continue;
+            }
+            let mut gone = Motion::settled(0.);
+            gone.play(0., 1., Duration::ZERO, GLIDE, now, false);
+            let glide = Glide {
+                from: *from,
+                to,
+                gone,
+            };
+            self.glides.insert(id.clone(), glide);
+        }
+        self.slide(now);
+        cx.notify();
+    }
+
+    /// The cards sliding put where they are at `now`, those arrived let go. Whether any still
+    /// slides, and the board is drawn again.
+    fn slide(&mut self, now: Instant) -> bool {
+        if self.glides.is_empty() {
+            return false;
+        }
+        let glides = &self.glides;
+        let file = Arc::make_mut(&mut self.file);
+        for card in &mut file.cards {
+            if let Some(glide) = glides.get(&card.id) {
+                card.area = glide.at(now);
+            }
+        }
+        self.glides.retain(|_, glide| glide.gone.is_running(now));
+        self.relay_edges();
+        !self.glides.is_empty()
+    }
+
+    /// The slides whose card is no longer going where they take it let go: the canvas moved it
+    /// meanwhile.
+    fn keep_glides(&mut self) {
+        let cards = &self.file.cards;
+        self.glides.retain(|id, glide| {
+            cards
+                .iter()
+                .any(|card| card.id == *id && card.area == glide.to)
         });
     }
 
     /// The pointer moved while pressed: past [`SLOP`], no more a click, and what it holds goes
     /// with it.
     fn drag_held(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let snaps = self.snaps(cx);
+        if self.edits.held.is_some() {
+            self.pointer = Some(position);
+        }
         let edits = &mut self.edits;
         if let Some(click) = &edits.click
             && far(position - click.at)
@@ -1598,15 +1783,39 @@ impl CanvasView {
             f32::from(delta.x) / camera.zoom,
             f32::from(delta.y) / camera.zoom,
         );
-        match &mut edits.held {
-            Some(Held::Moving { by, .. }) => *by = (dx, dy),
+        let ids: Vec<String> = match &mut edits.held {
+            Some(Held::Moving {
+                by, anchor, start, ..
+            }) => {
+                *by = dragged_by(*anchor, dx, dy, snaps);
+                start.iter().map(|(id, _)| id.clone()).collect()
+            }
             Some(Held::Resizing {
-                start, corner, now, ..
-            }) => *now = resized(*start, *corner, dx, dy),
-            Some(Held::Linking { at, .. }) => *at = position,
-            None => {}
-        }
+                id,
+                start,
+                corner,
+                now,
+                ..
+            }) => {
+                *now = resized(*start, *corner, dx, dy, snaps);
+                vec![id.clone()]
+            }
+            Some(Held::Linking { at, .. }) => {
+                *at = position;
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let shown = self.drawn_at(&ids);
         self.show_held();
+        if snaps {
+            // From step to step of the grid, the cards slide rather than jump.
+            self.glide(&shown, cx);
+        } else {
+            for id in &ids {
+                self.glides.remove(id);
+            }
+        }
         cx.notify();
     }
 
@@ -1738,24 +1947,41 @@ impl CanvasView {
         Some(element.into_any_element())
     }
 
-    /// An arrow: the selection nudged by (`dx`, `dy`), written once the keys rest; with nothing
-    /// selected, the board pans a line.
-    fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+    /// An arrow, toward (`dx`, `dy`), each -1, 0 or 1: the selection nudged, written once the
+    /// keys rest; with nothing selected, the board pans a line. On the grid, unless `free`, the
+    /// first card selected goes to the next line of the grid that way, or five lines further
+    /// when `far`; off it, by [`NUDGE`] or [`NUDGE_FAR`]. The cards slide there.
+    fn nudge(&mut self, dx: i32, dy: i32, far: bool, free: bool, cx: &mut Context<Self>) {
         if self.edits.selected.is_empty() {
-            let pan = |d: f32| if d == 0. { 0. } else { -d.signum() * PAN_LINE };
+            let pan = |d: i32| -(d.signum() as f32) * PAN_LINE;
             self.pan_by(pan(dx), pan(dy), cx);
             return;
         }
         if self.edits.held.is_some() {
             return;
         }
-        let to: Vec<(String, Area)> = carried(&self.file.cards, &self.edits.selected)
+        let held = self.settled(carried(&self.file.cards, &self.edits.selected));
+        let first = self.edits.selected[0].as_str();
+        let Some(anchor) = held
+            .iter()
+            .find(|(id, _)| id == first)
+            .or(held.first())
+            .map(|(_, area)| *area)
+        else {
+            return;
+        };
+        let snaps = !free && cx.global::<Config>().canvas_grid != Grid::None;
+        let (dx, dy) = nudged(anchor, dx, dy, far, snaps);
+        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        let shown = self.drawn_at(&ids);
+        let to: Vec<(String, Area)> = held
             .into_iter()
             .map(|(id, area)| (id, moved(area, dx, dy)))
             .collect();
         if self.edit(|canvas| placing(canvas, &to), cx) {
             self.save_later(NUDGE_REST, cx);
         }
+        self.glide(&shown, cx);
     }
 
     /// `Delete`: the edge selected deleted, or the cards selected with their edges; written.
@@ -1889,6 +2115,7 @@ impl CanvasView {
             });
         }
         self.show_held();
+        self.keep_glides();
         self.relay_edges();
     }
 
@@ -2846,6 +3073,29 @@ fn carried(cards: &[Card], ids: &[String]) -> Vec<(String, Area)> {
     held
 }
 
+/// How far a drag by (`dx`, `dy`) moves cards held by the card at `anchor`: so that it lands
+/// on the grid when it `snaps` (Alt not held), else as far as the pointer went.
+fn dragged_by(anchor: (f32, f32), dx: f32, dy: f32, snaps: bool) -> (f32, f32) {
+    match snaps {
+        true => grid::snapped_by(anchor, dx, dy),
+        false => (dx, dy),
+    }
+}
+
+/// How far a nudge toward (`dx`, `dy`), each -1, 0 or 1, moves cards whose first is at
+/// `anchor`: on the grid when it `snaps`, to its next line or five lines on when `far`, else
+/// [`NUDGE`] or [`NUDGE_FAR`].
+fn nudged(anchor: Area, dx: i32, dy: i32, far: bool, snaps: bool) -> (f32, f32) {
+    if snaps {
+        let steps = if far { grid::STRONG as i32 } else { 1 };
+        let by = |at: f32, d: i32| grid::stepped(at, d * steps) - at;
+        (by(anchor.x, dx), by(anchor.y, dy))
+    } else {
+        let step = if far { NUDGE_FAR } else { NUDGE };
+        (dx as f32 * step, dy as f32 * step)
+    }
+}
+
 /// `area` moved by (`dx`, `dy`), its place rounded to the pixel as the file keeps it.
 fn moved(area: Area, dx: f32, dy: f32) -> Area {
     Area {
@@ -2856,20 +3106,25 @@ fn moved(area: Area, dx: f32, dy: f32) -> Area {
 }
 
 /// `start` resized by its `corner` dragged by (`dx`, `dy`): the opposite corner stays, the
-/// edges dragged rounded to the pixel, never smaller than [`MIN_SIZE`] (or than it was).
-fn resized(start: Area, corner: Corner, dx: f32, dy: f32) -> Area {
+/// edges dragged rounded to the pixel, or put on the grid when it `snaps`, never smaller than
+/// [`MIN_SIZE`] (or than it was).
+fn resized(start: Area, corner: Corner, dx: f32, dy: f32, snaps: bool) -> Area {
     let (least_width, least_height) = (MIN_SIZE.min(start.width), MIN_SIZE.min(start.height));
     let (mut left, mut right) = (start.x, start.x + start.width);
     let (mut top, mut bottom) = (start.y, start.y + start.height);
+    let put = |edge: f32| match snaps {
+        true => grid::on_grid(edge),
+        false => edge.round(),
+    };
     if corner.left() {
-        left = (left + dx).round().min(right - least_width);
+        left = put(left + dx).min(right - least_width);
     } else {
-        right = (right + dx).round().max(left + least_width);
+        right = put(right + dx).max(left + least_width);
     }
     if corner.top() {
-        top = (top + dy).round().min(bottom - least_height);
+        top = put(top + dy).min(bottom - least_height);
     } else {
-        bottom = (bottom + dy).round().max(top + least_height);
+        bottom = put(bottom + dy).max(top + least_height);
     }
     Area {
         x: left,
@@ -2928,6 +3183,80 @@ fn edge_width(zoom: f32, changed: bool) -> f32 {
     } else {
         (2. * zoom).max(1.)
     }
+}
+
+/// The grid, below everything else, painted in one element: the levels [`grid::levels`] draws
+/// at the camera's zoom, as dots where their lines cross or as lines, each a pixel wide on
+/// screen whatever the zoom; a fine dot or line under a strong one is left to it.
+fn grid_layer(camera: Camera, kind: Grid, p: &Palette) -> Option<AnyElement> {
+    let levels = grid::levels(camera.zoom);
+    if kind == Grid::None || levels.is_empty() {
+        return None;
+    }
+    let (bg, fine, strong) = (
+        p.bg,
+        mix(p.bg, p.mute, GRID_INK),
+        mix(p.bg, p.mute, GRID_STRONG_INK),
+    );
+    let element = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let (left, top) = camera.to_canvas(0., 0.);
+            let (right, bottom) = camera.to_canvas(width, height);
+            let scale = window.scale_factor();
+            // On the device's pixels: a line between two of them would be drawn blurred.
+            let pixel = |at: f32| (at * scale).round() / scale;
+            let strong_step = grid::STEP * grid::STRONG as f32;
+            for level in &levels {
+                let ink = mix(bg, if level.strong { strong } else { fine }, level.shown);
+                let under_strong = |at: f32| {
+                    !level.strong
+                        && levels.iter().any(|l| l.strong)
+                        && (at / strong_step).round() * strong_step == at
+                };
+                let lines = |from: f32, to: f32| {
+                    let (first, last) = ((from / level.step).ceil(), (to / level.step).floor());
+                    (first as i64..=last as i64).map(|i| i as f32 * level.step)
+                };
+                let to_x = |x: f32| pixel(camera.to_screen(x, 0.).0);
+                let to_y = |y: f32| pixel(camera.to_screen(0., y).1);
+                let at = |x: f32, y: f32, w: f32, h: f32| {
+                    Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)))
+                };
+                match kind {
+                    Grid::Lines => {
+                        let line = 1. / scale.max(1.);
+                        for x in lines(left, right).filter(|x| !under_strong(*x)) {
+                            window.paint_quad(fill(at(to_x(x), 0., line, height), ink));
+                        }
+                        for y in lines(top, bottom).filter(|y| !under_strong(*y)) {
+                            window.paint_quad(fill(at(0., to_y(y), width, line), ink));
+                        }
+                    }
+                    Grid::Dots => {
+                        let dot = if level.strong { 2.5 } else { 1.5 };
+                        let ys: Vec<f32> = lines(top, bottom).collect();
+                        for x in lines(left, right) {
+                            for &y in &ys {
+                                if under_strong(x) && under_strong(y) {
+                                    continue;
+                                }
+                                let (sx, sy) = (to_x(x) - dot / 2., to_y(y) - dot / 2.);
+                                window.paint_quad(
+                                    fill(at(sx, sy, dot, dot), ink).corner_radii(px(dot / 2.)),
+                                );
+                            }
+                        }
+                    }
+                    Grid::None => {}
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    Some(element.into_any_element())
 }
 
 /// `div` set at `area` of the board.
@@ -4541,6 +4870,9 @@ impl Render for CanvasView {
             MARGIN,
         );
         let detail = Detail::at(camera.zoom, self.gesturing);
+        if self.slide(cx.background_executor().now()) {
+            window.request_animation_frame();
+        }
         for image in self.files.retired.drain(..) {
             window.drop_image(image).ok();
         }
@@ -4566,6 +4898,7 @@ impl Render for CanvasView {
         if self.changes.rise(&shown, cx.background_executor().now()) {
             window.request_animation_frame();
         }
+        board = board.children(grid_layer(camera, config.canvas_grid, &p));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
@@ -5308,7 +5641,7 @@ mod tests {
             (Corner::BottomRight, (0., 0., 210., 120.), 1),
         ];
         for (corner, expected, count) in cases {
-            let area = resized(start, corner, 10., 20.);
+            let area = resized(start, corner, 10., 20., false);
             let ops = placing(&canvas, &[("a".into(), area)]);
             // A move when the place changes, and the resize.
             assert_eq!(ops.len(), count, "{corner:?}: {ops:?}");
@@ -5321,12 +5654,72 @@ mod tests {
             }
         }
         // Never smaller than the least size, the opposite corner still in place.
-        let small = resized(start, Corner::TopLeft, 500., 500.);
+        let small = resized(start, Corner::TopLeft, 500., 500., false);
         assert_eq!((small.width, small.height), (MIN_SIZE, MIN_SIZE));
         assert_eq!(
             (small.x + small.width, small.y + small.height),
             (200., 100.)
         );
+    }
+
+    /// `c` dragged from (800, 0) by (33, 9): to (840, 0) on the grid, the group's cards keeping
+    /// their places from the card held; with Alt, where the pointer has it.
+    #[test]
+    fn a_drag_snaps_the_card_held_to_the_grid_unless_alt_is_held() {
+        use super::dragged_by;
+        let (canvas, file) = board();
+        let held = carried(&file.cards, &ids(&["g", "c"]));
+        let to = |by: (f32, f32)| -> Vec<(String, Area)> {
+            held.iter()
+                .map(|(id, area)| (id.clone(), moved(*area, by.0, by.1)))
+                .collect()
+        };
+        let by = dragged_by((800., 0.), 33., 9., true);
+        assert_eq!(by, (40., 0.));
+        let snapped = applied(&canvas, &placing(&canvas, &to(by)));
+        assert_eq!(rect(&snapped, "c"), (840., 0., 200., 100.));
+        assert_eq!(rect(&snapped, "g"), (20., -20., 300., 200.));
+        assert_eq!(rect(&snapped, "a"), (40., 0., 200., 100.));
+        let by = dragged_by((800., 0.), 33., 9., false);
+        let free = applied(&canvas, &placing(&canvas, &to(by)));
+        assert_eq!(rect(&free, "c"), (833., 9., 200., 100.));
+        // A card off the grid lands on it: `g` held at (-20, -20) by (-7, 26).
+        assert_eq!(dragged_by((-20., -20.), -7., 26., true), (0., 20.));
+        assert_eq!(dragged_by((-13., 7.), 1., 1., true), (-7., -7.));
+    }
+
+    #[test]
+    fn a_resize_puts_the_edges_dragged_on_the_grid_unless_alt_is_held() {
+        let start = area(10., 0., 200., 100.);
+        // The bottom right corner dragged by (27, 12): its edges at 240 and 120.
+        let snapped = resized(start, Corner::BottomRight, 27., 12., true);
+        assert_eq!(snapped, area(10., 0., 230., 120.));
+        assert_eq!(
+            resized(start, Corner::BottomRight, 27., 12., false),
+            area(10., 0., 227., 112.)
+        );
+        // The top left one by (-3, 11): 10 goes to 0, 11 to 20; the other corner stays.
+        let snapped = resized(start, Corner::TopLeft, -3., 11., true);
+        assert_eq!(snapped, area(0., 20., 210., 80.));
+        // Never smaller than the least size, the grid or not.
+        let small = resized(start, Corner::BottomRight, -190., -95., true);
+        assert_eq!((small.width, small.height), (MIN_SIZE, MIN_SIZE));
+    }
+
+    /// On the grid, an arrow takes the first card to the next line, Shift five lines on; with
+    /// Ctrl, or no grid, by one or ten pixels.
+    #[test]
+    fn a_nudge_goes_a_step_of_the_grid_or_a_pixel() {
+        use super::nudged;
+        let on = area(400., 0., 200., 100.);
+        assert_eq!(nudged(on, 1, 0, false, true), (20., 0.));
+        assert_eq!(nudged(on, 0, -1, true, true), (0., -100.));
+        let off = area(405., 7., 200., 100.);
+        assert_eq!(nudged(off, 1, 0, false, true), (15., 0.));
+        assert_eq!(nudged(off, -1, 0, false, true), (-5., 0.));
+        assert_eq!(nudged(off, 0, 1, true, true), (0., 93.));
+        assert_eq!(nudged(off, -1, 0, false, false), (-1., 0.));
+        assert_eq!(nudged(off, 0, 1, true, false), (0., 10.));
     }
 
     #[test]
