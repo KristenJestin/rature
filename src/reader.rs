@@ -2360,7 +2360,7 @@ impl Reader {
             Content::Code { lang, text } => wrap(render::code(ctx, lang, text).into_any_element()),
             // Shown as rows, by `rows_view`, or on the board.
             Content::Data(_) | Content::Table(_) | Content::Canvas(_) => div().into_any_element(),
-            Content::Image(path) => wrap(render::image_file(path)),
+            Content::Image(file) => wrap(render::image_file(ctx, file)),
             Content::Empty => notice(
                 "no-file",
                 Icon::Text,

@@ -1,12 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui_kit::{Image, ImageFormat};
 use markdown::mdast::Node;
 
-use crate::math;
+use crate::{canvas_files, formats, fsio, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -53,10 +56,83 @@ pub enum Block {
     Image {
         url: String,
         alt: String,
-        /// The file it shows, found when the document was read: drawing it looks at no disk.
-        path: Option<PathBuf>,
+        /// The file it shows, found and checked when the document was read: drawing it looks
+        /// at no disk.
+        file: Option<ImageFile>,
     },
     Rule,
+}
+
+/// A file of this disk that an image of a page shows, and how it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    pub draw: Draw,
+}
+
+/// How an image's file is drawn, decided from its content when the document was read. GPUI is
+/// never given its path: it would read the file when it first draws it, whatever it has become
+/// by then, draw as an SVG whatever it does not know as another kind of image, whatever its
+/// name, and its SVG parser reads every file an SVG names, whatever it is (`/dev/zero`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Draw {
+    /// Its bytes, read once and checked: a png, a jpeg... of at most [`canvas_files::MOST_PIXELS`]
+    /// a side ([`canvas_files::raster_size`]), or an SVG that names no file
+    /// ([`canvas_files::svg_size`]). GPUI decodes these, and never reads the file.
+    Image(Arc<Image>),
+    /// Not drawn, and why.
+    Refused(String),
+}
+
+impl ImageFile {
+    /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
+    /// device; reads a file whole, and parses an SVG: call it off the main thread.
+    pub fn check(path: PathBuf) -> Self {
+        let draw = match image_of(&path) {
+            Ok(image) => Draw::Image(Arc::new(image)),
+            Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
+        };
+        Self { path, draw }
+    }
+}
+
+fn image_of(path: &Path) -> io::Result<Image> {
+    let bytes = fsio::read_regular(path, formats::LARGEST)?;
+    let format = match image::guess_format(&bytes) {
+        Ok(known) => {
+            let format = raster(known).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{known:?} is not a kind of image drawn here"),
+                )
+            })?;
+            // GPUI decodes it whole, four bytes a pixel.
+            canvas_files::raster_size(&bytes)?;
+            format
+        }
+        // What GPUI would try as an SVG.
+        Err(_) => {
+            canvas_files::svg_size(&bytes)?;
+            ImageFormat::Svg
+        }
+    };
+    Ok(Image::from_bytes(format, bytes))
+}
+
+/// GPUI's name of a kind of image it decodes.
+fn raster(format: image::ImageFormat) -> Option<ImageFormat> {
+    use image::ImageFormat as Known;
+    Some(match format {
+        Known::Png => ImageFormat::Png,
+        Known::Jpeg => ImageFormat::Jpeg,
+        Known::WebP => ImageFormat::Webp,
+        Known::Gif => ImageFormat::Gif,
+        Known::Bmp => ImageFormat::Bmp,
+        Known::Tiff => ImageFormat::Tiff,
+        Known::Ico => ImageFormat::Ico,
+        Known::Pnm => ImageFormat::Pnm,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,8 +157,8 @@ pub enum Inline {
     Image {
         url: String,
         alt: String,
-        /// The file it shows, found when the document was read, as `Block::Image`'s.
-        path: Option<PathBuf>,
+        /// The file it shows, found and checked when the document was read, as `Block::Image`'s.
+        file: Option<ImageFile>,
         /// The marks of the text around it: its `link` is the link it sits in, if any.
         marks: Marks,
     },
@@ -242,7 +318,7 @@ impl Reader<'_> {
                 [Node::Image(image)] => Block::Image {
                     url: image.url.clone(),
                     alt: image.alt.clone(),
-                    path: None,
+                    file: None,
                 },
                 children => Block::Paragraph(self.inlines(children, &Marks::default())),
             },
@@ -340,7 +416,7 @@ impl Reader<'_> {
                 Node::Image(i) => out.push(Inline::Image {
                     url: i.url.clone(),
                     alt: i.alt.clone(),
-                    path: None,
+                    file: None,
                     marks: marks.clone(),
                 }),
                 Node::FootnoteReference(f) => {
@@ -466,7 +542,7 @@ fn check_links(block: &mut Block, links: &Links) {
                         marks.broken = links.broken(link);
                     }
                 }
-                Inline::Image { url, path, .. } => *path = links.image(url),
+                Inline::Image { url, file, .. } => *file = links.image(url),
                 Inline::Math(_) => {}
             }
         }
@@ -481,18 +557,27 @@ fn check_links(block: &mut Block, links: &Links) {
             .iter_mut()
             .flat_map(|item| item.blocks.iter_mut())
             .for_each(|b| check_links(b, links)),
-        Block::Image { url, path, .. } => *path = links.image(url),
+        Block::Image { url, file, .. } => *file = links.image(url),
         _ => {}
     }
 }
 
-/// What a document's links are checked against. Each file is looked for once: a document that
-/// links the same file a hundred times, or a block edited and drawn again, asks the disk once.
+/// What a document's links are checked against. Each file is looked for once, and each image
+/// read once, however its address is written: a document that links or shows the same file a
+/// hundred times, or a block edited and drawn again with these links, asks the disk once.
 pub struct Links {
     pub folder: PathBuf,
     pub anchors: Vec<String>,
     found: RefCell<HashMap<PathBuf, bool>>,
+    /// How the images read are drawn, by their file's device and inode: they share their bytes.
+    images: RefCell<HashMap<(u64, u64), Draw>>,
+    /// The bytes the images still drawable may take, all together: [`IMAGES_MOST`] at first.
+    room: Cell<u64>,
 }
+
+/// The most bytes a document's images take, all together: each is held whole, up to
+/// [`formats::LARGEST`].
+const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
     pub fn new(folder: PathBuf, anchors: Vec<String>) -> Self {
@@ -500,6 +585,8 @@ impl Links {
             folder,
             anchors,
             found: RefCell::default(),
+            images: RefCell::default(),
+            room: Cell::new(IMAGES_MOST),
         }
     }
 
@@ -514,13 +601,42 @@ impl Links {
         !self.exists(&self.folder.join(decode(file)))
     }
 
-    /// The file an image shows, when it is on this disk; never one on the web.
-    fn image(&self, url: &str) -> Option<PathBuf> {
+    /// The file an image shows, when it is on this disk, checked; never one on the web.
+    fn image(&self, url: &str) -> Option<ImageFile> {
         if url.contains("://") {
             return None;
         }
         let file = self.folder.join(decode(url));
-        self.exists(&file).then_some(file)
+        if !self.exists(&file) {
+            return None;
+        }
+        let key = std::fs::metadata(&file)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        if let Some(key) = key
+            && let Some(draw) = self.images.borrow().get(&key)
+        {
+            return Some(ImageFile {
+                path: file,
+                draw: draw.clone(),
+            });
+        }
+        let mut checked = ImageFile::check(file);
+        if let Draw::Image(image) = &checked.draw {
+            match self.room.get().checked_sub(image.bytes.len() as u64) {
+                Some(left) => self.room.set(left),
+                None => {
+                    checked.draw = Draw::Refused(format!(
+                        "It is not drawn: the images of this document take more than {} MiB.",
+                        IMAGES_MOST / (1024 * 1024)
+                    ))
+                }
+            }
+        }
+        if let Some(key) = key {
+            self.images.borrow_mut().insert(key, checked.draw.clone());
+        }
+        Some(checked)
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -662,13 +778,13 @@ pub fn plain(block: &Block) -> String {
     }
 }
 
-/// An image a block shows, as it is drawn: from `url`, its file `path` when found, inside the
-/// link `link` when it sits in one.
-#[derive(Debug, PartialEq, Eq)]
+/// An image a block shows, as it is drawn: from `url`, its `file` when found, inside the link
+/// `link` when it sits in one.
+#[derive(Debug, PartialEq)]
 pub struct Shown<'a> {
     pub url: &'a str,
     pub alt: &'a str,
-    pub path: Option<&'a Path>,
+    pub file: Option<&'a ImageFile>,
     pub link: Option<&'a str>,
 }
 
@@ -676,10 +792,10 @@ pub struct Shown<'a> {
 /// source while it is edited. None for any other block, whose editor shows it otherwise.
 pub fn block_images(block: &Block) -> Vec<Shown<'_>> {
     match block {
-        Block::Image { url, alt, path } => vec![Shown {
+        Block::Image { url, alt, file } => vec![Shown {
             url,
             alt,
-            path: path.as_deref(),
+            file: file.as_ref(),
             link: None,
         }],
         Block::Paragraph(inlines) => inlines
@@ -688,12 +804,12 @@ pub fn block_images(block: &Block) -> Vec<Shown<'_>> {
                 Inline::Image {
                     url,
                     alt,
-                    path,
+                    file,
                     marks,
                 } => Some(Shown {
                     url,
                     alt,
-                    path: path.as_deref(),
+                    file: file.as_ref(),
                     link: marks.link.as_deref(),
                 }),
                 _ => None,
@@ -890,7 +1006,7 @@ mod tests {
             .blocks
             .iter()
             .map(|b| match b {
-                Block::Image { path, .. } => path.clone(),
+                Block::Image { file, .. } => file.as_ref().map(|file| file.path.clone()),
                 _ => panic!("not an image"),
             })
             .collect();
@@ -898,11 +1014,23 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// A grey png `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut encoded = Vec::new();
+        let pixels = vec![0u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
+
     /// A folder of its own with `a.png` in it, for a test named `name`.
     fn images_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("a.png"), b"png").unwrap();
+        std::fs::write(folder.join("a.png"), png(2, 1)).unwrap();
         folder
     }
 
@@ -915,10 +1043,10 @@ mod tests {
             .iter()
             .filter_map(|inline| match inline {
                 Inline::Image {
-                    alt, path, marks, ..
+                    alt, file, marks, ..
                 } => Some((
                     alt.clone(),
-                    path.clone(),
+                    file.as_ref().map(|file| file.path.clone()),
                     marks.link.as_deref().map(str::to_string),
                 )),
                 _ => None,
@@ -957,20 +1085,23 @@ mod tests {
             INK,
             Some(&folder),
         );
-        let a = folder.join("a.png");
+        let a = ImageFile {
+            path: folder.join("a.png"),
+            draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
+        };
         assert_eq!(
             block_images(&doc.blocks[0]),
             [
                 Shown {
                     url: "a.png",
                     alt: "Valve",
-                    path: Some(&a),
+                    file: Some(&a),
                     link: None,
                 },
                 Shown {
                     url: "b.png",
                     alt: "Gauge",
-                    path: None,
+                    file: None,
                     link: Some("notes.md"),
                 },
             ]
@@ -980,12 +1111,20 @@ mod tests {
             [Shown {
                 url: "a.png",
                 alt: "Tank",
-                path: Some(&a),
+                file: Some(&a),
                 link: None,
             }]
         );
         assert!(block_images(&doc.blocks[2]).is_empty());
         assert!(block_images(&doc.blocks[3]).is_empty());
+        // Read once: the two images of `a.png` share its bytes.
+        let (first, second) = (draws(&doc.blocks[0]), draws(&doc.blocks[1]));
+        let ([Some(Draw::Image(valve)), None], [Some(Draw::Image(tank))]) =
+            (first.as_slice(), second.as_slice())
+        else {
+            panic!("a.png not drawn")
+        };
+        assert!(Arc::ptr_eq(valve, tank));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1046,6 +1185,218 @@ mod tests {
                 Some("other.md".into())
             )]
         );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// An SVG that names `/dev/zero`: GPUI's parser, given its path, would read that until
+    /// Rature is killed.
+    const ZERO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/><image xlink:href="/dev/zero" width="10" height="10"/></svg>"#;
+
+    /// An SVG with an image of its own, in a `data:` address: no file.
+    const OWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/png;base64,AAAA" width="10" height="10"/></svg>"#;
+
+    /// How the file each image of `block` shows is drawn, in order; none when it is not found.
+    fn draws(block: &Block) -> Vec<Option<Draw>> {
+        block_images(block)
+            .into_iter()
+            .map(|shown| shown.file.map(|file| file.draw.clone()))
+            .collect()
+    }
+
+    /// Why the file of the one image of `block` is not drawn.
+    fn refused(block: &Block) -> String {
+        match draws(block).as_slice() {
+            [Some(Draw::Refused(why))] => why.clone(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_svg_in_a_page_that_names_a_file_is_refused_without_reading_it() {
+        let folder = images_folder("svg-href");
+        std::fs::write(folder.join("zero.svg"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.svg"), OWN_SVG).unwrap();
+        // Parsed at once: `/dev/zero` is never read.
+        let doc = parse(
+            "![Zero](zero.svg)\n\nSee ![Zero](zero.svg) here.\n\n![Own](own.svg)\n",
+            INK,
+            Some(&folder),
+        );
+        for block in &doc.blocks[..2] {
+            let why = refused(block);
+            assert!(why.contains("names an image outside itself"), "{why}");
+        }
+        // A `data:` image is drawn, from the bytes read and checked, never from the file again.
+        let own = draws(&doc.blocks[2]);
+        let [Some(Draw::Image(image))] = own.as_slice() else {
+            panic!("own.svg not drawn from its bytes")
+        };
+        assert_eq!(image.format, ImageFormat::Svg);
+        assert_eq!(image.bytes(), OWN_SVG.as_bytes());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_as_its_content_says_not_as_its_name_says() {
+        let folder = images_folder("content");
+        // GPUI draws as an SVG whatever it does not know as another image, whatever its name.
+        std::fs::write(folder.join("zero.png"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.png"), OWN_SVG).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![Zero](zero.png)\n\n![Own](own.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("names an image outside itself"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[2]).as_slice(),
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Svg
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_from_the_bytes_read_never_from_its_file_again() {
+        let folder = images_folder("page-bytes");
+        let doc = parse("![A](a.png)\n", INK, Some(&folder));
+        // Changed after the page was read: what is drawn is what was checked.
+        std::fs::write(folder.join("a.png"), ZERO_SVG).unwrap();
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
+        assert_eq!(a.bytes(), png(2, 1).as_slice());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_png_larger_than_8192_a_side_is_refused_from_its_header() {
+        let folder = images_folder("page-large");
+        std::fs::write(
+            folder.join("wide.png"),
+            png(canvas_files::MOST_PIXELS + 1, 1),
+        )
+        .unwrap();
+        std::fs::write(folder.join("most.png"), png(canvas_files::MOST_PIXELS, 1)).unwrap();
+        let doc = parse("![W](wide.png)\n\n![M](most.png)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("8193 by 1 pixels"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[1]).as_slice(),
+            [Some(Draw::Image(_))]
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_written_in_several_ways_is_read_once() {
+        let folder = images_folder("page-spellings");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![B](./a.png)\n\n![C](sub/../a.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let drawn: Vec<Arc<Image>> = doc
+            .blocks
+            .iter()
+            .map(|block| match draws(block).as_slice() {
+                [Some(Draw::Image(image))] => image.clone(),
+                other => panic!("not drawn: {other:?}"),
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[1]));
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[2]));
+        // Each keeps its own address, which a click opens.
+        let Block::Image {
+            file: Some(file), ..
+        } = &doc.blocks[2]
+        else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, folder.join("sub/../a.png"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_images_of_a_document_past_their_room_are_refused() {
+        let folder = images_folder("page-room");
+        std::fs::write(folder.join("b.png"), png(1, 2)).unwrap();
+        let links = Links::new(folder.clone(), Vec::new());
+        links.room.set(png(2, 1).len() as u64);
+        let a = links.image("a.png").unwrap();
+        assert!(matches!(a.draw, Draw::Image(_)), "{:?}", a.draw);
+        let b = links.image("b.png").unwrap();
+        assert!(
+            matches!(&b.draw, Draw::Refused(why) if why.contains("256 MiB")),
+            "{:?}",
+            b.draw
+        );
+        // Already read, `a.png` takes no more room.
+        assert_eq!(links.image("./a.png").unwrap().draw, a.draw);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_holding_a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-nested-svgz");
+        // `H4sI...`: a gzip header, in a `data:` SVG that usvg would inflate without bound.
+        let nested = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/svg+xml;base64,H4sIAAAAAAAA" width="10" height="10"/></svg>"#;
+        std::fs::write(folder.join("nested.svg"), nested).unwrap();
+        let doc = parse("![Nested](nested.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("holds a compressed image"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-svgz");
+        // A gzip header: usvg would inflate whatever follows, without bound.
+        std::fs::write(folder.join("big.svg"), b"\x1f\x8b\x08\x00\x00\x00\x00\x00").unwrap();
+        let doc = parse("![Big](big.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("compressed"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_larger_than_10_mib_is_refused() {
+        let folder = images_folder("page-huge-svg");
+        let mut huge = OWN_SVG.as_bytes().to_vec();
+        huge.resize(formats::LARGEST as usize + 1, b' ');
+        std::fs::write(folder.join("huge.svg"), huge).unwrap();
+        let doc = parse("![Huge](huge.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("too large"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_is_a_device_or_a_pipe_is_refused_without_reading_it() {
+        let folder = images_folder("device");
+        let made = std::process::Command::new("mkfifo")
+            .arg(folder.join("pipe.png"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Read, the one would never end and the other would wait for a writer forever.
+        let doc = parse(
+            "![Zero](/dev/zero)\n\n![Pipe](pipe.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("device"), "{why}");
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("named pipe"), "{why}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
