@@ -276,6 +276,8 @@ pub struct Reader {
     switching: bool,
     /// Where to go once the file being read is shown.
     pending_jump: Option<Jump>,
+    /// Cards of the canvas being read to frame once its board is shown (`--show`).
+    pending_show: Option<Vec<String>>,
     /// A block to edit again once the file being read is shown, and where its caret goes: a
     /// paragraph become a list, the note typed over whole. `usize::MAX` is the last block.
     pending_edit: Option<(usize, Caret)>,
@@ -387,6 +389,7 @@ impl Reader {
             compares: Generation::default(),
             switching: false,
             pending_jump: None,
+            pending_show: None,
             pending_edit: None,
             window: window.window_handle(),
             prints: Vec::new(),
@@ -472,6 +475,7 @@ impl Reader {
         self.loads.next();
         self.compares.next();
         self.pending_jump = None;
+        self.pending_show = None;
         self.set_content(Content::Empty, Vec::new(), cx);
     }
 
@@ -523,6 +527,7 @@ impl Reader {
         self.folded.clear();
         // Nothing of the file before is shown while this one is read.
         self.loading = true;
+        self.pending_show = None;
         self.editable = false;
         self.before = None;
         self.old = None;
@@ -715,6 +720,11 @@ impl Reader {
                 self.jump(jump, window, cx);
             }
         });
+        if let Some(ids) = self.pending_show.take()
+            && let Some(board) = &self.board
+        {
+            board.update(cx, |board, cx| board.show_cards(ids, cx));
+        }
         if let Some((block, caret)) = self.pending_edit.take() {
             let last = self
                 .document()
@@ -1453,7 +1463,8 @@ impl Reader {
     }
 
     fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.baseline(cx).is_none() || self.board_change(true, cx) {
+        // A canvas's fresh cards are gone through with change marks off too.
+        if self.board_change(true, cx) || self.baseline(cx).is_none() {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
@@ -1461,7 +1472,7 @@ impl Reader {
     }
 
     fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.baseline(cx).is_none() || self.board_change(false, cx) {
+        if self.board_change(false, cx) || self.baseline(cx).is_none() {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
@@ -1480,6 +1491,17 @@ impl Reader {
         true
     }
 
+    /// Frames the cards `ids` of the canvas shown, the camera moving there; once its board is
+    /// shown when the file is still being read.
+    pub fn show_cards(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        match &self.board {
+            Some(board) if !self.loading => {
+                board.update(cx, |board, cx| board.show_cards(ids, cx));
+            }
+            _ => self.pending_show = Some(ids),
+        }
+    }
+
     fn mark_read(&mut self, _: &MarkRead, _: &mut Window, cx: &mut Context<Self>) {
         if self.draft {
             return;
@@ -1492,7 +1514,10 @@ impl Reader {
             self.compares.next();
             self.canvas_changes = Some(Arc::default());
             let changes = self.canvas_changes.clone();
-            board.update(cx, |board, cx| board.set_changes(changes, cx));
+            board.update(cx, |board, cx| {
+                board.set_changes(changes, cx);
+                board.forget_fresh(cx);
+            });
             self.say("Marked read", cx);
             cx.emit(ReaderEvent::MarkedRead(path));
             return;

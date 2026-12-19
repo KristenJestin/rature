@@ -45,7 +45,7 @@ mod workspace;
 use std::ffi::OsString;
 use std::io::IsTerminal as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use futures::StreamExt as _;
@@ -57,6 +57,7 @@ use instance::Ask;
 const FOREGROUND: &str = "RATURE_FOREGROUND";
 
 const USAGE: &str = "usage: rature [file or folder]
+       rature FILE.canvas --show ID[,ID...]
        rature --new
        rature canvas read|edit|create FILE ...
        rature --version
@@ -71,7 +72,11 @@ saves it where the dialog says. Until then it is a draft, kept in Rature's state
 typed, opened again at the next launch, and listed on the start page.
 
 `rature canvas` reads, changes and makes canvases (.canvas) from the command line, in JSON
-(`rature canvas --help`): no window opens. A file named `canvas` opens as `./canvas`.";
+(`rature canvas --help`): no window opens. A file named `canvas` opens as `./canvas`.
+
+`rature FILE.canvas --show ID[,ID...]` frames those cards of the canvas, in the window that shows
+it, else in a new one; it never changes the file. An id the canvas does not have is an error,
+and nothing moves or opens.";
 
 /// What `--version` prints: the version, the channel and the commit (`build.rs`).
 fn version() -> String {
@@ -99,7 +104,8 @@ fn main() {
         // the watcher's, the socket's), so nothing can read the environment concurrently.
         unsafe { std::env::remove_var(FOREGROUND) };
     }
-    let ask = match parse(std::env::args_os().nth(1)) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let ask = match parse(&args) {
         Command::Help => {
             println!("{USAGE}");
             return;
@@ -114,11 +120,19 @@ fn main() {
             );
             std::process::exit(2);
         }
-        Command::Window(Ask::Open(path)) => {
-            Ask::Open(std::fs::canonicalize(&path).unwrap_or_else(|error| {
-                eprintln!("rature: {}: {error}", path.display());
+        Command::Wrong(why) => {
+            eprintln!("rature: {why}\n{USAGE}");
+            std::process::exit(2);
+        }
+        Command::Window(Ask::Open(path)) => Ask::Open(canonical(&path)),
+        Command::Window(Ask::Show { path, ids }) => {
+            let path = canonical(&path);
+            // Checked here, before any window hears of it: a wrong id moves and opens nothing.
+            if let Err(why) = check_show(&path, &ids) {
+                eprintln!("rature: {}: {why}", path.display());
                 std::process::exit(1);
-            }))
+            }
+            Ask::Show { path, ids }
         }
         Command::Window(ask) => ask,
     };
@@ -232,6 +246,14 @@ fn main() {
     });
 }
 
+/// The path as the running Rature routes it: absolute, its links followed.
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|error| {
+        eprintln!("rature: {}: {error}", path.display());
+        std::process::exit(1);
+    })
+}
+
 /// What the command line asks for, `canvas` put aside.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -239,19 +261,82 @@ enum Command {
     Version,
     /// A command Rature no longer has.
     Unknown(&'static str),
+    /// A command line that asks for nothing Rature does, and why.
+    Wrong(String),
     /// The window, with what it is asked to show.
     Window(Ask),
 }
 
-/// What the first argument asks for; a path as it was typed.
-fn parse(arg: Option<OsString>) -> Command {
-    match arg.as_deref().and_then(|a| a.to_str()) {
-        Some("-h" | "--help") => Command::Help,
-        Some("-V" | "--version") => Command::Version,
-        Some("-n" | "--new") => Command::Window(Ask::New),
+/// What the arguments ask for; a path as it was typed. Past the first, only `--show` is read.
+fn parse(args: &[OsString]) -> Command {
+    let first = args.first();
+    match first.and_then(|a| a.to_str()) {
+        Some("-h" | "--help") => return Command::Help,
+        Some("-V" | "--version") => return Command::Version,
+        Some("-n" | "--new") => return Command::Window(Ask::New),
         // The MCP server, which `rature canvas` replaced.
-        Some("mcp") => Command::Unknown("mcp"),
-        _ => Command::Window(arg.map_or(Ask::Window, |arg| Ask::Open(PathBuf::from(arg)))),
+        Some("mcp") => return Command::Unknown("mcp"),
+        _ => {}
+    }
+    let Some(first) = first else {
+        return Command::Window(Ask::Window);
+    };
+    let path = PathBuf::from(first);
+    let rest: Vec<Option<&str>> = args[1..].iter().map(|a| a.to_str()).collect();
+    let ids = match rest.as_slice() {
+        [] => return Command::Window(Ask::Open(path)),
+        [Some("--show"), Some(ids)] => *ids,
+        [Some("--show")] => return Command::Wrong("--show needs the cards' ids".into()),
+        [Some(arg)] if arg.starts_with("--show=") => arg.strip_prefix("--show=").unwrap_or(*arg),
+        _ => {
+            return Command::Wrong("only `--show ID[,ID...]` may follow the file".into());
+        }
+    };
+    let ids: Vec<String> = ids.split(',').map(str::to_owned).collect();
+    if ids.iter().any(String::is_empty) {
+        return Command::Wrong("--show takes ids separated by commas, none of them empty".into());
+    }
+    Command::Window(Ask::Show { path, ids })
+}
+
+/// Whether the file at `path` is a canvas that has a card for each of `ids`, each with a place
+/// the board can frame; else why not.
+fn check_show(path: &Path, ids: &[String]) -> Result<(), String> {
+    if path.extension().is_none_or(|e| e != "canvas") {
+        return Err("only a canvas (.canvas) has cards to show".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let canvas = crate::canvas::Canvas::read(&text);
+    let unknown: Vec<&str> = ids
+        .iter()
+        .filter(|id| canvas.node(id).is_none())
+        .map(String::as_str)
+        .collect();
+    match unknown.as_slice() {
+        [] => {}
+        [id] => return Err(format!("no card has the id {id}")),
+        ids => return Err(format!("no card has the ids {}", ids.join(", "))),
+    }
+    // A node without a place or a size, or one past what the board holds, is left off it: the
+    // camera would have nothing to frame.
+    let placeless: Vec<&str> = ids
+        .iter()
+        .filter(|id| {
+            canvas
+                .node(id)
+                .and_then(|node| node.rect())
+                .and_then(crate::canvas_view::board_area)
+                .is_none()
+        })
+        .map(String::as_str)
+        .collect();
+    match placeless.as_slice() {
+        [] => Ok(()),
+        [id] => Err(format!("the card {id} has no place on the board")),
+        ids => Err(format!(
+            "the cards {} have no place on the board",
+            ids.join(", ")
+        )),
     }
 }
 
@@ -261,19 +346,29 @@ fn arguments(ask: &Ask) -> Vec<OsString> {
         Ask::Window => Vec::new(),
         Ask::Open(path) => vec![path.clone().into_os_string()],
         Ask::New => vec!["--new".into()],
+        Ask::Show { path, ids } => vec![
+            path.clone().into_os_string(),
+            "--show".into(),
+            ids.join(",").into(),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Ask, Command, arguments, parse, version};
+    use super::{Ask, Command, arguments, check_show, parse, version};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    fn parse_all(args: &[&str]) -> Command {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        parse(&args)
+    }
+
     #[test]
     fn new_asks_for_a_blank_note_and_is_passed_on_as_it_came() {
-        let parsed = |arg: Option<&str>| parse(arg.map(OsString::from));
+        let parsed = |arg: Option<&str>| parse_all(arg.as_slice());
         assert_eq!(parsed(Some("--new")), Command::Window(Ask::New));
         assert_eq!(parsed(Some("-n")), Command::Window(Ask::New));
         assert_eq!(parsed(None), Command::Window(Ask::Window));
@@ -294,10 +389,79 @@ mod tests {
             Command::Window(Ask::Open(PathBuf::from("./--new")))
         );
         // The window started on its own is asked the same.
-        for ask in [Ask::New, Ask::Window, Ask::Open("/notes/a.md".into())] {
-            let again = arguments(&ask).into_iter().next();
-            assert_eq!(parse(again), Command::Window(ask));
+        let show = Ask::Show {
+            path: "/notes/a.canvas".into(),
+            ids: vec!["x".into(), "y".into()],
+        };
+        for ask in [Ask::New, Ask::Window, Ask::Open("/notes/a.md".into()), show] {
+            assert_eq!(parse(&arguments(&ask)), Command::Window(ask));
         }
+    }
+
+    #[test]
+    fn show_takes_the_cards_ids_after_the_file() {
+        let show = |ids: &[&str]| {
+            Command::Window(Ask::Show {
+                path: "trip.canvas".into(),
+                ids: ids.iter().map(|id| id.to_string()).collect(),
+            })
+        };
+        assert_eq!(
+            parse_all(&["trip.canvas", "--show", "a1,b2"]),
+            show(&["a1", "b2"])
+        );
+        assert_eq!(parse_all(&["trip.canvas", "--show=a1"]), show(&["a1"]));
+        let wrong = |args: &[&str]| matches!(parse_all(args), Command::Wrong(_));
+        assert!(wrong(&["trip.canvas", "--show"]), "no ids");
+        assert!(wrong(&["trip.canvas", "--show", "a,,b"]), "an empty id");
+        assert!(wrong(&["trip.canvas", "--show", ""]), "an empty id");
+        assert!(wrong(&["trip.canvas", "--frame", "a"]), "anything else");
+        assert!(wrong(&["trip.canvas", "--show", "a", "b"]), "anything more");
+    }
+
+    #[test]
+    fn show_refuses_ids_the_canvas_does_not_have() {
+        let folder = std::env::temp_dir().join(format!("rature-main-show-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let canvas = folder.join("trip.canvas");
+        std::fs::write(
+            &canvas,
+            r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":10,"height":10},
+                {"id":"b","type":"text","text":"B","x":0,"y":50,"width":10,"height":10},
+                {"id":"far","type":"text","text":"F","x":1e39,"y":0,"width":10,"height":10},
+                {"id":"nowhere","type":"text","text":"N"}],
+               "edges":[{"id":"e","fromNode":"a","toNode":"b"}]}"#,
+        )
+        .unwrap();
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let before = std::fs::read(&canvas).unwrap();
+        assert_eq!(check_show(&canvas, &ids(&["a", "b"])), Ok(()));
+        assert_eq!(
+            check_show(&canvas, &ids(&["a", "zz"])),
+            Err(String::from("no card has the id zz"))
+        );
+        assert_eq!(
+            check_show(&canvas, &ids(&["y", "e"])),
+            Err(String::from("no card has the ids y, e")),
+            "an edge is no card"
+        );
+        // A card the board leaves off: nothing would be framed.
+        assert_eq!(
+            check_show(&canvas, &ids(&["a", "far"])),
+            Err(String::from("the card far has no place on the board"))
+        );
+        assert_eq!(
+            check_show(&canvas, &ids(&["nowhere", "far"])),
+            Err(String::from(
+                "the cards nowhere, far have no place on the board"
+            ))
+        );
+        assert!(check_show(&folder.join("gone.canvas"), &ids(&["a"])).is_err());
+        let note = folder.join("a.md");
+        std::fs::write(&note, "# A").unwrap();
+        assert!(check_show(&note, &ids(&["a"])).is_err(), "not a canvas");
+        assert_eq!(std::fs::read(&canvas).unwrap(), before, "never changed");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
