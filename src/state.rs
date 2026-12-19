@@ -48,8 +48,8 @@ pub struct State {
     /// and the zoom), and when, in seconds since the epoch.
     #[serde(default)]
     pub cameras: HashMap<PathBuf, ([f32; 3], u64)>,
-    /// The files shown last, however they were opened, the latest first: what `f` ranks a
-    /// folder's files by.
+    /// The files shown and the folders opened last, however they were reached, the latest first:
+    /// what `f` ranks a folder's files by, and where a draft's save dialog opens.
     #[serde(default)]
     pub shown: Vec<PathBuf>,
 }
@@ -60,8 +60,9 @@ pub enum Opening {
     /// Asked for at the top: the command line, the start page, `O`, the file chooser, the bar's
     /// open menu, a save under a new name. It goes among the recent ones.
     Top,
-    /// Gone to inside what is shown: the folder's tree and first page, `f`, `s`, a link, back
-    /// and forward, a rename. It stays out of the recent ones, and leaves the folder where it is.
+    /// Gone to from what is shown, the folder or the file: the folder's tree and first page,
+    /// `f`, `s`, a link, back and forward, a rename. It stays out of the recent ones, and leaves
+    /// the folder where it is.
     Inside,
 }
 
@@ -97,8 +98,10 @@ impl State {
         });
     }
 
-    /// `path`, a file or a folder, was opened at the top: the first of the recent ones.
+    /// `path`, a file or a folder, was opened at the top: the first of the recent ones, and of
+    /// those read last.
     pub fn opened(&mut self, path: &Path) {
+        self.shown(path);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT);
@@ -110,22 +113,23 @@ impl State {
     /// The file at `path` is shown: the first of those read last, however it was opened, and of
     /// the recent ones when it was opened at the top.
     pub fn showing(&mut self, path: &Path, opening: Opening) {
-        self.shown(path);
-        if opening == Opening::Top {
-            self.opened(path);
+        match opening {
+            Opening::Top => self.opened(path),
+            Opening::Inside => self.shown(path),
         }
     }
 
-    /// The file at `path` is shown, at the top or from inside a folder: the first of those read
-    /// last.
+    /// The file at `path` is shown, or the folder at `path` opened, however it was reached: the
+    /// first of those read last.
     pub fn shown(&mut self, path: &Path) {
         self.shown.retain(|p| p != path);
         self.shown.insert(0, path.to_path_buf());
         self.shown.truncate(SHOWN);
     }
 
-    /// The files read last, the latest first, for `f`: those shown, then the recent ones a state
-    /// kept before the files shown were (where files read inside a folder went), once each.
+    /// The files and folders read last, the latest first, for `f` and a draft's save dialog:
+    /// those shown, then the recent ones a state kept before the files shown were (where files
+    /// read inside a folder went), once each.
     pub fn read_last(&self) -> Vec<PathBuf> {
         let mut read = self.shown.clone();
         read.extend(
@@ -450,7 +454,15 @@ mod tests {
                 (p("/n/specs/c.md"), p("/n/design/c.md")),
             ]
         );
-        assert_eq!(state.shown, [p("/n/design/c.md")]);
+        assert_eq!(
+            state.shown,
+            [
+                p("/n/design/c.md"),
+                p("/n/other.md"),
+                p("/n/design"),
+                p("/n/design/a.md")
+            ]
+        );
         assert_eq!(
             state.recent,
             [p("/n/other.md"), p("/n/design"), p("/n/design/a.md")]
@@ -472,7 +484,7 @@ mod tests {
         assert!(state.positions.keys().all(|k| !k.starts_with("/n/specs")));
         state.forget(Path::new("/n/design"));
         assert_eq!(state.recent, [p("/n/other.md")]);
-        assert!(state.shown.is_empty());
+        assert_eq!(state.shown, [p("/n/other.md")]);
     }
 
     #[test]
@@ -505,6 +517,10 @@ mod tests {
                 p("/notes"),
             ]
         );
+        // A folder opened at the top since, with no page in it, is what was read last: a draft's
+        // save dialog opens there.
+        state.opened(Path::new("/other"));
+        assert_eq!(state.read_last()[0], p("/other"));
     }
 
     #[test]

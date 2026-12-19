@@ -459,6 +459,12 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         if !transition::moves(self.path.as_deref(), &path) {
+            // Shown already, maybe gone to from inside the folder: asked for at the top now, it
+            // joins the recent ones all the same.
+            if opening == Opening::Top && !self.draft {
+                cx.global_mut::<State>().showing(&path, opening);
+                cx.global::<State>().save();
+            }
             self.jump(jump, window, cx);
             return;
         }
@@ -2553,7 +2559,7 @@ impl Reader {
 /// Where a draft's save dialog opens: the folder of what was read last, else the home folder.
 fn save_folder(cx: &App) -> PathBuf {
     cx.global::<State>()
-        .recent
+        .read_last()
         .iter()
         .find_map(|p| match p.is_dir() {
             true => Some(p.clone()),
