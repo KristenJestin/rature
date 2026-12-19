@@ -187,7 +187,10 @@ build, and the newer run publishes the tip.
   commits pushed (`before..after`). The first push of a branch, which has no `before`, checks the
   commits it holds that no other branch of the repository holds, rather than the whole history,
   two of whose earliest subjects start with a capital. Not on `main`, nor on a pull request into
-  it, nor on a run started by hand or by a workflow: what they build was judged on its push.
+  it, nor on a run started by hand or by a workflow: what they build was judged on its push. On a
+  pull request from a `forward/*` branch and on a push to `next/*`, the commits `dev` holds are
+  left out: they were judged on their own pull requests, and their squash's ` (#n)` may pass the
+  limit.
 - **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
   -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
   runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy

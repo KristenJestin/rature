@@ -41,17 +41,23 @@ jobs:
       # with a capital. Not on `main`, nor on a pull request into it: it brings commits already
       # judged as pull requests, squashed by GitHub with ` (#n)` added to the subject. Not on a run
       # started by hand or by a workflow, which has no `before`: what it builds was judged on its
-      # push.
+      # push. A forward pull request (`forward/*`) and the push of its merge into next/X.Y bring
+      # dev's commits, judged already on their own pull requests and squashed with ` (#n)` added:
+      # only the commits dev lacks are checked there.
       - name: Check the Angular commit convention
         if: github.base_ref != 'main' && github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          judged=()
+          if [[ ${GITHUB_HEAD_REF:-} == forward/* || ( $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME == next/* ) ]]; then
+            judged=(--not origin/dev)
+          fi
           if [ -z "${BASE//0/}" ]; then
             tools/commit-message.sh --range "$HEAD" --not --exclude="origin/$GITHUB_REF_NAME" --remotes=origin
           else
-            tools/commit-message.sh --range "$BASE..$HEAD"
+            tools/commit-message.sh --range "$BASE..$HEAD" "${judged[@]}"
           fi
       # A pull request into dev is squashed: its title becomes the commit's subject.
       - name: Check the title of the pull request
