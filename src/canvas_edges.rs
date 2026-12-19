@@ -30,8 +30,8 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
         .iter()
         .map(|(a, b)| sides(a.rect, a.side, b.rect, b.side))
         .collect();
-    // Each side of each card, the ends on it: the edge, whether it is its target, its bearing.
-    let mut shared: HashMap<(K, Side), Vec<(usize, bool, f32)>> = HashMap::new();
+    // Each side of each card, the ends on it.
+    let mut shared: HashMap<(K, Side), Vec<Tie>> = HashMap::new();
     for (i, ((a, b), &(from, to))) in edges.iter().zip(&faces).enumerate() {
         let (start, end) = (from.middle(a.rect), to.middle(b.rect));
         let ends = [
@@ -39,10 +39,11 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
             (b.card, to, true, to.bearing(end, start)),
         ];
         for (card, side, target, bearing) in ends {
-            shared
-                .entry((card, side))
-                .or_default()
-                .push((i, target, bearing));
+            shared.entry((card, side)).or_default().push(Tie {
+                edge: i,
+                target,
+                bearing,
+            });
         }
     }
     let mut spreads = vec![(0., 0.); edges.len()];
@@ -52,18 +53,18 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
         // sides keep to one side of each other from end to end instead of crossing.
         let backwards = matches!(side, Side::Bottom | Side::Left);
         ends.sort_by(|x, y| {
-            let order = (x.0, x.1).cmp(&(y.0, y.1));
+            let order = (x.edge, x.target).cmp(&(y.edge, y.target));
             let order = if backwards { order.reverse() } else { order };
-            x.2.total_cmp(&y.2).then(order)
+            x.bearing.total_cmp(&y.bearing).then(order)
         });
         let last = (ends.len() - 1) as f32;
         let step = FAN.min(2. * MAX_FAN / last);
-        for (rank, &(i, target, _)) in ends.iter().enumerate() {
+        for (rank, tie) in ends.iter().enumerate() {
             let spread = (rank as f32 - last / 2.) * step;
-            if target {
-                spreads[i].1 = spread;
+            if tie.target {
+                spreads[tie.edge].1 = spread;
             } else {
-                spreads[i].0 = spread;
+                spreads[tie.edge].0 = spread;
             }
         }
     }
@@ -77,6 +78,16 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
             Line::between(start, end, a.arrow, b.arrow)
         })
         .collect()
+}
+
+/// One end of an edge on a side shared with others.
+struct Tie {
+    /// The edge's place in what `fan` lays.
+    edge: usize,
+    /// Whether it is the edge's target end.
+    target: bool,
+    /// Where its other end lies, as `Side::bearing` has it.
+    bearing: f32,
 }
 
 /// An arrow, from its base to its tip, in the canvas's pixels: drawn with a line 2 wide.
