@@ -347,13 +347,13 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   word by word. Your own edits count as changes until you mark the file read.
 - A CSV cell or a JSON or YAML value stays on one line: a cell is cut to its column, a long value
   scrolls sideways.
-- An image in a page, or opened on its own, is not drawn when it is not a regular file (a pipe,
-  a device), when it is larger than 10 MiB, or when it is larger than 8192 pixels a side; nor
-  are the images of a page past 256 MiB in all. An SVG that names an image file
+- An image in a page, opened on its own, in a canvas's file card or behind a canvas's group, is
+  not drawn when it is not a regular file (a pipe, a device), when it is larger than 10 MiB, or
+  when it is larger than 8192 pixels a side; nor are the images of a page past 256 MiB in all. An SVG that names an image file
   (`<image href="photo.png">`) is not drawn either, only its own images, in `data:` addresses,
   are; nor is a compressed SVG (`.svgz`), or one that holds a compressed SVG. In a page, QOI,
   OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP shows its first
-  frame. On a canvas, a png or a jpeg card is refused larger than 8192 pixels a side.
+  frame.
 
 ## Development
 

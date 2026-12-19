@@ -1,15 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::io;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::Image;
 use markdown::mdast::Node;
 
-use crate::{canvas_files, formats, fsio, math};
+use crate::{canvas_files, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -76,9 +75,9 @@ pub struct ImageFile {
 /// name, and its SVG parser reads every file an SVG names, whatever it is (`/dev/zero`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
-    /// Its bytes, read once and checked: a png, a jpeg... of at most [`canvas_files::MOST_PIXELS`]
-    /// a side ([`canvas_files::raster_size`]), or an SVG that names no file
-    /// ([`canvas_files::svg_size`]). GPUI decodes these, and never reads the file.
+    /// Its bytes, read once and checked ([`canvas_files::checked`]): a png, a jpeg... of at most
+    /// [`canvas_files::MOST_PIXELS`] a side, or an SVG that names no file. GPUI decodes these,
+    /// and never reads the file.
     Image(Arc<Image>),
     /// Not drawn, and why.
     Refused(String),
@@ -88,51 +87,12 @@ impl ImageFile {
     /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
     /// device; reads a file whole, and parses an SVG: call it off the main thread.
     pub fn check(path: PathBuf) -> Self {
-        let draw = match image_of(&path) {
-            Ok(image) => Draw::Image(Arc::new(image)),
+        let draw = match canvas_files::checked(&path) {
+            Ok((image, _)) => Draw::Image(Arc::new(image)),
             Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
         };
         Self { path, draw }
     }
-}
-
-fn image_of(path: &Path) -> io::Result<Image> {
-    let bytes = fsio::read_regular(path, formats::LARGEST)?;
-    let format = match image::guess_format(&bytes) {
-        Ok(known) => {
-            let format = raster(known).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{known:?} is not a kind of image drawn here"),
-                )
-            })?;
-            // GPUI decodes it whole, four bytes a pixel.
-            canvas_files::raster_size(&bytes)?;
-            format
-        }
-        // What GPUI would try as an SVG.
-        Err(_) => {
-            canvas_files::svg_size(&bytes)?;
-            ImageFormat::Svg
-        }
-    };
-    Ok(Image::from_bytes(format, bytes))
-}
-
-/// GPUI's name of a kind of image it decodes.
-fn raster(format: image::ImageFormat) -> Option<ImageFormat> {
-    use image::ImageFormat as Known;
-    Some(match format {
-        Known::Png => ImageFormat::Png,
-        Known::Jpeg => ImageFormat::Jpeg,
-        Known::WebP => ImageFormat::Webp,
-        Known::Gif => ImageFormat::Gif,
-        Known::Bmp => ImageFormat::Bmp,
-        Known::Tiff => ImageFormat::Tiff,
-        Known::Ico => ImageFormat::Ico,
-        Known::Pnm => ImageFormat::Pnm,
-        _ => return None,
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -576,7 +536,7 @@ pub struct Links {
 }
 
 /// The most bytes a document's images take, all together: each is held whole, up to
-/// [`formats::LARGEST`].
+/// [`crate::formats::LARGEST`].
 const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
@@ -854,6 +814,8 @@ pub fn code_blocks(blocks: &[Block], out: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats;
+    use gpui_kit::ImageFormat;
 
     const SAMPLE: &str = include_str!("../examples/sample.md");
     const INK: &str = "#c0caf5";
