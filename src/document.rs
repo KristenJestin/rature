@@ -1,7 +1,8 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -562,15 +563,21 @@ fn check_links(block: &mut Block, links: &Links) {
 }
 
 /// What a document's links are checked against. Each file is looked for once, and each image
-/// read once: a document that links or shows the same file a hundred times, or a block edited and
-/// drawn again, asks the disk once.
+/// read once, however its address is written: a document that links or shows the same file a
+/// hundred times, or a block edited and drawn again with these links, asks the disk once.
 pub struct Links {
     pub folder: PathBuf,
     pub anchors: Vec<String>,
     found: RefCell<HashMap<PathBuf, bool>>,
-    /// The images read, which share their bytes.
-    images: RefCell<HashMap<PathBuf, ImageFile>>,
+    /// How the images read are drawn, by their file's device and inode: they share their bytes.
+    images: RefCell<HashMap<(u64, u64), Draw>>,
+    /// The bytes the images still drawable may take, all together: [`IMAGES_MOST`] at first.
+    room: Cell<u64>,
 }
+
+/// The most bytes a document's images take, all together: each is held whole, up to
+/// [`formats::LARGEST`].
+const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
     pub fn new(folder: PathBuf, anchors: Vec<String>) -> Self {
@@ -579,6 +586,7 @@ impl Links {
             anchors,
             found: RefCell::default(),
             images: RefCell::default(),
+            room: Cell::new(IMAGES_MOST),
         }
     }
 
@@ -602,12 +610,32 @@ impl Links {
         if !self.exists(&file) {
             return None;
         }
-        let checked = self
-            .images
-            .borrow_mut()
-            .entry(file.clone())
-            .or_insert_with(|| ImageFile::check(file))
-            .clone();
+        let key = std::fs::metadata(&file)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        if let Some(key) = key
+            && let Some(draw) = self.images.borrow().get(&key)
+        {
+            return Some(ImageFile {
+                path: file,
+                draw: draw.clone(),
+            });
+        }
+        let mut checked = ImageFile::check(file);
+        if let Draw::Image(image) = &checked.draw {
+            match self.room.get().checked_sub(image.bytes.len() as u64) {
+                Some(left) => self.room.set(left),
+                None => {
+                    checked.draw = Draw::Refused(format!(
+                        "It is not drawn: the images of this document take more than {} MiB.",
+                        IMAGES_MOST / (1024 * 1024)
+                    ))
+                }
+            }
+        }
+        if let Some(key) = key {
+            self.images.borrow_mut().insert(key, checked.draw.clone());
+        }
         Some(checked)
     }
 
@@ -1264,6 +1292,67 @@ mod tests {
             draws(&doc.blocks[1]).as_slice(),
             [Some(Draw::Image(_))]
         ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_written_in_several_ways_is_read_once() {
+        let folder = images_folder("page-spellings");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![B](./a.png)\n\n![C](sub/../a.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let drawn: Vec<Arc<Image>> = doc
+            .blocks
+            .iter()
+            .map(|block| match draws(block).as_slice() {
+                [Some(Draw::Image(image))] => image.clone(),
+                other => panic!("not drawn: {other:?}"),
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[1]));
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[2]));
+        // Each keeps its own address, which a click opens.
+        let Block::Image {
+            file: Some(file), ..
+        } = &doc.blocks[2]
+        else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, folder.join("sub/../a.png"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_images_of_a_document_past_their_room_are_refused() {
+        let folder = images_folder("page-room");
+        std::fs::write(folder.join("b.png"), png(1, 2)).unwrap();
+        let links = Links::new(folder.clone(), Vec::new());
+        links.room.set(png(2, 1).len() as u64);
+        let a = links.image("a.png").unwrap();
+        assert!(matches!(a.draw, Draw::Image(_)), "{:?}", a.draw);
+        let b = links.image("b.png").unwrap();
+        assert!(
+            matches!(&b.draw, Draw::Refused(why) if why.contains("256 MiB")),
+            "{:?}",
+            b.draw
+        );
+        // Already read, `a.png` takes no more room.
+        assert_eq!(links.image("./a.png").unwrap().draw, a.draw);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_holding_a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-nested-svgz");
+        // `H4sI...`: a gzip header, in a `data:` SVG that usvg would inflate without bound.
+        let nested = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/svg+xml;base64,H4sIAAAAAAAA" width="10" height="10"/></svg>"#;
+        std::fs::write(folder.join("nested.svg"), nested).unwrap();
+        let doc = parse("![Nested](nested.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("holds a compressed image"), "{why}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 

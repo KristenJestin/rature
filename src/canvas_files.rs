@@ -1,8 +1,8 @@
 //! The files a canvas's file cards show. A card's path is found from the canvas's folder
 //! ([`crate::canvas::resolve`]); its file is read off the main thread, a Markdown file parsed
 //! with its links checked from its own folder, and cut to the heading the card's `subpath`
-//! names; of an image (png, jpeg, svg), its size, read from its header: GPUI decodes it as the
-//! reader's images are. The board keeps what was read by path, and reads a file again when the
+//! names; of an image (png, jpeg, svg), its size, read from its header: GPUI decodes a png or a
+//! jpeg from its path, an SVG from the bytes checked ([`svg`]). The board keeps what was read by path, and reads a file again when the
 //! watch on its folder says it changed.
 
 use std::io::{self, Cursor, ErrorKind, Read as _};
@@ -93,8 +93,9 @@ pub fn read(path: &Path, ink: &str) -> Preview {
     }
 }
 
-/// The most pixels a png or a jpeg a card or a page shows has across or down: GPUI decodes the whole image,
-/// four bytes a pixel, and one of 8192 by 8192 already takes 256 MiB.
+/// The most pixels a raster image a card or a page shows has across or down: GPUI decodes the
+/// whole image, four bytes a pixel, and one of 8192 by 8192 already takes 256 MiB. An animated
+/// gif's frames are each that large, and their number is not bounded here.
 pub const MOST_PIXELS: u32 = 8192;
 
 /// How much of a png or a jpeg is read for its size: its header and the metadata before it. The
@@ -169,6 +170,9 @@ fn turned(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
     }
 }
 
+/// What gzip, which compresses an SVG (svgz), starts with.
+const GZIP: &[u8] = &[0x1f, 0x8b];
+
 /// The SVG at `path`, read and checked: a regular file of at most [`formats::LARGEST`] bytes,
 /// parsed without reading anything it names, with its size. One that names an image outside
 /// itself (`<image href="other.png">`, not a `data:` one) is refused: GPUI's parser, which draws
@@ -181,12 +185,14 @@ pub fn svg(path: &Path) -> io::Result<(Vec<u8>, f32, f32)> {
 }
 
 /// The size of the SVG `bytes`, parsed without reading any file it names; refused when it names
-/// one, and when it is compressed (svgz): usvg would inflate it without bound.
+/// one, and when it is compressed (svgz), or holds a compressed one in a `data:` image: usvg
+/// would inflate it without bound.
 pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
+    if bytes.starts_with(GZIP) {
         return Err(invalid("it is compressed, which is not read".into()));
     }
     let named = Arc::new(AtomicBool::new(false));
+    let compressed = Arc::new(AtomicBool::new(false));
     let mut options = usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new({
         let named = named.clone();
@@ -195,8 +201,25 @@ pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
             None
         }
     });
+    // An SVG inside it is parsed with these same options, its own inside it too.
+    options.image_href_resolver.resolve_data = Box::new({
+        let compressed = compressed.clone();
+        let resolve = usvg::ImageHrefResolver::default_data_resolver();
+        move |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options| {
+            if data.starts_with(GZIP) {
+                compressed.store(true, Ordering::Relaxed);
+                return None;
+            }
+            resolve(mime, data, options)
+        }
+    });
     let tree =
         usvg::Tree::from_data(bytes, &options).map_err(|error| invalid(error.to_string()))?;
+    if compressed.load(Ordering::Relaxed) {
+        return Err(invalid(
+            "it holds a compressed image, which is not read".into(),
+        ));
+    }
     if named.load(Ordering::Relaxed) {
         return Err(invalid(
             "it names an image outside itself, which is not read".into(),
