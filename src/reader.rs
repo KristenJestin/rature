@@ -1789,7 +1789,8 @@ impl Reader {
         None
     }
 
-    fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The block being edited, if any, is written and left; the page takes the keys.
+    pub fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_none() {
             return;
         }
