@@ -35,26 +35,36 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
     for (i, ((a, b), &(from, to))) in edges.iter().zip(&faces).enumerate() {
         let (start, end) = (from.middle(a.rect), to.middle(b.rect));
         let ends = [
-            (a.card, from, false, from.bearing(start, end)),
-            (b.card, to, true, to.bearing(end, start)),
+            (
+                a.card,
+                from,
+                false,
+                from.bearing(start, end),
+                from.backwards(start, end),
+            ),
+            (
+                b.card,
+                to,
+                true,
+                to.bearing(end, start),
+                to.backwards(end, start),
+            ),
         ];
-        for (card, side, target, bearing) in ends {
+        for (card, side, target, bearing, backwards) in ends {
             shared.entry((card, side)).or_default().push(Tie {
                 edge: i,
                 target,
                 bearing,
+                backwards,
             });
         }
     }
     let mut spreads = vec![(0., 0.); edges.len()];
-    for (&(_, side), ends) in shared.iter_mut().filter(|(_, ends)| ends.len() > 1) {
-        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still;
-        // backwards on the sides whose `across` runs left or up, so that two edges joining facing
-        // sides keep to one side of each other from end to end instead of crossing.
-        let backwards = matches!(side, Side::Bottom | Side::Left);
+    for ends in shared.values_mut().filter(|ends| ends.len() > 1) {
+        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still.
         ends.sort_by(|x, y| {
             let order = (x.edge, x.target).cmp(&(y.edge, y.target));
-            let order = if backwards { order.reverse() } else { order };
+            let order = if x.backwards { order.reverse() } else { order };
             x.bearing.total_cmp(&y.bearing).then(order)
         });
         let last = (ends.len() - 1) as f32;
@@ -88,6 +98,9 @@ struct Tie {
     target: bool,
     /// Where its other end lies, as `Side::bearing` has it.
     bearing: f32,
+    /// Whether a tie with another edge between the same places is ordered backwards here, as
+    /// `Side::backwards` has it.
+    backwards: bool,
 }
 
 /// An arrow, from its base to its tip, in the canvas's pixels: drawn with a line 2 wide.
@@ -224,6 +237,27 @@ impl Side {
     fn bearing(self, at: Point, towards: Point) -> f32 {
         let gap = towards.minus(at);
         gap.dot(self.across()).atan2(gap.dot(self.normal()))
+    }
+
+    /// Whether edges tied at `at` on this side, all going to `other`, are spread in the reverse
+    /// of their order: so that the later one is turned to the same side of the line between the
+    /// two places at both ends, the line taken one way whichever end it is seen from, and the
+    /// two curves never swap sides, which would cross them. A side along that line turns the
+    /// later one towards the other place.
+    fn backwards(self, at: Point, other: Point) -> bool {
+        let (low, high) = if (at.x, at.y) <= (other.x, other.y) {
+            (at, other)
+        } else {
+            (other, at)
+        };
+        let line = high.minus(low);
+        let across = self.across();
+        let turn = line.x * across.y - line.y * across.x;
+        if turn.abs() > 1e-3 * line.length() {
+            turn < 0.
+        } else {
+            other.minus(at).dot(across) < 0.
+        }
     }
 }
 
@@ -741,6 +775,28 @@ mod tests {
                 (
                     anchor(2, card(0., 300.), None, false),
                     anchor(0, a, None, false),
+                ),
+            ),
+            // Diagonally: a's right to the top of a card below and to the right.
+            (
+                (
+                    anchor(0, a, None, false),
+                    anchor(3, card(150., 200.), None, false),
+                ),
+                (
+                    anchor(3, card(150., 200.), None, false),
+                    anchor(0, a, None, false),
+                ),
+            ),
+            // The same side of both: right to right.
+            (
+                (
+                    anchor(0, a, Some(Side::Right), false),
+                    anchor(1, b, Some(Side::Right), false),
+                ),
+                (
+                    anchor(1, b, Some(Side::Right), false),
+                    anchor(0, a, Some(Side::Right), false),
                 ),
             ),
         ];
