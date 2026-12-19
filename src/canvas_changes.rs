@@ -8,11 +8,15 @@
 //!
 //! What Rature writes itself is marked read at once ([`mark_written`]), and the reader holds a
 //! comparison made while the board writes until it is: what stays marked is what others wrote.
+//!
+//! Whatever the change marks, a card that a write from outside the window added or changed
+//! ([`outside`]) is fresh: lit for [`FRESH`], fading out, and a stop of `]c` when no change is
+//! marked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_design_system::Palette;
 use gpui_design_system::motion::{ENTER, RISE, ease_out_cubic};
@@ -31,6 +35,8 @@ use crate::state;
 
 /// A deleted edge's line, in the canvas's pixels, as the board draws edges.
 const EDGE_WIDTH: f32 = 2.;
+/// How long a card an outside write added or changed stays lit, fading out.
+pub const FRESH: Duration = Duration::from_millis(2400);
 
 /// How a canvas differs from the one it is compared to, ready to draw.
 #[derive(Default)]
@@ -451,8 +457,25 @@ fn lines<'a>(canvas: &'a Canvas, rects: &HashMap<&str, model::Rect>) -> HashMap<
     lines
 }
 
-/// What the board keeps of the changes: those shown, the change `]c` last framed, and the
-/// cards that rise into place.
+/// The cards, by id in `after`'s order, that `after` has and `before` had not, or held
+/// otherwise: moved, resized, or changed in any field. Given the canvas as the board showed it
+/// and as it shows it once the file is read again, what the board has not written replayed on
+/// both, its own changes cancel out: what is left is what a write from outside did.
+pub fn outside(before: &Canvas, after: &Canvas) -> Vec<String> {
+    let changed = model::compare(before, after).nodes;
+    // A set beside the list: a canvas rewritten whole has every card fresh.
+    let mut seen: HashSet<&str> = HashSet::new();
+    after
+        .nodes()
+        .iter()
+        .filter_map(Node::id)
+        .filter(|id| changed.contains_key(*id) && seen.insert(*id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the board keeps of the changes: those shown, the change `]c` last framed, the cards
+/// that rise into place, and those fresh from an outside write.
 pub struct OnBoard {
     changes: Option<Arc<BoardChanges>>,
     /// The change `]c` or `[c` last framed, by its place in the stops.
@@ -460,6 +483,9 @@ pub struct OnBoard {
     entrances: Entrances,
     /// The cards rising this frame, by id, and how far they rose (0 to 1).
     rising: HashMap<String, f32>,
+    /// The cards an outside write added or changed since the board was shown, by id, and when
+    /// it was read.
+    fresh: HashMap<String, Instant>,
 }
 
 impl OnBoard {
@@ -470,7 +496,43 @@ impl OnBoard {
             at: None,
             entrances: Entrances::quiet(now, ENTER),
             rising: HashMap::new(),
+            fresh: HashMap::new(),
         }
+    }
+
+    /// The cards `ids`, just added or changed by an outside write read at `now`, are fresh.
+    pub fn freshen(&mut self, ids: &[String], now: Instant) {
+        for id in ids {
+            self.fresh.insert(id.clone(), now);
+        }
+    }
+
+    /// No card is fresh any more: what changed is read.
+    pub fn forget_fresh(&mut self) {
+        self.fresh.clear();
+        self.at = None;
+    }
+
+    /// How lit the card `id` is at `now`: from 1 as it arrives down to 0 after [`FRESH`]; at 1
+    /// all along without motion. `None` once it is not, or for a card no outside write touched.
+    pub fn glow(&self, id: &str, now: Instant, still: bool) -> Option<f32> {
+        let since = now.saturating_duration_since(*self.fresh.get(id)?);
+        if since >= FRESH {
+            return None;
+        }
+        if still {
+            return Some(1.);
+        }
+        let t = since.as_secs_f32() / FRESH.as_secs_f32();
+        // Lit fully for a moment, then fading out.
+        Some(1. - ease_out_cubic(((t - 0.25) / 0.75).clamp(0., 1.)))
+    }
+
+    /// Whether a card is lit at `now`, and the board is drawn again.
+    pub fn glowing(&self, now: Instant) -> bool {
+        self.fresh
+            .values()
+            .any(|at| now.saturating_duration_since(*at) < FRESH)
     }
 
     pub fn set(&mut self, changes: Option<Arc<BoardChanges>>) {
@@ -518,18 +580,34 @@ impl OnBoard {
         }
     }
 
-    /// The next change (or the one before), round the end: what the camera frames.
-    pub fn step(&mut self, forward: bool) -> Option<Area> {
-        let stops = self.changes.as_ref()?.stops();
+    /// The next change (or the one before), round the end: what the camera frames. With no
+    /// change marked (change marks off, or all read), the fresh cards among `cards`, top to
+    /// bottom.
+    pub fn step(&mut self, forward: bool, cards: &[Card]) -> Option<Area> {
+        let marked = self.changes.as_ref().map(|c| c.stops()).unwrap_or_default();
+        let mut fresh = Vec::new();
+        let stops = if marked.is_empty() {
+            fresh.extend(
+                cards
+                    .iter()
+                    .filter(|card| !card.id.is_empty() && self.fresh.contains_key(&card.id))
+                    .map(|card| card.area),
+            );
+            fresh.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+            &fresh[..]
+        } else {
+            marked
+        };
         let count = stops.len();
         if count == 0 {
             return None;
         }
+        // `at` may be of other stops, as many or more: it is brought within these.
         let at = match (self.at, forward) {
             (None, true) => 0,
             (None, false) => count - 1,
             (Some(at), true) => (at + 1) % count,
-            (Some(at), false) => (at + count - 1) % count,
+            (Some(at), false) => (at % count + count - 1) % count,
         };
         self.at = Some(at);
         Some(stops[at])
@@ -581,7 +659,7 @@ fn as_read(op: &Op, canvas: &mut Canvas) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoardChanges, OnBoard, as_read};
+    use super::{BoardChanges, FRESH, OnBoard, as_read, outside};
     use crate::canvas::{Canvas, NodeChange};
     use crate::canvas_ops::{Op, Report};
     use crate::canvas_view::CanvasFile;
@@ -713,13 +791,73 @@ mod tests {
     #[test]
     fn the_changes_are_gone_through_round_the_end() {
         let mut shown = OnBoard::new(Instant::now());
-        assert_eq!(shown.step(true), None);
+        assert_eq!(shown.step(true, &[]), None);
         shown.set(Some(std::sync::Arc::new(board(READ, NOW))));
-        let ys: Vec<f32> = (0..5).map(|_| shown.step(true).unwrap().y).collect();
+        let ys: Vec<f32> = (0..5).map(|_| shown.step(true, &[]).unwrap().y).collect();
         assert_eq!(ys, [0., 0., 300., 600., 0.]);
-        assert_eq!(shown.step(false).unwrap().y, 600.);
+        assert_eq!(shown.step(false, &[]).unwrap().y, 600.);
         // Fewer changes once read again: from the start.
         shown.set(Some(std::sync::Arc::new(board(READ, READ))));
-        assert_eq!(shown.step(true), None);
+        assert_eq!(shown.step(true, &[]), None);
+    }
+
+    #[test]
+    fn an_outside_write_freshens_the_cards_it_added_or_changed() {
+        // `a` reworded, `c` moved, `d` added; `b` deleted is not there to light.
+        assert_eq!(
+            outside(&Canvas::read(READ), &Canvas::read(NOW)),
+            ["a", "c", "d"]
+        );
+        assert!(outside(&Canvas::read(READ), &Canvas::read(READ)).is_empty());
+        // A field the board does not draw changed: the card is fresh all the same.
+        let tagged = READ.replace(r#""text":"B""#, r#""text":"B","tag":1"#);
+        assert_eq!(outside(&Canvas::read(READ), &Canvas::read(&tagged)), ["b"]);
+    }
+
+    #[test]
+    fn a_fresh_card_is_lit_then_fades_and_is_a_stop_with_no_change_marked() {
+        let start = Instant::now();
+        let mut shown = OnBoard::new(start);
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        shown.freshen(&ids(&["d", "a"]), start);
+        assert_eq!(shown.glow("d", start, false), Some(1.));
+        let half = shown.glow("d", start + FRESH / 2, false).unwrap();
+        assert!(0. < half && half < 1., "{half}");
+        assert!(shown.glow("d", start + FRESH * 9 / 10, false).unwrap() < half);
+        assert_eq!(shown.glow("d", start + FRESH, false), None, "gone out");
+        // Without motion, lit as long, never fading.
+        assert_eq!(shown.glow("d", start + FRESH / 2, true), Some(1.));
+        assert_eq!(
+            shown.glow("c", start, false),
+            None,
+            "not written from outside"
+        );
+        assert!(shown.glowing(start + FRESH / 2));
+        assert!(!shown.glowing(start + FRESH));
+        // With change marks off: `]c` goes through them, top to bottom, round the end.
+        let cards = CanvasFile::read(NOW, "#000000", None).unwrap().cards;
+        let ys: Vec<f32> = (0..3)
+            .map(|_| shown.step(true, &cards).unwrap().y)
+            .collect();
+        assert_eq!(ys, [0., 600., 0.]);
+        assert_eq!(shown.step(false, &cards).unwrap().y, 600.);
+        // Faded out, still a stop: they were written all the same.
+        shown.set(None);
+        assert!(shown.step(true, &cards).is_some());
+        // Changes marked come first.
+        shown.set(Some(std::sync::Arc::new(board(READ, NOW))));
+        let ys: Vec<f32> = (0..4)
+            .map(|_| shown.step(true, &cards).unwrap().y)
+            .collect();
+        assert_eq!(ys.len(), 4);
+        assert!(
+            ys.contains(&300.),
+            "the deleted card's stop: a marked change"
+        );
+        // Read: nothing is fresh any more.
+        shown.set(Some(std::sync::Arc::default()));
+        shown.forget_fresh();
+        assert_eq!(shown.step(true, &cards), None);
+        assert_eq!(shown.glow("a", start, false), None);
     }
 }
