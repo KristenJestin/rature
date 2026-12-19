@@ -5914,7 +5914,7 @@ mod tests {
         files.load(sky.clone(), &before);
         std::fs::write(&sky, ZERO_SVG).unwrap();
         let touched = files.touched(&[sky.clone(), sky.with_file_name("other.png")]);
-        assert_eq!(touched, [sky.clone()]);
+        assert_eq!(touched, std::slice::from_ref(&sky));
         // Until it is read and checked again, what was checked before is drawn.
         assert!(Arc::ptr_eq(files.card_image(card).unwrap().1, &before));
         let asked = files.ask(&touched);
