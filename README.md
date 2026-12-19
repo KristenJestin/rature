@@ -205,8 +205,8 @@ read again at once, and the window shows where the change went:
   or changes, unless you moved it in the last few seconds. Off by default; your own edits
   meanwhile are kept as always;
 - `rature trip.canvas --show ID[,ID...]` frames those cards, the camera moving there, in the
-  window that shows the canvas, else in a new window. An id the canvas does not have is an error,
-  and nothing moves or opens. It never changes the file.
+  window that shows the canvas, else in a new window. An id the canvas does not have, or a card
+  with no place on the board, is an error, and nothing moves or opens. It never changes the file.
 
 ## Keys
 

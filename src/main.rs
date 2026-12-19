@@ -297,7 +297,8 @@ fn parse(args: &[OsString]) -> Command {
     Command::Window(Ask::Show { path, ids })
 }
 
-/// Whether the file at `path` is a canvas that has a card for each of `ids`; else why not.
+/// Whether the file at `path` is a canvas that has a card for each of `ids`, each with a place
+/// the board can frame; else why not.
 fn check_show(path: &Path, ids: &[String]) -> Result<(), String> {
     if path.extension().is_none_or(|e| e != "canvas") {
         return Err("only a canvas (.canvas) has cards to show".into());
@@ -310,9 +311,30 @@ fn check_show(path: &Path, ids: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .collect();
     match unknown.as_slice() {
+        [] => {}
+        [id] => return Err(format!("no card has the id {id}")),
+        ids => return Err(format!("no card has the ids {}", ids.join(", "))),
+    }
+    // A node without a place or a size, or one past what the board holds, is left off it: the
+    // camera would have nothing to frame.
+    let placeless: Vec<&str> = ids
+        .iter()
+        .filter(|id| {
+            canvas
+                .node(id)
+                .and_then(|node| node.rect())
+                .and_then(crate::canvas_view::board_area)
+                .is_none()
+        })
+        .map(String::as_str)
+        .collect();
+    match placeless.as_slice() {
         [] => Ok(()),
-        [id] => Err(format!("no card has the id {id}")),
-        ids => Err(format!("no card has the ids {}", ids.join(", "))),
+        [id] => Err(format!("the card {id} has no place on the board")),
+        ids => Err(format!(
+            "the cards {} have no place on the board",
+            ids.join(", ")
+        )),
     }
 }
 
@@ -403,7 +425,9 @@ mod tests {
         std::fs::write(
             &canvas,
             r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":10,"height":10},
-                {"id":"b","type":"text","text":"B","x":0,"y":50,"width":10,"height":10}],
+                {"id":"b","type":"text","text":"B","x":0,"y":50,"width":10,"height":10},
+                {"id":"far","type":"text","text":"F","x":1e39,"y":0,"width":10,"height":10},
+                {"id":"nowhere","type":"text","text":"N"}],
                "edges":[{"id":"e","fromNode":"a","toNode":"b"}]}"#,
         )
         .unwrap();
@@ -418,6 +442,17 @@ mod tests {
             check_show(&canvas, &ids(&["y", "e"])),
             Err(String::from("no card has the ids y, e")),
             "an edge is no card"
+        );
+        // A card the board leaves off: nothing would be framed.
+        assert_eq!(
+            check_show(&canvas, &ids(&["a", "far"])),
+            Err(String::from("the card far has no place on the board"))
+        );
+        assert_eq!(
+            check_show(&canvas, &ids(&["nowhere", "far"])),
+            Err(String::from(
+                "the cards nowhere, far have no place on the board"
+            ))
         );
         assert!(check_show(&folder.join("gone.canvas"), &ids(&["a"])).is_err());
         let note = folder.join("a.md");
