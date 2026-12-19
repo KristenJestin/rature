@@ -46,9 +46,16 @@ pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
         }
     }
     let mut spreads = vec![(0., 0.); edges.len()];
-    for ends in shared.values_mut().filter(|ends| ends.len() > 1) {
-        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still.
-        ends.sort_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
+    for (&(_, side), ends) in shared.iter_mut().filter(|(_, ends)| ends.len() > 1) {
+        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still;
+        // backwards on the sides whose `across` runs left or up, so that two edges joining facing
+        // sides keep to one side of each other from end to end instead of crossing.
+        let backwards = matches!(side, Side::Bottom | Side::Left);
+        ends.sort_by(|x, y| {
+            let order = (x.0, x.1).cmp(&(y.0, y.1));
+            let order = if backwards { order.reverse() } else { order };
+            x.2.total_cmp(&y.2).then(order)
+        });
         let last = (ends.len() - 1) as f32;
         let step = FAN.min(2. * MAX_FAN / last);
         for (rank, &(i, target, _)) in ends.iter().enumerate() {
@@ -700,6 +707,48 @@ mod tests {
             ways[0].y > 0.1 && close(ways[1].y, 0.) && ways[2].y < -0.1,
             "{ways:?}"
         );
+    }
+
+    #[test]
+    fn two_edges_between_the_same_sides_keep_apart() {
+        let (a, b) = (card(0., 0.), card(300., 0.));
+        let pairs = [
+            // There and back, then twice the same way, then down a column.
+            (
+                (anchor(0, a, None, false), anchor(1, b, None, false)),
+                (anchor(1, b, None, false), anchor(0, a, None, false)),
+            ),
+            (
+                (anchor(0, a, None, false), anchor(1, b, None, true)),
+                (anchor(0, a, None, false), anchor(1, b, None, true)),
+            ),
+            (
+                (
+                    anchor(0, a, None, false),
+                    anchor(2, card(0., 300.), None, false),
+                ),
+                (
+                    anchor(2, card(0., 300.), None, false),
+                    anchor(0, a, None, false),
+                ),
+            ),
+        ];
+        for (one, other) in pairs {
+            let lines = fan(&[one, other]);
+            let curve = |line: &Line| -> Vec<Point> {
+                (0..=200).map(|i| line.point(i as f32 / 200.)).collect()
+            };
+            let (p, q) = (curve(&lines[0]), curve(&lines[1]));
+            // Apart but at their shared ends: no crossing between them.
+            let inner = |c: &[Point]| c[1..c.len() - 1].to_vec();
+            for s in inner(&p).windows(2) {
+                for t in inner(&q).windows(2) {
+                    assert!(!crossing(s[0], s[1], t[0], t[1]), "{s:?} {t:?}");
+                }
+            }
+            let (m, n) = (lines[0].middle(), lines[1].middle());
+            assert!(m.distance(n) > 20., "{m:?} {n:?}");
+        }
     }
 
     #[test]
