@@ -682,6 +682,15 @@ impl Reader {
         timing::time("  put in place: content set", || {
             self.set_content(content, done.prints, cx)
         });
+        // Changed by a format on save, or by another program: what the whole note's
+        // selection holds is not the note any more.
+        if self
+            .whole
+            .as_ref()
+            .is_some_and(|whole| self.document().is_none_or(|doc| doc.source != whole.note()))
+        {
+            self.drop_whole(cx);
+        }
         timing::time("  put in place: compared", || {
             if self.compares.is_current(compare) {
                 self.compared(done.against, cx);
@@ -1556,6 +1565,19 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit(block, caret, None, window, cx);
+    }
+
+    /// [`Reader::edit_block`], or, given `written`, the paragraph the file was just written
+    /// to hold there, before it is read again.
+    fn edit(
+        &mut self,
+        block: usize,
+        caret: Caret,
+        written: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_editing(window, cx);
         if !self.editable && matches!(self.content, Content::Markdown(_) | Content::Code { .. }) {
             return self.say(NOT_UTF8, cx);
@@ -1563,17 +1585,22 @@ impl Reader {
         let (Some(path), Content::Markdown(doc)) = (&self.path, &self.content) else {
             return self.say("Only Markdown is edited here: `e` opens nvim", cx);
         };
-        // An empty page has its first line to write on.
-        let blank = doc.blocks.is_empty() && block == 0;
-        if block >= doc.blocks.len() && !blank {
-            return;
-        }
-        let original = if blank {
-            String::new()
-        } else {
-            doc.source_of(block).to_string()
+        let (original, kind) = match written {
+            Some(written) => (written, None),
+            None => {
+                // An empty page has its first line to write on.
+                let blank = doc.blocks.is_empty() && block == 0;
+                if block >= doc.blocks.len() && !blank {
+                    return;
+                }
+                let original = if blank {
+                    String::new()
+                } else {
+                    doc.source_of(block).to_string()
+                };
+                (original, doc.blocks.get(block))
+            }
         };
-        let kind = doc.blocks.get(block);
         let links = Rc::new(Links::new(
             path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             doc.anchors.keys().cloned().collect(),
@@ -1641,6 +1668,9 @@ impl Reader {
     /// The block being edited changed. A paragraph given a bullet is a list: written, it is
     /// edited again as one.
     fn changed(&mut self, block: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Changed by a key the whole note's selection did not take (a list's Tab, a row
+        // added): what it selected is not the note any more.
+        self.drop_whole(cx);
         self.autosave_later(cx);
         let Some(Editing {
             field: Field::Text(text),
@@ -1797,6 +1827,16 @@ impl Reader {
         cx.notify();
     }
 
+    /// The whole note is selected no more.
+    fn drop_whole(&mut self, cx: &mut Context<Self>) {
+        if self.whole.take().is_some() {
+            if let Some(editing) = &self.editing {
+                editing.field.set_whole(false, cx);
+            }
+            cx.notify();
+        }
+    }
+
     /// A key pressed while the whole note is selected, carried out on the note.
     fn note_key(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
         let Some(whole) = self.whole.take() else {
@@ -1855,9 +1895,17 @@ impl Reader {
                 }
                 // What the block held went with the rest: it is not written back.
                 self.abandon_editing(cx);
-                window.focus(&self.focus, cx);
                 self.replaced = Some((replaced, read));
-                self.pending_edit = Some((usize::MAX, Caret::End));
+                // A line typed over the note is edited at once, as the paragraph it is: the
+                // keys that follow reach it, never the reader's own (`q` quits). Lines pasted
+                // wait for the file to be read again, to be edited as the blocks they are.
+                let line = after.trim_end_matches('\n');
+                if line.contains('\n') {
+                    window.focus(&self.focus, cx);
+                    self.pending_edit = Some((usize::MAX, Caret::End));
+                } else {
+                    self.edit(0, Caret::End, Some(line.to_string()), window, cx);
+                }
                 self.reload(cx);
             }
             Ok(Update::Left(_) | Update::Busy) => {
@@ -1870,7 +1918,23 @@ impl Reader {
     /// Ctrl-z with nothing left to undo in the block: the note last replaced whole is written
     /// back, unless the file changed since, and read as it was.
     fn undo_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(path), Some((replaced, read))) = (self.path.clone(), self.replaced.take()) else {
+        let (Some(path), Some((replaced, _))) = (self.path.clone(), &self.replaced) else {
+            return;
+        };
+        // The note as it is, what the block holds put in: unless it is still what replaced
+        // it, the block stays edited and the undo can come later.
+        let file = std::fs::read_to_string(&path).ok();
+        let undoable = file
+            .zip(self.editing.as_ref())
+            .and_then(|(file, e)| Whole::select(&file, &e.original, &e.field.value(cx)))
+            .is_some_and(|now| replaced.undo(now.note()).is_some());
+        if !undoable {
+            return self.say(
+                "The note changed since it was replaced: nothing to undo",
+                cx,
+            );
+        }
+        let Some((replaced, read)) = self.replaced.take() else {
             return;
         };
         // What the block holds is written first: the file is then what the undo compares.
