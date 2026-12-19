@@ -307,6 +307,9 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   word by word. Your own edits count as changes until you mark the file read.
 - A CSV cell or a JSON or YAML value stays on one line: a cell is cut to its column, a long value
   scrolls sideways.
+- An SVG that names an image file (`<image href="photo.png">`) is not drawn, in a page or opened
+  on its own: only its own images, in `data:` addresses, are. Nor is an image that is not a
+  regular file (a pipe, a device).
 
 ## Development
 

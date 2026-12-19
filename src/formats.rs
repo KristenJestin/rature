@@ -1,11 +1,11 @@
 //! What a file is shown as: Markdown, data (JSON, YAML) as a tree that folds, a table (CSV), an
 //! image, a canvas, or code.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
-use crate::document::{self, Document};
+use crate::document::{self, Document, ImageFile};
 use crate::{fsio, icons};
 use gpui_design_system::Icon;
 
@@ -21,7 +21,8 @@ pub enum Content {
     },
     Data(Vec<Node>),
     Table(Vec<Vec<String>>),
-    Image(PathBuf),
+    /// An image, checked as a page's are.
+    Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
     /// No file open.
@@ -125,7 +126,9 @@ pub fn load(path: &Path, ink: &str) -> std::io::Result<Loaded> {
     }
     let ext = extension(path);
     if IMAGES.contains(&ext.as_str()) {
-        return Ok(Loaded::shown(Content::Image(path.to_path_buf())));
+        return Ok(Loaded::shown(Content::Image(ImageFile::check(
+            path.to_path_buf(),
+        ))));
     }
     let file = std::fs::File::open(path)?;
     // Looked at again through the file opened: the path may have changed meanwhile.
@@ -269,6 +272,7 @@ fn from_yaml(key: Option<String>, value: yaml_rust2::Yaml) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn kind(name: &str, text: &str) -> Content {
         let path = Path::new(name);
