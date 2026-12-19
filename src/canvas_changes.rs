@@ -656,7 +656,9 @@ mod tests {
         assert_ne!(now, before);
         let drawn = CanvasFile::read(before, "#000000", None).unwrap();
         let ac = drawn.edges.iter().find(|edge| edge.id == "ac").unwrap();
-        assert_eq!(board(before, &now).gone_edges, [ac.line.clone()]);
+        let gone = board(before, &now).gone_edges;
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0], ac.line);
     }
 
     #[test]
