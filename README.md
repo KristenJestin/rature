@@ -231,7 +231,7 @@ read again at once, and the window shows where the change went:
 | Keys | Action |
 |---|---|
 | `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear |
-| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one) |
+| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one); on a canvas `f` follows its changes instead, `Ctrl-p` still finds a file |
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
