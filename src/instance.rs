@@ -4,9 +4,11 @@
 //!
 //! The protocol is one message per connection: the path's raw bytes, then a NUL (a path never
 //! holds one). A lone NUL asks for a new window; [`NEW`] then a NUL, for a new window on a blank
-//! note (a path handed over is absolute: it never starts with that byte). [`SHOW`] asks for cards
-//! of a canvas to be framed: the path, a NUL, the cards' ids as a JSON array (which holds no NUL:
-//! JSON escapes it), a NUL.
+//! note (a path handed over is absolute: it never starts with that byte). Cards of a canvas to be
+//! framed are the canvas's path and its NUL, then [`SHOW`], the cards' ids as a JSON array (which
+//! holds no NUL: JSON escapes it), a NUL: a Rature of an earlier build, which reads up to the
+//! first NUL, opens the canvas. A message is read whole, up to the end of its connection, since
+//! its first NUL may not be its end.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -22,7 +24,8 @@ const MOST: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// What asks for a blank note (`rature --new`).
 const NEW: &[u8] = b"\x01new";
-/// What asks for cards of a canvas to be framed (`rature FILE --show ID,...`), NUL included.
+/// What asks for cards of a canvas to be framed (`rature FILE --show ID,...`), after the canvas's
+/// path and its NUL; its own NUL included.
 const SHOW: &[u8] = b"\x02show\0";
 
 /// What another `rature` asks of the running one.
@@ -109,9 +112,9 @@ fn encode(ask: &Ask) -> Vec<u8> {
         Ask::Open(path) => path.as_os_str().as_bytes().to_vec(),
         Ask::New => NEW.to_vec(),
         Ask::Show { path, ids } => {
-            let mut message = SHOW.to_vec();
-            message.extend_from_slice(path.as_os_str().as_bytes());
+            let mut message = path.as_os_str().as_bytes().to_vec();
             message.push(0);
+            message.extend_from_slice(SHOW);
             message.extend(serde_json::to_vec(ids).expect("a list of strings is JSON"));
             message
         }
@@ -120,21 +123,22 @@ fn encode(ask: &Ask) -> Vec<u8> {
     message
 }
 
-/// What a whole message asks for; `None` while the message is not whole.
+/// What a whole message asks for; `None` when it asks nothing whole.
 fn decode(message: &[u8]) -> Option<Ask> {
-    if let Some(rest) = message.strip_prefix(SHOW) {
-        let end = rest.iter().position(|&b| b == 0)?;
-        let (path, rest) = (&rest[..end], &rest[end + 1..]);
+    let end = message.iter().position(|&b| b == 0)?;
+    let (first, rest) = (&message[..end], &message[end + 1..]);
+    if !first.is_empty()
+        && let Some(rest) = rest.strip_prefix(SHOW)
+    {
         let ids = &rest[..rest.iter().position(|&b| b == 0)?];
-        let path = PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()));
+        let path = PathBuf::from(std::ffi::OsString::from_vec(first.to_vec()));
         // Never sent by a `rature`: the canvas is opened all the same, framed as it was.
         return Some(match serde_json::from_slice(ids) {
             Ok(ids) => Ask::Show { path, ids },
             Err(_) => Ask::Open(path),
         });
     }
-    let end = message.iter().position(|&b| b == 0)?;
-    Some(match &message[..end] {
+    Some(match first {
         [] => Ask::Window,
         bytes if bytes == NEW => Ask::New,
         bytes => Ask::Open(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))),
@@ -150,7 +154,8 @@ pub fn hand_over(socket: &Path, ask: &Ask) -> bool {
     stream.write_all(&encode(ask)).is_ok()
 }
 
-/// Reads one message from `stream`, giving up after `PATIENCE` or `MOST` bytes.
+/// Reads one message from `stream`, whole once the client is done with the connection (as every
+/// `rature`, of any build, is once it has written), giving up after `PATIENCE` or `MOST` bytes.
 fn receive(mut stream: UnixStream) -> Option<Ask> {
     let deadline = Instant::now() + PATIENCE;
     let mut message = Vec::new();
@@ -162,12 +167,9 @@ fn receive(mut stream: UnixStream) -> Option<Ask> {
         }
         stream.set_read_timeout(Some(left)).ok()?;
         match stream.read(&mut buffer) {
-            Ok(0) => return None,
+            Ok(0) => return decode(&message),
             Ok(read) => {
                 message.extend_from_slice(&buffer[..read]);
-                if let Some(asked) = decode(&message) {
-                    return Some(asked);
-                }
                 if message.len() > MOST {
                     return None;
                 }
@@ -281,19 +283,21 @@ mod tests {
         };
         assert_eq!(
             encode(&show("/notes/a.canvas", &["x", "y"])),
-            b"\x02show\0/notes/a.canvas\0[\"x\",\"y\"]\0"
+            b"/notes/a.canvas\0\x02show\0[\"x\",\"y\"]\0"
         );
         // Any id, a NUL or a comma in it, and any path go through whole.
         let odd = show("/notes/two\nlines.canvas", &["a\0b", "c,d", "é", ""]);
         assert_eq!(decode(&encode(&odd)), Some(odd.clone()));
-        // Cut short anywhere, it asks nothing yet.
+        // Cut short anywhere, it asks for its canvas at most.
         let whole = encode(&odd);
+        let canvas = Ask::Open("/notes/two\nlines.canvas".into());
         for end in 0..whole.len() {
-            assert_eq!(decode(&whole[..end]), None, "{end}");
+            let asked = decode(&whole[..end]);
+            assert!(asked.is_none() || asked == Some(canvas.clone()), "{end}");
         }
         // Ids that are not a list of strings: the canvas opens all the same.
         assert_eq!(
-            decode(b"\x02show\0/notes/a.canvas\0{}\0"),
+            decode(b"/notes/a.canvas\0\x02show\0{}\0"),
             Some(Ask::Open("/notes/a.canvas".into()))
         );
     }
@@ -309,6 +313,14 @@ mod tests {
         // What follows the NUL is not read.
         assert_eq!(decode(b"\0/notes/a.md\0"), Some(Ask::Window));
         assert_eq!(decode(b""), None);
+        // Cards to show, read up to their first NUL as a Rature of an earlier build reads: their
+        // canvas, which it opens.
+        let show = encode(&Ask::Show {
+            path: "/notes/a.canvas".into(),
+            ids: vec!["x".into()],
+        });
+        let first = show.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&show[..first], b"/notes/a.canvas");
     }
 
     #[test]
