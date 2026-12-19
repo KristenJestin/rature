@@ -14,7 +14,10 @@
 //! deletes it; each change an operation, undone by `Ctrl-z`.
 //!
 //! What changed since the canvas was last read is drawn on it as [`crate::canvas_changes`] has
-//! it: the cards' colours, the ghosts of what was deleted or moved, the cards that rise.
+//! it: the cards' colours, the ghosts of what was deleted or moved, the cards that rise. The
+//! cards an outside write added or changed are lit a moment, whatever the change marks; with `f`
+//! the camera follows them, unless the user just moved it. Cards asked for from the command line
+//! (`rature FILE --show IDS`) are framed, the camera moving there.
 //!
 //! A file card shows its file as [`crate::canvas_files`] reads it, off the main thread: a
 //! Markdown file's heading, or its icon and name; in red when it is not there. The folders of
@@ -105,6 +108,13 @@ const PAN_LINE: f32 = 64.;
 const NUDGE_REST: Duration = Duration::from_millis(800);
 /// How long before a write kept from the canvas by another process is tried again.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long the camera takes to move to cards it is asked to show, or follows.
+const FLIGHT: Duration = Duration::from_millis(420);
+/// How long after the user last moved the camera an outside write leaves it where they put it,
+/// following on.
+const FOLLOW_REST: Duration = Duration::from_secs(4);
+/// How far a fresh card's light stands out of it, on screen.
+const HALO: f32 = 3.;
 
 actions!(
     canvas,
@@ -128,13 +138,27 @@ actions!(
         DeleteSelection,
         Undo,
         Redo,
+        /// The camera follows the cards outside writes add or change, or no more.
+        ToggleFollow,
     ]
 );
 
 /// The board's keys, in the reader's `Canvas` context; [`on_keys`] takes them.
 pub fn bind_keys(cx: &mut App) {
-    let at = Some("Canvas");
+    cx.bind_keys(keys());
+    // Around a card's text being typed, inside the reader's page.
+    let card = Some("CanvasCard");
     cx.bind_keys([
+        KeyBinding::new("escape", StopTyping, card),
+        KeyBinding::new("ctrl-enter", StopTyping, card),
+        KeyBinding::new("ctrl-s", WriteCard, card),
+    ]);
+}
+
+/// The board's own keys, in the reader's `Canvas` context.
+pub fn keys() -> Vec<KeyBinding> {
+    let at = Some("Canvas");
+    vec![
         KeyBinding::new("left", NudgeLeft, at),
         KeyBinding::new("right", NudgeRight, at),
         KeyBinding::new("up", NudgeUp, at),
@@ -156,14 +180,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
         KeyBinding::new("enter", EditCard, at),
-    ]);
-    // Around a card's text being typed, inside the reader's page.
-    let card = Some("CanvasCard");
-    cx.bind_keys([
-        KeyBinding::new("escape", StopTyping, card),
-        KeyBinding::new("ctrl-enter", StopTyping, card),
-        KeyBinding::new("ctrl-s", WriteCard, card),
-    ]);
+        // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
+        KeyBinding::new("f", ToggleFollow, at),
+    ]
 }
 
 actions!(
@@ -190,7 +209,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, far, free, cx))
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
-    let alt = board.clone();
+    let (alt, followed) = (board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
         .on_action(nudge::<NudgeLeft>(board, left, false, false))
@@ -218,6 +237,9 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         })
         .on_action(move |_: &Undo, _, cx| undone.update(cx, |board, cx| board.undo(false, cx)))
         .on_action(move |_: &Redo, _, cx| redone.update(cx, |board, cx| board.undo(true, cx)))
+        .on_action(move |_: &ToggleFollow, _, cx| {
+            followed.update(cx, |board, cx| board.toggle_follow(cx))
+        })
         .on_action(on_edit_card(board))
 }
 
@@ -283,6 +305,49 @@ impl Camera {
             framed
         } else {
             Self::origin(width, height)
+        }
+    }
+
+    /// Where the camera goes to show `area` on a board `width` by `height`: nowhere when it is
+    /// in sight already, with some room around; else at the same zoom, centred on it, when it
+    /// fits; else framing it.
+    pub fn toward(self, area: Area, width: f32, height: f32) -> Self {
+        let room = ROOM / self.zoom;
+        let seen = self.seen(width, height, 0.);
+        let with_room = Area {
+            x: area.x - room,
+            y: area.y - room,
+            width: area.width + 2. * room,
+            height: area.height + 2. * room,
+        };
+        let inside = seen.x <= with_room.x
+            && seen.y <= with_room.y
+            && with_room.x + with_room.width <= seen.x + seen.width
+            && with_room.y + with_room.height <= seen.y + seen.height;
+        if inside {
+            return self;
+        }
+        if with_room.width > seen.width || with_room.height > seen.height {
+            return Self::framing(area, width, height);
+        }
+        Self {
+            x: area.x + area.width / 2. - width / (2. * self.zoom),
+            y: area.y + area.height / 2. - height / (2. * self.zoom),
+            ..self
+        }
+    }
+
+    /// On the way from `self` (`t` 0) to `to` (`t` 1), on a board `width` by `height`: the
+    /// point at its middle going straight from one's to the other's, the zoom by equal ratios.
+    pub fn between(self, to: Self, t: f32, width: f32, height: f32) -> Self {
+        let (ax, ay) = self.to_canvas(width / 2., height / 2.);
+        let (bx, by) = to.to_canvas(width / 2., height / 2.);
+        let zoom = self.zoom * (to.zoom / self.zoom).powf(t);
+        let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t);
+        Self {
+            x: x - width / (2. * zoom),
+            y: y - height / (2. * zoom),
+            zoom,
         }
     }
 
@@ -791,6 +856,32 @@ pub struct CanvasView {
     pointer: Option<Point<Pixels>>,
     /// The cards sliding to where the grid puts them, by id.
     glides: HashMap<String, Glide>,
+    /// The camera moves to the cards outside writes add or change (`f`); off at first.
+    follow: bool,
+    /// When the user last moved the camera: following waits a while after it.
+    touched: Option<Instant>,
+    /// The camera on its way to cards it was asked to show, or follows.
+    flight: Option<Flight>,
+    /// Cards asked to be shown before the board was laid out, or read: framed once they are.
+    showing: Option<Vec<String>>,
+}
+
+/// The camera moving from where it was to where it goes.
+struct Flight {
+    from: Camera,
+    to: Camera,
+    /// How far it went, 0 to 1.
+    gone: Motion,
+}
+
+impl Flight {
+    fn at(&self, now: Instant, width: f32, height: f32) -> Camera {
+        if !self.gone.is_running(now) {
+            return self.to;
+        }
+        self.from
+            .between(self.to, self.gone.value(now), width, height)
+    }
 }
 
 /// A card sliding from where it was drawn to where the grid puts it.
@@ -1006,6 +1097,10 @@ impl CanvasView {
             free: false,
             pointer: None,
             glides: HashMap::new(),
+            follow: false,
+            touched: None,
+            flight: None,
+            showing: None,
         };
         view.set_file(file, cx);
         view
@@ -1019,16 +1114,125 @@ impl CanvasView {
         self.hovered = None;
         // With change marks off, or without motion, a card another program added is simply
         // there.
+        let now = cx.background_executor().now();
         if cx.global::<Config>().changes && !cx.reduce_motion() {
-            let now = cx.background_executor().now();
             self.changes.arrived(&self.file, &file, now);
         }
+        // As the board showed it: what it had not written yet replayed on the file.
+        let disk_before = Arc::clone(&self.file.canvas);
+        let board_before = self
+            .edits
+            .board
+            .as_ref()
+            .map(|board| board.canvas().clone());
         self.file = file;
         self.read_again(cx);
+        let before = board_before.as_ref().unwrap_or(&*disk_before);
+        let fresh = fresh_cards(before, self.edits.board.as_ref(), &self.file.canvas);
+        if !fresh.is_empty() {
+            self.changes.freshen(&fresh, now);
+            self.follow_to(&fresh, now, cx);
+        }
+        // Asked for before the file held them: framed now, or never.
+        if let Some(bounds) = self.bounds
+            && let Some(ids) = self.showing.take()
+            && let Some(area) = self.cards_area(&ids)
+        {
+            // Held there as `show_cards` holds it.
+            self.touched = Some(now);
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            self.fly(Camera::framing(area, width, height), now, cx);
+        }
         self.keep_glides();
         self.want_files(cx);
         self.fill_drawn(cx);
         cx.notify();
+    }
+
+    /// Frames the cards `ids`, the camera moving there; once the board is laid out when it is
+    /// not yet, and once the file is read again when it does not hold them yet (asked for from
+    /// the command line just after they were written). Asked for, the camera stays there: an
+    /// outside write does not take it away at once.
+    pub fn show_cards(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let (Some(bounds), Some(area)) = (self.bounds, self.cards_area(&ids)) else {
+            self.showing = Some(ids);
+            return;
+        };
+        let now = cx.background_executor().now();
+        self.touched = Some(now);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(Camera::framing(area, width, height), now, cx);
+    }
+
+    /// `f`: the camera follows the cards outside writes add or change, or no more.
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        self.follow = !self.follow;
+        let said = if self.follow {
+            "Following the changes written from outside"
+        } else {
+            "No longer following the changes written from outside"
+        };
+        let reader = self.reader.clone();
+        cx.defer(move |cx| {
+            reader.update(cx, |reader, cx| reader.say(said, cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// The changes are read: no card is fresh any more.
+    pub fn forget_fresh(&mut self, cx: &mut Context<Self>) {
+        self.changes.forget_fresh();
+        cx.notify();
+    }
+
+    /// The cards `ids`, fresh from an outside write at `now`, brought into sight when the
+    /// camera follows them and the user has not moved it for [`FOLLOW_REST`], nor holds it.
+    fn follow_to(&mut self, ids: &[String], now: Instant, cx: &mut Context<Self>) {
+        let rested = self
+            .touched
+            .is_none_or(|at| now.saturating_duration_since(at) >= FOLLOW_REST);
+        let held = self.edits.held.is_some() || self.panning.is_some();
+        if !self.follow || !rested || held {
+            return;
+        }
+        let (Some(camera), Some(bounds), Some(area)) =
+            (self.camera, self.bounds, self.cards_area(ids))
+        else {
+            return;
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(camera.toward(area, width, height), now, cx);
+    }
+
+    /// Where the cards `ids` the board has are, together; `None` when it has none of them.
+    fn cards_area(&self, ids: &[String]) -> Option<Area> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.file
+            .cards
+            .iter()
+            .filter(|card| !card.id.is_empty() && ids.contains(card.id.as_str()))
+            .map(|card| card.area)
+            .reduce(Area::union)
+    }
+
+    /// The camera moves to `to` from where it is, at once without motion.
+    fn fly(&mut self, to: Camera, now: Instant, cx: &mut Context<Self>) {
+        let from = self.camera.unwrap_or(to);
+        if cx.reduce_motion() || from == to {
+            self.flight = None;
+            self.camera = Some(to);
+        } else {
+            let mut gone = Motion::settled(0.);
+            gone.play(0., 1., Duration::ZERO, FLIGHT, now, false);
+            self.flight = Some(Flight { from, to, gone });
+        }
+        cx.notify();
+    }
+
+    /// The user moved the camera: a flight stops where it is, and following waits.
+    fn touch(&mut self, cx: &Context<Self>) {
+        self.touched = Some(cx.background_executor().now());
+        self.flight = None;
     }
 
     /// What changed since the canvas was last read, worked out off the main thread.
@@ -1043,9 +1247,10 @@ impl CanvasView {
         let Some(bounds) = self.bounds else {
             return false;
         };
-        let Some(stop) = self.changes.step(forward) else {
+        let Some(stop) = self.changes.step(forward, &self.file.cards) else {
             return false;
         };
+        self.touch(cx);
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.camera = Some(Camera::framing(stop, width, height));
         cx.notify();
@@ -1098,6 +1303,7 @@ impl CanvasView {
                 f32::from(bounds.size.height) / 2.,
             )
         };
+        self.touch(cx);
         self.camera = Some(match factor {
             Some(factor) => camera.zoomed(factor, at),
             None => camera.zoomed_to(1., at),
@@ -1108,6 +1314,7 @@ impl CanvasView {
     /// Moves the canvas by (`dx`, `dy`) on screen, as a drag would.
     pub fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
         if let Some(camera) = self.camera {
+            self.touch(cx);
             self.camera = Some(camera.panned(dx, dy));
             cx.notify();
         }
@@ -1127,13 +1334,22 @@ impl CanvasView {
 
     /// The board laid out at `bounds`: framed the first time, unless a camera was kept. Whether
     /// it moved or changed size, and has to be drawn again.
-    fn laid_out(&mut self, bounds: Bounds<Pixels>) -> bool {
+    fn laid_out(&mut self, bounds: Bounds<Pixels>, now: Instant) -> bool {
         if self.bounds == Some(bounds) {
             return false;
         }
         self.bounds = Some(bounds);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        // Cards asked to be shown before: framed at once, there being nothing to move from.
+        let shown = self.showing.as_deref().and_then(|ids| self.cards_area(ids));
+        if let Some(area) = shown {
+            self.showing = None;
+            self.flight = None;
+            // Asked for: an outside write does not take the camera away at once.
+            self.touched = Some(now);
+            self.camera = Some(Camera::framing(area, width, height));
+        }
         if self.camera.is_none() {
-            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             self.camera = Some(match self.file.all {
                 Some(all) => Camera::framing(all, width, height),
                 None => Camera::origin(width, height),
@@ -1190,6 +1406,7 @@ impl CanvasView {
             return;
         };
         cx.stop_propagation();
+        self.touch(cx);
         if event.modifiers.control {
             let steps = match event.delta {
                 ScrollDelta::Lines(lines) => lines.y / NOTCH,
@@ -1215,6 +1432,7 @@ impl CanvasView {
             return;
         };
         let at = local(event.position, bounds);
+        self.touch(cx);
         self.camera = Some(camera.zoomed(1. + event.delta, at));
         self.gesture(cx);
         cx.notify();
@@ -1522,6 +1740,56 @@ impl CanvasView {
         .absolute()
         .size_full()
         .into_any_element()
+    }
+
+    /// The light of the cards among `shown` an outside write just added or changed, fading out
+    /// (lit all along when `still`), whatever the change marks: a border standing out of each,
+    /// a card but a group tinted inside it.
+    fn fresh_layer(
+        &self,
+        shown: &[&Card],
+        camera: Camera,
+        now: Instant,
+        still: bool,
+        p: &Palette,
+    ) -> Option<AnyElement> {
+        let lit: Vec<(Area, f32, bool)> = shown
+            .iter()
+            .filter_map(|card| {
+                let glow = self.changes.glow(&card.id, now, still)?;
+                let group = matches!(card.kind, CardKind::Group);
+                Some((camera.on_screen(card.area), glow, group))
+            })
+            .collect();
+        if lit.is_empty() {
+            return None;
+        }
+        let (ink, zoom) = (p.wait, camera.zoom);
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                for (area, glow, group) in lit {
+                    let at = Bounds::new(
+                        bounds.origin + point(px(area.x - HALO), px(area.y - HALO)),
+                        size(px(area.width + 2. * HALO), px(area.height + 2. * HALO)),
+                    );
+                    let fill = if group {
+                        ink.opacity(0.)
+                    } else {
+                        ink.opacity(0.14 * glow)
+                    };
+                    window.paint_quad(quad(
+                        at,
+                        px(8. * zoom + HALO),
+                        fill,
+                        px(HALO),
+                        ink.opacity(glow),
+                        BorderStyle::Solid,
+                    ));
+                }
+            },
+        );
+        Some(layer.absolute().size_full().into_any_element())
     }
 }
 
@@ -2320,6 +2588,13 @@ impl Edits {
 /// nothing to write.
 fn write_now(board: &mut Board) -> Option<io::Result<Saved>> {
     (!board.pending().is_empty()).then(|| board.save())
+}
+
+/// The cards the file read again added or changed that the board did not: as the board shows
+/// it now against how it showed it `before`, what it has not written yet replayed on both, so
+/// that its own changes, written or not, cancel out; with no board, the file read (`disk`).
+fn fresh_cards(before: &Canvas, board: Option<&Board>, disk: &Canvas) -> Vec<String> {
+    canvas_changes::outside(before, board.map_or(disk, Board::canvas))
 }
 
 /// What a write made as the board is left says when it could not write: what was not written
@@ -4820,7 +5095,10 @@ impl Render for CanvasView {
         let tracker = canvas(
             move |bounds, window, cx| {
                 let moved = watch
-                    .update(cx, |this, _| this.laid_out(bounds))
+                    .update(cx, |this, cx| {
+                        let now = cx.background_executor().now();
+                        this.laid_out(bounds, now)
+                    })
                     .unwrap_or(false);
                 // A notify while the window draws is lost: gpui-fast marks a window to be drawn
                 // again only between two draws. The next frame asks for it.
@@ -4872,6 +5150,16 @@ impl Render for CanvasView {
             })
             .when_some(self.held_cursor(), |d, cursor| d.cursor(cursor))
             .child(tracker);
+        let now = cx.background_executor().now();
+        if let (Some(flight), Some(bounds)) = (&self.flight, self.bounds) {
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            self.camera = Some(flight.at(now, width, height));
+            if flight.gone.is_running(now) {
+                window.request_animation_frame();
+            } else {
+                self.flight = None;
+            }
+        }
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return board;
         };
@@ -4967,6 +5255,11 @@ impl Render for CanvasView {
                     ))
             }
         };
+        // Lit above the cards, so that it shows on any of them.
+        if self.changes.glowing(now) {
+            window.request_animation_frame();
+            board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
+        }
         board = board.children(self.typed_card(detail, camera, &p, &config, cx));
         board = board.children(self.selection(camera, &p));
         board = board.children(self.link_layer(camera, &p, cx));
@@ -5013,6 +5306,88 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// `f` follows a canvas's changes and finds a file anywhere else, the keys bound in `main`'s
+    /// order: the board's, then the window's, which win a tie.
+    #[test]
+    fn f_follows_on_a_canvas_and_finds_a_file_elsewhere() {
+        use super::{ToggleFollow, keys};
+        use crate::workspace::{self, FindFile};
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(workspace::keys());
+        let f = [Keystroke::parse("f").unwrap()];
+        let first = |contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&f, &stack);
+            bindings
+                .first()
+                .map(|binding| binding.action().as_any().type_id())
+        };
+        let follow = Some(std::any::TypeId::of::<ToggleFollow>());
+        let find = Some(std::any::TypeId::of::<FindFile>());
+        assert_eq!(first(&["Workspace", "Reader Canvas"]), follow);
+        assert_eq!(first(&["Workspace", "Reader"]), find);
+        assert_eq!(first(&["Workspace", "Tree"]), find);
+    }
+
+    #[test]
+    fn the_camera_flies_straight_to_cards_and_follows_only_what_is_out_of_sight() {
+        let (width, height) = (800., 600.);
+        let from = Camera {
+            x: 0.,
+            y: 0.,
+            zoom: 1.,
+        };
+        let to = Camera {
+            x: 1000.,
+            y: 500.,
+            zoom: 0.25,
+        };
+        let same =
+            |a: Camera, b: Camera| close(a.x, b.x) && close(a.y, b.y) && close(a.zoom, b.zoom);
+        assert!(same(from.between(to, 0., width, height), from));
+        assert!(same(from.between(to, 1., width, height), to));
+        // Halfway: the zoom by equal ratios, the middle halfway between the two middles.
+        let half = from.between(to, 0.5, width, height);
+        assert!(close(half.zoom, 0.5), "{half:?}");
+        let middle = |c: Camera| c.to_canvas(width / 2., height / 2.);
+        let (a, b, m) = (middle(from), middle(to), middle(half));
+        assert!(close(m.0, (a.0 + b.0) / 2.) && close(m.1, (a.1 + b.1) / 2.));
+        // In sight with room around: the camera stays.
+        let seen = Area {
+            x: 100.,
+            y: 100.,
+            width: 200.,
+            height: 100.,
+        };
+        assert_eq!(from.toward(seen, width, height), from);
+        // Out of sight: centred on it, at the same zoom.
+        let away = Area {
+            x: 2000.,
+            y: 1000.,
+            width: 200.,
+            height: 100.,
+        };
+        let moved = from.toward(away, width, height);
+        assert_eq!(moved.zoom, 1.);
+        let (x, y) = middle(moved);
+        assert!(close(x, 2100.) && close(y, 1050.), "{moved:?}");
+        // Too large for the zoom: framed whole.
+        let large = Area {
+            x: 0.,
+            y: 0.,
+            width: 5000.,
+            height: 4000.,
+        };
+        assert_eq!(
+            from.toward(large, width, height),
+            Camera::framing(large, width, height)
+        );
     }
 
     #[test]
@@ -5945,7 +6320,10 @@ mod tests {
 
 #[cfg(test)]
 mod typing_tests {
-    use super::{Camera, CanvasFile, Hit, hit, new_card, text_waits, told, typing_ops, write_now};
+    use super::{
+        Camera, CanvasFile, Hit, fresh_cards, hit, new_card, text_waits, told, typing_ops,
+        write_now,
+    };
     use crate::canvas::{self, Canvas, NodeKind};
     use crate::canvas_board::{Board, Saved};
     use crate::canvas_ops::{Op, Report};
@@ -6016,6 +6394,60 @@ mod typing_tests {
         assert!(report.is_clean());
         let made = CanvasFile::read(&made.write().unwrap(), "#000000", None).unwrap();
         assert_eq!(hit(&made.cards, camera, 0., None, x, y), Hit::Card(id));
+    }
+
+    #[test]
+    fn an_outside_write_freshens_its_cards_and_the_boards_own_writes_nothing() {
+        let (folder, path) = canvas_file("view-fresh");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        // The user moves `a`, not written yet.
+        board.edit(Op::move_node(board.canvas(), "a", 40., 0.).unwrap());
+        // Another program rewords `a` and adds `b`, as `rature canvas edit` would.
+        let mut theirs = on_disk(&path);
+        let rect = canvas::Rect {
+            x: 0.,
+            y: 300.,
+            width: 200.,
+            height: 100.,
+        };
+        let mut ops = typing_ops(&theirs, "a", "A from outside");
+        ops.push(Op::add_node(canvas::Node::new_text("b", "B", rect)));
+        for op in ops {
+            op.apply(&mut theirs, &mut Report::default());
+        }
+        fs::write(&path, theirs.write().unwrap()).unwrap();
+        // Read again: its cards are fresh, the user's move is not, and is kept.
+        let before = board.canvas().clone();
+        let disk = on_disk(&path);
+        board.refreshed(disk.clone());
+        assert_eq!(fresh_cards(&before, Some(&board), &disk), ["a", "b"]);
+        let a = board.canvas().node("a").unwrap();
+        assert_eq!(
+            (a.rect().unwrap().x, a.text()),
+            (40., Some("A from outside"))
+        );
+        // Without a board, the file as shown against the file read.
+        assert_eq!(fresh_cards(&Canvas::read(ONE), None, &disk), ["a", "b"]);
+        // The board writes the move: read again, nothing is fresh.
+        let before = board.canvas().clone();
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk(&path);
+        assert_eq!(disk.node("a").unwrap().rect().unwrap().x, 40.);
+        board.refreshed(disk.clone());
+        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        // Read while its write runs, as the watch tells of it before the write ends: nothing.
+        board.edit(Op::move_node(board.canvas(), "b", 0., 400.).unwrap());
+        let before = board.canvas().clone();
+        let written = board.writing().run().unwrap();
+        let disk = on_disk(&path);
+        assert_eq!(disk.node("b").unwrap().rect().unwrap().y, 400.);
+        board.refreshed(disk.clone());
+        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        let disk = on_disk(&path);
+        board.refreshed(disk.clone());
+        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

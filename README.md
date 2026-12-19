@@ -202,6 +202,18 @@ rature canvas --help   # every operation, with an example
 It prints JSON; an error goes to stderr with its code (`[stale]`, `[busy]`...) and a non-zero
 exit status.
 
+A canvas changed from outside the window (by `rature canvas`, another program, or by hand) is
+read again at once, and the window shows where the change went:
+
+- the cards an outside write added or changed are lit for a moment, fading out, whatever
+  `changes` says; `]c` `[c` go through them when no change is marked;
+- with `f` on a canvas, the camera follows them: it moves to the cards each outside write adds
+  or changes, unless you moved it in the last few seconds. Off by default; your own edits
+  meanwhile are kept as always;
+- `rature trip.canvas --show ID[,ID...]` frames those cards, the camera moving there, in the
+  window that shows the canvas, else in a new window. An id the canvas does not have, or a card
+  with no place on the board, is an error, and nothing moves or opens. It never changes the file.
+
 ## Keys
 
 **Reading**
@@ -225,7 +237,7 @@ exit status.
 | Keys | Action |
 |---|---|
 | `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear |
-| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one) |
+| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one); on a canvas `f` follows its changes instead, `Ctrl-p` still finds a file |
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
@@ -269,6 +281,8 @@ exit status.
 | `Enter`, `Esc` | type the card's text, stop |
 | `Delete` | delete the cards or the edge selected |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
+| `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
+| `]c` `[c` | next, previous change, or card just written from outside |
 
 **Folder tree**
 

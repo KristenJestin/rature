@@ -41,19 +41,27 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     crate::open_menu::bind_keys(cx);
-    cx.bind_keys([
+    cx.bind_keys(keys());
+}
+
+/// The window's own keys, as [`bind_keys`] binds them after the open menu's.
+pub fn keys() -> Vec<KeyBinding> {
+    let mut keys = vec![
         KeyBinding::new("f", FindFile, Some("Start")),
         KeyBinding::new("shift-o", OpenPath, Some("Start")),
-    ]);
+        // On a canvas `f` follows its changes (`canvas_view`); `Ctrl-p` still finds a file. Left
+        // to the order of the bindings, this one, bound later, would win at the same depth.
+        KeyBinding::new("f", FindFile, Some("Reader && !Canvas")),
+        KeyBinding::new("f", FindFile, Some("Tree")),
+    ];
     for at in ["Reader", "Tree"] {
-        cx.bind_keys([
-            KeyBinding::new("f", FindFile, Some(at)),
+        keys.extend([
             KeyBinding::new("s", SearchFolder, Some(at)),
             KeyBinding::new("t", ToggleTree, Some(at)),
             KeyBinding::new("shift-o", OpenPath, Some(at)),
         ]);
     }
-    cx.bind_keys([
+    keys.extend([
         KeyBinding::new("o", Outline, Some("Reader")),
         KeyBinding::new("ctrl-p", FindFile, Some("Workspace")),
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
@@ -67,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
     ]);
+    keys
 }
 
 pub struct Workspace {
@@ -152,6 +161,11 @@ impl Workspace {
         match ask {
             Ask::New => self.new_note(window, cx),
             Ask::Open(path) => self.open(Some(path), window, cx),
+            Ask::Show { path, ids } => {
+                self.open(Some(path), window, cx);
+                self.reader
+                    .update(cx, |reader, cx| reader.show_cards(ids, cx));
+            }
             Ask::Window if first => {
                 let latest = drafts::list().into_iter().next().map(|(path, _)| path);
                 self.open(latest, window, cx)
