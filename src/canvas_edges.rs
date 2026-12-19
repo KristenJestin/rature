@@ -3,6 +3,7 @@
 //! The edges attached to one side of one card fan out from its middle. In the canvas's pixels;
 //! the board scales it by its camera.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::canvas;
@@ -20,11 +21,54 @@ pub struct Anchor<K> {
     pub arrow: bool,
 }
 
-/// The lines of `edges`, each from its first anchor to its second, in their order.
+/// The lines of `edges`, each from its first anchor to its second, in their order. The ends
+/// attached to one side of one card meet at its middle and fan out from it, each turned across
+/// the side towards its other end, in the order of those ends; an end alone on its side leaves
+/// it along its normal, as `Line::new` draws it.
 pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
+    let faces: Vec<(Side, Side)> = edges
+        .iter()
+        .map(|(a, b)| sides(a.rect, a.side, b.rect, b.side))
+        .collect();
+    // Each side of each card, the ends on it: the edge, whether it is its target, its bearing.
+    let mut shared: HashMap<(K, Side), Vec<(usize, bool, f32)>> = HashMap::new();
+    for (i, ((a, b), &(from, to))) in edges.iter().zip(&faces).enumerate() {
+        let (start, end) = (from.middle(a.rect), to.middle(b.rect));
+        let ends = [
+            (a.card, from, false, from.bearing(start, end)),
+            (b.card, to, true, to.bearing(end, start)),
+        ];
+        for (card, side, target, bearing) in ends {
+            shared
+                .entry((card, side))
+                .or_default()
+                .push((i, target, bearing));
+        }
+    }
+    let mut spreads = vec![(0., 0.); edges.len()];
+    for ends in shared.values_mut().filter(|ends| ends.len() > 1) {
+        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still.
+        ends.sort_by(|x, y| x.2.total_cmp(&y.2).then((x.0, x.1).cmp(&(y.0, y.1))));
+        let last = (ends.len() - 1) as f32;
+        let step = FAN.min(2. * MAX_FAN / last);
+        for (rank, &(i, target, _)) in ends.iter().enumerate() {
+            let spread = (rank as f32 - last / 2.) * step;
+            if target {
+                spreads[i].1 = spread;
+            } else {
+                spreads[i].0 = spread;
+            }
+        }
+    }
     edges
         .iter()
-        .map(|(a, b)| Line::new(a.rect, a.side, b.rect, b.side, a.arrow, b.arrow))
+        .zip(faces)
+        .zip(spreads)
+        .map(|(((a, b), (from, to)), (out, into))| {
+            let start = (from.middle(a.rect), from.way(out));
+            let end = (to.middle(b.rect), to.way(into));
+            Line::between(start, end, a.arrow, b.arrow)
+        })
         .collect()
 }
 
@@ -39,6 +83,11 @@ const BEND: f32 = 0.5;
 const MIN_BEND: f32 = 24.;
 /// ...and no further than this, so that two far cards are not joined by a wide loop.
 const MAX_BEND: f32 = 160.;
+/// How far apart two neighbours of a fan leave their side: the step between their ways out, as a
+/// slope across the side's normal...
+const FAN: f32 = 0.5;
+/// ...closer when many share it, so that the outermost leaves no steeper than this.
+const MAX_FAN: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -61,6 +110,16 @@ impl Point {
 
     fn length(self) -> f32 {
         self.x.hypot(self.y)
+    }
+
+    fn dot(self, other: Point) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    /// The same way, of length 1.
+    fn unit(self) -> Point {
+        let length = self.length();
+        Point::new(self.x / length, self.y / length)
     }
 
     pub fn distance(self, other: Point) -> f32 {
@@ -129,6 +188,24 @@ impl Side {
             Side::Bottom => Point::new(0., 1.),
             Side::Left => Point::new(-1., 0.),
         }
+    }
+
+    /// Along this side, the normal turned a quarter: what a fan spreads across.
+    fn across(self) -> Point {
+        let out = self.normal();
+        Point::new(-out.y, out.x)
+    }
+
+    /// The way out through this side, turned across it by `spread` (a slope), of length 1.
+    fn way(self, spread: f32) -> Point {
+        self.normal().plus(self.across(), spread).unit()
+    }
+
+    /// The angle at which `towards` lies seen from `at` on this side, from its normal: what
+    /// orders a fan, so that its edges leave towards their other ends without crossing.
+    fn bearing(self, at: Point, towards: Point) -> f32 {
+        let gap = towards.minus(at);
+        gap.dot(self.across()).atan2(gap.dot(self.normal()))
     }
 }
 
@@ -219,13 +296,28 @@ impl Line {
         to_arrow: bool,
     ) -> Self {
         let (from_side, to_side) = sides(from, from_side, to, to_side);
-        let (start, end) = (from_side.middle(from), to_side.middle(to));
+        Self::between(
+            (from_side.middle(from), from_side.normal()),
+            (to_side.middle(to), to_side.normal()),
+            from_arrow,
+            to_arrow,
+        )
+    }
+
+    /// The edge from the point `start` to the point `end`, leaving the one along `out` and
+    /// reaching the other against `into`, each of length 1, with an arrow at each end that has
+    /// one.
+    fn between(
+        (start, out): (Point, Point),
+        (end, into): (Point, Point),
+        from_arrow: bool,
+        to_arrow: bool,
+    ) -> Self {
         let bend = (start.distance(end) * BEND).clamp(MIN_BEND, MAX_BEND);
-        let (out, into) = (from_side.normal(), to_side.normal());
         let (mut from, mut c1) = (start, start.plus(out, bend));
         let (mut to, mut c2) = (end, end.plus(into, bend));
         // The curve stops at an arrow's base, its control point moved as far: the curve's last
-        // tangent stays along the side's normal, which the arrow follows.
+        // tangent stays along its way out, which the arrow follows.
         let from_arrow = from_arrow.then(|| {
             from = start.plus(out, ARROW_LENGTH);
             c1 = c1.plus(out, ARROW_LENGTH);
