@@ -77,12 +77,6 @@ pub fn others(this: WindowId, cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspac
         .collect()
 }
 
-/// The window that shows `path` (its file, or its tree's folder), if one does: what a command
-/// sent to the running process for a file reaches.
-pub fn showing(path: &Path, cx: &App) -> Option<AnyWindowHandle> {
-    showing_among(all(cx), path, cx)
-}
-
 /// The window but `this` one that shows `path`, if one does. From inside `this` window's
 /// workspace, which is not read while it is being updated.
 pub fn showing_elsewhere(path: &Path, this: WindowId, cx: &App) -> Option<AnyWindowHandle> {
@@ -104,15 +98,55 @@ fn showing_among(
     }
 }
 
-/// What another `rature` asks for: a file shown already brings its window to the front;
-/// anything else opens a new window.
-pub fn ask(ask: Ask, cx: &mut App) {
-    if let Ask::Open(path) = &ask
-        && let Some(window) = showing(path, cx)
-        && activate(window, cx)
-    {
-        return;
+/// What is done for what another `rature` asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan<W> {
+    /// The window that shows the file brought to the front; for a canvas's cards, framing them.
+    Bring(W, Option<Vec<String>>),
+    /// A new window, asked for that.
+    Open(Ask),
+}
+
+/// Where `ask` goes among `windows`: a file shown already, or cards of a canvas shown, to its
+/// window; anything else to a new window.
+pub fn plan<W: Copy>(windows: &[(W, Shown)], ask: Ask) -> Plan<W> {
+    let (path, ids) = match &ask {
+        Ask::Open(path) => (path, None),
+        Ask::Show { path, ids } => (path, Some(ids.clone())),
+        Ask::Window | Ask::New => return Plan::Open(ask),
+    };
+    match route(windows, path) {
+        Route::Show(window) => Plan::Bring(window, ids),
+        Route::New => Plan::Open(ask),
     }
+}
+
+/// What another `rature` asks for: a file shown already brings its window to the front, its
+/// cards framed when some are asked for; anything else opens a new window.
+pub fn ask(ask: Ask, cx: &mut App) {
+    let shown: Vec<(AnyWindowHandle, Shown)> = all(cx)
+        .into_iter()
+        .map(|(window, workspace)| (window, workspace.read(cx).shown(cx)))
+        .collect();
+    let ask = match plan(&shown, ask.clone()) {
+        Plan::Bring(window, ids) => {
+            let shows = |workspace: &Entity<Workspace>, cx: &mut App| {
+                if let Some(ids) = ids {
+                    let reader = workspace.read(cx).reader().clone();
+                    reader.update(cx, |reader, cx| reader.show_cards(ids, cx));
+                }
+            };
+            let workspace = all(cx).into_iter().find(|(w, _)| *w == window);
+            if let Some((_, workspace)) = workspace
+                && activate(window, cx)
+            {
+                return shows(&workspace, cx);
+            }
+            // The window went meanwhile: a new one.
+            ask
+        }
+        Plan::Open(ask) => ask,
+    };
     open(ask, false, cx, |_| {});
 }
 
@@ -193,7 +227,8 @@ fn keep(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Route, Shown, route};
+    use super::{Plan, Route, Shown, plan, route};
+    use crate::instance::Ask;
     use std::path::{Path, PathBuf};
 
     fn shown(file: Option<&str>, folder: Option<&str>) -> Shown {
@@ -234,5 +269,37 @@ mod tests {
         ];
         assert_eq!(route(&windows, Path::new("/notes/b.md")), Route::Show(2));
         assert_eq!(route(&windows, Path::new("/notes/a.md")), Route::Show(1));
+    }
+
+    #[test]
+    fn cards_to_show_go_to_the_window_of_their_canvas_else_to_a_new_one() {
+        let windows = [
+            (1, shown(Some("/notes/plan.md"), Some("/notes"))),
+            (2, shown(Some("/notes/trip.canvas"), None)),
+        ];
+        let show = |path: &str| Ask::Show {
+            path: path.into(),
+            ids: vec!["a".into(), "b".into()],
+        };
+        // Shown: its window, framing the cards.
+        assert_eq!(
+            plan(&windows, show("/notes/trip.canvas")),
+            Plan::Bring(2, Some(vec!["a".into(), "b".into()]))
+        );
+        // Not shown: a new window, asked for the canvas framed on them.
+        assert_eq!(
+            plan(&windows, show("/notes/ideas.canvas")),
+            Plan::Open(show("/notes/ideas.canvas"))
+        );
+        assert_eq!(
+            plan(&[] as &[(u8, Shown)], show("/notes/trip.canvas")),
+            Plan::Open(show("/notes/trip.canvas"))
+        );
+        // A file alone brings its window, framing nothing.
+        assert_eq!(
+            plan(&windows, Ask::Open("/notes/trip.canvas".into())),
+            Plan::Bring(2, None)
+        );
+        assert_eq!(plan(&windows, Ask::New), Plan::Open(Ask::New));
     }
 }
