@@ -112,6 +112,7 @@ impl Workspace {
                     reader.read(cx).path().map(Path::to_path_buf)
                 },
                 page,
+                window,
                 cx,
             )
         });
