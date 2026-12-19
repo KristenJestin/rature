@@ -142,14 +142,15 @@ impl Picker {
         picker
     }
 
-    /// The files under `root`, the ones read last first while the query is empty.
+    /// The files under `root`, the ones read last first while the query is empty (`read`, the
+    /// latest first: `State::read_last`).
     pub fn files(
         root: PathBuf,
-        recent: Vec<PathBuf>,
+        read: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let choices = recent
+        let choices = read
             .iter()
             .filter(|p| p.starts_with(&root) && p.is_file())
             .map(|p| file_choice(&root, p))

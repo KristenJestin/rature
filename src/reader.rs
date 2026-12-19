@@ -29,7 +29,7 @@ use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
 use crate::start::key_hint;
-use crate::state::{self, State};
+use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::workspace::{DiscardDraft, ToggleTree};
@@ -279,6 +279,8 @@ pub struct Reader {
     data_lines: Rc<Vec<DataRow>>,
     /// The folder's tree, if there is one: the side it stands on and whether it is shown.
     tree: Option<(Side, bool)>,
+    /// The window's "Open" menu, drawn in the bar beside the path.
+    open_menu: Option<AnyView>,
     /// The page's blocks, of which only those in sight are built.
     list: ListState,
     /// The rows of a CSV file or of a JSON or YAML tree, all as high.
@@ -379,6 +381,7 @@ impl Reader {
             forward: Vec::new(),
             search_field,
             tree: None,
+            open_menu: None,
             searching: false,
             query: String::new(),
             editing: None,
@@ -406,6 +409,10 @@ impl Reader {
     pub fn set_tree(&mut self, tree: Option<(Side, bool)>, cx: &mut Context<Self>) {
         self.tree = tree;
         cx.notify();
+    }
+
+    pub fn set_open_menu(&mut self, menu: AnyView) {
+        self.open_menu = Some(menu);
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -442,9 +449,22 @@ impl Reader {
     }
 
     /// Shows the file at `path`, follows its changes, and puts the reading position where
-    /// `jump` says.
-    pub fn open(&mut self, path: PathBuf, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
+    /// `jump` says; among the recent files when it is opened at the top (`opening`).
+    pub fn open(
+        &mut self,
+        path: PathBuf,
+        jump: Jump,
+        opening: Opening,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !transition::moves(self.path.as_deref(), &path) {
+            // Shown already, maybe gone to from inside the folder: asked for at the top now, it
+            // joins the recent ones all the same.
+            if opening == Opening::Top && !self.draft {
+                cx.global_mut::<State>().showing(&path, opening);
+                cx.global::<State>().save();
+            }
             self.jump(jump, window, cx);
             return;
         }
@@ -491,7 +511,7 @@ impl Reader {
         // Kept at once: a window killed rather than closed still lists it. A draft is listed
         // as one, on the start page, never among the files read.
         if !self.draft {
-            cx.global_mut::<State>().opened(&path);
+            cx.global_mut::<State>().showing(&path, opening);
             timing::time("  open: state saved", || cx.global::<State>().save());
             cx.emit(ReaderEvent::Opened(path));
         }
@@ -501,7 +521,7 @@ impl Reader {
     /// Shows the new, empty file at `path` (a draft, or a note made in the tree), its first line
     /// edited once it is read.
     pub fn open_new(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(path, Jump::Top, window, cx);
+        self.open(path, Jump::Top, Opening::Inside, window, cx);
         if self.loading {
             self.pending_edit = Some(0);
         }
@@ -536,7 +556,8 @@ impl Reader {
         // The old path is not there any more: nothing is put down, nor kept, under it.
         self.abandon_editing(cx);
         self.path = None;
-        self.open(new, Jump::Block(block, within), window, cx);
+        // Where the recent ones list it, it was renamed already (`State::moved`).
+        self.open(new, Jump::Block(block, within), Opening::Inside, window, cx);
     }
 
     /// `gone` was deleted: the back and forward keys do not lead into it, and the file shown, when
@@ -1141,7 +1162,7 @@ impl Reader {
         if self.path.as_deref() == Some(&target) {
             self.jump(jump, window, cx);
         } else {
-            self.open(target, jump, window, cx);
+            self.open(target, jump, Opening::Inside, window, cx);
         }
     }
 
@@ -1161,7 +1182,13 @@ impl Reader {
             if let Some(here) = self.here() {
                 self.forward.push(here);
             }
-            self.open(path, Jump::Block(block, within), window, cx);
+            self.open(
+                path,
+                Jump::Block(block, within),
+                Opening::Inside,
+                window,
+                cx,
+            );
         }
     }
 
@@ -1170,7 +1197,13 @@ impl Reader {
             if let Some(here) = self.here() {
                 self.back.push(here);
             }
-            self.open(path, Jump::Block(block, within), window, cx);
+            self.open(
+                path,
+                Jump::Block(block, within),
+                Opening::Inside,
+                window,
+                cx,
+            );
         }
     }
 
@@ -1967,7 +2000,8 @@ impl Reader {
             self.remember(cx);
             self.forward.clear();
         }
-        self.open(target, Jump::Block(block, within), window, cx);
+        // Its place chosen in the save dialog, as a file is in the chooser: at the top.
+        self.open(target, Jump::Block(block, within), Opening::Top, window, cx);
         self.say(saved, cx);
     }
 
@@ -2169,6 +2203,7 @@ impl Reader {
             .bg(p.bg)
             .ui_text()
             .children(left)
+            .children(self.open_menu.clone())
             .children(crumbs)
             .child(div().flex_1())
             .child(status)
@@ -2523,7 +2558,7 @@ impl Reader {
 /// Where a draft's save dialog opens: the folder of what was read last, else the home folder.
 fn save_folder(cx: &App) -> PathBuf {
     cx.global::<State>()
-        .recent
+        .read_last()
         .iter()
         .find_map(|p| match p.is_dir() {
             true => Some(p.clone()),
