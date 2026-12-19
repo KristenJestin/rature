@@ -111,14 +111,20 @@ pub fn ask(ask: Ask, cx: &mut App) {
         && let Some(window) = showing(path, cx)
         && activate(window, cx)
     {
-        // Asked for at the top, as if opened again: among the recent ones. A draft never is.
-        if !crate::drafts::is_draft(path) {
-            cx.global_mut::<State>().opened(path);
-            cx.global::<State>().save();
-        }
+        let draft = crate::drafts::is_draft(path);
+        asked_again(cx.global_mut::<State>(), path, draft);
+        cx.global::<State>().save();
         return;
     }
     open(ask, false, cx, |_| {});
+}
+
+/// `path`, shown already, is asked for again from outside: opened at the top, as if opened
+/// again, it goes among the recent ones. A draft never does.
+fn asked_again(state: &mut State, path: &Path, draft: bool) {
+    if !draft {
+        state.opened(path);
+    }
 }
 
 /// Asks the desktop to bring `window` to the front. False when the window is gone. On Wayland
@@ -198,7 +204,8 @@ fn keep(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Route, Shown, route};
+    use super::{Route, Shown, asked_again, route};
+    use crate::state::{Opening, State};
     use std::path::{Path, PathBuf};
 
     fn shown(file: Option<&str>, folder: Option<&str>) -> Shown {
@@ -239,5 +246,23 @@ mod tests {
         ];
         assert_eq!(route(&windows, Path::new("/notes/b.md")), Route::Show(2));
         assert_eq!(route(&windows, Path::new("/notes/a.md")), Route::Show(1));
+    }
+
+    #[test]
+    fn a_file_shown_from_inside_and_asked_for_again_joins_the_recent_ones() {
+        let mut state = State::default();
+        let file = Path::new("/notes/a.md");
+        // Reached from the tree: shown, not recent.
+        state.showing(file, Opening::Inside);
+        assert!(state.recent.is_empty());
+        asked_again(&mut state, file, false);
+        assert_eq!(state.recent, [PathBuf::from("/notes/a.md")]);
+    }
+
+    #[test]
+    fn a_draft_asked_for_again_stays_out_of_the_recent_ones() {
+        let mut state = State::default();
+        asked_again(&mut state, Path::new("/drafts/Untitled.md"), true);
+        assert!(state.recent.is_empty());
     }
 }
