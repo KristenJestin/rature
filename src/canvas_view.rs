@@ -145,8 +145,20 @@ actions!(
 
 /// The board's keys, in the reader's `Canvas` context; [`on_keys`] takes them.
 pub fn bind_keys(cx: &mut App) {
-    let at = Some("Canvas");
+    cx.bind_keys(keys());
+    // Around a card's text being typed, inside the reader's page.
+    let card = Some("CanvasCard");
     cx.bind_keys([
+        KeyBinding::new("escape", StopTyping, card),
+        KeyBinding::new("ctrl-enter", StopTyping, card),
+        KeyBinding::new("ctrl-s", WriteCard, card),
+    ]);
+}
+
+/// The board's own keys, in the reader's `Canvas` context.
+pub fn keys() -> Vec<KeyBinding> {
+    let at = Some("Canvas");
+    vec![
         KeyBinding::new("left", NudgeLeft, at),
         KeyBinding::new("right", NudgeRight, at),
         KeyBinding::new("up", NudgeUp, at),
@@ -168,16 +180,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
         KeyBinding::new("enter", EditCard, at),
-        // Over the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
+        // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
         KeyBinding::new("f", ToggleFollow, at),
-    ]);
-    // Around a card's text being typed, inside the reader's page.
-    let card = Some("CanvasCard");
-    cx.bind_keys([
-        KeyBinding::new("escape", StopTyping, card),
-        KeyBinding::new("ctrl-enter", StopTyping, card),
-        KeyBinding::new("ctrl-s", WriteCard, card),
-    ]);
+    ]
 }
 
 actions!(
@@ -1133,6 +1138,8 @@ impl CanvasView {
             && let Some(ids) = self.showing.take()
             && let Some(area) = self.cards_area(&ids)
         {
+            // Held there as `show_cards` holds it.
+            self.touched = Some(now);
             let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             self.fly(Camera::framing(area, width, height), now, cx);
         }
@@ -1199,10 +1206,11 @@ impl CanvasView {
 
     /// Where the cards `ids` the board has are, together; `None` when it has none of them.
     fn cards_area(&self, ids: &[String]) -> Option<Area> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
         self.file
             .cards
             .iter()
-            .filter(|card| !card.id.is_empty() && ids.contains(&card.id))
+            .filter(|card| !card.id.is_empty() && ids.contains(card.id.as_str()))
             .map(|card| card.area)
             .reduce(Area::union)
     }
@@ -1326,7 +1334,7 @@ impl CanvasView {
 
     /// The board laid out at `bounds`: framed the first time, unless a camera was kept. Whether
     /// it moved or changed size, and has to be drawn again.
-    fn laid_out(&mut self, bounds: Bounds<Pixels>) -> bool {
+    fn laid_out(&mut self, bounds: Bounds<Pixels>, now: Instant) -> bool {
         if self.bounds == Some(bounds) {
             return false;
         }
@@ -1337,6 +1345,8 @@ impl CanvasView {
         if let Some(area) = shown {
             self.showing = None;
             self.flight = None;
+            // Asked for: an outside write does not take the camera away at once.
+            self.touched = Some(now);
             self.camera = Some(Camera::framing(area, width, height));
         }
         if self.camera.is_none() {
@@ -5085,7 +5095,10 @@ impl Render for CanvasView {
         let tracker = canvas(
             move |bounds, window, cx| {
                 let moved = watch
-                    .update(cx, |this, _| this.laid_out(bounds))
+                    .update(cx, |this, cx| {
+                        let now = cx.background_executor().now();
+                        this.laid_out(bounds, now)
+                    })
                     .unwrap_or(false);
                 // A notify while the window draws is lost: gpui-fast marks a window to be drawn
                 // again only between two draws. The next frame asks for it.
@@ -5293,6 +5306,33 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// `f` follows a canvas's changes and finds a file anywhere else, the keys bound in `main`'s
+    /// order: the board's, then the window's, which win a tie.
+    #[test]
+    fn f_follows_on_a_canvas_and_finds_a_file_elsewhere() {
+        use super::{ToggleFollow, keys};
+        use crate::workspace::{self, FindFile};
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(workspace::keys());
+        let f = [Keystroke::parse("f").unwrap()];
+        let first = |contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&f, &stack);
+            bindings
+                .first()
+                .map(|binding| binding.action().as_any().type_id())
+        };
+        let follow = Some(std::any::TypeId::of::<ToggleFollow>());
+        let find = Some(std::any::TypeId::of::<FindFile>());
+        assert_eq!(first(&["Workspace", "Reader Canvas"]), follow);
+        assert_eq!(first(&["Workspace", "Reader"]), find);
+        assert_eq!(first(&["Workspace", "Tree"]), find);
     }
 
     #[test]

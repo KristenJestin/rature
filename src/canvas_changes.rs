@@ -13,7 +13,7 @@
 //! ([`outside`]) is fresh: lit for [`FRESH`], fading out, and a stop of `]c` when no change is
 //! marked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -446,13 +446,15 @@ fn line(edge: &Edge, rects: &HashMap<&str, model::Rect>) -> Option<Line> {
 /// both, its own changes cancel out: what is left is what a write from outside did.
 pub fn outside(before: &Canvas, after: &Canvas) -> Vec<String> {
     let changed = model::compare(before, after).nodes;
-    let mut ids: Vec<String> = Vec::new();
-    for id in after.nodes().iter().filter_map(Node::id) {
-        if changed.contains_key(id) && !ids.iter().any(|seen| seen == id) {
-            ids.push(id.to_string());
-        }
-    }
-    ids
+    // A set beside the list: a canvas rewritten whole has every card fresh.
+    let mut seen: HashSet<&str> = HashSet::new();
+    after
+        .nodes()
+        .iter()
+        .filter_map(Node::id)
+        .filter(|id| changed.contains_key(*id) && seen.insert(*id))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What the board keeps of the changes: those shown, the change `]c` last framed, the cards
