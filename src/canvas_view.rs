@@ -803,6 +803,11 @@ struct Glide {
 
 impl Glide {
     fn at(&self, now: Instant) -> Area {
+        // From a place met mid-glide, `from + (to - from) * 1.0` may miss `to` by a hair, and a
+        // card left off the grid by it would swallow the next arrow's step.
+        if !self.gone.is_running(now) {
+            return self.to;
+        }
         let t = self.gone.value(now);
         let between = |from: f32, to: f32| from + (to - from) * t;
         Area {
@@ -1638,7 +1643,7 @@ impl CanvasView {
     /// The selection held by the card `pressed`, with what its groups hold, from where they are
     /// going if they slide.
     fn hold_selection(&mut self, at: Point<Pixels>, pressed: &str) {
-        let start = self.settled(carried(&self.file.cards, &self.edits.selected));
+        let start = self.settled();
         let anchor = start
             .iter()
             .find(|(id, _)| id == pressed)
@@ -1671,14 +1676,14 @@ impl CanvasView {
         }
     }
 
-    /// `held` where each is going: a card sliding is taken where its slide ends.
-    fn settled(&self, held: Vec<(String, Area)>) -> Vec<(String, Area)> {
-        held.into_iter()
-            .map(|(id, area)| {
-                let to = self.glides.get(&id).map_or(area, |glide| glide.to);
-                (id, to)
-            })
-            .collect()
+    /// The cards the selection carries, each where it is going: a card sliding is taken where
+    /// its slide ends, and a group holds what lies inside it there, not where it is drawn now.
+    fn settled(&self) -> Vec<(String, Area)> {
+        carried_at(&self.file.cards, &self.edits.selected, |card| {
+            self.glides
+                .get(&card.id)
+                .map_or(card.area, |glide| glide.to)
+        })
     }
 
     /// Where the cards `ids` are drawn now.
@@ -1960,7 +1965,7 @@ impl CanvasView {
         if self.edits.held.is_some() {
             return;
         }
-        let held = self.settled(carried(&self.file.cards, &self.edits.selected));
+        let held = self.settled();
         let first = self.edits.selected[0].as_str();
         let Some(anchor) = held
             .iter()
@@ -3044,7 +3049,13 @@ fn far(delta: Point<Pixels>) -> bool {
 
 /// The cards a drag of the cards `ids` moves, from where they are: them, and what lies wholly
 /// inside a group among them, each once.
+#[cfg(test)]
 fn carried(cards: &[Card], ids: &[String]) -> Vec<(String, Area)> {
+    carried_at(cards, ids, |card| card.area)
+}
+
+/// [`carried`], with each card taken at `at`'s area for it.
+fn carried_at(cards: &[Card], ids: &[String], at: impl Fn(&Card) -> Area) -> Vec<(String, Area)> {
     let within = |inner: Area, outer: Area| {
         inner.x >= outer.x
             && inner.y >= outer.y
@@ -3060,13 +3071,13 @@ fn carried(cards: &[Card], ids: &[String]) -> Vec<(String, Area)> {
         let inside: Vec<&Card> = match card.kind {
             CardKind::Group => cards
                 .iter()
-                .filter(|inner| !inner.id.is_empty() && within(inner.area, card.area))
+                .filter(|inner| !inner.id.is_empty() && within(at(inner), at(card)))
                 .collect(),
             _ => Vec::new(),
         };
         for card in std::iter::once(card).chain(inside) {
             if seen.insert(card.id.as_str()) {
-                held.push((card.id.clone(), card.area));
+                held.push((card.id.clone(), at(card)));
             }
         }
     }
@@ -5627,6 +5638,25 @@ mod tests {
         assert_eq!(rect(&moved, "g"), (80., 30., 300., 200.));
         assert_eq!(rect(&moved, "a"), (100., 50., 200., 100.));
         assert_eq!(rect(&moved, "b"), (400., 0., 200., 100.));
+    }
+
+    /// A group still sliding to its new size carries what it will hold, not what it holds as
+    /// drawn mid-slide.
+    #[test]
+    fn a_group_carries_what_lies_inside_where_it_is_going() {
+        use super::carried_at;
+        let (_, file) = board();
+        let held_at = |g: Area| -> Vec<String> {
+            carried_at(&file.cards, &ids(&["g"]), |card| match card.id.as_str() {
+                "g" => g,
+                _ => card.area,
+            })
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+        };
+        assert_eq!(held_at(area(-20., -20., 700., 200.)), ["g", "a", "b"]);
+        assert_eq!(held_at(area(-20., -20., 100., 100.)), ["g"]);
     }
 
     #[test]
