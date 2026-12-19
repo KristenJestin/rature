@@ -130,17 +130,20 @@ pub fn ask(ask: Ask, cx: &mut App) {
         .collect();
     let ask = match plan(&shown, ask.clone()) {
         Plan::Bring(window, ids) => {
-            let shows = |workspace: &Entity<Workspace>, cx: &mut App| {
-                if let Some(ids) = ids {
-                    let reader = workspace.read(cx).reader().clone();
-                    reader.update(cx, |reader, cx| reader.show_cards(ids, cx));
-                }
-            };
             let workspace = all(cx).into_iter().find(|(w, _)| *w == window);
             if let Some((_, workspace)) = workspace
                 && activate(window, cx)
             {
-                return shows(&workspace, cx);
+                if let Ask::Open(path) | Ask::Show { path, .. } = &ask {
+                    let draft = crate::drafts::is_draft(path);
+                    asked_again(cx.global_mut::<State>(), path, draft);
+                    cx.global::<State>().save();
+                }
+                if let Some(ids) = ids {
+                    let reader = workspace.read(cx).reader().clone();
+                    reader.update(cx, |reader, cx| reader.show_cards(ids, cx));
+                }
+                return;
             }
             // The window went meanwhile: a new one.
             ask
@@ -148,6 +151,14 @@ pub fn ask(ask: Ask, cx: &mut App) {
         Plan::Open(ask) => ask,
     };
     open(ask, false, cx, |_| {});
+}
+
+/// `path`, shown already, is asked for again from outside: opened at the top, as if opened
+/// again, it goes among the recent ones. A draft never does.
+fn asked_again(state: &mut State, path: &Path, draft: bool) {
+    if !draft {
+        state.opened(path);
+    }
 }
 
 /// Asks the desktop to bring `window` to the front. False when the window is gone. On Wayland
@@ -227,8 +238,9 @@ fn keep(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Plan, Route, Shown, plan, route};
+    use super::{Plan, Route, Shown, asked_again, plan, route};
     use crate::instance::Ask;
+    use crate::state::{Opening, State};
     use std::path::{Path, PathBuf};
 
     fn shown(file: Option<&str>, folder: Option<&str>) -> Shown {
@@ -301,5 +313,23 @@ mod tests {
             Plan::Bring(2, None)
         );
         assert_eq!(plan(&windows, Ask::New), Plan::Open(Ask::New));
+    }
+
+    #[test]
+    fn a_file_shown_from_inside_and_asked_for_again_joins_the_recent_ones() {
+        let mut state = State::default();
+        let file = Path::new("/notes/a.md");
+        // Reached from the tree: shown, not recent.
+        state.showing(file, Opening::Inside);
+        assert!(state.recent.is_empty());
+        asked_again(&mut state, file, false);
+        assert_eq!(state.recent, [PathBuf::from("/notes/a.md")]);
+    }
+
+    #[test]
+    fn a_draft_asked_for_again_stays_out_of_the_recent_ones() {
+        let mut state = State::default();
+        asked_again(&mut state, Path::new("/drafts/Untitled.md"), true);
+        assert!(state.recent.is_empty());
     }
 }

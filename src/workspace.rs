@@ -9,10 +9,11 @@ use crate::config::{Config, Side};
 use crate::files::{self, Kind};
 use crate::formats::is_markdown;
 use crate::instance::Ask;
+use crate::open_menu::OpenMenu;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
 use crate::start::{Start, StartEvent};
-use crate::state::State;
+use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
 use crate::windows::{self, Shown};
@@ -39,10 +40,11 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    crate::open_menu::bind_keys(cx);
     cx.bind_keys(keys());
 }
 
-/// The window's keys, as [`bind_keys`] binds them.
+/// The window's own keys, as [`bind_keys`] binds them after the open menu's.
 pub fn keys() -> Vec<KeyBinding> {
     let mut keys = vec![
         KeyBinding::new("f", FindFile, Some("Start")),
@@ -65,8 +67,8 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),
         KeyBinding::new("ctrl-l", FocusReader, Some("Workspace")),
-        // From anywhere in the window, a field being typed in too; a picker keeps its own
-        // `Ctrl-n` (next), being deeper.
+        // From anywhere in the window, a field being typed in too; a picker and the open menu
+        // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
         KeyBinding::new("ctrl-shift-n", NewWindow, Some("Workspace")),
         // Not while a block is edited: the page's "Reader" is then left out.
@@ -93,6 +95,8 @@ pub struct Workspace {
     delete_asked: Option<Deleting>,
     deleting: bool,
     toasts: Entity<ToastStack>,
+    /// The bar's "Open" menu, which the reader draws.
+    _open_menu: Entity<OpenMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,13 +106,6 @@ impl Workspace {
         let subscription = cx.subscribe(&reader, |this, _, event: &ReaderEvent, cx| match event {
             ReaderEvent::Opened(path) => {
                 if let Some(tree) = &this.tree {
-                    // A file read in the folder keeps the folder among the recent ones, just
-                    // after the file.
-                    let root = tree.read(cx).root().to_path_buf();
-                    let state = cx.global_mut::<State>();
-                    state.opened(&root);
-                    state.opened(path);
-                    state.save();
                     tree.update(cx, |tree, cx| tree.reveal(path, cx));
                 }
             }
@@ -117,6 +114,24 @@ impl Workspace {
                     tree.update(cx, |tree, cx| tree.recheck(path.clone(), cx));
                 }
             }
+        });
+        let shown = reader.downgrade();
+        let page = reader.read(cx).focus_handle().clone();
+        let open_menu = cx.new(|cx| {
+            OpenMenu::new(
+                move |cx| {
+                    let reader = shown.upgrade()?;
+                    reader.read(cx).path().map(Path::to_path_buf)
+                },
+                page,
+                cx,
+            )
+        });
+        let picked = cx.subscribe_in(&open_menu, window, |this, _, event, window, cx| {
+            this.start_event(event, window, cx)
+        });
+        reader.update(cx, |reader, _| {
+            reader.set_open_menu(open_menu.clone().into())
         });
         Self {
             reader,
@@ -130,7 +145,8 @@ impl Workspace {
             delete_asked: None,
             deleting: false,
             toasts: cx.new(ToastStack::new),
-            _subscriptions: vec![subscription],
+            _open_menu: open_menu,
+            _subscriptions: vec![subscription, picked],
         }
     }
 
@@ -199,6 +215,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What the start page, or the bar's menu that offers the same, asks.
+    fn start_event(&mut self, event: &StartEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            StartEvent::Open(path) => {
+                // A draft typed in another window is not typed in two.
+                let here = window.window_handle().window_id();
+                if drafts::is_draft(path)
+                    && let Some(there) = windows::showing_elsewhere(path, here, cx)
+                {
+                    windows::activate(there, cx);
+                } else {
+                    self.open(Some(path.clone()), window, cx)
+                }
+            }
+            StartEvent::New => self.new_note(window, cx),
+            StartEvent::Discard(path) => self.ask_discard(path.clone(), cx),
+        }
+    }
+
     fn new_note_action(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
         self.new_note(window, cx);
     }
@@ -255,8 +290,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens a file, or a folder with its tree and the README it may hold. Nothing: the start
-    /// page.
+    /// Opens a file, or a folder with its tree and the README it may hold, at the top: it goes
+    /// among the recent ones (what is gone to inside the folder shown goes through `open_file`).
+    /// Nothing: the start page.
     pub fn open(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.start = None;
         match path {
@@ -264,21 +300,7 @@ impl Workspace {
                 let start = cx.new(Start::new);
                 let subscription =
                     cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| {
-                        match event {
-                            StartEvent::Open(path) => {
-                                // A draft typed in another window is not typed in two.
-                                let here = window.window_handle().window_id();
-                                if drafts::is_draft(path)
-                                    && let Some(there) = windows::showing_elsewhere(path, here, cx)
-                                {
-                                    windows::activate(there, cx);
-                                } else {
-                                    this.open(Some(path.clone()), window, cx)
-                                }
-                            }
-                            StartEvent::New => this.new_note(window, cx),
-                            StartEvent::Discard(path) => this.ask_discard(path.clone(), cx),
-                        }
+                        this.start_event(event, window, cx)
                     });
                 let focus = start.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
@@ -291,7 +313,8 @@ impl Workspace {
                 self.set_root(path.clone(), window, cx);
                 self.tree_shown = true;
                 match first_page(&path) {
-                    Some(page) => self.open_file(page, Jump::Restore, window, cx),
+                    // The folder is what was opened: its page stays out of the recent ones.
+                    Some(page) => self.open_file(page, Jump::Restore, Opening::Inside, window, cx),
                     None => {
                         self.reader.update(cx, |reader, cx| reader.close(cx));
                         if let Some(tree) = &self.tree {
@@ -312,7 +335,7 @@ impl Workspace {
                     self.tree_subscription = None;
                     self.tree_shown = false;
                 }
-                self.open_file(path, Jump::Restore, window, cx)
+                self.open_file(path, Jump::Restore, Opening::Top, window, cx)
             }
         }
         self.tree_changed(cx);
@@ -333,11 +356,13 @@ impl Workspace {
         &mut self,
         path: PathBuf,
         jump: Jump,
+        opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reader
-            .update(cx, |reader, cx| reader.open(path, jump, window, cx));
+        self.reader.update(cx, |reader, cx| {
+            reader.open(path, jump, opening, window, cx)
+        });
         let focus = self.reader.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
     }
@@ -408,10 +433,13 @@ impl Workspace {
                 };
                 window.focus(&focus, cx);
                 match target {
-                    Some(Target::File(path)) => this.open_file(path, Jump::Restore, window, cx),
+                    // `f` and `s` go inside the folder; `O` opens at the top.
+                    Some(Target::File(path)) => {
+                        this.open_file(path, Jump::Restore, Opening::Inside, window, cx)
+                    }
                     Some(Target::Open(path)) => this.open(Some(path), window, cx),
                     Some(Target::Line(path, line)) => {
-                        this.open_file(path, Jump::Line(line), window, cx)
+                        this.open_file(path, Jump::Line(line), Opening::Inside, window, cx)
                     }
                     Some(Target::Block(block)) => this.reader.update(cx, |reader, cx| {
                         reader.jump(Jump::Block(block, 0.), window, cx)
@@ -429,8 +457,8 @@ impl Workspace {
         let Some(root) = self.root(cx) else {
             return self.open_path(&OpenPath, window, cx);
         };
-        let recent = cx.global::<State>().recent.clone();
-        let picker = cx.new(|cx| Picker::files(root, recent, window, cx));
+        let read = cx.global::<State>().read_last();
+        let picker = cx.new(|cx| Picker::files(root, read, window, cx));
         self.show_picker(picker, window, cx);
     }
 
@@ -498,7 +526,9 @@ impl Workspace {
 
     fn tree_event(&mut self, event: &TreeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            TreeEvent::Open(path) => self.open_file(path.clone(), Jump::Restore, window, cx),
+            TreeEvent::Open(path) => {
+                self.open_file(path.clone(), Jump::Restore, Opening::Inside, window, cx)
+            }
             TreeEvent::Created(path, Kind::Note) => {
                 self.start = None;
                 self.reader
@@ -508,7 +538,7 @@ impl Workspace {
             }
             TreeEvent::Created(path, _) => {
                 self.start = None;
-                self.open_file(path.clone(), Jump::Restore, window, cx)
+                self.open_file(path.clone(), Jump::Restore, Opening::Inside, window, cx)
             }
             TreeEvent::Rename { from, name } => self.rename(from.clone(), name, window, cx),
             TreeEvent::Delete(path) => self.ask_delete(path.clone(), cx),

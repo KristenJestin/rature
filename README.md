@@ -100,7 +100,7 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - A plain click on a link edits it like any text; `Ctrl`-click follows it. Outside Rature, only
   `http`, `https` and `mailto` links open.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
-  letters (`f`, recent files first).
+  letters (`f`, the files read last first).
 
 **Live reload**
 
@@ -179,7 +179,13 @@ the next launch.
 
 Started without a file (from the launcher, say), Rature opens the draft written last if one is
 kept, else lists the drafts and the recent files and folders, with a new note and buttons to the
-desktop's file chooser.
+desktop's file chooser. With a file open, the bar's "Open" menu of each window, beside the path,
+offers the same: the drafts, the recent files and folders (the one shown left out), a new note,
+and a file or a folder through the chooser. A draft another window shows is not opened twice:
+that window is asked to come to the front. The recent ones are what you opened this way, or from
+the command line, `O` or a save under a new name: a file you go to from the folder or the file
+shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leaves the folder
+where it is.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
 window: everything the window can do to a canvas has an operation, given by id as a JSON array.
@@ -238,6 +244,8 @@ read again at once, and the window shows where the change went:
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-Shift-n` | a new window, on the start page |
+| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser; close |
+| in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
 **What changed** (with `changes = true`)
 

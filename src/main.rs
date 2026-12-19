@@ -26,6 +26,7 @@ mod list;
 mod live;
 mod load;
 mod math;
+mod open_menu;
 mod picker;
 mod reader;
 mod render;

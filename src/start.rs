@@ -1,7 +1,7 @@
 //! What the window shows with nothing open: the drafts kept, the files and folders read last, a
 //! blank note, and a way to open another file through the desktop's file chooser.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,7 @@ pub fn bind_keys(cx: &mut App) {
 /// The most recent ones listed: the page stays a glance.
 const SHOWN: usize = 8;
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum StartEvent {
     Open(PathBuf),
     /// A blank note.
@@ -45,13 +46,96 @@ pub enum StartEvent {
 
 impl EventEmitter<StartEvent> for Start {}
 
-/// A line of the page: a draft, or a file or folder read.
-#[derive(Clone)]
-struct Row {
-    path: PathBuf,
+/// A line of the page, or of the bar's open menu: a draft, or a file or folder read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub path: PathBuf,
     /// When it was last written (a draft) or opened, in seconds since the epoch.
-    at: Option<u64>,
-    draft: bool,
+    pub at: Option<u64>,
+    pub draft: bool,
+}
+
+impl Row {
+    /// What it is called: a draft by its title, a file or folder by its last name.
+    pub fn name(&self) -> String {
+        match self.draft {
+            true => drafts::title(&self.path),
+            false => self
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.display().to_string()),
+        }
+    }
+
+    /// Where it is. A draft is in Rature's own folder: it is said to be a draft, not where it is.
+    pub fn place(&self) -> String {
+        match self.draft {
+            true => "draft, not saved".to_string(),
+            false => self.path.parent().map(shown).unwrap_or_default(),
+        }
+    }
+
+    /// How long ago it was written or opened, in the fewest characters.
+    pub fn ago(&self) -> String {
+        self.at.map(ago).unwrap_or_default()
+    }
+
+    /// What choosing it asks of the window.
+    pub fn event(&self) -> StartEvent {
+        StartEvent::Open(self.path.clone())
+    }
+}
+
+/// The drafts kept, the latest first, and the files and folders read last that are still there,
+/// as many as the start page lists; `open`, the file shown now, is left out of both.
+pub fn listed(
+    drafts: Vec<(PathBuf, SystemTime)>,
+    state: &State,
+    open: Option<&Path>,
+) -> (Vec<Row>, Vec<Row>) {
+    let other = |p: &Path| Some(p) != open;
+    let drafts = drafts
+        .into_iter()
+        .filter(|(path, _)| other(path))
+        .map(|(path, written)| Row {
+            path,
+            at: written.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
+            draft: true,
+        })
+        .collect();
+    let recent = state
+        .recent
+        .iter()
+        .filter(|p| other(p) && p.exists())
+        .take(SHOWN)
+        .map(|p| Row {
+            path: p.clone(),
+            at: state.opened_at.get(p).copied(),
+            draft: false,
+        })
+        .collect();
+    (drafts, recent)
+}
+
+/// The desktop's file chooser (the XDG portal), for a file or for a folder: it cannot offer both
+/// at once. What is chosen is asked to be opened, as a row of the start page is.
+pub fn choose<T: EventEmitter<StartEvent>>(directories: bool, cx: &mut Context<T>) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions {
+        files: !directories,
+        directories,
+        multiple: false,
+        prompt: None,
+    });
+    cx.spawn(async move |this, cx| {
+        if let Ok(Ok(Some(paths))) = chosen.await
+            && let Some(path) = paths.into_iter().next()
+        {
+            this.update(cx, |_, cx| cx.emit(StartEvent::Open(path)))
+                .ok();
+        }
+    })
+    .detach();
 }
 
 pub struct Start {
@@ -66,28 +150,9 @@ pub struct Start {
 
 impl Start {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let state = cx.global::<State>();
-        let mut rows: Vec<Row> = drafts::list()
-            .into_iter()
-            .map(|(path, written)| Row {
-                path,
-                at: written.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()),
-                draft: true,
-            })
-            .collect();
+        let (mut rows, recent) = listed(drafts::list(), cx.global::<State>(), None);
         let drafts = rows.len();
-        rows.extend(
-            state
-                .recent
-                .iter()
-                .filter(|p| p.exists())
-                .take(SHOWN)
-                .map(|p| Row {
-                    path: p.clone(),
-                    at: state.opened_at.get(p).copied(),
-                    draft: false,
-                }),
-        );
+        rows.extend(recent);
         Self {
             rows,
             drafts,
@@ -115,7 +180,7 @@ impl Start {
 
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get(self.selected) {
-            cx.emit(StartEvent::Open(row.path.clone()));
+            cx.emit(row.event());
         }
     }
 
@@ -128,26 +193,6 @@ impl Start {
         if let Some(row) = self.rows.get(self.selected).filter(|row| row.draft) {
             cx.emit(StartEvent::Discard(row.path.clone()));
         }
-    }
-
-    /// The desktop's file chooser (the XDG portal), for a file or for a folder: it cannot offer
-    /// both at once.
-    fn choose(&mut self, directories: bool, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: !directories,
-            directories,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                this.update(cx, |_, cx| cx.emit(StartEvent::Open(path)))
-                    .ok();
-            }
-        })
-        .detach();
     }
 
     fn logo(&mut self, p: Palette) -> Arc<Image> {
@@ -163,22 +208,11 @@ impl Start {
     }
 
     fn row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
-        let (path, at) = (row.path.as_path(), row.at);
+        let path = row.path.as_path();
         let p = palette(cx);
         let chosen = ix == self.selected;
         let target = path.to_path_buf();
-        let name = match row.draft {
-            true => drafts::title(path),
-            false => path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string()),
-        };
-        // A draft is in Rature's own folder: it is said to be a draft, not where it is.
-        let place = match row.draft {
-            true => "draft, not saved".to_string(),
-            false => path.parent().map(shown).unwrap_or_default(),
-        };
+        let (name, place) = (row.name(), row.place());
         let discard = row.draft.then(|| {
             let doomed = target.clone();
             Button::icon(
@@ -229,12 +263,13 @@ impl Start {
                     .flex_none()
                     .mono(11.5)
                     .text_color(p.faint)
-                    .child(at.map(ago).unwrap_or_default()),
+                    .child(row.ago()),
             )
             .children(discard)
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.emit(StartEvent::Open(target.clone()))
-            }));
+            .on_click({
+                let event = row.event();
+                cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event.clone()))
+            });
         enter(
             ("recent-enter", ix),
             ix + 1,
@@ -287,8 +322,7 @@ impl Render for Start {
             Button::secondary(id, label)
                 .leading(glyph)
                 .on_click(move |_, _, cx| {
-                    this.update(cx, |this, cx| this.choose(directories, cx))
-                        .ok();
+                    this.update(cx, |_, cx| choose(directories, cx)).ok();
                 })
         };
         let listed = self.rows.clone();

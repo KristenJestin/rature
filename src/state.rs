@@ -25,6 +25,9 @@ use crate::fsio;
 
 /// How many files the recent list keeps.
 const RECENT: usize = 50;
+/// How many files shown last are kept, for `f` to rank a folder's files by: more than the recent
+/// ones, as they are spread over every folder read.
+const SHOWN: usize = 200;
 /// How many files' reading positions are kept, the latest left.
 const POSITIONS: usize = 1000;
 /// How many files are kept as they were last read, the latest marked.
@@ -39,7 +42,8 @@ pub struct State {
     /// When each position was last kept, in seconds since the epoch: the oldest go first.
     #[serde(default)]
     pub positioned_at: HashMap<PathBuf, u64>,
-    /// The files and folders opened last, the latest first.
+    /// The files and folders opened last at the top (never a file gone to inside the folder
+    /// shown, see [`Opening`]), the latest first.
     pub recent: Vec<PathBuf>,
     /// When each of them was last opened, in seconds since the epoch.
     #[serde(default)]
@@ -48,6 +52,22 @@ pub struct State {
     /// and the zoom), and when, in seconds since the epoch.
     #[serde(default)]
     pub cameras: HashMap<PathBuf, ([f32; 3], u64)>,
+    /// The files shown and the folders opened last, however they were reached, the latest first:
+    /// what `f` ranks a folder's files by, and where a draft's save dialog opens.
+    #[serde(default)]
+    pub shown: Vec<PathBuf>,
+}
+
+/// How a file comes to be shown, which decides whether it joins the recent ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// Asked for at the top: the command line, the start page, `O`, the file chooser, the bar's
+    /// open menu, a save under a new name. It goes among the recent ones.
+    Top,
+    /// Gone to from what is shown, the folder or the file: the folder's tree and first page,
+    /// `f`, `s`, a link, back and forward, a rename. It stays out of the recent ones, and leaves
+    /// the folder where it is.
+    Inside,
 }
 
 impl gpui_kit::Global for State {}
@@ -82,7 +102,10 @@ impl State {
         });
     }
 
+    /// `path`, a file or a folder, was opened at the top: the first of the recent ones, and of
+    /// those read last.
     pub fn opened(&mut self, path: &Path) {
+        self.shown(path);
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT);
@@ -91,12 +114,44 @@ impl State {
         self.opened_at.retain(|p, _| recent.contains(p));
     }
 
+    /// The file at `path` is shown: the first of those read last, however it was opened, and of
+    /// the recent ones when it was opened at the top.
+    pub fn showing(&mut self, path: &Path, opening: Opening) {
+        match opening {
+            Opening::Top => self.opened(path),
+            Opening::Inside => self.shown(path),
+        }
+    }
+
+    /// The file at `path` is shown, or the folder at `path` opened, however it was reached: the
+    /// first of those read last.
+    pub fn shown(&mut self, path: &Path) {
+        self.shown.retain(|p| p != path);
+        self.shown.insert(0, path.to_path_buf());
+        self.shown.truncate(SHOWN);
+    }
+
+    /// The files and folders read last, the latest first, for `f` and a draft's save dialog:
+    /// those shown, then the recent ones a state kept before the files shown were (where files
+    /// read inside a folder went), once each.
+    pub fn read_last(&self) -> Vec<PathBuf> {
+        let mut read = self.shown.clone();
+        read.extend(
+            self.recent
+                .iter()
+                .filter(|p| !self.shown.contains(p))
+                .cloned(),
+        );
+        read
+    }
+
     /// `from` was renamed `to`: what is kept of it, and of what it holds when it is a folder,
     /// follows. Gives each path known here that moved, and where to, for [`read_moved`].
     pub fn moved(&mut self, from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
         let follow = |path: &Path| crate::files::moved(path, from, to);
         let mut known: Vec<PathBuf> = vec![from.to_path_buf()];
         known.extend(self.recent.iter().cloned());
+        known.extend(self.shown.iter().cloned());
         known.extend(self.positions.keys().cloned());
         known.extend(self.cameras.keys().cloned());
         known.sort();
@@ -105,7 +160,7 @@ impl State {
             .into_iter()
             .filter_map(|old| follow(&old).map(|new| (old, new)))
             .collect();
-        for path in &mut self.recent {
+        for path in self.recent.iter_mut().chain(self.shown.iter_mut()) {
             if let Some(new) = follow(path) {
                 *path = new;
             }
@@ -129,9 +184,10 @@ impl State {
         pairs
     }
 
-    /// `gone` was deleted: it, and what it held, leave the files opened last.
+    /// `gone` was deleted: it, and what it held, leave the files opened and shown last.
     pub fn forget(&mut self, gone: &Path) {
         self.recent.retain(|p| !p.starts_with(gone));
+        self.shown.retain(|p| !p.starts_with(gone));
         self.opened_at.retain(|p, _| !p.starts_with(gone));
     }
 
@@ -388,6 +444,7 @@ mod tests {
         state.opened(Path::new("/n/specs/a.md"));
         state.opened(Path::new("/n/specs"));
         state.opened(Path::new("/n/other.md"));
+        state.shown(Path::new("/n/specs/c.md"));
         state.set_position(Path::new("/n/specs/a.md"), (3, 1.5));
         state.set_camera(Path::new("/n/specs/b.canvas"), [1., 2., 1.]);
         let mut pairs = state.moved(Path::new("/n/specs"), Path::new("/n/design"));
@@ -398,6 +455,16 @@ mod tests {
                 (p("/n/specs"), p("/n/design")),
                 (p("/n/specs/a.md"), p("/n/design/a.md")),
                 (p("/n/specs/b.canvas"), p("/n/design/b.canvas")),
+                (p("/n/specs/c.md"), p("/n/design/c.md")),
+            ]
+        );
+        assert_eq!(
+            state.shown,
+            [
+                p("/n/design/c.md"),
+                p("/n/other.md"),
+                p("/n/design"),
+                p("/n/design/a.md")
             ]
         );
         assert_eq!(
@@ -421,6 +488,69 @@ mod tests {
         assert!(state.positions.keys().all(|k| !k.starts_with("/n/specs")));
         state.forget(Path::new("/n/design"));
         assert_eq!(state.recent, [p("/n/other.md")]);
+        assert_eq!(state.shown, [p("/n/other.md")]);
+    }
+
+    #[test]
+    fn files_opened_inside_a_folder_stay_out_of_the_recent_ones() {
+        let p = PathBuf::from;
+        let mut state = State::default();
+        // A folder opened, its first page and three of its files gone to from inside.
+        state.opened(Path::new("/notes"));
+        let mut show = |path: &str, opening| state.showing(Path::new(path), opening);
+        show("/notes/README.md", Opening::Inside);
+        show("/notes/a.md", Opening::Inside);
+        show("/notes/specs/b.md", Opening::Inside);
+        show("/notes/c.md", Opening::Inside);
+        assert_eq!(state.recent, [p("/notes")]);
+        assert_eq!(state.opened_at.len(), 1);
+        // A file opened at the top goes in, before the folder.
+        state.showing(Path::new("/notes/specs/b.md"), Opening::Top);
+        assert_eq!(state.recent, [p("/notes/specs/b.md"), p("/notes")]);
+        // Read again from inside, the folder stays where it is.
+        state.showing(Path::new("/notes/a.md"), Opening::Inside);
+        assert_eq!(state.recent, [p("/notes/specs/b.md"), p("/notes")]);
+        // `f` still has the files read last first.
+        assert_eq!(
+            state.read_last(),
+            [
+                p("/notes/a.md"),
+                p("/notes/specs/b.md"),
+                p("/notes/c.md"),
+                p("/notes/README.md"),
+                p("/notes"),
+            ]
+        );
+        // A folder opened at the top since, with no page in it, is what was read last: a draft's
+        // save dialog opens there.
+        state.opened(Path::new("/other"));
+        assert_eq!(state.read_last()[0], p("/other"));
+    }
+
+    #[test]
+    fn the_files_shown_are_bounded_and_an_older_state_still_ranks_by_its_recent_ones() {
+        let mut state = State::default();
+        for ix in 0..SHOWN + 10 {
+            state.shown(&PathBuf::from(format!("/{ix}.md")));
+        }
+        assert_eq!(state.shown.len(), SHOWN);
+        assert_eq!(state.shown[0], PathBuf::from(format!("/{}.md", SHOWN + 9)));
+        // Kept before the files shown were: its recent ones, files read inside a folder among
+        // them, are left as they are, and rank after what was shown since.
+        let mut old: State =
+            serde_json::from_str(r#"{"positions":{},"recent":["/n/a.md","/n","/n/b.md"]}"#)
+                .unwrap();
+        assert!(old.shown.is_empty());
+        old.shown(Path::new("/n/b.md"));
+        assert_eq!(
+            old.read_last(),
+            [
+                PathBuf::from("/n/b.md"),
+                PathBuf::from("/n/a.md"),
+                PathBuf::from("/n")
+            ]
+        );
+        assert_eq!(old.recent.len(), 3);
     }
 
     #[test]
