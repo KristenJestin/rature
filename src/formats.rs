@@ -373,7 +373,11 @@ mod tests {
         let Content::Image(file) = load(&plain, "#ffffff").unwrap().content else {
             panic!("not an image")
         };
-        assert!(matches!(file.draw, Draw::Svg(_)), "{:?}", file.draw);
+        assert!(
+            matches!(&file.draw, Draw::Image(image) if image.format == gpui_kit::ImageFormat::Svg),
+            "{:?}",
+            file.draw
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 

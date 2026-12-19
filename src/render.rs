@@ -4,8 +4,6 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::panic;
-use std::path::Path;
-use std::sync::Arc;
 
 /// The narrowest a CSV column gets.
 const CELL: f32 = 90.;
@@ -544,15 +542,13 @@ fn image<H: Host>(
         .into_any_element()
 }
 
-/// The image `file` draws, or why it was refused. GPUI is never given the path of an SVG: it
-/// would read every file the SVG names ([`Draw`]).
+/// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
+/// never its path ([`Draw`]).
 fn drawn_file(file: &ImageFile) -> Result<AnyElement, &str> {
-    let image = match &file.draw {
-        Draw::Raster => img(Arc::<Path>::from(file.path.as_path())),
-        Draw::Svg(bytes) => img(bytes.clone()),
-        Draw::Refused(why) => return Err(why),
-    };
-    Ok(image.max_w_full().into_any_element())
+    match &file.draw {
+        Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
+        Draw::Refused(why) => Err(why),
+    }
 }
 
 /// An image whose file is not drawn: its `label` in red, as a broken link is, and `why` below.

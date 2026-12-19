@@ -93,7 +93,7 @@ pub fn read(path: &Path, ink: &str) -> Preview {
     }
 }
 
-/// The most pixels a png or a jpeg a card shows has across or down: GPUI decodes the whole image,
+/// The most pixels a png or a jpeg a card or a page shows has across or down: GPUI decodes the whole image,
 /// four bytes a pixel, and one of 8192 by 8192 already takes 256 MiB.
 pub const MOST_PIXELS: u32 = 8192;
 
@@ -118,9 +118,21 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
         });
     }
     let mut head = Vec::new();
-    std::fs::File::open(path)?
+    fsio::open_regular(path)?
         .take(HEADER)
         .read_to_end(&mut head)?;
+    let (width, height) = raster_size(&head)?;
+    Ok(Picture {
+        width: width as f32,
+        height: height as f32,
+        svg: false,
+    })
+}
+
+/// The size of the png, jpeg... whose first bytes are `head`, read from its header and turned as
+/// its EXIF orientation turns it. Refused when it is larger than [`MOST_PIXELS`] a side, and when
+/// its kind cannot be read here: its size would not be known before GPUI decodes it whole.
+pub fn raster_size(head: &[u8]) -> io::Result<(u32, u32)> {
     let image_error = |error: image::ImageError| match error {
         image::ImageError::IoError(error) => error,
         other => invalid(other.to_string()),
@@ -138,12 +150,11 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
             "it is {width} by {height} pixels, larger than {MOST_PIXELS} a side"
         )));
     }
-    let (width, height) = turned(width, height, decoder.orientation().map_err(image_error)?);
-    Ok(Picture {
-        width: width as f32,
-        height: height as f32,
-        svg: false,
-    })
+    Ok(turned(
+        width,
+        height,
+        decoder.orientation().map_err(image_error)?,
+    ))
 }
 
 /// The size of an image `width` by `height` once its EXIF `orientation` is applied: a quarter
@@ -164,21 +175,17 @@ fn turned(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
 /// it, would read that file, whatever it is (`/dev/zero`). Reads and parses: call it off the
 /// main thread.
 pub fn svg(path: &Path) -> io::Result<(Vec<u8>, f32, f32)> {
-    fsio::regular(path)?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(formats::LARGEST + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > formats::LARGEST {
-        return Err(invalid("it is too large".into()));
-    }
+    let bytes = fsio::read_regular(path, formats::LARGEST)?;
     let (width, height) = svg_size(&bytes)?;
     Ok((bytes, width, height))
 }
 
 /// The size of the SVG `bytes`, parsed without reading any file it names; refused when it names
-/// one.
-fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
+/// one, and when it is compressed (svgz): usvg would inflate it without bound.
+pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err(invalid("it is compressed, which is not read".into()));
+    }
     let named = Arc::new(AtomicBool::new(false));
     let mut options = usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new({

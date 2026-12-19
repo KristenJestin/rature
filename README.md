@@ -309,7 +309,8 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   scrolls sideways.
 - An SVG that names an image file (`<image href="photo.png">`) is not drawn, in a page or opened
   on its own: only its own images, in `data:` addresses, are. Nor is an image that is not a
-  regular file (a pipe, a device).
+  regular file (a pipe, a device), an image file larger than 10 MiB, a compressed SVG (`.svgz`),
+  or a png or a jpeg larger than 8192 pixels a side.
 
 ## Development
 

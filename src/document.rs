@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{self, Read as _};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 use markdown::mdast::Node;
 
-use crate::{canvas_files, fsio, math};
+use crate::{canvas_files, formats, fsio, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -69,47 +69,69 @@ pub struct ImageFile {
     pub draw: Draw,
 }
 
-/// How an image's file is drawn, decided from its content when the document was read: GPUI draws
-/// as an SVG whatever it does not know as another kind of image, whatever its name, and its SVG
-/// parser reads every file an SVG names, whatever it is (`/dev/zero`).
+/// How an image's file is drawn, decided from its content when the document was read. GPUI is
+/// never given its path: it would read the file when it first draws it, whatever it has become
+/// by then, draw as an SVG whatever it does not know as another kind of image, whatever its
+/// name, and its SVG parser reads every file an SVG names, whatever it is (`/dev/zero`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
-    /// A png, a jpeg...: GPUI reads it from its path.
-    Raster,
-    /// An SVG, read and checked ([`canvas_files::svg`]): GPUI parses these bytes, and never
-    /// reads the file again, which may have changed since.
-    Svg(Arc<Image>),
+    /// Its bytes, read once and checked: a png, a jpeg... of at most [`canvas_files::MOST_PIXELS`]
+    /// a side ([`canvas_files::raster_size`]), or an SVG that names no file
+    /// ([`canvas_files::svg_size`]). GPUI decodes these, and never reads the file.
+    Image(Arc<Image>),
     /// Not drawn, and why.
     Refused(String),
 }
 
-/// The most of a file read to know its kind of image: its first bytes say it.
-const MAGIC: u64 = 64;
-
 impl ImageFile {
-    /// The image file at `path`, looked at as GPUI would draw it. Never reads a pipe or a device;
-    /// reads and parses an SVG whole: call it off the main thread.
+    /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
+    /// device; reads a file whole, and parses an SVG: call it off the main thread.
     pub fn check(path: PathBuf) -> Self {
-        let draw = draw(&path)
-            .unwrap_or_else(|error| Draw::Refused(format!("It cannot be drawn: {error}.")));
+        let draw = match image_of(&path) {
+            Ok(image) => Draw::Image(Arc::new(image)),
+            Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
+        };
         Self { path, draw }
     }
 }
 
-fn draw(path: &Path) -> io::Result<Draw> {
-    fsio::regular(path)?;
-    let mut head = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAGIC)
-        .read_to_end(&mut head)?;
-    if image::guess_format(&head).is_ok() {
-        return Ok(Draw::Raster);
-    }
-    let (bytes, ..) = canvas_files::svg(path)?;
-    Ok(Draw::Svg(Arc::new(Image::from_bytes(
-        ImageFormat::Svg,
-        bytes,
-    ))))
+fn image_of(path: &Path) -> io::Result<Image> {
+    let bytes = fsio::read_regular(path, formats::LARGEST)?;
+    let format = match image::guess_format(&bytes) {
+        Ok(known) => {
+            let format = raster(known).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{known:?} is not a kind of image drawn here"),
+                )
+            })?;
+            // GPUI decodes it whole, four bytes a pixel.
+            canvas_files::raster_size(&bytes)?;
+            format
+        }
+        // What GPUI would try as an SVG.
+        Err(_) => {
+            canvas_files::svg_size(&bytes)?;
+            ImageFormat::Svg
+        }
+    };
+    Ok(Image::from_bytes(format, bytes))
+}
+
+/// GPUI's name of a kind of image it decodes.
+fn raster(format: image::ImageFormat) -> Option<ImageFormat> {
+    use image::ImageFormat as Known;
+    Some(match format {
+        Known::Png => ImageFormat::Png,
+        Known::Jpeg => ImageFormat::Jpeg,
+        Known::WebP => ImageFormat::Webp,
+        Known::Gif => ImageFormat::Gif,
+        Known::Bmp => ImageFormat::Bmp,
+        Known::Tiff => ImageFormat::Tiff,
+        Known::Ico => ImageFormat::Ico,
+        Known::Pnm => ImageFormat::Pnm,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -539,12 +561,15 @@ fn check_links(block: &mut Block, links: &Links) {
     }
 }
 
-/// What a document's links are checked against. Each file is looked for once: a document that
-/// links the same file a hundred times, or a block edited and drawn again, asks the disk once.
+/// What a document's links are checked against. Each file is looked for once, and each image
+/// read once: a document that links or shows the same file a hundred times, or a block edited and
+/// drawn again, asks the disk once.
 pub struct Links {
     pub folder: PathBuf,
     pub anchors: Vec<String>,
     found: RefCell<HashMap<PathBuf, bool>>,
+    /// The images read, which share their bytes.
+    images: RefCell<HashMap<PathBuf, ImageFile>>,
 }
 
 impl Links {
@@ -553,6 +578,7 @@ impl Links {
             folder,
             anchors,
             found: RefCell::default(),
+            images: RefCell::default(),
         }
     }
 
@@ -573,7 +599,16 @@ impl Links {
             return None;
         }
         let file = self.folder.join(decode(url));
-        self.exists(&file).then(|| ImageFile::check(file))
+        if !self.exists(&file) {
+            return None;
+        }
+        let checked = self
+            .images
+            .borrow_mut()
+            .entry(file.clone())
+            .or_insert_with(|| ImageFile::check(file))
+            .clone();
+        Some(checked)
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -951,15 +986,23 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    /// What a png starts with: enough for its kind to be known from its content.
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    /// A grey png `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut encoded = Vec::new();
+        let pixels = vec![0u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
 
     /// A folder of its own with `a.png` in it, for a test named `name`.
     fn images_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("a.png"), PNG).unwrap();
+        std::fs::write(folder.join("a.png"), png(2, 1)).unwrap();
         folder
     }
 
@@ -1016,7 +1059,7 @@ mod tests {
         );
         let a = ImageFile {
             path: folder.join("a.png"),
-            draw: Draw::Raster,
+            draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
         };
         assert_eq!(
             block_images(&doc.blocks[0]),
@@ -1046,6 +1089,14 @@ mod tests {
         );
         assert!(block_images(&doc.blocks[2]).is_empty());
         assert!(block_images(&doc.blocks[3]).is_empty());
+        // Read once: the two images of `a.png` share its bytes.
+        let (first, second) = (draws(&doc.blocks[0]), draws(&doc.blocks[1]));
+        let ([Some(Draw::Image(valve)), None], [Some(Draw::Image(tank))]) =
+            (first.as_slice(), second.as_slice())
+        else {
+            panic!("a.png not drawn")
+        };
+        assert!(Arc::ptr_eq(valve, tank));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1149,7 +1200,7 @@ mod tests {
         }
         // A `data:` image is drawn, from the bytes read and checked, never from the file again.
         let own = draws(&doc.blocks[2]);
-        let [Some(Draw::Svg(image))] = own.as_slice() else {
+        let [Some(Draw::Image(image))] = own.as_slice() else {
             panic!("own.svg not drawn from its bytes")
         };
         assert_eq!(image.format, ImageFormat::Svg);
@@ -1168,13 +1219,74 @@ mod tests {
             INK,
             Some(&folder),
         );
-        assert_eq!(draws(&doc.blocks[0]), [Some(Draw::Raster)]);
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
         let why = refused(&doc.blocks[1]);
         assert!(why.contains("names an image outside itself"), "{why}");
         assert!(matches!(
             draws(&doc.blocks[2]).as_slice(),
-            [Some(Draw::Svg(_))]
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Svg
         ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_from_the_bytes_read_never_from_its_file_again() {
+        let folder = images_folder("page-bytes");
+        let doc = parse("![A](a.png)\n", INK, Some(&folder));
+        // Changed after the page was read: what is drawn is what was checked.
+        std::fs::write(folder.join("a.png"), ZERO_SVG).unwrap();
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
+        assert_eq!(a.bytes(), png(2, 1).as_slice());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_png_larger_than_8192_a_side_is_refused_from_its_header() {
+        let folder = images_folder("page-large");
+        std::fs::write(
+            folder.join("wide.png"),
+            png(canvas_files::MOST_PIXELS + 1, 1),
+        )
+        .unwrap();
+        std::fs::write(folder.join("most.png"), png(canvas_files::MOST_PIXELS, 1)).unwrap();
+        let doc = parse("![W](wide.png)\n\n![M](most.png)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("8193 by 1 pixels"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[1]).as_slice(),
+            [Some(Draw::Image(_))]
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-svgz");
+        // A gzip header: usvg would inflate whatever follows, without bound.
+        std::fs::write(folder.join("big.svg"), b"\x1f\x8b\x08\x00\x00\x00\x00\x00").unwrap();
+        let doc = parse("![Big](big.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("compressed"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_larger_than_10_mib_is_refused() {
+        let folder = images_folder("page-huge-svg");
+        let mut huge = OWN_SVG.as_bytes().to_vec();
+        huge.resize(formats::LARGEST as usize + 1, b' ');
+        std::fs::write(folder.join("huge.svg"), huge).unwrap();
+        let doc = parse("![Huge](huge.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("too large"), "{why}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
