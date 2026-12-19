@@ -136,6 +136,11 @@ impl Workspace {
         match ask {
             Ask::New => self.new_note(window, cx),
             Ask::Open(path) => self.open(Some(path), window, cx),
+            Ask::Show { path, ids } => {
+                self.open(Some(path), window, cx);
+                self.reader
+                    .update(cx, |reader, cx| reader.show_cards(ids, cx));
+            }
             Ask::Window if first => {
                 let latest = drafts::list().into_iter().next().map(|(path, _)| path);
                 self.open(latest, window, cx)

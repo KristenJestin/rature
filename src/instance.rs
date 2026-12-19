@@ -4,7 +4,9 @@
 //!
 //! The protocol is one message per connection: the path's raw bytes, then a NUL (a path never
 //! holds one). A lone NUL asks for a new window; [`NEW`] then a NUL, for a new window on a blank
-//! note (a path handed over is absolute: it never starts with that byte).
+//! note (a path handed over is absolute: it never starts with that byte). [`SHOW`] asks for cards
+//! of a canvas to be framed: the path, a NUL, the cards' ids as a JSON array (which holds no NUL:
+//! JSON escapes it), a NUL.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -20,6 +22,8 @@ const MOST: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// What asks for a blank note (`rature --new`).
 const NEW: &[u8] = b"\x01new";
+/// What asks for cards of a canvas to be framed (`rature FILE --show ID,...`), NUL included.
+const SHOW: &[u8] = b"\x02show\0";
 
 /// What another `rature` asks of the running one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +34,9 @@ pub enum Ask {
     Open(PathBuf),
     /// A new window on a blank note.
     New,
+    /// The cards `ids` of the canvas `path` framed: in the window that shows it, else in a new
+    /// one. The ids are known to be the canvas's when they are asked for.
+    Show { path: PathBuf, ids: Vec<String> },
 }
 
 /// Where the socket is: in the user's runtime folder ([`runtime_folder`]).
@@ -101,6 +108,13 @@ fn encode(ask: &Ask) -> Vec<u8> {
         Ask::Window => Vec::new(),
         Ask::Open(path) => path.as_os_str().as_bytes().to_vec(),
         Ask::New => NEW.to_vec(),
+        Ask::Show { path, ids } => {
+            let mut message = SHOW.to_vec();
+            message.extend_from_slice(path.as_os_str().as_bytes());
+            message.push(0);
+            message.extend(serde_json::to_vec(ids).expect("a list of strings is JSON"));
+            message
+        }
     };
     message.push(0);
     message
@@ -108,6 +122,17 @@ fn encode(ask: &Ask) -> Vec<u8> {
 
 /// What a whole message asks for; `None` while the message is not whole.
 fn decode(message: &[u8]) -> Option<Ask> {
+    if let Some(rest) = message.strip_prefix(SHOW) {
+        let end = rest.iter().position(|&b| b == 0)?;
+        let (path, rest) = (&rest[..end], &rest[end + 1..]);
+        let ids = &rest[..rest.iter().position(|&b| b == 0)?];
+        let path = PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()));
+        // Never sent by a `rature`: the canvas is opened all the same, framed as it was.
+        return Some(match serde_json::from_slice(ids) {
+            Ok(ids) => Ask::Show { path, ids },
+            Err(_) => Ask::Open(path),
+        });
+    }
     let end = message.iter().position(|&b| b == 0)?;
     Some(match &message[..end] {
         [] => Ask::Window,
@@ -230,6 +255,47 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::Window);
         assert_eq!(rx.recv_timeout(wait).unwrap(), Ask::New);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn cards_to_show_go_to_the_running_rature_with_their_canvas() {
+        let folder = folder("show");
+        let socket = folder.join("rature.sock");
+        let show = Ask::Show {
+            path: "/notes/trip.canvas".into(),
+            ids: vec!["a1".into(), "day two".into()],
+        };
+        assert!(!hand_over(&socket, &show), "nobody listens yet");
+        let (tx, rx) = mpsc::channel();
+        serve(&socket, move |ask| tx.send(ask).unwrap()).unwrap();
+        assert!(hand_over(&socket, &show));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), show);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn cards_to_show_are_the_path_then_their_ids_in_json() {
+        let show = |path: &str, ids: &[&str]| Ask::Show {
+            path: path.into(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+        };
+        assert_eq!(
+            encode(&show("/notes/a.canvas", &["x", "y"])),
+            b"\x02show\0/notes/a.canvas\0[\"x\",\"y\"]\0"
+        );
+        // Any id, a NUL or a comma in it, and any path go through whole.
+        let odd = show("/notes/two\nlines.canvas", &["a\0b", "c,d", "é", ""]);
+        assert_eq!(decode(&encode(&odd)), Some(odd.clone()));
+        // Cut short anywhere, it asks nothing yet.
+        let whole = encode(&odd);
+        for end in 0..whole.len() {
+            assert_eq!(decode(&whole[..end]), None, "{end}");
+        }
+        // Ids that are not a list of strings: the canvas opens all the same.
+        assert_eq!(
+            decode(b"\x02show\0/notes/a.canvas\0{}\0"),
+            Some(Ask::Open("/notes/a.canvas".into()))
+        );
     }
 
     /// What asks for a window is fixed: a running Rature of another build reads it alike.
