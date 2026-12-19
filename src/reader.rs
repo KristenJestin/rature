@@ -1703,6 +1703,17 @@ impl Reader {
                 .document()
                 .is_some_and(|doc| matches!(doc.blocks.get(block), Some(Block::Paragraph(_))));
         if paragraph && list::is_item(text.read(cx).value()) {
+            let original = self.editing.as_ref().map(|e| e.original.clone());
+            let written = self.write_edit(cx);
+            // A line typed over the whole note, and nothing else in the file: its undos go with
+            // its field, so what it is written as now is what one undo writes the note over.
+            if typed_over
+                && let (Some((before, after)), Some(original)) = (written, original)
+                && before.trim_end_matches('\n') == original
+                && let Some((replaced, _)) = &mut self.replaced
+            {
+                replaced.retype(after);
+            }
             self.finish_editing(window, cx);
             // Edited again once the file is read again, as the list it is now.
             self.pending_edit = Some((block, Caret::Start));
@@ -1724,19 +1735,19 @@ impl Reader {
     /// changed around it so much that it is not found once, nothing is written and the text goes
     /// to the clipboard.
     /// The file is read again just before it is written, and replaced whole: what another
-    /// program wrote elsewhere in it is kept.
-    fn write_edit(&mut self, cx: &mut Context<Self>) {
+    /// program wrote elsewhere in it is kept. Written: what the file held, and holds now.
+    fn write_edit(&mut self, cx: &mut Context<Self>) -> Option<(String, String)> {
         let (Some(path), Some(editing)) = (self.path.clone(), &mut self.editing) else {
-            return;
+            return None;
         };
         let text = editing.field.value(cx);
         if text == editing.original {
-            return;
+            return None;
         }
         let original = editing.original.clone();
         let written = fsio::update(&path, |now| whole::spliced(now, &original, &text));
         match written {
-            Ok(Update::Written { after, .. }) => {
+            Ok(Update::Written { before, after }) => {
                 // Your own change is read already: what is shown as new stays what others wrote.
                 match state::last_read(&path) {
                     Some(read) if original.is_empty() && read.trim().is_empty() => {
@@ -1757,6 +1768,7 @@ impl Reader {
                 // Shown at once as written, rather than when the watch tells of it: the page
                 // left now is marked read with the change in it.
                 self.reload(cx);
+                return Some((before, after));
             }
             Ok(Update::Left(_)) => self.rescue(
                 text,
@@ -1774,6 +1786,7 @@ impl Reader {
                 cx,
             ),
         }
+        None
     }
 
     fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {

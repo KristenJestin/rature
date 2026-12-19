@@ -107,9 +107,17 @@ impl Replaced {
     }
 
     /// The note as it was, to write over `now`: none once the file changed since the
-    /// replacement, which an undo does not write over.
+    /// replacement, which an undo does not write over. A note emptied is still empty with a
+    /// line break left in it, as a block written empty leaves one.
     pub fn undo(&self, now: &str) -> Option<String> {
-        (now == self.after).then(|| self.before.clone())
+        let same = now == self.after || (self.after.is_empty() && now.trim().is_empty());
+        same.then(|| self.before.clone())
+    }
+
+    /// What replaced the note is now `after`: the line typed over it was made a list, its own
+    /// undos gone with its field, so that one undo still brings the note back.
+    pub fn retype(&mut self, after: String) {
+        self.after = after;
     }
 }
 
@@ -203,6 +211,28 @@ mod tests {
             panic!("typing replaces the note");
         };
         assert_eq!(replaced.undo("x and more\n"), None);
+    }
+
+    #[test]
+    fn an_emptied_note_is_brought_back_after_its_line_is_written_empty() {
+        let Effect::Replace { replaced, .. } = selected().key(&Key::Cut, BLOCKS) else {
+            panic!("a cut replaces the note");
+        };
+        // A letter typed, written, then undone: the block is written back empty.
+        assert_eq!(replaced.undo("\n").as_deref(), Some(NOTE));
+        assert_eq!(replaced.undo("a\n"), None);
+    }
+
+    #[test]
+    fn a_line_made_a_list_still_brings_the_note_back() {
+        let Effect::Replace { mut replaced, .. } =
+            selected().key(&Key::Replace("-".into()), BLOCKS)
+        else {
+            panic!("typing replaces the note");
+        };
+        assert_eq!(replaced.undo("- \n"), None);
+        replaced.retype("- \n".into());
+        assert_eq!(replaced.undo("- \n").as_deref(), Some(NOTE));
     }
 
     #[test]
