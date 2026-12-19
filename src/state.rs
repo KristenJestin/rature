@@ -107,6 +107,15 @@ impl State {
         self.opened_at.retain(|p, _| recent.contains(p));
     }
 
+    /// The file at `path` is shown: the first of those read last, however it was opened, and of
+    /// the recent ones when it was opened at the top.
+    pub fn showing(&mut self, path: &Path, opening: Opening) {
+        self.shown(path);
+        if opening == Opening::Top {
+            self.opened(path);
+        }
+    }
+
     /// The file at `path` is shown, at the top or from inside a folder: the first of those read
     /// last.
     pub fn shown(&mut self, path: &Path) {
@@ -466,32 +475,24 @@ mod tests {
         assert!(state.shown.is_empty());
     }
 
-    /// What the window does as a file is shown: the files shown, all of them; the recent ones,
-    /// only what was opened at the top.
-    fn show(state: &mut State, path: &str, opening: Opening) {
-        state.shown(Path::new(path));
-        if opening == Opening::Top {
-            state.opened(Path::new(path));
-        }
-    }
-
     #[test]
     fn files_opened_inside_a_folder_stay_out_of_the_recent_ones() {
         let p = PathBuf::from;
         let mut state = State::default();
         // A folder opened, its first page and three of its files gone to from inside.
         state.opened(Path::new("/notes"));
-        show(&mut state, "/notes/README.md", Opening::Inside);
-        show(&mut state, "/notes/a.md", Opening::Inside);
-        show(&mut state, "/notes/specs/b.md", Opening::Inside);
-        show(&mut state, "/notes/c.md", Opening::Inside);
+        let mut show = |path: &str, opening| state.showing(Path::new(path), opening);
+        show("/notes/README.md", Opening::Inside);
+        show("/notes/a.md", Opening::Inside);
+        show("/notes/specs/b.md", Opening::Inside);
+        show("/notes/c.md", Opening::Inside);
         assert_eq!(state.recent, [p("/notes")]);
         assert_eq!(state.opened_at.len(), 1);
         // A file opened at the top goes in, before the folder.
-        show(&mut state, "/notes/specs/b.md", Opening::Top);
+        state.showing(Path::new("/notes/specs/b.md"), Opening::Top);
         assert_eq!(state.recent, [p("/notes/specs/b.md"), p("/notes")]);
         // Read again from inside, the folder stays where it is.
-        show(&mut state, "/notes/a.md", Opening::Inside);
+        state.showing(Path::new("/notes/a.md"), Opening::Inside);
         assert_eq!(state.recent, [p("/notes/specs/b.md"), p("/notes")]);
         // `f` still has the files read last first.
         assert_eq!(

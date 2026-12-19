@@ -505,11 +505,7 @@ impl Reader {
         // Kept at once: a window killed rather than closed still lists it. A draft is listed
         // as one, on the start page, never among the files read.
         if !self.draft {
-            let state = cx.global_mut::<State>();
-            state.shown(&path);
-            if opening == Opening::Top {
-                state.opened(&path);
-            }
+            cx.global_mut::<State>().showing(&path, opening);
             timing::time("  open: state saved", || cx.global::<State>().save());
             cx.emit(ReaderEvent::Opened(path));
         }
