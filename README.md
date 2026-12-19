@@ -224,6 +224,7 @@ and forward) stays out of them, and leaves the folder where it is.
 | `i`, click | edit a block |
 | `Esc`, `Ctrl-Enter` | stop editing |
 | `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
+| `Ctrl-a` | select the whole note: `Ctrl-c` `Ctrl-x` copy or cut its Markdown, typing replaces it (one `Ctrl-z` brings it back), an arrow ends the selection |
 | `Ctrl-s` | save and format; a blank note: save it as a file, through the dialog |
 | `Ctrl-Shift-s` | save as another file, which the window follows |
 | `Shift-Delete` | throw the draft shown (or selected on the start page) away, once confirmed |

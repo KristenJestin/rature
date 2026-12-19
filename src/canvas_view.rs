@@ -2329,8 +2329,14 @@ impl CanvasView {
                 LiveEvent::Change => this.typed(cx),
                 LiveEvent::Blur => this.stop_typing(cx),
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
-                // Typed whole: nothing past its edges, no line of an owner to break or join.
-                LiveEvent::Leave(_) | LiveEvent::Break(_) | LiveEvent::Join => {}
+                // Typed whole: nothing past its edges, no line of an owner to break or join, no
+                // note around it (Ctrl-a selects the card's text).
+                LiveEvent::Leave(_)
+                | LiveEvent::Break(_)
+                | LiveEvent::Join
+                | LiveEvent::SelectNote
+                | LiveEvent::Note(_)
+                | LiveEvent::NothingToUndo => {}
             },
         );
         let before = window.focused(cx);

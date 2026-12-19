@@ -1,0 +1,247 @@
+//! The whole note selected, by `Ctrl-a` in a block being edited: what it holds, and what the
+//! keys that follow do with it, free of GPUI. The reader carries out what is decided here.
+
+/// A key pressed while the whole note is selected, as the block being edited tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Key {
+    /// A key that moves the caret: towards the note's end (`end`), or its start.
+    Move {
+        end: bool,
+    },
+    Copy,
+    Cut,
+    /// Text typed or pasted, or a line break; nothing for Backspace and Delete.
+    Replace(String),
+    /// Anything else that gives the caret back to the block: a click, an undo.
+    Drop,
+}
+
+/// What the reader does for a key.
+#[derive(Debug, PartialEq)]
+pub enum Effect {
+    /// The selection ends, a caret at the start of the block `block`, or at its end.
+    Leave { block: usize, end: bool },
+    /// The note goes to the clipboard, and stays selected.
+    Copy(String),
+    /// The note is replaced as `replaced` says, `clipboard` going to the clipboard first.
+    Replace {
+        clipboard: Option<String>,
+        replaced: Replaced,
+    },
+    /// The selection ends, the caret where the block has it.
+    Drop,
+}
+
+impl Effect {
+    pub fn keeps_selection(&self) -> bool {
+        matches!(self, Effect::Copy(_))
+    }
+}
+
+/// The note selected: its Markdown as written, marks and all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Whole {
+    note: String,
+}
+
+impl Whole {
+    /// The note `file`, the block being edited put in: `original`, the block as last written,
+    /// holds `typed` now. None when the file changed so much around it that it is not found.
+    pub fn select(file: &str, original: &str, typed: &str) -> Option<Self> {
+        if original == typed {
+            return Some(Self {
+                note: file.to_string(),
+            });
+        }
+        spliced(file, original, typed).map(|note| Self { note })
+    }
+
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+
+    /// What `key` does, in a note of `blocks` blocks.
+    pub fn key(&self, key: &Key, blocks: usize) -> Effect {
+        match key {
+            Key::Move { end } => Effect::Leave {
+                block: if *end { blocks.saturating_sub(1) } else { 0 },
+                end: *end,
+            },
+            Key::Copy => Effect::Copy(self.note.clone()),
+            Key::Cut => Effect::Replace {
+                clipboard: Some(self.note.clone()),
+                replaced: self.replaced(""),
+            },
+            Key::Replace(text) => Effect::Replace {
+                clipboard: None,
+                replaced: self.replaced(text),
+            },
+            Key::Drop => Effect::Drop,
+        }
+    }
+
+    /// The note replaced by `text`: a file of it, or an empty file for nothing.
+    fn replaced(&self, text: &str) -> Replaced {
+        Replaced {
+            before: self.note.clone(),
+            after: if text.is_empty() {
+                String::new()
+            } else {
+                whole_file(text)
+            },
+        }
+    }
+}
+
+/// The whole note replaced: what the file held, and what it holds since. One undo writes the
+/// first back over the second.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replaced {
+    before: String,
+    after: String,
+}
+
+impl Replaced {
+    pub fn after(&self) -> &str {
+        &self.after
+    }
+
+    /// The note as it was, to write over `now`: none once the file changed since the
+    /// replacement, which an undo does not write over.
+    pub fn undo(&self, now: &str) -> Option<String> {
+        (now == self.after).then(|| self.before.clone())
+    }
+}
+
+/// `now` with the block `original` in it replaced by `text`, when it is found there once. An
+/// empty `original` is an empty page: `text` is then the whole file, while it is still empty.
+pub fn spliced(now: &str, original: &str, text: &str) -> Option<String> {
+    if original.is_empty() {
+        return now.trim().is_empty().then(|| whole_file(text));
+    }
+    (now.matches(original).count() == 1).then(|| now.replacen(original, text, 1))
+}
+
+/// A whole file made of `text`, which ends its last line.
+fn whole_file(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A heading, a paragraph and a list of three items.
+    const NOTE: &str = "# Groceries\n\nWhat the week needs.\n\n- bread\n- milk\n- eggs\n";
+    const LIST: &str = "- bread\n- milk\n- eggs";
+    const BLOCKS: usize = 3;
+
+    fn selected() -> Whole {
+        Whole::select(NOTE, LIST, LIST).expect("the list is in the note")
+    }
+
+    #[test]
+    fn ctrl_a_in_a_list_item_selects_the_whole_note_and_copies_it() {
+        let copied = selected().key(&Key::Copy, BLOCKS);
+        assert_eq!(copied, Effect::Copy(NOTE.to_string()));
+        assert!(copied.keeps_selection());
+        // What was typed in the second item and not written yet is part of it.
+        let typed = "- bread\n- oat milk\n- eggs";
+        let whole = Whole::select(NOTE, LIST, typed).unwrap();
+        assert_eq!(
+            whole.note(),
+            "# Groceries\n\nWhat the week needs.\n\n- bread\n- oat milk\n- eggs\n"
+        );
+    }
+
+    #[test]
+    fn cutting_copies_the_note_and_empties_it() {
+        let Effect::Replace {
+            clipboard,
+            replaced,
+        } = selected().key(&Key::Cut, BLOCKS)
+        else {
+            panic!("a cut replaces the note");
+        };
+        assert_eq!(clipboard.as_deref(), Some(NOTE));
+        assert_eq!(replaced.after(), "");
+    }
+
+    #[test]
+    fn a_letter_typed_replaces_the_note_and_one_undo_brings_it_back() {
+        let typed = selected().key(&Key::Replace("x".into()), BLOCKS);
+        assert!(!typed.keeps_selection());
+        let Effect::Replace {
+            clipboard: None,
+            replaced,
+        } = typed
+        else {
+            panic!("typing replaces the note: {typed:?}");
+        };
+        assert_eq!(replaced.after(), "x\n");
+        assert_eq!(replaced.undo("x\n").as_deref(), Some(NOTE));
+    }
+
+    #[test]
+    fn backspace_empties_the_note() {
+        let Effect::Replace { replaced, .. } = selected().key(&Key::Replace(String::new()), BLOCKS)
+        else {
+            panic!("backspace replaces the note");
+        };
+        assert_eq!(replaced.after(), "");
+        assert_eq!(replaced.undo("").as_deref(), Some(NOTE));
+    }
+
+    #[test]
+    fn an_undo_never_writes_over_a_note_changed_since() {
+        let Effect::Replace { replaced, .. } = selected().key(&Key::Replace("x".into()), BLOCKS)
+        else {
+            panic!("typing replaces the note");
+        };
+        assert_eq!(replaced.undo("x and more\n"), None);
+    }
+
+    #[test]
+    fn an_arrow_ends_the_selection_with_a_caret() {
+        let left = selected().key(&Key::Move { end: false }, BLOCKS);
+        assert_eq!(
+            left,
+            Effect::Leave {
+                block: 0,
+                end: false
+            }
+        );
+        assert!(!left.keeps_selection());
+        let right = selected().key(&Key::Move { end: true }, BLOCKS);
+        assert_eq!(
+            right,
+            Effect::Leave {
+                block: 2,
+                end: true
+            }
+        );
+        assert!(!right.keeps_selection());
+        assert!(!selected().key(&Key::Drop, BLOCKS).keeps_selection());
+    }
+
+    #[test]
+    fn a_note_rewritten_around_the_block_is_not_selected() {
+        let elsewhere = "# Groceries\n\n- rice\n";
+        assert_eq!(Whole::select(elsewhere, LIST, "- bread\n- oat"), None);
+        // Nothing typed: the note is the file as it is.
+        assert_eq!(
+            Whole::select(elsewhere, LIST, LIST).unwrap().note(),
+            elsewhere
+        );
+    }
+
+    #[test]
+    fn an_empty_page_is_selected_as_it_is() {
+        assert_eq!(Whole::select("", "", "").unwrap().note(), "");
+        assert_eq!(Whole::select("", "", "Hello").unwrap().note(), "Hello\n");
+    }
+}
