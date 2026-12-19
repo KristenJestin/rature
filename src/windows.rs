@@ -111,6 +111,11 @@ pub fn ask(ask: Ask, cx: &mut App) {
         && let Some(window) = showing(path, cx)
         && activate(window, cx)
     {
+        // Asked for at the top, as if opened again: among the recent ones. A draft never is.
+        if !crate::drafts::is_draft(path) {
+            cx.global_mut::<State>().opened(path);
+            cx.global::<State>().save();
+        }
         return;
     }
     open(ask, false, cx, |_| {});
