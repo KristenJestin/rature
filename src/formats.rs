@@ -1,11 +1,11 @@
 //! What a file is shown as: Markdown, data (JSON, YAML) as a tree that folds, a table (CSV), an
 //! image, a canvas, or code.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
-use crate::document::{self, Document};
+use crate::document::{self, Document, ImageFile};
 use crate::{fsio, icons};
 use gpui_design_system::Icon;
 
@@ -21,7 +21,8 @@ pub enum Content {
     },
     Data(Vec<Node>),
     Table(Vec<Vec<String>>),
-    Image(PathBuf),
+    /// An image, checked as a page's are.
+    Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
     /// No file open.
@@ -125,7 +126,9 @@ pub fn load(path: &Path, ink: &str) -> std::io::Result<Loaded> {
     }
     let ext = extension(path);
     if IMAGES.contains(&ext.as_str()) {
-        return Ok(Loaded::shown(Content::Image(path.to_path_buf())));
+        return Ok(Loaded::shown(Content::Image(ImageFile::check(
+            path.to_path_buf(),
+        ))));
     }
     let file = std::fs::File::open(path)?;
     // Looked at again through the file opened: the path may have changed meanwhile.
@@ -269,6 +272,7 @@ fn from_yaml(key: Option<String>, value: yaml_rust2::Yaml) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn kind(name: &str, text: &str) -> Content {
         let path = Path::new(name);
@@ -338,6 +342,38 @@ mod tests {
         let loaded = load(Path::new("/dev/zero"), "#ffffff").unwrap();
         assert!(matches!(loaded.content, Content::Message(m) if m.contains("device")));
         assert!(!loaded.editable);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_opened_that_names_a_file_is_refused_without_reading_it() {
+        use crate::document::Draw;
+        let folder = folder("svg-href");
+        let zero = folder.join("zero.svg");
+        std::fs::write(
+            &zero,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&zero, "#ffffff").unwrap().content else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, zero);
+        assert!(
+            matches!(&file.draw, Draw::Refused(why) if why.contains("names an image outside itself")),
+            "{:?}",
+            file.draw
+        );
+        let plain = folder.join("plain.svg");
+        std::fs::write(
+            &plain,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&plain, "#ffffff").unwrap().content else {
+            panic!("not an image")
+        };
+        assert!(matches!(file.draw, Draw::Svg(_)), "{:?}", file.draw);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

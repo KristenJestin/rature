@@ -23,7 +23,7 @@ use crate::cache::{Cache, Slot};
 use crate::config::Config;
 use crate::diagram;
 use crate::diff::{Change, Word};
-use crate::document::{self, Alert, Block, Inline, Item, Marks, Picture};
+use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture};
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use gpui_design_system::{Icon, Palette, icon};
@@ -453,7 +453,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             )
             .into_any_element(),
         // Found on disk when the file was read, not while it is drawn.
-        Block::Image { url, alt, path } => image(ctx, url, alt, path.as_deref(), None),
+        Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
     }
 }
@@ -490,34 +490,41 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
 /// left out, its address no more than its source says. None when none is left.
 pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
     let mut images = document::block_images(block);
-    images.retain(|shown| shown.path.is_some());
+    images.retain(|shown| shown.file.is_some());
     (!images.is_empty()).then(|| {
         div().flex().flex_col().gap_2().children(
             images
                 .into_iter()
-                .map(|shown| image(ctx, shown.url, shown.alt, shown.path, shown.link)),
+                .map(|shown| image(ctx, shown.url, shown.alt, shown.file, shown.link)),
         )
     })
 }
 
-/// An image of the document, as its file was found when the document was read; its address
-/// when it was not, or is on the web. A click on the image leaves its block as it is, and
-/// follows with Ctrl held the link it sits in (`link`), or else the image itself; a click on the
-/// address, as on a link's text, edits the block, which shows what to correct.
+/// An image of the document, as its file was found and checked when the document was read; its
+/// address when it was not, or is on the web, and why it is not drawn when its file was refused.
+/// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
+/// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
+/// block, which shows what to correct.
 fn image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
     alt: &str,
-    path: Option<&Path>,
+    file: Option<&ImageFile>,
     link: Option<&str>,
 ) -> AnyElement {
-    let drawn = path.is_some();
-    let shown = match path {
-        Some(path) => centered(img(path.to_path_buf()).max_w_full().into_any_element()),
-        None => div()
-            .text_color(ctx.theme.mute)
-            .child(format!("[{alt}] {url}"))
-            .into_any_element(),
+    let address = || format!("[{alt}] {url}");
+    let (shown, drawn) = match file {
+        Some(file) => match drawn_file(file) {
+            Ok(element) => (centered(element), true),
+            Err(why) => (broken_image(ctx, address(), why).into_any_element(), false),
+        },
+        None => (
+            div()
+                .text_color(ctx.theme.mute)
+                .child(address())
+                .into_any_element(),
+            false,
+        ),
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
@@ -535,6 +542,32 @@ fn image<H: Host>(
             .ok();
         })
         .into_any_element()
+}
+
+/// The image `file` draws, or why it was refused. GPUI is never given the path of an SVG: it
+/// would read every file the SVG names ([`Draw`]).
+fn drawn_file(file: &ImageFile) -> Result<AnyElement, &str> {
+    let image = match &file.draw {
+        Draw::Raster => img(Arc::<Path>::from(file.path.as_path())),
+        Draw::Svg(bytes) => img(bytes.clone()),
+        Draw::Refused(why) => return Err(why),
+    };
+    Ok(image.max_w_full().into_any_element())
+}
+
+/// An image whose file is not drawn: its `label` in red, as a broken link is, and `why` below.
+fn broken_image<H: Host>(ctx: &Ctx<H>, label: String, why: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(ctx.theme.fail).child(label))
+        .child(
+            div()
+                .text_color(ctx.theme.mute)
+                .text_size(ctx.size(0.8))
+                .child(why.to_string()),
+        )
 }
 
 fn centered(element: AnyElement) -> AnyElement {
@@ -665,7 +698,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         let Inline::Image {
             url,
             alt,
-            path,
+            file,
             marks,
         } = inline
         else {
@@ -673,7 +706,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             continue;
         };
         column = column.children(text_between(ctx, std::mem::take(&mut text)));
-        column = column.child(image(ctx, url, alt, path.as_deref(), marks.link.as_deref()));
+        column = column.child(image(ctx, url, alt, file.as_ref(), marks.link.as_deref()));
     }
     column.children(text_between(ctx, text))
 }
@@ -1249,8 +1282,15 @@ pub fn marked<H: Host>(
         .into_any_element()
 }
 
-pub fn image_file(path: &Path) -> AnyElement {
-    centered(img(Arc::<Path>::from(path)).max_w_full().into_any_element())
+/// An image file opened on its own: drawn as a page's image is, or why it is not.
+pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
+    match drawn_file(file) {
+        Ok(element) => centered(element),
+        Err(why) => {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+            broken_image(ctx, name.to_string_lossy().into_owned(), why).into_any_element()
+        }
+    }
 }
 
 #[cfg(test)]
