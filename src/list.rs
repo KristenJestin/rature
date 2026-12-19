@@ -131,7 +131,11 @@ impl ListEdit {
         cx: &mut Context<Self>,
     ) -> Entity<LiveBlock> {
         let links = self.links.clone();
-        let cell = cx.new(|cx| LiveBlock::new(text, caret, links, window, cx).single_line());
+        let cell = cx.new(|cx| {
+            LiveBlock::new(text, caret, links, window, cx)
+                .single_line()
+                .in_note()
+        });
         self.subscriptions.push(cx.subscribe_in(
             &cell,
             window,
@@ -148,7 +152,10 @@ impl ListEdit {
                     LiveEvent::Break(at) => this.break_line(ix, *at, window, cx),
                     LiveEvent::Join => this.join(ix, window, cx),
                     LiveEvent::Blur => {}
-                    LiveEvent::Follow(link) => cx.emit(LiveEvent::Follow(link.clone())),
+                    LiveEvent::Follow(_)
+                    | LiveEvent::SelectNote
+                    | LiveEvent::Note(_)
+                    | LiveEvent::NothingToUndo => cx.emit(event.clone()),
                 }
             },
         ));
@@ -199,6 +206,23 @@ impl ListEdit {
             line.cell.update(cx, |cell, cx| cell.close(cx));
         }
         cx.notify();
+    }
+
+    /// The whole note is selected, or no more: every line is told, whichever has the caret.
+    pub fn set_whole(&mut self, whole: bool, cx: &mut Context<Self>) {
+        for line in &self.lines {
+            line.cell.update(cx, |cell, cx| cell.set_whole(whole, cx));
+        }
+    }
+
+    /// Gives the caret to the first line at its start, or to the last at its end.
+    pub fn enter_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (ix, at) = if end {
+            (self.lines.len().saturating_sub(1), usize::MAX)
+        } else {
+            (0, 0)
+        };
+        self.enter(ix, at, window, cx);
     }
 
     fn enter(&mut self, ix: usize, at: usize, window: &mut Window, cx: &mut App) {

@@ -14,6 +14,7 @@ use markdown::mdast::Node;
 use crate::config::Config;
 use crate::document::Links;
 use crate::highlight;
+use crate::whole::Key;
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
 use gpui_design_system::palette;
 
@@ -110,6 +111,7 @@ pub enum Edge {
     After,
 }
 
+#[derive(Clone)]
 pub enum LiveEvent {
     Change,
     /// The caret was moved out of the block: the next one is edited.
@@ -121,6 +123,13 @@ pub enum LiveEvent {
     Blur,
     /// A link was ctrl-clicked: its address.
     Follow(String),
+    /// Ctrl-a in a block of a note: the owner selects the whole note (`LiveBlock::set_whole`).
+    SelectNote,
+    /// A key pressed while the whole note is selected: the owner carries it out on the note.
+    Note(Key),
+    /// Ctrl-z in a block of a note with nothing left to undo in it: the owner may undo what was
+    /// done to the whole note.
+    NothingToUndo,
 }
 
 impl EventEmitter<LiveEvent> for LiveBlock {}
@@ -158,6 +167,10 @@ pub struct LiveBlock {
     shown: Motion,
     /// A table's cell or a list's line: Enter and Backspace at its start go to its owner.
     single_line: bool,
+    /// A block of a note: Ctrl-a selects the whole note, through its owner, not this block.
+    in_note: bool,
+    /// The whole note is selected: the keys go to the owner (`LiveEvent::Note`).
+    whole: bool,
     /// What its links are checked against: a broken one is drawn as reading draws it.
     links: Rc<Links>,
     _blur: Subscription,
@@ -197,6 +210,8 @@ impl LiveBlock {
             last_edit: None,
             shown,
             single_line: false,
+            in_note: false,
+            whole: false,
             links,
             _blur: blur,
         }
@@ -217,6 +232,53 @@ impl LiveBlock {
     pub fn single_line(mut self) -> Self {
         self.single_line = true;
         self
+    }
+
+    pub fn in_note(mut self) -> Self {
+        self.in_note = true;
+        self
+    }
+
+    /// The whole note is selected, or no more: while it is, the block draws neither its caret
+    /// nor its own selection, and hands the keys to its owner.
+    pub fn set_whole(&mut self, whole: bool, cx: &mut Context<Self>) {
+        self.whole = whole;
+        cx.notify();
+    }
+
+    /// Hands `key` to the owner when the whole note is selected: true then. A move ends the
+    /// selection and puts the caret at the block's start or end, the side the note's goes to.
+    fn whole_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        if !self.whole {
+            return false;
+        }
+        match key {
+            Key::Move { end } => {
+                self.whole = false;
+                self.goal = None;
+                self.move_to(if end { self.text.len() } else { 0 }, cx);
+            }
+            Key::Drop => {
+                self.whole = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+        cx.emit(LiveEvent::Note(key));
+        true
+    }
+
+    /// A key that moves the caret, `end` if towards the note's end: with the whole note
+    /// selected it ends that selection, as a move ends a selection within the block.
+    fn moving<A: Action>(
+        end: bool,
+        handler: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |this: &mut Self, action: &A, window: &mut Window, cx: &mut Context<Self>| {
+            if !this.whole_key(Key::Move { end }, cx) {
+                handler(this, action, window, cx);
+            }
+        }
     }
 
     /// Takes the caret, at its start or its end: a table's cell moved to.
@@ -464,12 +526,21 @@ impl LiveBlock {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.in_note {
+            if !self.whole {
+                cx.emit(LiveEvent::SelectNote);
+            }
+            return;
+        }
         self.selected = 0..self.text.len();
         self.reversed = false;
         cx.notify();
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.whole_key(Key::Replace(String::new()), cx) {
+            return;
+        }
         if self.single_line && self.selected == (0..0) {
             return cx.emit(LiveEvent::Join);
         }
@@ -481,6 +552,9 @@ impl LiveBlock {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.whole_key(Key::Replace(String::new()), cx) {
+            return;
+        }
         if self.selected.is_empty() {
             let at = self.caret();
             self.selected = at..self.next(at);
@@ -494,6 +568,9 @@ impl LiveBlock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.whole_key(Key::Replace(String::new()), cx) {
+            return;
+        }
         if self.selected.is_empty() {
             let at = self.caret();
             self.selected = self.word_before(at)..at;
@@ -502,6 +579,9 @@ impl LiveBlock {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.whole_key(Key::Replace("\n".into()), cx) {
+            return;
+        }
         if self.single_line {
             return cx.emit(LiveEvent::Break(self.caret()));
         }
@@ -509,6 +589,9 @@ impl LiveBlock {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.whole_key(Key::Copy, cx) {
+            return;
+        }
         if !self.selected.is_empty() {
             let text = self.text[self.selected.clone()].to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -516,6 +599,9 @@ impl LiveBlock {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.whole_key(Key::Cut, cx) {
+            return;
+        }
         if !self.selected.is_empty() {
             let text = self.text[self.selected.clone()].to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -525,6 +611,9 @@ impl LiveBlock {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if self.whole_key(Key::Replace(text.clone()), cx) {
+                return;
+            }
             // A paste is undone alone.
             self.last_edit = None;
             self.replace_text_in_range(None, &text, window, cx);
@@ -533,6 +622,10 @@ impl LiveBlock {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.whole_key(Key::Drop, cx);
+        if self.undo.is_empty() && self.in_note {
+            return cx.emit(LiveEvent::NothingToUndo);
+        }
         if let Some((text, selected)) = self.undo.pop() {
             let now = std::mem::replace(&mut self.text, text);
             self.redo.push((now, self.selected.clone()));
@@ -544,6 +637,7 @@ impl LiveBlock {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.whole_key(Key::Drop, cx);
         if let Some((text, selected)) = self.redo.pop() {
             let now = std::mem::replace(&mut self.text, text);
             self.undo.push((now, self.selected.clone()));
@@ -566,6 +660,7 @@ impl LiveBlock {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.whole_key(Key::Drop, cx);
         window.focus(&self.focus, cx);
         self.goal = None;
         let at = self.index_at(event.position);
@@ -692,6 +787,12 @@ impl EntityInputHandler for LiveBlock {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Typed over the whole note; an input method's own range is the block's.
+        if range.is_none() && self.marked.is_none() && self.whole_key(Key::Replace(text.into()), cx)
+        {
+            return;
+        }
+        self.whole_key(Key::Drop, cx);
         let range = range
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
@@ -720,6 +821,7 @@ impl EntityInputHandler for LiveBlock {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.whole_key(Key::Drop, cx);
         let range = range
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
@@ -951,28 +1053,29 @@ impl Render for LiveBlock {
         let (caret_ink, selection_ink) = (p.acc, p.run.opacity(0.28));
         let line_top = self.goal.map(|goal| goal.y);
         let placing = self.pending.is_some();
+        let whole = self.whole;
         div()
             .when(!closing, |d| d.key_context("LiveBlock"))
             .track_focus(&self.focus)
             .cursor_text()
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::first))
-            .on_action(cx.listener(Self::last))
+            .on_action(cx.listener(Self::moving(false, Self::left)))
+            .on_action(cx.listener(Self::moving(true, Self::right)))
+            .on_action(cx.listener(Self::moving(false, Self::up)))
+            .on_action(cx.listener(Self::moving(true, Self::down)))
+            .on_action(cx.listener(Self::moving(false, Self::select_left)))
+            .on_action(cx.listener(Self::moving(true, Self::select_right)))
+            .on_action(cx.listener(Self::moving(false, Self::select_up)))
+            .on_action(cx.listener(Self::moving(true, Self::select_down)))
+            .on_action(cx.listener(Self::moving(false, Self::word_left)))
+            .on_action(cx.listener(Self::moving(true, Self::word_right)))
+            .on_action(cx.listener(Self::moving(false, Self::select_word_left)))
+            .on_action(cx.listener(Self::moving(true, Self::select_word_right)))
+            .on_action(cx.listener(Self::moving(false, Self::home)))
+            .on_action(cx.listener(Self::moving(true, Self::end)))
+            .on_action(cx.listener(Self::moving(false, Self::select_home)))
+            .on_action(cx.listener(Self::moving(true, Self::select_end)))
+            .on_action(cx.listener(Self::moving(false, Self::first)))
+            .on_action(cx.listener(Self::moving(true, Self::last)))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word_left))
@@ -1005,8 +1108,9 @@ impl Render for LiveBlock {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
-                        // A table's other cells keep no caret.
-                        if !focus.is_focused(window) {
+                        // A table's other cells keep no caret; the whole note selected is drawn
+                        // by its owner, over every block.
+                        if !focus.is_focused(window) || whole {
                             return;
                         }
                         for rect in selection(&layout, &selected) {
