@@ -34,7 +34,7 @@ pub enum Effect {
 
 impl Effect {
     pub fn keeps_selection(&self) -> bool {
-        unimplemented!()
+        matches!(self, Effect::Copy(_))
     }
 }
 
@@ -47,8 +47,13 @@ pub struct Whole {
 impl Whole {
     /// The note `file`, the block being edited put in: `original`, the block as last written,
     /// holds `typed` now. None when the file changed so much around it that it is not found.
-    pub fn select(_file: &str, _original: &str, _typed: &str) -> Option<Self> {
-        unimplemented!()
+    pub fn select(file: &str, original: &str, typed: &str) -> Option<Self> {
+        if original == typed {
+            return Some(Self {
+                note: file.to_string(),
+            });
+        }
+        spliced(file, original, typed).map(|note| Self { note })
     }
 
     pub fn note(&self) -> &str {
@@ -56,8 +61,35 @@ impl Whole {
     }
 
     /// What `key` does, in a note of `blocks` blocks.
-    pub fn key(&self, _key: &Key, _blocks: usize) -> Effect {
-        unimplemented!()
+    pub fn key(&self, key: &Key, blocks: usize) -> Effect {
+        match key {
+            Key::Move { end } => Effect::Leave {
+                block: if *end { blocks.saturating_sub(1) } else { 0 },
+                end: *end,
+            },
+            Key::Copy => Effect::Copy(self.note.clone()),
+            Key::Cut => Effect::Replace {
+                clipboard: Some(self.note.clone()),
+                replaced: self.replaced(""),
+            },
+            Key::Replace(text) => Effect::Replace {
+                clipboard: None,
+                replaced: self.replaced(text),
+            },
+            Key::Drop => Effect::Drop,
+        }
+    }
+
+    /// The note replaced by `text`: a file of it, or an empty file for nothing.
+    fn replaced(&self, text: &str) -> Replaced {
+        Replaced {
+            before: self.note.clone(),
+            after: if text.is_empty() {
+                String::new()
+            } else {
+                whole_file(text)
+            },
+        }
     }
 }
 
@@ -70,18 +102,32 @@ pub struct Replaced {
 }
 
 impl Replaced {
-    pub fn before(&self) -> &str {
-        &self.before
-    }
-
     pub fn after(&self) -> &str {
         &self.after
     }
 
     /// The note as it was, to write over `now`: none once the file changed since the
     /// replacement, which an undo does not write over.
-    pub fn undo(&self, _now: &str) -> Option<String> {
-        unimplemented!()
+    pub fn undo(&self, now: &str) -> Option<String> {
+        (now == self.after).then(|| self.before.clone())
+    }
+}
+
+/// `now` with the block `original` in it replaced by `text`, when it is found there once. An
+/// empty `original` is an empty page: `text` is then the whole file, while it is still empty.
+pub fn spliced(now: &str, original: &str, text: &str) -> Option<String> {
+    if original.is_empty() {
+        return now.trim().is_empty().then(|| whole_file(text));
+    }
+    (now.matches(original).count() == 1).then(|| now.replacen(original, text, 1))
+}
+
+/// A whole file made of `text`, which ends its last line.
+fn whole_file(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
     }
 }
 
@@ -136,7 +182,6 @@ mod tests {
         else {
             panic!("typing replaces the note: {typed:?}");
         };
-        assert_eq!(replaced.before(), NOTE);
         assert_eq!(replaced.after(), "x\n");
         assert_eq!(replaced.undo("x\n").as_deref(), Some(NOTE));
     }

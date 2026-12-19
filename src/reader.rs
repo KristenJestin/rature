@@ -32,6 +32,7 @@ use crate::start::key_hint;
 use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
+use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, ToggleTree};
 use crate::{drafts, files, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
@@ -207,6 +208,14 @@ impl Field {
         }
     }
 
+    fn set_whole(&self, whole: bool, cx: &mut App) {
+        match self {
+            Field::Text(field) => field.update(cx, |field, cx| field.set_whole(whole, cx)),
+            Field::Table(table) => table.update(cx, |table, cx| table.set_whole(whole, cx)),
+            Field::List(list) => list.update(cx, |list, cx| list.set_whole(whole, cx)),
+        }
+    }
+
     fn element(&self) -> AnyElement {
         match self {
             Field::Text(field) => field.clone().into_any_element(),
@@ -257,8 +266,9 @@ pub struct Reader {
     switching: bool,
     /// Where to go once the file being read is shown.
     pending_jump: Option<Jump>,
-    /// A block to edit again once the file being read is shown: a paragraph become a list.
-    pending_edit: Option<usize>,
+    /// A block to edit again once the file being read is shown, and where its caret goes: a
+    /// paragraph become a list, the note typed over whole. `usize::MAX` is the last block.
+    pending_edit: Option<(usize, Caret)>,
     /// The window, which the work done off the main thread comes back to.
     window: AnyWindowHandle,
     /// The fingerprint of each top-level block, and which of them rise into place.
@@ -293,6 +303,11 @@ pub struct Reader {
     searching: bool,
     query: String,
     editing: Option<Editing>,
+    /// The whole note selected by Ctrl-a in the block being edited.
+    whole: Option<Whole>,
+    /// The whole note last replaced, which one undo writes back, and the note as it was last
+    /// read then, marked read again with it.
+    replaced: Option<(Replaced, Option<String>)>,
     code: Option<CodeFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
@@ -385,6 +400,8 @@ impl Reader {
             searching: false,
             query: String::new(),
             editing: None,
+            whole: None,
+            replaced: None,
             code: None,
             board: None,
             closing: None,
@@ -470,6 +487,7 @@ impl Reader {
         }
         self.finish_editing(window, cx);
         self.put_down(cx);
+        self.replaced = None;
         self.draft = drafts::is_draft(&path);
         let watched = timing::time("  open: watcher made", || watch::file(&path));
         self.watch = match watched {
@@ -523,7 +541,7 @@ impl Reader {
     pub fn open_new(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open(path, Jump::Top, Opening::Inside, window, cx);
         if self.loading {
-            self.pending_edit = Some(0);
+            self.pending_edit = Some((0, Caret::Start));
         }
     }
 
@@ -574,6 +592,7 @@ impl Reader {
 
     /// The block being edited let go, what was typed in it not written.
     fn abandon_editing(&mut self, cx: &mut Context<Self>) {
+        self.whole = None;
         if let Some(editing) = self.editing.take() {
             editing.field.close(cx);
             self.keep_built(editing.block, None);
@@ -677,8 +696,11 @@ impl Reader {
                 self.jump(jump, window, cx);
             }
         });
-        if let Some(block) = self.pending_edit.take() {
-            self.edit_block(block, Caret::Start, window, cx);
+        if let Some((block, caret)) = self.pending_edit.take() {
+            let last = self
+                .document()
+                .map_or(0, |doc| doc.blocks.len().saturating_sub(1));
+            self.edit_block(block.min(last), caret, window, cx);
         }
         if let Some(at) = timing::started() {
             eprintln!(
@@ -1567,6 +1589,9 @@ impl Reader {
                 // A paragraph breaks its own lines; tables and lists take these themselves.
                 LiveEvent::Break(_) | LiveEvent::Join => {}
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
+                LiveEvent::SelectNote => this.select_note(cx),
+                LiveEvent::Note(key) => this.note_key(key, window, cx),
+                LiveEvent::NothingToUndo => this.undo_note(window, cx),
             }
         };
         let (field, events) = if matches!(kind, Some(Block::Table(_))) {
@@ -1582,7 +1607,8 @@ impl Reader {
             });
             (Field::List(list), events)
         } else {
-            let text = cx.new(|cx| LiveBlock::new(original.clone(), caret, links, window, cx));
+            let text =
+                cx.new(|cx| LiveBlock::new(original.clone(), caret, links, window, cx).in_note());
             let events = cx.subscribe_in(&text, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
             });
@@ -1629,7 +1655,7 @@ impl Reader {
         if paragraph && list::is_item(text.read(cx).value()) {
             self.finish_editing(window, cx);
             // Edited again once the file is read again, as the list it is now.
-            self.pending_edit = Some(block);
+            self.pending_edit = Some((block, Caret::Start));
             self.reload(cx);
         }
     }
@@ -1658,14 +1684,7 @@ impl Reader {
             return;
         }
         let original = editing.original.clone();
-        let written = fsio::update(&path, |now| {
-            if original.is_empty() {
-                // An empty page: what is typed is the whole file, while it is still empty.
-                return now.trim().is_empty().then(|| whole_file(&text));
-            }
-            (now.matches(original.as_str()).count() == 1)
-                .then(|| now.replacen(original.as_str(), &text, 1))
-        });
+        let written = fsio::update(&path, |now| whole::spliced(now, &original, &text));
         match written {
             Ok(Update::Written { after, .. }) => {
                 // Your own change is read already: what is shown as new stays what others wrote.
@@ -1711,6 +1730,7 @@ impl Reader {
         if self.editing.is_none() {
             return;
         }
+        self.whole = None;
         self.write_edit(cx);
         let Some(editing) = self.editing.take() else {
             return;
@@ -1752,6 +1772,124 @@ impl Reader {
             _ => return,
         };
         self.edit_block(next, caret, window, cx);
+    }
+
+    /// Ctrl-a in the block being edited: the whole note is selected, as the file holds it once
+    /// what was typed in the block is written.
+    fn select_note(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.write_edit(cx);
+        let file = match std::fs::read_to_string(&path) {
+            Ok(file) => file,
+            Err(error) => return self.fail(format!("Cannot read the note: {error}"), cx),
+        };
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let typed = editing.field.value(cx);
+        let Some(whole) = Whole::select(&file, &editing.original, &typed) else {
+            return self.say("The note changed on disk: nothing selected", cx);
+        };
+        editing.field.set_whole(true, cx);
+        self.whole = Some(whole);
+        cx.notify();
+    }
+
+    /// A key pressed while the whole note is selected, carried out on the note.
+    fn note_key(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(whole) = self.whole.take() else {
+            return;
+        };
+        let blocks = self.document().map_or(0, |doc| doc.blocks.len());
+        let effect = whole.key(key, blocks);
+        if effect.keeps_selection() {
+            self.whole = Some(whole.clone());
+        } else if let Some(editing) = &self.editing {
+            editing.field.set_whole(false, cx);
+        }
+        match effect {
+            Effect::Copy(note) => cx.write_to_clipboard(ClipboardItem::new_string(note)),
+            Effect::Drop => {}
+            // The block being edited put its own caret at its start or end already.
+            Effect::Leave { block, end } => {
+                if self.editing.as_ref().is_some_and(|e| e.block != block) {
+                    let caret = if end { Caret::End } else { Caret::Start };
+                    self.edit_block(block, caret, window, cx);
+                }
+            }
+            Effect::Replace {
+                clipboard,
+                replaced,
+            } => {
+                if let Some(note) = clipboard {
+                    cx.write_to_clipboard(ClipboardItem::new_string(note));
+                }
+                self.replace_note(whole.note(), replaced, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Writes `replaced` over the whole note, while the file still holds `note`. Once it is
+    /// read again, its last block is edited, the caret at its end, after what was typed.
+    fn replace_note(
+        &mut self,
+        note: &str,
+        replaced: Replaced,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let after = replaced.after().to_string();
+        match fsio::update(&path, |now| (now == note).then(|| after.clone())) {
+            Ok(Update::Written { .. }) => {
+                // Typed over whole, the note is the user's own: read as it now is.
+                let read = state::last_read(&path);
+                if read.is_some() {
+                    state::mark_read(&path, &after);
+                    cx.emit(ReaderEvent::MarkedRead(path));
+                }
+                // What the block held went with the rest: it is not written back.
+                self.abandon_editing(cx);
+                window.focus(&self.focus, cx);
+                self.replaced = Some((replaced, read));
+                self.pending_edit = Some((usize::MAX, Caret::End));
+                self.reload(cx);
+            }
+            Ok(Update::Left(_) | Update::Busy) => {
+                self.say("The note changed on disk: nothing was replaced", cx)
+            }
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
+    }
+
+    /// Ctrl-z with nothing left to undo in the block: the note last replaced whole is written
+    /// back, unless the file changed since, and read as it was.
+    fn undo_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(path), Some((replaced, read))) = (self.path.clone(), self.replaced.take()) else {
+            return;
+        };
+        // What the block holds is written first: the file is then what the undo compares.
+        self.finish_editing(window, cx);
+        match fsio::update(&path, |now| replaced.undo(now)) {
+            Ok(Update::Written { .. }) => {
+                if let Some(read) = read {
+                    state::mark_read(&path, &read);
+                    cx.emit(ReaderEvent::MarkedRead(path));
+                }
+                self.pending_edit = Some((usize::MAX, Caret::End));
+                self.reload(cx);
+            }
+            Ok(Update::Left(_) | Update::Busy) => self.say(
+                "The note changed since it was replaced: nothing to undo",
+                cx,
+            ),
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
     }
 
     fn stop_editing(&mut self, _: &StopEditing, window: &mut Window, cx: &mut Context<Self>) {
@@ -2261,12 +2399,15 @@ impl Reader {
     ) -> AnyElement {
         let t = palette(cx);
         let column = cx.global::<Config>().column;
+        // The whole note selected: every block under the ink of a selection within one.
+        let (whole, ink) = (self.whole.is_some(), t.run.opacity(0.28));
         let wrap = |element: AnyElement| -> AnyElement {
             div()
                 .w_full()
                 .max_w(px(column))
                 .px_8()
                 .pb_4()
+                .when(whole, |d| d.bg(ink))
                 .child(element)
                 .into_any_element()
         };
@@ -2566,15 +2707,6 @@ fn save_folder(cx: &App) -> PathBuf {
             false => p.parent().filter(|f| f.is_dir()).map(Path::to_path_buf),
         })
         .unwrap_or_else(crate::config::home)
-}
-
-/// A whole file made of `text`, which ends its last line.
-fn whole_file(text: &str) -> String {
-    if text.ends_with('\n') {
-        text.to_string()
-    } else {
-        format!("{text}\n")
-    }
 }
 
 impl Host for Reader {

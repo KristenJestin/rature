@@ -131,7 +131,11 @@ impl TableEdit {
         cx: &mut Context<Self>,
     ) -> Entity<LiveBlock> {
         let links = self.links.clone();
-        let cell = cx.new(|cx| LiveBlock::new(text, caret, links, window, cx).single_line());
+        let cell = cx.new(|cx| {
+            LiveBlock::new(text, caret, links, window, cx)
+                .single_line()
+                .in_note()
+        });
         self.subscriptions.push(cx.subscribe_in(
             &cell,
             window,
@@ -148,7 +152,10 @@ impl TableEdit {
                     }
                 }
                 LiveEvent::Join | LiveEvent::Blur => {}
-                LiveEvent::Follow(link) => cx.emit(LiveEvent::Follow(link.clone())),
+                LiveEvent::Follow(_)
+                | LiveEvent::SelectNote
+                | LiveEvent::Note(_)
+                | LiveEvent::NothingToUndo => cx.emit(event.clone()),
             },
         ));
         cell
@@ -202,6 +209,13 @@ impl TableEdit {
             cell.update(cx, |cell, cx| cell.close(cx));
         }
         cx.notify();
+    }
+
+    /// The whole note is selected, or no more: every cell is told, whichever has the caret.
+    pub fn set_whole(&mut self, whole: bool, cx: &mut Context<Self>) {
+        for cell in self.cells.iter().flatten() {
+            cell.update(cx, |cell, cx| cell.set_whole(whole, cx));
+        }
     }
 
     /// Gives the caret to the cell `(r, c)`, at its start or its end.
