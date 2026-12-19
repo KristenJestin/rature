@@ -174,8 +174,8 @@ the recent files and folders, with a new note and buttons to the desktop's file 
 file open, the bar's "Open" menu, beside the path, offers the same: the drafts, the recent files
 and folders (the one shown left out), a new note, and a file or a folder through the chooser.
 The recent ones are what you opened this way, or from the command line, `O` or a save under a
-new name: a file you go to inside the folder shown (its tree, `f`, `s`, a link, back and
-forward) stays out of them, and leaves the folder where it is.
+new name: a file you go to from the folder or the file shown (its tree, `f`, `s`, a link, back
+and forward) stays out of them, and leaves the folder where it is.
 
 ## Keys
 
