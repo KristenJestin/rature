@@ -890,7 +890,7 @@ mod tests {
             .blocks
             .iter()
             .map(|b| match b {
-                Block::Image { path, .. } => path.clone(),
+                Block::Image { file, .. } => file.as_ref().map(|file| file.path.clone()),
                 _ => panic!("not an image"),
             })
             .collect();
@@ -898,11 +898,15 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// What a png starts with: enough for its kind to be known from its content.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
     /// A folder of its own with `a.png` in it, for a test named `name`.
     fn images_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("a.png"), b"png").unwrap();
+        std::fs::write(folder.join("a.png"), PNG).unwrap();
         folder
     }
 
@@ -915,10 +919,10 @@ mod tests {
             .iter()
             .filter_map(|inline| match inline {
                 Inline::Image {
-                    alt, path, marks, ..
+                    alt, file, marks, ..
                 } => Some((
                     alt.clone(),
-                    path.clone(),
+                    file.as_ref().map(|file| file.path.clone()),
                     marks.link.as_deref().map(str::to_string),
                 )),
                 _ => None,
@@ -957,20 +961,23 @@ mod tests {
             INK,
             Some(&folder),
         );
-        let a = folder.join("a.png");
+        let a = ImageFile {
+            path: folder.join("a.png"),
+            draw: Draw::Raster,
+        };
         assert_eq!(
             block_images(&doc.blocks[0]),
             [
                 Shown {
                     url: "a.png",
                     alt: "Valve",
-                    path: Some(&a),
+                    file: Some(&a),
                     link: None,
                 },
                 Shown {
                     url: "b.png",
                     alt: "Gauge",
-                    path: None,
+                    file: None,
                     link: Some("notes.md"),
                 },
             ]
@@ -980,7 +987,7 @@ mod tests {
             [Shown {
                 url: "a.png",
                 alt: "Tank",
-                path: Some(&a),
+                file: Some(&a),
                 link: None,
             }]
         );
@@ -1046,6 +1053,92 @@ mod tests {
                 Some("other.md".into())
             )]
         );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// An SVG that names `/dev/zero`: GPUI's parser, given its path, would read that until
+    /// Rature is killed.
+    const ZERO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/><image xlink:href="/dev/zero" width="10" height="10"/></svg>"#;
+
+    /// An SVG with an image of its own, in a `data:` address: no file.
+    const OWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/png;base64,AAAA" width="10" height="10"/></svg>"#;
+
+    /// How the file each image of `block` shows is drawn, in order; none when it is not found.
+    fn draws(block: &Block) -> Vec<Option<Draw>> {
+        block_images(block)
+            .into_iter()
+            .map(|shown| shown.file.map(|file| file.draw.clone()))
+            .collect()
+    }
+
+    /// Why the file of the one image of `block` is not drawn.
+    fn refused(block: &Block) -> String {
+        match draws(block).as_slice() {
+            [Some(Draw::Refused(why))] => why.clone(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_svg_in_a_page_that_names_a_file_is_refused_without_reading_it() {
+        let folder = images_folder("svg-href");
+        std::fs::write(folder.join("zero.svg"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.svg"), OWN_SVG).unwrap();
+        // Parsed at once: `/dev/zero` is never read.
+        let doc = parse(
+            "![Zero](zero.svg)\n\nSee ![Zero](zero.svg) here.\n\n![Own](own.svg)\n",
+            INK,
+            Some(&folder),
+        );
+        for block in &doc.blocks[..2] {
+            let why = refused(block);
+            assert!(why.contains("names an image outside itself"), "{why}");
+        }
+        // A `data:` image is drawn, from the bytes read and checked, never from the file again.
+        let own = draws(&doc.blocks[2]);
+        let [Some(Draw::Svg(image))] = own.as_slice() else {
+            panic!("own.svg not drawn from its bytes")
+        };
+        assert_eq!(image.format, ImageFormat::Svg);
+        assert_eq!(image.bytes(), OWN_SVG.as_bytes());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_as_its_content_says_not_as_its_name_says() {
+        let folder = images_folder("content");
+        // GPUI draws as an SVG whatever it does not know as another image, whatever its name.
+        std::fs::write(folder.join("zero.png"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.png"), OWN_SVG).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![Zero](zero.png)\n\n![Own](own.png)\n",
+            INK,
+            Some(&folder),
+        );
+        assert_eq!(draws(&doc.blocks[0]), [Some(Draw::Raster)]);
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("names an image outside itself"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[2]).as_slice(),
+            [Some(Draw::Svg(_))]
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_is_a_device_or_a_pipe_is_refused_without_reading_it() {
+        let folder = images_folder("device");
+        let made = std::process::Command::new("mkfifo")
+            .arg(folder.join("pipe.png"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Read, the one would never end and the other would wait for a writer forever.
+        let doc = parse("![Zero](/dev/zero)\n\n![Pipe](pipe.png)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("device"), "{why}");
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("named pipe"), "{why}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 

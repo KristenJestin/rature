@@ -342,6 +342,38 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_opened_that_names_a_file_is_refused_without_reading_it() {
+        use crate::document::Draw;
+        let folder = folder("svg-href");
+        let zero = folder.join("zero.svg");
+        std::fs::write(
+            &zero,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&zero, "#ffffff").unwrap().content else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, zero);
+        assert!(
+            matches!(&file.draw, Draw::Refused(why) if why.contains("names an image outside itself")),
+            "{:?}",
+            file.draw
+        );
+        let plain = folder.join("plain.svg");
+        std::fs::write(
+            &plain,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&plain, "#ffffff").unwrap().content else {
+            panic!("not an image")
+        };
+        assert!(matches!(file.draw, Draw::Svg(_)), "{:?}", file.draw);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn json_keeps_the_order_of_its_keys() {
         let Content::Data(nodes) = kind("a.json", "{\"z\": 1, \"a\": 2}") else {
             panic!("not data")
