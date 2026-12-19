@@ -665,23 +665,30 @@ fn node_rects(canvas: &Canvas) -> HashMap<&str, edges::Rect> {
 }
 
 /// The edges of `canvas` between two nodes of `rects`, the place and size of each by id, their
-/// geometry worked out once.
+/// geometry worked out once: those sharing a side of a card fan out from it together.
 fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
-    canvas
+    let anchor = |card, side, end| {
+        Some(edges::Anchor {
+            card,
+            rect: *rects.get(card)?,
+            side: edges::Side::of(side),
+            arrow: end == End::Arrow,
+        })
+    };
+    let tied: Vec<_> = canvas
         .edges()
         .iter()
         .enumerate()
         .filter_map(|(index, edge)| {
-            let from = *rects.get(edge.source_node()?)?;
-            let to = *rects.get(edge.target_node()?)?;
-            let line = Line::new(
-                from,
-                edges::Side::of(edge.source_side()),
-                to,
-                edges::Side::of(edge.target_side()),
-                edge.source_end() == End::Arrow,
-                edge.target_end() == End::Arrow,
-            );
+            let from = anchor(edge.source_node()?, edge.source_side(), edge.source_end())?;
+            let to = anchor(edge.target_node()?, edge.target_side(), edge.target_end())?;
+            Some((index, edge, (from, to)))
+        })
+        .collect();
+    let ends: Vec<_> = tied.iter().map(|(_, _, ends)| *ends).collect();
+    tied.into_iter()
+        .zip(edges::fan(&ends))
+        .map(|((index, edge, _), line)| {
             let tint = match edge.color() {
                 Some(Color::Preset(n)) => Some(Tint::Preset(n)),
                 Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
@@ -691,13 +698,13 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
                 .label()
                 .filter(|label| !label.trim().is_empty())
                 .map(str::to_string);
-            Some(EdgeLine {
+            EdgeLine {
                 index,
                 id: edge.id().unwrap_or_default().to_string(),
                 line,
                 tint,
                 label,
-            })
+            }
         })
         .collect()
 }
