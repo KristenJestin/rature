@@ -143,11 +143,13 @@ impl BoardChanges {
             }
         }
         let rects_before = rects(before);
+        let lines_before = lines(before, &rects_before);
         for id in &changes.deleted_edges {
             let Some(edge) = before.edges().iter().find(|e| e.id() == Some(id.as_str())) else {
                 continue;
             };
-            out.gone_edges.extend(line(edge, &rects_before));
+            out.gone_edges
+                .extend(lines_before.get(id.as_str()).cloned());
             let with_deleted = [edge.source_node(), edge.target_node()]
                 .into_iter()
                 .flatten()
@@ -413,25 +415,40 @@ fn ends(edge: &Edge, rects: &HashMap<&str, model::Rect>) -> Option<Area> {
         .reduce(Area::union)
 }
 
-/// An edge's line between its two cards in `rects`, as the board lays it.
-fn line(edge: &Edge, rects: &HashMap<&str, model::Rect>) -> Option<Line> {
-    let rect = |end: Option<&str>| {
-        let a = area(*rects.get(end?)?)?;
-        Some(edges::Rect {
-            x: a.x,
-            y: a.y,
-            width: a.width,
-            height: a.height,
+/// The lines of `canvas`'s edges between two cards of `rects`, by id (the first of an id), as
+/// the board lays them: those sharing a side of a card fanned out together.
+fn lines<'a>(canvas: &'a Canvas, rects: &HashMap<&str, model::Rect>) -> HashMap<&'a str, Line> {
+    let anchor = |card: &'a str, side, end| {
+        let a = area(*rects.get(card)?)?;
+        Some(edges::Anchor {
+            card,
+            rect: edges::Rect {
+                x: a.x,
+                y: a.y,
+                width: a.width,
+                height: a.height,
+            },
+            side: edges::Side::of(side),
+            arrow: end == End::Arrow,
         })
     };
-    Some(Line::new(
-        rect(edge.source_node())?,
-        edges::Side::of(edge.source_side()),
-        rect(edge.target_node())?,
-        edges::Side::of(edge.target_side()),
-        edge.source_end() == End::Arrow,
-        edge.target_end() == End::Arrow,
-    ))
+    let tied: Vec<_> = canvas
+        .edges()
+        .iter()
+        .filter_map(|edge| {
+            let from = anchor(edge.source_node()?, edge.source_side(), edge.source_end())?;
+            let to = anchor(edge.target_node()?, edge.target_side(), edge.target_end())?;
+            Some((edge.id(), (from, to)))
+        })
+        .collect();
+    let ends: Vec<_> = tied.iter().map(|(_, ends)| *ends).collect();
+    let mut lines = HashMap::new();
+    for ((id, _), line) in tied.into_iter().zip(edges::fan(&ends)) {
+        if let Some(id) = id {
+            lines.entry(id).or_insert(line);
+        }
+    }
+    lines
 }
 
 /// What the board keeps of the changes: those shown, the change `]c` last framed, and the
@@ -618,6 +635,28 @@ mod tests {
         // An edge relabelled between two cards that stayed: a stop of its own.
         let relabelled = READ.replace(r#""toNode":"c"}"#, r#""toNode":"c","label":"x"}"#);
         assert_eq!(board(READ, &relabelled).count(), 1);
+    }
+
+    #[test]
+    fn a_deleted_edge_s_ghost_is_where_the_board_drew_it_in_its_fan() {
+        // Two edges leave a's right side together; one is deleted.
+        let before = r##"{"nodes":[
+            {"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":60},
+            {"id":"b","type":"text","text":"B","x":300,"y":-200,"width":100,"height":60},
+            {"id":"c","type":"text","text":"C","x":300,"y":200,"width":100,"height":60}
+        ],"edges":[
+            {"id":"ab","fromNode":"a","toNode":"b"},
+            {"id":"ac","fromNode":"a","toNode":"c"}
+        ]}"##;
+        let now = before.replace(
+            r#",
+            {"id":"ac","fromNode":"a","toNode":"c"}"#,
+            "",
+        );
+        assert_ne!(now, before);
+        let drawn = CanvasFile::read(before, "#000000", None).unwrap();
+        let ac = drawn.edges.iter().find(|edge| edge.id == "ac").unwrap();
+        assert_eq!(board(before, &now).gone_edges, [ac.line.clone()]);
     }
 
     #[test]
