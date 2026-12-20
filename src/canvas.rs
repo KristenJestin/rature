@@ -1291,6 +1291,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_caption_is_read_from_its_string_field_and_written_back_unchanged() {
+        let text = concat!(
+            "{\n",
+            "\t\"nodes\":[\n",
+            "\t\t{\"id\":\"p\",\"type\":\"file\",\"file\":\"photos/harbour.png\",\"rature-caption\":\"The harbour at dawn\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":400,\"height\":300,\"zz\":1},\n",
+            "\t\t{\"id\":\"q\",\"type\":\"file\",\"file\":\"photos/quay.png\",\"rature-caption\":7,\"x\":420,\"y\":0,\"width\":400,\"height\":300}\n",
+            "\t],\n",
+            "\t\"edges\":[]\n",
+            "}"
+        );
+        let mut canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(
+            canvas.node("p").unwrap().caption(),
+            Some("The harbour at dawn")
+        );
+        // Anything but a string is no caption: kept as it is, never read.
+        assert_eq!(canvas.node("q").unwrap().caption(), None);
+        assert_eq!(canvas.write().unwrap(), text);
+        // The card moved, its caption, its style and the field nobody knows stay where they were.
+        canvas.node_mut("p").unwrap().set_position(5., 0.);
+        assert_eq!(
+            canvas.write().unwrap(),
+            text.replacen("\"x\":0,", "\"x\":5,", 1)
+        );
+    }
+
     /// As Obsidian writes a node holding an object or a list, after a plugin added one: from
     /// <https://github.com/Developer-Mike/obsidian-advanced-canvas/issues/82#issuecomment-2207926658>.
     #[test]

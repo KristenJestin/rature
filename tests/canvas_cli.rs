@@ -299,7 +299,14 @@ fn the_help_shows_every_operation_with_an_example() {
         ] {
             assert!(ran.out.contains(&format!("{{\"op\":\"{op}\"")), "{op}");
         }
-        for says in ["--if-revision", "--ids", "--summary", "\"alone\"", "stale"] {
+        for says in [
+            "--if-revision",
+            "--ids",
+            "--summary",
+            "\"alone\"",
+            "stale",
+            "\"rature-caption\"",
+        ] {
             assert!(ran.out.contains(says), "{says}");
         }
         // Who calls it is not Rature's business.
@@ -1612,6 +1619,127 @@ fn window_an_image_dropped_add_node_file_sized_as_the_window_sizes_it() {
     assert_eq!(card["file"], "photos/harbour.svg");
     // 400 wide, as high as the image's aspect makes it.
     assert_eq!(rect(&card), [0, 600, 400, 200]);
+}
+
+/// An image card with its caption, its own style and a field nobody knows, beside a text card,
+/// as Obsidian writes them.
+const CAPTIONED: &str = concat!(
+    "{\n",
+    "\t\"nodes\":[\n",
+    "\t\t{\"id\":\"p\",\"type\":\"file\",\"file\":\"photos/harbour.png\",\"rature-caption\":\"The harbour at dawn\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":400,\"height\":300,\"zz\":1},\n",
+    "\t\t{\"id\":\"t\",\"type\":\"text\",\"text\":\"Note\",\"x\":420,\"y\":0,\"width\":250,\"height\":60}\n",
+    "\t],\n",
+    "\t\"edges\":[]\n",
+    "}"
+);
+
+#[test]
+fn read_gives_an_image_cards_caption_as_the_file_has_it() {
+    let place = Place::new("caption-read");
+    place.write("work/a.canvas", CAPTIONED);
+    let output = place.read("a.canvas", &["--ids", "p"]);
+    let card = by_id(&output["nodes"], "p");
+    assert_eq!(card["rature-caption"], "The harbour at dawn");
+    assert_eq!(card["rature-style"], "draw");
+    // --summary cuts a text, never a caption.
+    let output = place.read("a.canvas", &["--summary"]);
+    assert_eq!(
+        by_id(&output["nodes"], "p")["rature-caption"],
+        "The harbour at dawn"
+    );
+}
+
+#[test]
+fn an_edit_that_does_not_name_the_caption_keeps_it_byte_for_byte() {
+    let place = Place::new("caption-kept");
+    let path = place.write("work/a.canvas", CAPTIONED);
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "p", "x": 20},
+            {"op": "update_node", "id": "t", "text": "Note, read"}
+        ]),
+    );
+    assert_eq!(output["changed"], json!(["p", "t"]));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        CAPTIONED.replacen("\"x\":0,", "\"x\":20,", 1).replacen(
+            "\"text\":\"Note\"",
+            "\"text\":\"Note, read\"",
+            1
+        )
+    );
+}
+
+#[test]
+fn window_an_image_cards_caption_typed_or_cleared_update_node_rature_caption() {
+    let place = Place::new("window-caption");
+    place.write("work/a.canvas", THREE);
+    let caption = |place: &Place| {
+        by_id(&place.canvas("a.canvas")["nodes"], "f")
+            .get("rature-caption")
+            .cloned()
+    };
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": "Field notes"}]),
+    );
+    assert_eq!(output["changed"], json!(["f"]));
+    assert_eq!(caption(&place), Some(json!("Field notes")));
+    // Cleared, as the window clears it: the field goes.
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": ""}]),
+    );
+    assert_eq!(caption(&place), None);
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": "Again"}]),
+    );
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": null}]),
+    );
+    assert_eq!(caption(&place), None);
+}
+
+#[test]
+fn add_node_gives_a_file_card_its_caption_and_refuses_one_elsewhere() {
+    let place = Place::new("caption-add");
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "img", "type": "file", "file": "photos/harbour.png", "rature-caption": "The harbour", "x": 0, "y": 600}]),
+    );
+    let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "img")).clone();
+    assert_eq!(card["rature-caption"], "The harbour");
+    // A file card's field only.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "add_node", "type": "text", "text": "T", "rature-caption": "No"}]),
+        "invalid",
+    );
+    assert!(
+        text.contains("`rature-caption` is a field of a file card"),
+        "{text}"
+    );
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "rature-caption": "No"}]),
+        "invalid",
+    );
+    assert!(
+        text.contains("`rature-caption` is a field of a file card"),
+        "{text}"
+    );
+    // A string, never an object or a list: Obsidian up to 1.6.5 could not read a canvas
+    // holding one.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": {"text": "No"}}]),
+        "invalid",
+    );
+    assert!(text.contains("`rature-caption` must be a string"), "{text}");
 }
 
 #[test]
