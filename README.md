@@ -203,6 +203,14 @@ rature canvas --help   # every operation, with an example
 It prints JSON; an error goes to stderr with its code (`[stale]`, `[busy]`...) and a non-zero
 exit status.
 
+A file card's path starts from the root of the Obsidian vault the canvas is in, as Obsidian
+writes it: the nearest folder, up the path the canvas was opened by (links not followed), that
+holds a `.obsidian` folder of yours or of the canvas folder's owner. Outside a vault, it starts
+from the canvas's folder. The window and `rature canvas` read it so, and write a card they add
+so. A file not found from the vault's root is looked for from
+the canvas's folder, where Rature named files before 0.2: such a card keeps showing its file in
+Rature, but Obsidian does not find it.
+
 A canvas changed from outside the window (by `rature canvas`, another program, or by hand) is
 read again at once, and the window shows where the change went:
 

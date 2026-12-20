@@ -142,6 +142,7 @@ fn whole_file(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list::{self, line_caret};
 
     /// A heading, a paragraph and a list of three items.
     const NOTE: &str = "# Groceries\n\nWhat the week needs.\n\n- bread\n- milk\n- eggs\n";
@@ -233,6 +234,65 @@ mod tests {
         assert_eq!(replaced.undo("- \n"), None);
         replaced.retype("- \n".into());
         assert_eq!(replaced.undo("- \n").as_deref(), Some(NOTE));
+    }
+
+    /// The note once `text` is typed in the item that `line`, a bullet's typed over the note,
+    /// is edited as, the caret where the list puts it from `caret`, the paragraph's.
+    fn typed_in_item(line: &str, caret: usize, text: &str) -> String {
+        assert!(list::is_item(line), "{line:?} is edited as a list's item");
+        let (0, at) = line_caret(line, caret) else {
+            panic!("the caret stays on the item's line");
+        };
+        let mut item = line
+            .strip_prefix("- ")
+            .expect("a bullet's line")
+            .to_string();
+        item.insert_str(at, text);
+        whole_file(&format!("- {item}"))
+    }
+
+    #[test]
+    fn a_line_typed_over_the_note_and_made_a_list_keeps_what_is_typed_then_undoes_it() {
+        // Ctrl-a, "-": the note is replaced by a paragraph.
+        let Effect::Replace { mut replaced, .. } =
+            selected().key(&Key::Replace("-".into()), BLOCKS)
+        else {
+            panic!("typing replaces the note");
+        };
+        assert!(!list::is_item("-"));
+        // " ": an item, edited as one at once, its text empty; written as it is.
+        assert!(list::is_item("- "));
+        assert_eq!(line_caret("- ", 2), (0, 0));
+        replaced.retype("- \n".into());
+        // "milk" typed in it: the note is "- milk".
+        let note = typed_in_item("- ", 2, "milk");
+        assert_eq!(note, "- milk\n");
+        // The first Ctrl-z undoes the typing in the item: the note is not brought back over it.
+        assert_eq!(replaced.undo(&note), None);
+        // The next, with the item as it was made, brings the note back.
+        assert_eq!(replaced.undo("- \n").as_deref(), Some(NOTE));
+    }
+
+    #[test]
+    fn an_item_pasted_over_the_note_keeps_the_caret_after_it() {
+        // Ctrl-a, "- milk" pasted: an item at once, the caret after "milk".
+        let Effect::Replace { replaced, .. } =
+            selected().key(&Key::Replace("- milk".into()), BLOCKS)
+        else {
+            panic!("a paste replaces the note");
+        };
+        assert_eq!(replaced.after(), "- milk\n");
+        assert_eq!(line_caret("- milk", 6), (0, 4));
+        // "shake" typed: "- milkshake", never "- hakemilks".
+        assert_eq!(typed_in_item("- milk", 6, "shake"), "- milkshake\n");
+        // Typed while it was still a paragraph, then made an item: the caret stays after it.
+        assert_eq!(line_caret("- milks", 7), (0, 5));
+        assert!(!list::is_item("milk"));
+        // Typed before the bullet, "- " made it an item: the caret is at the text's start.
+        assert_eq!(line_caret("- milk", 2), (0, 0));
+        assert_eq!(line_caret("1. [ ] milk", 11), (0, 4));
+        // Lines pasted in the paragraph, the caret on the last: it stays there in the list.
+        assert_eq!(line_caret("- a\nbx", 5), (1, 1));
     }
 
     #[test]
