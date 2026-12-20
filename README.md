@@ -375,7 +375,8 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP
   shows its first frame.
 - The pen's strokes are drawn and changed in the window only: `rature canvas` keeps them as they
-  are, and has no operation for them yet. Obsidian does not show them.
+  are, and has no operation for them yet
+  ([#82](https://github.com/KristenJestin/rature/issues/82)). Obsidian does not show them.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.

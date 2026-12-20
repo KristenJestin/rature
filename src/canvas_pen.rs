@@ -19,6 +19,9 @@ use crate::canvas::{Canvas, Color, Stroke};
 use crate::canvas_view::{Area, Camera, CanvasView, Tint, tint};
 use crate::pen;
 
+/// Points in the canvas's pixels, shared.
+type Points = Arc<[[f64; 2]]>;
+
 /// A stroke as the board draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ink {
@@ -78,7 +81,7 @@ fn ink(stroke: &Stroke, was: Option<&Ink>) -> Option<Ink> {
     let (x, y) = stroke.place()?;
     let offsets = stroke.offsets();
     let size = stroke.size().unwrap_or(pen::SIZE);
-    let (offsets, outline): (Arc<[[f64; 2]]>, Arc<[[f64; 2]]>) = match was {
+    let (offsets, outline): (Points, Points) = match was {
         Some(was) if *was.offsets == offsets[..] && was.size == size => {
             (Arc::clone(&was.offsets), Arc::clone(&was.outline))
         }
@@ -324,7 +327,12 @@ fn shifted(path: &Path<Pixels>, by: Point<Pixels>) -> Path<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would come with it, and stand for the standard one.
+    use super::{Drawing, ink_at, inks};
+    use crate::canvas::{Canvas, Color};
+    use crate::canvas_view::Tint;
+    use crate::pen;
+    use std::sync::Arc;
 
     const DRAWN: &str = r##"{"nodes":[],"edges":[],"rature":{"strokes":[
         {"id":"s1","x":100,"y":100,"size":4,"color":"1","points":[[0,0],[50,0],[100,0]]},

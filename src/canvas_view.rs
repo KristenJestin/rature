@@ -2528,56 +2528,55 @@ impl CanvasView {
             edits.edge = None;
             cx.notify();
         }
-        let (to, strokes): (Vec<(String, Area)>, Vec<(String, (f64, f64))>) =
-            match edits.held.take() {
-                Some(Held::Linking {
-                    id,
-                    side,
-                    at,
-                    going: true,
-                    ..
-                }) => {
-                    self.link(&id, side, at, cx);
-                    return;
+        let (to, strokes): (Vec<(String, Area)>, Places) = match edits.held.take() {
+            Some(Held::Linking {
+                id,
+                side,
+                at,
+                going: true,
+                ..
+            }) => {
+                self.link(&id, side, at, cx);
+                return;
+            }
+            Some(Held::Drawing(drawing)) => {
+                let color = self.pen.color;
+                let drawn = self.edit(
+                    |canvas| {
+                        let stroke = drawing.stroke(canvas, color);
+                        stroke.map(Op::add_stroke).into_iter().collect()
+                    },
+                    cx,
+                );
+                if drawn {
+                    self.save(cx);
                 }
-                Some(Held::Drawing(drawing)) => {
-                    let color = self.pen.color;
-                    let drawn = self.edit(
-                        |canvas| {
-                            let stroke = drawing.stroke(canvas, color);
-                            stroke.map(Op::add_stroke).into_iter().collect()
-                        },
-                        cx,
-                    );
-                    if drawn {
-                        self.save(cx);
-                    }
-                    return;
-                }
-                Some(Held::Moving {
-                    start,
-                    strokes,
-                    by,
-                    going: true,
-                    ..
-                }) => (
-                    start
-                        .into_iter()
-                        .map(|(id, area)| (id, moved(area, by.0, by.1)))
-                        .collect(),
-                    strokes
-                        .into_iter()
-                        .map(|(id, place)| (id, stroke_moved(place, by)))
-                        .collect(),
-                ),
-                Some(Held::Resizing {
-                    id,
-                    now,
-                    going: true,
-                    ..
-                }) => (vec![(id, now)], Vec::new()),
-                _ => return,
-            };
+                return;
+            }
+            Some(Held::Moving {
+                start,
+                strokes,
+                by,
+                going: true,
+                ..
+            }) => (
+                start
+                    .into_iter()
+                    .map(|(id, area)| (id, moved(area, by.0, by.1)))
+                    .collect(),
+                strokes
+                    .into_iter()
+                    .map(|(id, place)| (id, stroke_moved(place, by)))
+                    .collect(),
+            ),
+            Some(Held::Resizing {
+                id,
+                now,
+                going: true,
+                ..
+            }) => (vec![(id, now)], Vec::new()),
+            _ => return,
+        };
         let placed = |canvas: &Canvas| {
             let mut ops = placing(canvas, &to);
             ops.extend(stroke_placing(canvas, &strokes));
@@ -3961,6 +3960,9 @@ fn placing(canvas: &Canvas, to: &[(String, Area)]) -> Vec<Op> {
     }
     ops
 }
+
+/// Strokes by id, each with a place.
+type Places = Vec<(String, (f64, f64))>;
 
 /// Where a stroke at `place` goes, moved by `by`: to the pixel, as a card's place is kept.
 fn stroke_moved((x, y): (f64, f64), by: (f32, f32)) -> (f64, f64) {
