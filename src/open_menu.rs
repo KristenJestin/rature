@@ -199,7 +199,7 @@ impl OpenMenu {
     ) -> Self {
         let focus = cx.focus_handle();
         let subscriptions = vec![
-            // A shortcut took the focus (`Ctrl-l`, `Ctrl-p`...): the menu goes, the focus stays.
+            // A shortcut took the focus (`Ctrl-l`, `Ctrl-h`...): the menu goes, the focus stays.
             cx.on_focus_out(&focus, window, |this: &mut Self, _, window, cx| {
                 this.close(window, cx)
             }),
