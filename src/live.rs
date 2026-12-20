@@ -985,6 +985,13 @@ impl Render for LiveBlock {
             .iter()
             .map(|(range, _)| &self.text[range.clone()])
             .collect();
+        let inks = Inks {
+            text: base.color,
+            mark: p.faint.opacity(shown),
+            link,
+            broken: p.fail,
+            shade: p.card2,
+        };
         let runs: Vec<TextRun> = looks
             .iter()
             .map(|(range, look)| {
@@ -998,28 +1005,7 @@ impl Render for LiveBlock {
                 if look.italic {
                     font.style = FontStyle::Italic;
                 }
-                TextRun {
-                    len: range.len(),
-                    font,
-                    color: match look.ink {
-                        Ink::Text => look.colour.map_or(base.color, Hsla::from),
-                        Ink::Mark => p.faint.opacity(shown),
-                        Ink::Link => link,
-                        Ink::Broken => p.fail,
-                    },
-                    background_color: look.shade.then_some(p.card2),
-                    underline: matches!(look.ink, Ink::Link | Ink::Broken).then_some(
-                        UnderlineStyle {
-                            thickness: px(1.),
-                            color: None,
-                            wavy: false,
-                        },
-                    ),
-                    strikethrough: look.strike.then_some(StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    }),
-                }
+                text_run(look, range.len(), font, &inks)
             })
             .collect();
         // The marks a first line starts with (`# `, `- `) push its text aside: it slides there
@@ -1167,6 +1153,37 @@ struct Look {
     zone: Option<(usize, usize)>,
     /// Fenced code's colour, by its language.
     colour: Option<Rgba>,
+}
+
+/// The colours a block's runs are drawn in.
+struct Inks {
+    text: Hsla,
+    mark: Hsla,
+    link: Hsla,
+    broken: Hsla,
+    /// Inline code's ground.
+    shade: Hsla,
+}
+
+/// How `len` bytes of the text are drawn, in `font`. A link keeps its colour but no underline:
+/// in a block being edited a plain click places the caret; only Ctrl-click follows the link.
+fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color: match look.ink {
+            Ink::Text => look.colour.map_or(inks.text, Hsla::from),
+            Ink::Mark => inks.mark,
+            Ink::Link => inks.link,
+            Ink::Broken => inks.broken,
+        },
+        background_color: look.shade.then_some(inks.shade),
+        underline: None,
+        strikethrough: look.strike.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+    }
 }
 
 /// The looks of `text`, in runs that cover it whole: its marks faint, what they mark drawn as it
@@ -1403,7 +1420,10 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 #[cfg(test)]
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Ink, floor_char, from_shown, link_at, looks, to_shown};
+    use super::{
+        Ink, Inks, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks, text_run,
+        to_shown,
+    };
 
     fn marked(text: &str) -> String {
         looks(text, &[], &|_| false)
@@ -1424,6 +1444,48 @@ mod tests {
             .map(|(_, look)| look.ink)
             .collect();
         assert_eq!(inks, [Ink::Link, Ink::Broken]);
+    }
+
+    /// Each text's runs as a block being edited draws them, by what they show.
+    fn drawn<'a>(text: &'a str, inks: &Inks) -> Vec<(&'a str, TextRun)> {
+        looks(text, &[], &|link| link == "gone.md")
+            .into_iter()
+            .map(|(range, look)| {
+                let run = text_run(&look, range.len(), TextStyle::default().font(), inks);
+                (&text[range], run)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_link_being_edited_keeps_its_colour_but_no_underline() {
+        let inks = Inks {
+            text: hsla(0., 0., 0.1, 1.),
+            mark: hsla(0., 0., 0.6, 1.),
+            link: hsla(0.6, 0.8, 0.5, 1.),
+            broken: hsla(0., 0.8, 0.5, 1.),
+            shade: hsla(0., 0., 0.9, 1.),
+        };
+        // A paragraph, a heading, a list item's line and a table's cell: each is edited in a
+        // block of its own.
+        for text in [
+            "see [here](a.md) and [lost](gone.md)",
+            "## [here](a.md) and [lost](gone.md)",
+            "- [ ] [here](a.md) and **[lost](gone.md)**",
+            "[here](a.md) and [lost](gone.md)",
+        ] {
+            let runs = drawn(text, &inks);
+            let colour = |word: &str| {
+                runs.iter()
+                    .find(|(shown, _)| *shown == word)
+                    .map(|(_, run)| run.color)
+            };
+            assert_eq!(colour("here"), Some(inks.link), "{text}");
+            assert_eq!(colour("lost"), Some(inks.broken), "{text}");
+            for (shown, run) in &runs {
+                assert!(run.underline.is_none(), "{shown:?} in {text}");
+            }
+        }
     }
 
     #[test]

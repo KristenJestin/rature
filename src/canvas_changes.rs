@@ -26,7 +26,10 @@ use gpui_kit::*;
 use crate::canvas::{self as model, Canvas, Edge, EdgeChange, End, Node, NodeChange, NodeKind};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
-use crate::canvas_view::{self, Area, Camera, CanvasFile, Card, CardKind};
+use crate::canvas_sketch::Style;
+use crate::canvas_view::{
+    self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
+};
 use crate::diff::{self, Mark};
 use crate::document::{self, Block, Document};
 use crate::load::{Entrances, fingerprint};
@@ -45,11 +48,11 @@ pub struct BoardChanges {
     cards: HashMap<String, Marked>,
     edges: HashMap<String, EdgeChange>,
     /// Where cards were before they moved or were resized.
-    places: Vec<Area>,
+    places: Vec<Place>,
     /// The cards deleted, where they were.
     gone: Vec<Gone>,
     /// The edges deleted, where they were.
-    gone_edges: Vec<Line>,
+    gone_edges: Vec<GoneEdge>,
     /// Where each change is, top to bottom then left to right: what `]c` and `[c` frame.
     stops: Vec<Area>,
 }
@@ -67,11 +70,29 @@ struct Words {
     changes: diff::Changes,
 }
 
-/// A card deleted: where it was, its title, and a text card's Markdown.
+/// Where a card was before it moved, drawn as its outline: its id and its own style draw it by
+/// hand as the card is.
+struct Place {
+    id: String,
+    style: Option<Style>,
+    area: Area,
+}
+
+/// A card deleted: where it was, its title, and a text card's Markdown; its id and its own
+/// style, which draw its outline by hand as the card's was.
 struct Gone {
+    id: String,
+    style: Option<Style>,
     area: Area,
     title: String,
     doc: Option<Arc<Document>>,
+}
+
+/// An edge deleted: its line where the board drew it, its id and its own style.
+struct GoneEdge {
+    id: String,
+    style: Option<Style>,
+    line: Line,
 }
 
 impl BoardChanges {
@@ -102,7 +123,11 @@ impl BoardChanges {
             {
                 let old = was.rect().and_then(area);
                 if moved && let Some(old) = old {
-                    out.places.push(old);
+                    out.places.push(Place {
+                        id: id.clone(),
+                        style: Style::of(was.style()),
+                        area: old,
+                    });
                     stop = Some(stop.map_or(old, |stop| stop.union(old)));
                 }
                 if content
@@ -155,7 +180,11 @@ impl BoardChanges {
                 continue;
             };
             out.gone_edges
-                .extend(lines_before.get(id.as_str()).cloned());
+                .extend(lines_before.get(id.as_str()).map(|line| GoneEdge {
+                    id: id.clone(),
+                    style: Style::of(edge.style()),
+                    line: line.clone(),
+                }));
             let with_deleted = [edge.source_node(), edge.target_node()]
                 .into_iter()
                 .flatten()
@@ -249,30 +278,47 @@ impl BoardChanges {
 
     /// What is no more where it was, in the canvas's area `seen`, to go below the cards: the
     /// places cards left, dashed; the edges and cards deleted, in red, a card's title struck, or
-    /// its Markdown at the full detail (`ctx`).
+    /// its Markdown at the full detail (`ctx`). Each drawn by hand when its own style, or
+    /// `style` for one without, says so, from the shapes `sketches` keeps.
     pub fn ghosts<H: Host>(
         &self,
         ctx: Option<&Ctx<H>>,
         camera: Camera,
         seen: &Area,
         p: &Palette,
+        style: Style,
+        sketches: &Sketches,
     ) -> Vec<AnyElement> {
         let zoom = camera.zoom;
-        let places: Vec<Area> = self
+        let drawn = |own: Option<Style>| own.unwrap_or(style) == Style::Draw;
+        let width = |zoom: f32| (2. * zoom).max(1.);
+        let places: Vec<(Area, Option<CardSketch>)> = self
             .places
             .iter()
-            .filter(|place| place.meets(seen))
-            .map(|place| camera.on_screen(*place))
+            .filter(|place| place.area.meets(seen))
+            .map(|place| {
+                let sketch = drawn(place.style)
+                    .then(|| CardSketch::new(&place.id, place.area, zoom, width, true));
+                (camera.on_screen(place.area), sketch)
+            })
             .collect();
-        let lines: Vec<Line> = self
+        let lines: Vec<(Line, Option<EdgeSketch>)> = self
             .gone_edges
             .iter()
-            .filter(|line| area_of(line.bounds).meets(seen))
-            .cloned()
+            .filter(|gone| area_of(gone.line.bounds).meets(seen))
+            .map(|gone| {
+                let sketch = drawn(gone.style).then(|| {
+                    EdgeSketch::new(&gone.id, &gone.line, zoom, |zoom| {
+                        (EDGE_WIDTH * zoom).max(1.)
+                    })
+                });
+                (gone.line.clone(), sketch)
+            })
             .collect();
         let mut out = Vec::new();
         if !places.is_empty() || !lines.is_empty() {
             let (wait, fail, clear) = (p.wait, p.fail, hsla(0., 0., 0., 0.));
+            let sketches = sketches.clone();
             let layer = canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
@@ -280,7 +326,12 @@ impl BoardChanges {
                         let (x, y) = camera.to_screen(point.x, point.y);
                         bounds.origin + gpui_kit::point(px(x), px(y))
                     };
-                    for line in &lines {
+                    for (line, sketch) in &lines {
+                        if let Some(sketch) = sketch {
+                            let origin = at(edges::Point::new(0., 0.));
+                            sketch.paint(&sketches, origin, fail, window);
+                            continue;
+                        }
                         let mut stroke = PathBuilder::stroke(px((EDGE_WIDTH * zoom).max(1.)));
                         stroke.move_to(at(line.from));
                         stroke.cubic_bezier_to(at(line.to), at(line.c1), at(line.c2));
@@ -295,7 +346,12 @@ impl BoardChanges {
                             }
                         }
                     }
-                    for place in places {
+                    for (place, sketch) in places {
+                        if let Some(sketch) = sketch {
+                            let origin = bounds.origin + gpui_kit::point(px(place.x), px(place.y));
+                            sketch.paint(&sketches, Part::Stroke, origin, wait, window);
+                            continue;
+                        }
                         window.paint_quad(quad(
                             Bounds::new(
                                 bounds.origin + gpui_kit::point(px(place.x), px(place.y)),
@@ -319,6 +375,8 @@ impl BoardChanges {
                 continue;
             }
             let place = camera.on_screen(gone.area);
+            let sketch =
+                drawn(gone.style).then(|| CardSketch::new(&gone.id, gone.area, zoom, width, false));
             let frame = div()
                 .id(("gone", ix))
                 .absolute()
@@ -326,11 +384,22 @@ impl BoardChanges {
                 .top(px(place.y))
                 .w(px(place.width))
                 .h(px(place.height))
-                .overflow_hidden()
-                .rounded(px(8. * zoom))
-                .border(px((2. * zoom).max(1.)))
-                .border_color(p.fail)
-                .bg(p.fail_bg);
+                .overflow_hidden();
+            // By hand, its background below what it shows, its outline above.
+            let (frame, outline) = match &sketch {
+                Some(sketch) => (
+                    frame.child(sketch.layer(sketches, Part::Fill, p.fail_bg)),
+                    Some(sketch.layer(sketches, Part::Stroke, p.fail)),
+                ),
+                None => (
+                    frame
+                        .rounded(px(8. * zoom))
+                        .border(px(width(zoom)))
+                        .border_color(p.fail)
+                        .bg(p.fail_bg),
+                    None,
+                ),
+            };
             let struck = div()
                 .size_full()
                 .opacity(0.55)
@@ -359,7 +428,7 @@ impl BoardChanges {
                         .child(gone.title.clone()),
                 ),
             };
-            out.push(shown.into_any_element());
+            out.push(shown.children(outline).into_any_element());
         }
         out
     }
@@ -395,6 +464,8 @@ fn gone(node: &Node, place: Area, ink: &str, folder: Option<&Path>) -> Gone {
         None => (String::new(), None),
     };
     Gone {
+        id: node.id().unwrap_or_default().to_string(),
+        style: Style::of(node.style()),
         area: place,
         title,
         doc,
@@ -701,6 +772,7 @@ mod tests {
     use super::{BoardChanges, FRESH, OnBoard, Replayed, as_read, fresh, outside};
     use crate::canvas::{Canvas, NodeChange};
     use crate::canvas_ops::{Op, Report};
+    use crate::canvas_sketch::Style;
     use crate::canvas_view::CanvasFile;
     use crate::diff::Mark;
     use gpui_design_system::Palette;
@@ -727,6 +799,35 @@ mod tests {
     fn board(before: &str, now: &str) -> BoardChanges {
         let file = CanvasFile::read(now, "#000000", None).unwrap();
         BoardChanges::new(&Canvas::read(before), &file, "#000000", None)
+    }
+
+    #[test]
+    fn a_ghost_is_drawn_in_the_style_its_card_or_edge_had() {
+        let styled = |text: &str, id: &str, style: &str| {
+            let id = format!("{{\"id\":\"{id}\",");
+            text.replace(&id, &format!("{id}\"rature-style\":\"{style}\","))
+        };
+        // b drawn by hand, c clean, bc drawn: as they were, whatever they are now.
+        let read = styled(
+            &styled(&styled(READ, "b", "draw"), "c", "clean"),
+            "bc",
+            "draw",
+        );
+        let now = styled(NOW, "c", "draw");
+        let changes = board(&read, &now);
+        assert_eq!(changes.gone.len(), 1);
+        assert_eq!(changes.gone[0].id, "b");
+        assert_eq!(changes.gone[0].style, Some(Style::Draw));
+        assert_eq!(changes.places.len(), 1);
+        assert_eq!(changes.places[0].id, "c");
+        assert_eq!(changes.places[0].style, Some(Style::Clean));
+        assert_eq!(changes.gone_edges.len(), 1);
+        assert_eq!(changes.gone_edges[0].id, "bc");
+        assert_eq!(changes.gone_edges[0].style, Some(Style::Draw));
+        // None of its own: the configuration's.
+        let changes = board(READ, NOW);
+        assert_eq!(changes.gone[0].style, None);
+        assert_eq!(changes.places[0].style, None);
     }
 
     #[test]
@@ -776,7 +877,8 @@ mod tests {
         let ac = drawn.edges.iter().find(|edge| edge.id == "ac").unwrap();
         let gone = board(before, &now).gone_edges;
         assert_eq!(gone.len(), 1);
-        assert_eq!(gone[0], ac.line);
+        assert_eq!(gone[0].line, ac.line);
+        assert_eq!(gone[0].id, "ac");
     }
 
     #[test]

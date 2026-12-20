@@ -61,6 +61,7 @@ use crate::canvas_find::Find;
 use crate::canvas_grid as grid;
 use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
+use crate::canvas_sketch::{self as sketch, Style};
 use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
@@ -521,6 +522,8 @@ pub struct Card {
     pub id: String,
     pub area: Area,
     pub tint: Option<Tint>,
+    /// Its own outline's style, when it chooses one.
+    pub style: Option<Style>,
     pub kind: CardKind,
     /// What the light version shows: a text's first heading, else its first line; a group's
     /// label, a file's path, a link's address.
@@ -557,6 +560,8 @@ pub struct EdgeLine {
     pub line: Line,
     pub tint: Option<Tint>,
     pub label: Option<String>,
+    /// Its own line's style, when it chooses one.
+    pub style: Option<Style>,
 }
 
 impl CanvasFile {
@@ -731,6 +736,7 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
                 line,
                 tint,
                 label,
+                style: Style::of(edge.style()),
             }
         })
         .collect()
@@ -791,6 +797,7 @@ fn card(
         id: node.id().unwrap_or_default().to_string(),
         area,
         tint,
+        style: Style::of(node.style()),
         kind,
         title,
         background,
@@ -888,6 +895,11 @@ pub struct CanvasView {
     hovered_card: Option<String>,
     /// The edges' shapes, by their index in the canvas, kept while the file and the zoom stay.
     paths: Rc<RefCell<HashMap<usize, Built>>>,
+    /// How what chooses no style of its own is outlined, as the configuration had it at the last
+    /// frame.
+    style: Style,
+    /// The shapes of what is drawn by hand, kept while what they are made from stays.
+    sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
     labels: Labels,
     /// What changed since the canvas was last read, and the cards rising into place.
@@ -1331,6 +1343,8 @@ impl CanvasView {
             hovered: None,
             hovered_card: None,
             paths: Rc::default(),
+            style: Style::Clean,
+            sketches: Rc::default(),
             labels: Rc::default(),
             changes: OnBoard::new(cx.background_executor().now()),
             files: Files::default(),
@@ -1732,12 +1746,30 @@ impl CanvasView {
         let marks = self.changes.changes();
         let changed = marks.and_then(|c| c.card_colors(&card.id, p));
         let zoom = camera.zoom;
-        let frame = placed(div().id(("card", card.index)), area)
-            .opacity(shown)
-            .rounded(px(8. * zoom))
-            .border(px(edge_width(zoom, changed.is_some())));
+        let width = |zoom: f32| edge_width(zoom, changed.is_some());
+        let frame = placed(div().id(("card", card.index)), area).opacity(shown);
         let border = changed.map_or(color.unwrap_or(p.line2), |(border, _)| border);
         let background = |own: Hsla| changed.and_then(|(_, bg)| bg).unwrap_or(own);
+        let sketch = self.by_hand(card.style).then(|| {
+            let line = |zoom: f32| match card.kind {
+                CardKind::Group => GROUP_LINE,
+                _ => width(zoom),
+            };
+            CardSketch::new(&card.id, card.area, zoom, line, false)
+        });
+        let dress = |frame: Stateful<Div>, border: Hsla, fill: Hsla| {
+            let look = Look {
+                border,
+                fill,
+                width: width(zoom),
+                radius: 8. * zoom,
+            };
+            dressed(
+                frame,
+                look,
+                sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
+            )
+        };
         match &card.kind {
             CardKind::Group => group(
                 card,
@@ -1745,33 +1777,36 @@ impl CanvasView {
                 changed.map(|(border, _)| border).or(color),
                 px(TITLE.max(f32::from(ctx.size(1.)))),
                 self.files.background(card),
+                sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
                 p,
             ),
-            CardKind::Text(doc) => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .child(render::scaled(
-                    ctx.zoom,
-                    div()
-                        .size_full()
-                        .px_5()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_size(ctx.size(1.))
-                        .line_height(ctx.line_height(render::LINE))
-                        .map(|body| self.card_text(ctx, card, doc, body)),
-                ))
-                .on_click(ctx.cx.listener(|this, event: &ClickEvent, window, cx| {
-                    if let Some(link) = this.clicked_link.take()
-                        && event.modifiers().secondary()
-                    {
-                        this.follow(&link, window, cx);
-                    }
-                }))
-                .into_any_element(),
+            CardKind::Text(doc) => {
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                frame
+                    .child(render::scaled(
+                        ctx.zoom,
+                        div()
+                            .size_full()
+                            .px_5()
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .text_size(ctx.size(1.))
+                            .line_height(ctx.line_height(render::LINE))
+                            .map(|body| self.card_text(ctx, card, doc, body)),
+                    ))
+                    .on_click(ctx.cx.listener(|this, event: &ClickEvent, window, cx| {
+                        if let Some(link) = this.clicked_link.take()
+                            && event.modifiers().secondary()
+                        {
+                            this.follow(&link, window, cx);
+                        }
+                    }))
+                    .children(outline)
+                    .into_any_element()
+            }
             CardKind::File(file) => {
                 let broken = self.broken(card);
                 // Red as a broken link, unless what changed says more.
@@ -1779,16 +1814,17 @@ impl CanvasView {
                     (true, None) => p.fail,
                     _ => border,
                 };
-                let frame = frame
-                    .overflow_hidden()
-                    .border_color(border)
-                    .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))));
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 if let (false, Some((picture, image)), Some(path)) =
                     (broken, self.files.card_image(file), &file.path)
                 {
-                    let at = image_box(area, edge_width(zoom, changed.is_some()), picture);
+                    // Drawn by hand, the card has no border to keep clear.
+                    let inside = if sketch.is_some() { 0. } else { width(zoom) };
+                    let at = image_box(area, inside, picture);
                     return frame
                         .child(self.image(path, picture, image, at, p))
+                        .children(outline)
                         .into_any_element();
                 }
                 frame
@@ -1809,39 +1845,44 @@ impl CanvasView {
                         // A link of the preview is not followed: the card opens its file.
                         this.clicked_link = None;
                     }))
+                    .children(outline)
                     .into_any_element()
             }
-            CardKind::Link => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .p(px(16. * zoom))
-                .flex()
-                .flex_col()
-                .gap(px(8. * zoom))
-                .text_size(ctx.size(1.))
-                .line_height(ctx.line_height(render::LINE))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6. * zoom))
-                        .text_size(ctx.size(0.85))
-                        .text_color(p.mute)
-                        .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
-                        .child(link_host(&card.title)),
-                )
-                .child(div().text_color(ctx.link).child(card.title.clone()))
-                .into_any_element(),
-            CardKind::Other => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .p(px(16. * zoom))
-                .text_size(ctx.size(1.))
-                .text_color(p.mute)
-                .child(card.title.clone())
-                .into_any_element(),
+            CardKind::Link => {
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                frame
+                    .p(px(16. * zoom))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8. * zoom))
+                    .text_size(ctx.size(1.))
+                    .line_height(ctx.line_height(render::LINE))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6. * zoom))
+                            .text_size(ctx.size(0.85))
+                            .text_color(p.mute)
+                            .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
+                            .child(link_host(&card.title)),
+                    )
+                    .child(div().text_color(ctx.link).child(card.title.clone()))
+                    .children(outline)
+                    .into_any_element()
+            }
+            CardKind::Other => {
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                frame
+                    .p(px(16. * zoom))
+                    .text_size(ctx.size(1.))
+                    .text_color(p.mute)
+                    .child(card.title.clone())
+                    .children(outline)
+                    .into_any_element()
+            }
         }
     }
 
@@ -1908,95 +1949,90 @@ impl CanvasView {
     /// A card as a coloured box and its title, at a fixed size on screen; in red when it is a
     /// file card whose file is not there (`broken`); an `image` as a tinted box alone.
     fn light_card(
+        &self,
         card: &Card,
         camera: Camera,
         p: &Palette,
-        changes: &OnBoard,
         broken: bool,
         image: bool,
     ) -> AnyElement {
+        let changes = &self.changes;
         let (area, shown) = changes.risen(&card.id, camera.on_screen(card.area));
         let color = card.tint.map(|t| tint(p, t));
         let changed = changes.changes().and_then(|c| c.card_colors(&card.id, p));
+        // A line as wide on screen at every zoom.
+        let width = if changed.is_some() { 2. } else { 1. };
+        let line = |_: f32| match card.kind {
+            CardKind::Group => GROUP_LINE,
+            _ => width,
+        };
+        let sketch = (self.by_hand(card.style))
+            .then(|| CardSketch::new(&card.id, card.area, camera.zoom, line, false));
+        let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
-            return group(card, area, color, px(TITLE), None, p);
+            return group(card, area, color, px(TITLE), None, sketch, p);
         }
-        placed(div().id(("card", card.index)), area)
-            .opacity(shown)
-            .overflow_hidden()
-            .rounded(px(4.))
-            .border(px(if changed.is_some() { 2. } else { 1. }))
-            .border_color(changed.map_or(
+        let look = Look {
+            border: changed.map_or(
                 if broken {
                     p.fail
                 } else {
                     color.unwrap_or(p.line2)
                 },
                 |(border, _)| border,
-            ))
-            .bg(changed
+            ),
+            fill: changed
                 .and_then(|(_, bg)| bg)
                 .unwrap_or(match (image, color) {
                     (true, None) => image_tint(p),
                     (true, Some(c)) => mix(p.card, c, 0.45),
                     (false, None) => p.card2,
                     (false, Some(c)) => mix(p.card, c, 0.3),
-                }))
+                }),
+            width,
+            radius: 4.,
+        };
+        let frame = placed(div().id(("card", card.index)), area)
+            .opacity(shown)
+            .overflow_hidden();
+        let (frame, outline) = dressed(frame, look, sketch);
+        frame
             .p(px(6.))
             .text_size(px(TITLE))
             .line_height(px(TITLE * 1.3))
             .text_color(if broken { p.fail } else { p.text })
             .when(!image, |d| d.child(card.title.clone()))
+            .children(outline)
             .into_any_element()
     }
 
-    /// Every card as a rectangle, in one element; outlined in red when it is `broken`, an
-    /// `image` tinted as in the light version.
-    fn rects(
-        cards: &[&Card],
-        camera: Camera,
-        p: &Palette,
-        changes: Option<&BoardChanges>,
-        broken: impl Fn(&Card) -> bool,
-        image: impl Fn(&Card) -> bool,
-    ) -> AnyElement {
-        let quads: Vec<(Area, Hsla, Hsla)> = cards
+    /// Every card as a rectangle, in one element; outlined in red when it is broken, an image
+    /// tinted as in the light version; drawn by hand when its style says so.
+    fn rects(&self, cards: &[&Card], camera: Camera, p: &Palette) -> AnyElement {
+        let changes = self.changes.changes();
+        let quads: Vec<(Area, Hsla, Hsla, Option<CardSketch>)> = cards
             .iter()
             .map(|card| {
-                let color = card.tint.map(|t| tint(p, t));
-                let area = camera.on_screen(card.area);
-                if let Some((border, bg)) = changes.and_then(|c| c.card_colors(&card.id, p)) {
-                    return (area, bg.unwrap_or(p.card2), border);
-                }
-                match card.kind {
-                    CardKind::Group => (
-                        area,
-                        color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
-                        color.map_or(p.line2, |c| c.opacity(0.6)),
-                    ),
-                    _ if broken(card) => {
-                        (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
-                    }
-                    _ if image(card) => (
-                        area,
-                        color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
-                        color.unwrap_or(p.line2),
-                    ),
-                    _ => (
-                        area,
-                        color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
-                        color.unwrap_or(p.line2),
-                    ),
-                }
+                let sketch = (self.by_hand(card.style))
+                    .then(|| CardSketch::new(&card.id, card.area, camera.zoom, |_| 1., false));
+                let (area, background, border) = self.rect(card, camera, p, changes);
+                (area, background, border, sketch)
             })
             .collect();
+        let sketches = self.sketches.clone();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                for (area, background, border) in quads {
+                for (area, background, border, sketch) in quads {
+                    let origin = bounds.origin + point(px(area.x), px(area.y));
+                    if let Some(sketch) = sketch {
+                        sketch.paint(&sketches, Part::Fill, origin, background, window);
+                        sketch.paint(&sketches, Part::Stroke, origin, border, window);
+                        continue;
+                    }
                     let at = Bounds::new(
-                        bounds.origin + point(px(area.x), px(area.y)),
+                        origin,
                         size(px(area.width.max(1.)), px(area.height.max(1.))),
                     );
                     window.paint_quad(quad(
@@ -2013,6 +2049,46 @@ impl CanvasView {
         .absolute()
         .size_full()
         .into_any_element()
+    }
+
+    /// A card as a rectangle: where it is on screen, its background and its border.
+    fn rect(
+        &self,
+        card: &Card,
+        camera: Camera,
+        p: &Palette,
+        changes: Option<&BoardChanges>,
+    ) -> (Area, Hsla, Hsla) {
+        let color = card.tint.map(|t| tint(p, t));
+        let area = camera.on_screen(card.area);
+        if let Some((border, bg)) = changes.and_then(|c| c.card_colors(&card.id, p)) {
+            return (area, bg.unwrap_or(p.card2), border);
+        }
+        match card.kind {
+            CardKind::Group => (
+                area,
+                color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
+                color.map_or(p.line2, |c| c.opacity(0.6)),
+            ),
+            _ if self.broken(card) => {
+                (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
+            }
+            _ if self.is_image(card) => (
+                area,
+                color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
+                color.unwrap_or(p.line2),
+            ),
+            _ => (
+                area,
+                color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
+                color.unwrap_or(p.line2),
+            ),
+        }
+    }
+
+    /// Whether what chooses `own` style, or none, is drawn by hand.
+    fn by_hand(&self, own: Option<Style>) -> bool {
+        own.unwrap_or(self.style) == Style::Draw
     }
 
     /// The light of the cards among `shown` an outside write just added or changed, fading out
@@ -3847,14 +3923,52 @@ fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
         .h(px(area.height))
 }
 
+/// A group's outline, on screen, drawn by hand: as a clean one's border.
+const GROUP_LINE: f32 = 1.;
+
+/// How a card's box is outlined and filled: its border's colour and width, its background, and
+/// how round its corners are, on screen.
+struct Look {
+    border: Hsla,
+    fill: Hsla,
+    width: f32,
+    radius: f32,
+}
+
+/// A card's box `frame` dressed as `look` has it: by its border and background, or by hand when
+/// `sketch` draws it from the shapes kept with it, its background filled as the box's first
+/// child. The outline drawn by hand, to go last, above what it holds.
+fn dressed<E: Styled + ParentElement>(
+    frame: E,
+    look: Look,
+    sketch: Option<(&CardSketch, &Sketches)>,
+) -> (E, Option<AnyElement>) {
+    match sketch {
+        Some((sketch, sketches)) => (
+            frame.child(sketch.layer(sketches, Part::Fill, look.fill)),
+            Some(sketch.layer(sketches, Part::Stroke, look.border)),
+        ),
+        None => (
+            frame
+                .rounded(px(look.radius))
+                .border(px(look.width))
+                .border_color(look.border)
+                .bg(look.fill),
+            None,
+        ),
+    }
+}
+
 /// A group: a tinted background, its `background` image over it when it is drawn, from the bytes
-/// read and checked, its label above its top left corner in `label` type.
+/// read and checked, its label above its top left corner in `label` type; outlined by hand
+/// when `sketch` draws it, from the shapes kept with it.
 fn group(
     card: &Card,
     area: Area,
     color: Option<Hsla>,
     label: Pixels,
     background: Option<&Arc<Image>>,
+    sketch: Option<(&CardSketch, &Sketches)>,
     p: &Palette,
 ) -> AnyElement {
     let line = label * 1.4;
@@ -3864,6 +3978,14 @@ fn group(
             .size_full()
             .object_fit(ObjectFit::Cover)
     });
+    let look = Look {
+        border: color.map_or(p.line2, |c| c.opacity(0.6)),
+        fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
+        width: GROUP_LINE,
+        radius: 6.,
+    };
+    let inside = div().flex_1().relative().overflow_hidden();
+    let (inside, outline) = dressed(inside, look, sketch);
     div()
         .id(("card", card.index))
         .absolute()
@@ -3885,17 +4007,7 @@ fn group(
                 .text_color(color.unwrap_or(p.mute))
                 .child(card.title.clone()),
         )
-        .child(
-            div()
-                .flex_1()
-                .relative()
-                .overflow_hidden()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(color.map_or(p.line2, |c| c.opacity(0.6)))
-                .bg(color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)))
-                .children(background),
-        )
+        .child(inside.children(background).children(outline))
         .into_any_element()
 }
 
@@ -4049,6 +4161,230 @@ fn shifted(path: &gpui_kit::Path<Pixels>, by: Point<Pixels>) -> gpui_kit::Path<P
     path
 }
 
+/// `path` scaled by `scale` from its origin, then moved by `by`.
+fn scaled(path: &gpui_kit::Path<Pixels>, scale: f32, by: Point<Pixels>) -> gpui_kit::Path<Pixels> {
+    let mut path = path.clone();
+    let at = |p: Point<Pixels>| point(p.x * scale, p.y * scale) + by;
+    path.bounds = Bounds::new(
+        at(path.bounds.origin),
+        size(
+            path.bounds.size.width * scale,
+            path.bounds.size.height * scale,
+        ),
+    );
+    for vertex in &mut path.vertices {
+        vertex.xy_position = at(vertex.xy_position);
+    }
+    path
+}
+
+/// The hand-drawn shapes the board keeps, by what they are made from.
+pub type Sketches = Rc<RefCell<sketch::Kept<Sketched>>>;
+
+/// What is drawn by hand, tessellated at a step of zoom: a card's background and its outline,
+/// or an edge's arrows and its line.
+pub struct Sketched {
+    fill: Option<gpui_kit::Path<Pixels>>,
+    stroke: Option<gpui_kit::Path<Pixels>>,
+}
+
+impl Sketched {
+    /// `fills` filled, and `strokes` drawn `line` wide, all on screen.
+    fn new<'a>(
+        fills: impl IntoIterator<Item = &'a [sketch::Pt]>,
+        strokes: impl IntoIterator<Item = &'a [sketch::Pt]>,
+        line: f32,
+    ) -> Self {
+        let at = |&(x, y): &sketch::Pt| point(px(x), px(y));
+        let (mut fill, mut filled) = (PathBuilder::fill(), false);
+        for shape in fills.into_iter().filter(|shape| shape.len() > 2) {
+            fill.add_polygon(&shape.iter().map(at).collect::<Vec<_>>(), true);
+            filled = true;
+        }
+        let (mut stroke, mut stroked) = (PathBuilder::stroke(px(line)), false);
+        for points in strokes {
+            if let [first, rest @ ..] = points
+                && !rest.is_empty()
+            {
+                stroke.move_to(at(first));
+                for p in rest {
+                    stroke.line_to(at(p));
+                }
+                stroked = true;
+            }
+        }
+        Self {
+            fill: filled.then(|| fill.build().ok()).flatten(),
+            stroke: stroked.then(|| stroke.build().ok()).flatten(),
+        }
+    }
+
+    fn part(&self, part: Part) -> Option<&gpui_kit::Path<Pixels>> {
+        match part {
+            Part::Fill => self.fill.as_ref(),
+            Part::Stroke => self.stroke.as_ref(),
+        }
+    }
+}
+
+/// A part of what is drawn by hand: a card's background, below what it holds, or its outline,
+/// above it.
+#[derive(Clone, Copy)]
+pub enum Part {
+    Fill,
+    Stroke,
+}
+
+/// A card, a group or a place a card left, drawn by hand: what its shapes are kept by, and what
+/// they are made from.
+#[derive(Clone)]
+pub struct CardSketch {
+    key: sketch::Key,
+    id: String,
+    /// Its size, in the canvas's pixels.
+    width: f32,
+    height: f32,
+    /// The zoom it is built at: the step nearest the camera's.
+    built: f32,
+    /// Its line on screen, at that zoom.
+    line: f32,
+    /// From the zoom it is built at to the camera's.
+    scale: f32,
+    /// A place a card left: its outline dashed, nothing filled.
+    dashed: bool,
+}
+
+/// A place's dash, and the gap after it, on screen at zoom 1.
+const DASH: f32 = 8.;
+const DASH_GAP: f32 = 6.;
+
+impl CardSketch {
+    /// The card `id` at `area` of the canvas, seen at `zoom`, its line as wide on screen as
+    /// `line` has it at a zoom; `dashed` for a place a card left.
+    pub fn new(id: &str, area: Area, zoom: f32, line: impl Fn(f32) -> f32, dashed: bool) -> Self {
+        let step = sketch::step(zoom);
+        let built = sketch::stepped(step);
+        let width = line(built);
+        let key = sketch::Key::card(id, area.width, area.height, width, step);
+        Self {
+            key: if dashed { key.dashed() } else { key },
+            id: id.to_string(),
+            width: area.width,
+            height: area.height,
+            built,
+            line: width,
+            scale: zoom / built,
+            dashed,
+        }
+    }
+
+    fn shapes(&self) -> Sketched {
+        let outline = sketch::card(&self.id, self.width, self.height, self.built, self.line);
+        if self.dashed {
+            let (dash, gap) = ((DASH * self.built).max(3.), (DASH_GAP * self.built).max(2.));
+            let dashes: Vec<Vec<sketch::Pt>> = outline
+                .strokes
+                .iter()
+                .flat_map(|stroke| sketch::dashes(stroke, dash, gap))
+                .collect();
+            let nothing = std::iter::empty::<&[sketch::Pt]>();
+            return Sketched::new(nothing, dashes.iter().map(Vec::as_slice), self.line);
+        }
+        Sketched::new(
+            [outline.fill.as_slice()],
+            outline.strokes.iter().map(Vec::as_slice),
+            self.line,
+        )
+    }
+
+    /// Its `part` painted in `color`, the card's top left corner at `origin` on screen.
+    pub fn paint(
+        &self,
+        sketches: &Sketches,
+        part: Part,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let mut kept = sketches.borrow_mut();
+        let shapes = kept.get(&self.key, || self.shapes());
+        if let Some(path) = shapes.part(part) {
+            window.paint_path(scaled(path, self.scale, origin), color);
+        }
+    }
+
+    /// Its `part` in `color`, as an element over the whole of the card's box it goes in: its
+    /// fill as the box's first child, below what it holds, its outline as its last.
+    pub fn layer(&self, sketches: &Sketches, part: Part, color: Hsla) -> AnyElement {
+        let (this, sketches) = (self.clone(), sketches.clone());
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                this.paint(&sketches, part, bounds.origin, color, window);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+}
+
+/// An edge drawn by hand: what its shapes are kept by, and what they are made from.
+pub struct EdgeSketch {
+    key: sketch::Key,
+    id: String,
+    curve: [edges::Point; 4],
+    arrows: Vec<[edges::Point; 3]>,
+    built: f32,
+    line: f32,
+    scale: f32,
+}
+
+impl EdgeSketch {
+    /// The edge `id` along `line`, seen at `zoom`, as wide on screen as `width` has it at a
+    /// zoom.
+    pub fn new(id: &str, line: &Line, zoom: f32, width: impl Fn(f32) -> f32) -> Self {
+        let step = sketch::step(zoom);
+        let built = sketch::stepped(step);
+        let (curve, wide) = (curve(line), width(built));
+        let arrows: Vec<[edges::Point; 3]> =
+            line.from_arrow.into_iter().chain(line.to_arrow).collect();
+        Self {
+            key: sketch::Key::edge(id, &curve, &arrows, wide, step),
+            id: id.to_string(),
+            curve,
+            arrows,
+            built,
+            line: wide,
+            scale: zoom / built,
+        }
+    }
+
+    /// Painted in `color`, the canvas's origin at `origin` on screen.
+    pub fn paint(
+        &self,
+        sketches: &Sketches,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let mut kept = sketches.borrow_mut();
+        let shapes = kept.get(&self.key, || {
+            let lines = sketch::edge(&self.id, self.curve, &self.arrows, self.built, self.line);
+            Sketched::new(
+                lines.arrows.iter().map(|arrow| arrow.as_slice()),
+                [lines.stroke.as_slice()],
+                self.line,
+            )
+        });
+        for path in [&shapes.stroke, &shapes.fill].into_iter().flatten() {
+            window.paint_path(scaled(path, self.scale, origin), color);
+        }
+    }
+}
+
 /// The edges: painted below the cards, their labels, the one under the pointer.
 impl CanvasView {
     /// The edges in the canvas's area `seen` added to `board`, below the cards it gets next:
@@ -4126,6 +4462,7 @@ impl CanvasView {
             self.paths.clone(),
             cx.entity().downgrade(),
         );
+        let (sketches, style) = (self.sketches.clone(), self.style);
         let zoom = camera.zoom;
         let layer = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -4134,6 +4471,12 @@ impl CanvasView {
                 let mut paths = paths.borrow_mut();
                 for (i, color, width) in shown {
                     let edge = &file.edges[i];
+                    if edge.style.unwrap_or(style) == Style::Draw {
+                        let wide = |zoom: f32| (width * zoom).max(1.);
+                        EdgeSketch::new(&edge.id, &edge.line, zoom, wide)
+                            .paint(&sketches, by, color, window);
+                        continue;
+                    }
                     let width = (width * zoom).max(1.);
                     let built = paths
                         .entry(edge.index)
@@ -5674,6 +6017,9 @@ impl Render for CanvasView {
         let started = timing::on().then(Instant::now);
         let p = palette(cx);
         let config = cx.global::<Config>().clone();
+        self.style = config.canvas_style;
+        // What the last two frames did not draw by hand is let go.
+        self.sketches.borrow_mut().next_frame();
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
         // Where the board is: what the camera frames, and the cards it shows.
@@ -5802,11 +6148,9 @@ impl Render for CanvasView {
                 let query = self.find.query();
                 let ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
                 board
-                    .children(
-                        marks
-                            .into_iter()
-                            .flat_map(|m| m.ghosts(Some(&ctx), camera, &seen, &p)),
-                    )
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts(Some(&ctx), camera, &seen, &p, self.style, &self.sketches)
+                    }))
                     .children(
                         shown
                             .iter()
@@ -5815,18 +6159,16 @@ impl Render for CanvasView {
             }
             // The card typed in is drawn whole, after them.
             Detail::Light => board
-                .children(
-                    marks
-                        .into_iter()
-                        .flat_map(|m| m.ghosts::<Self>(None, camera, &seen, &p)),
-                )
+                .children(marks.into_iter().flat_map(|m| {
+                    m.ghosts::<Self>(None, camera, &seen, &p, self.style, &self.sketches)
+                }))
                 .children(
                     shown
                         .iter()
                         .filter(|card| !self.is_typed(card))
                         .map(|card| {
                             let (broken, image) = (self.broken(card), self.is_image(card));
-                            Self::light_card(card, camera, &p, &self.changes, broken, image)
+                            self.light_card(card, camera, &p, broken, image)
                         }),
                 ),
             Detail::Rects => {
@@ -5836,19 +6178,10 @@ impl Render for CanvasView {
                     .filter(|card| !self.is_typed(card))
                     .collect();
                 board
-                    .children(
-                        marks
-                            .into_iter()
-                            .flat_map(|m| m.ghosts::<Self>(None, camera, &seen, &p)),
-                    )
-                    .child(Self::rects(
-                        &shown,
-                        camera,
-                        &p,
-                        marks,
-                        |card| self.broken(card),
-                        |card| self.is_image(card),
-                    ))
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts::<Self>(None, camera, &seen, &p, self.style, &self.sketches)
+                    }))
+                    .child(self.rects(&shown, camera, &p))
             }
         };
         // Lit above the cards, so that it shows on any of them.
@@ -5864,14 +6197,17 @@ impl Render for CanvasView {
         board = board.children(minimap);
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
+            let sketches = self.sketches.clone();
             // Painted last: the frame's cost on the main thread, its layout included.
             board = board.child(
                 canvas(
                     |_, _, _| (),
                     move |_, (), _, _| {
                         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+                        // This frame's included: it is painted last.
+                        let sketched = sketches.borrow().built();
                         eprintln!(
-                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after",
+                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after; {sketched} shapes drawn by hand built so far",
                             camera.zoom,
                             camera.x,
                             camera.y,
@@ -6096,6 +6432,62 @@ mod tests {
         assert!(!card(-301., 0.).meets(&seen));
         assert!(!card(0., 1401.).meets(&seen));
         assert!(!card(1801., 0.).meets(&seen));
+    }
+
+    #[test]
+    fn a_card_drawn_by_hand_is_built_again_when_resized_never_when_panned() {
+        use super::{CardSketch, edge_width};
+        use crate::canvas_sketch::{Kept, Style};
+        let text = r##"{"nodes":[
+            {"id":"a","type":"text","text":"A","rature-style":"draw","x":0,"y":0,"width":250,"height":140},
+            {"id":"b","type":"text","text":"B","x":400,"y":0,"width":250,"height":140}
+        ],"edges":[{"id":"ab","fromNode":"a","toNode":"b","rature-style":"clean"}]}"##;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        assert_eq!(file.cards[0].style, Some(Style::Draw));
+        assert_eq!(file.cards[1].style, None);
+        assert_eq!(file.edges[0].style, Some(Style::Clean));
+        let card = &file.cards[0];
+        let line = |zoom: f32| edge_width(zoom, false);
+        let key = |area: Area, camera: Camera| {
+            CardSketch::new(&card.id, area, camera.zoom, line, false).key
+        };
+        let mut kept: Kept<u32> = Kept::default();
+        let mut camera = Camera {
+            x: -40.,
+            y: -30.,
+            zoom: 0.8,
+        };
+        kept.get(&key(card.area, camera), || 0);
+        // A pan, frame after frame: nothing new.
+        for _ in 0..10 {
+            camera = camera.panned(37., -12.);
+            kept.next_frame();
+            kept.get(&key(card.area, camera), || 0);
+        }
+        assert_eq!(kept.built(), 1);
+        // Nor a card moved.
+        let moved = Area {
+            x: card.area.x + 90.,
+            ..card.area
+        };
+        kept.get(&key(moved, camera), || 0);
+        assert_eq!(kept.built(), 1);
+        // Resized: built again.
+        let resized = Area {
+            width: card.area.width + 20.,
+            ..card.area
+        };
+        kept.get(&key(resized, camera), || 0);
+        assert_eq!(kept.built(), 2);
+        // Zoomed a step: built again, at the step's zoom, scaled to the camera's.
+        let closer = Camera {
+            zoom: camera.zoom * STEP,
+            ..camera
+        };
+        kept.get(&key(card.area, closer), || 0);
+        assert_eq!(kept.built(), 3);
+        let drawn = CardSketch::new(&card.id, card.area, closer.zoom, line, false);
+        assert!(close(drawn.built * drawn.scale, closer.zoom));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //! changes = false     # true: a file or canvas read again shows what changed since
 //! motion = true       # false: nothing animates, everything shows in its final state at once
 //! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
+//! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
 //! ```
 //!
 //! With `motion` left on, the desktop's own wish for reduced motion is followed.
@@ -19,6 +20,8 @@ use std::path::PathBuf;
 use gpui_design_system::typography;
 use gpui_kit::Global;
 use serde::Deserialize;
+
+use crate::canvas_sketch::Style;
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -37,6 +40,9 @@ pub struct Config {
     pub motion: bool,
     /// The grid drawn on a canvas, whose step cards snap to when moved, resized and nudged.
     pub canvas_grid: Grid,
+    /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
+    /// its own [`crate::canvas_sketch::FIELD`].
+    pub canvas_style: Style,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -68,6 +74,7 @@ impl Default for Config {
             changes: false,
             motion: true,
             canvas_grid: Grid::Dots,
+            canvas_style: Style::Clean,
         }
     }
 }
@@ -163,5 +170,16 @@ mod tests {
             assert_eq!(config.canvas_grid, grid);
         }
         assert!(Config::parse("canvas_grid = \"squares\"\n").is_err());
+    }
+
+    #[test]
+    fn a_canvas_is_outlined_clean_unless_drawn_by_hand() {
+        assert_eq!(Config::parse("").unwrap().canvas_style, Style::Clean);
+        let config = Config::parse("canvas_style = \"draw\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Draw);
+        assert_eq!(config.canvas_grid, Grid::Dots);
+        let config = Config::parse("canvas_style = \"clean\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Clean);
+        assert!(Config::parse("canvas_style = \"sketch\"\n").is_err());
     }
 }

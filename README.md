@@ -337,6 +337,7 @@ font_size = 16
 changes = false          # true: a file or canvas read again shows what changed since
 motion = true            # false: nothing animates, everything shows in its final state at once
 canvas_grid = "dots"     # or "lines", or "none": a canvas's grid, which cards snap to
+canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 ```
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
@@ -347,6 +348,13 @@ A canvas's grid has a step of 20, a stronger line every 5; it thins out as the b
 Cards moved, resized or nudged on the board snap to it (`Alt` held while dragging, or `Ctrl`
 with the arrows, places them freely); with `canvas_grid = "none"` nothing snaps. The grid is the
 window's alone: `rature canvas` writes positions as they are given.
+
+With `canvas_style = "draw"`, the outlines of a canvas's cards, groups and edges are drawn by
+hand: a small wobble along each side, corners that do not quite meet, an edge's curve and its
+arrows wobbling likewise; so are the green and yellow outlines and the ghosts of what changed
+(the light of cards an outside write just touched stays ruled). Each keeps its own outline, the
+same at every frame. A card or an edge may choose for itself with a field of its own in the canvas,
+`"rature-style": "draw"` or `"clean"`, which Obsidian keeps as it is.
 
 ## Where it keeps things
 

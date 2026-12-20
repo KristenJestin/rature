@@ -10,6 +10,7 @@ mod canvas_find;
 mod canvas_grid;
 mod canvas_minimap;
 mod canvas_ops;
+mod canvas_sketch;
 mod canvas_view;
 mod config;
 mod diagram;
