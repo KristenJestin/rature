@@ -808,6 +808,11 @@ impl Node {
         string(&self.fields, "backgroundStyle")
     }
 
+    /// Rature's own style for its outline ([`crate::canvas_sketch::FIELD`]), when it is a string.
+    pub fn style(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_sketch::FIELD)
+    }
+
     /// Moves the node. Each coordinate that changes is rounded to an integer; one that does
     /// not is left as the file has it.
     #[cfg(test)]
@@ -912,6 +917,11 @@ impl Edge {
 
     pub fn label(&self) -> Option<&str> {
         string(&self.fields, "label")
+    }
+
+    /// Rature's own style for its line ([`crate::canvas_sketch::FIELD`]), when it is a string.
+    pub fn style(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_sketch::FIELD)
     }
 }
 
@@ -1484,6 +1494,34 @@ mod tests {
                 "\t\"after\":null\n",
                 "}"
             )
+        );
+    }
+
+    #[test]
+    fn a_style_is_read_from_its_string_field_and_kept_when_the_card_is_written() {
+        let text = concat!(
+            "{\n",
+            "\t\"nodes\":[\n",
+            "\t\t{\"id\":\"a\",\"type\":\"text\",\"text\":\"A\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":10,\"height\":10},\n",
+            "\t\t{\"id\":\"b\",\"type\":\"text\",\"text\":\"B\",\"rature-style\":2,\"x\":20,\"y\":0,\"width\":10,\"height\":10}\n",
+            "\t],\n",
+            "\t\"edges\":[\n",
+            "\t\t{\"id\":\"e\",\"fromNode\":\"a\",\"toNode\":\"b\",\"rature-style\":\"clean\"}\n",
+            "\t]\n",
+            "}"
+        );
+        let mut canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(canvas.node("a").unwrap().style(), Some("draw"));
+        // Anything but a string is no style: kept as it is, never read.
+        assert_eq!(canvas.node("b").unwrap().style(), None);
+        assert_eq!(canvas.edges()[0].style(), Some("clean"));
+        assert_eq!(canvas.write().unwrap(), text);
+        // The card moved, its style stays where it was.
+        canvas.node_mut("a").unwrap().set_position(5., 0.);
+        assert_eq!(
+            canvas.write().unwrap(),
+            text.replace("\"x\":0,", "\"x\":5,")
         );
     }
 
