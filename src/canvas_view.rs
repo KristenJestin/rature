@@ -5824,9 +5824,9 @@ mod tests {
         use crate::canvas::{NodeKind, Rect};
         let canvas = Canvas::read(BOARD);
         let images = [
-            ("shots/wide.png".to_string(), picture(1600., 900.)),
-            ("../tall.svg".to_string(), picture(300., 600.)),
-            ("square.jpg".to_string(), picture(64., 64.)),
+            ("shots/wide.png".to_string(), Some(picture(1600., 900.))),
+            ("../tall.svg".to_string(), Some(picture(300., 600.))),
+            ("square.jpg".to_string(), Some(picture(64., 64.))),
         ];
         let nodes = dropped_cards(&canvas, (1000., 500.), &images);
         let rects: Vec<Rect> = nodes.iter().map(|node| node.rect().unwrap()).collect();
@@ -5853,6 +5853,77 @@ mod tests {
             nodes.iter().filter_map(|node| node.id()).collect();
         assert_eq!(ids.len(), 3);
         assert!(ids.iter().all(|id| canvas.node(id).is_none()));
+    }
+
+    #[test]
+    fn a_file_dragged_from_the_tree_is_a_card_centred_where_it_is_dropped() {
+        use super::{card_name, drop_point, dropped_cards};
+        use crate::canvas::{NodeKind, Rect};
+        use gpui_kit::{Bounds, Point, Size, px};
+        use std::path::Path;
+        let canvas = Canvas::read(BOARD);
+        // The board 300 px from the window's left and 40 from its top, seen at half its size.
+        let bounds = Bounds {
+            origin: Point {
+                x: px(300.),
+                y: px(40.),
+            },
+            size: Size {
+                width: px(800.),
+                height: px(600.),
+            },
+        };
+        let camera = Camera {
+            x: -100.,
+            y: -50.,
+            zoom: 0.5,
+        };
+        // The window's point (700, 340) is the board's (400, 300), the canvas's (700, 550).
+        let at = drop_point(
+            camera,
+            bounds,
+            Point {
+                x: px(700.),
+                y: px(340.),
+            },
+        );
+        assert_eq!(at, (700., 550.));
+        // Named from the canvas's folder, as a drop from outside the window is.
+        let folder = Path::new("/garden/boards");
+        let image = card_name(Some(folder), Path::new("/garden/boards/shots/wide.png")).unwrap();
+        let note = card_name(Some(folder), Path::new("/garden/notes/plan.md")).unwrap();
+        assert_eq!(image, "shots/wide.png");
+        assert_eq!(note, "../notes/plan.md");
+        assert_eq!(card_name(None, Path::new("/garden/notes/plan.md")), None);
+        // An image: 400 wide, as high as its aspect, its middle under the pointer.
+        let nodes = dropped_cards(&canvas, at, &[(image, Some(picture(1600., 900.)))]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].rect(),
+            Some(Rect {
+                x: 500.,
+                y: 438.,
+                width: 400.,
+                height: 225.,
+            })
+        );
+        assert_eq!(nodes[0].kind(), Some(NodeKind::File));
+        assert_eq!(nodes[0].file(), Some("shots/wide.png"));
+        // Any other file: a file card of Obsidian's size, its middle under the pointer too.
+        let nodes = dropped_cards(&canvas, at, &[(note, None)]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].rect(),
+            Some(Rect {
+                x: 500.,
+                y: 350.,
+                width: 400.,
+                height: 400.,
+            })
+        );
+        assert_eq!(nodes[0].kind(), Some(NodeKind::File));
+        assert_eq!(nodes[0].file(), Some("../notes/plan.md"));
+        assert!(canvas.node(nodes[0].id().unwrap()).is_none());
     }
 
     #[test]
@@ -6383,7 +6454,8 @@ mod tests {
 #[cfg(test)]
 mod typing_tests {
     use super::{
-        Camera, CanvasFile, Hit, hit, new_card, read_into, text_waits, told, typing_ops, write_now,
+        Camera, CanvasFile, Hit, dropped_cards, hit, new_card, read_into, text_waits, told,
+        typing_ops, write_now,
     };
     use crate::canvas::{self, Canvas, NodeKind};
     use crate::canvas_board::{Board, Saved};
@@ -6560,6 +6632,42 @@ mod typing_tests {
         let (fresh_now, _) = read_again(&mut board, read, &path);
         assert!(fresh_now.is_empty(), "{fresh_now:?}");
         assert_eq!(on_disk(&path).node("a").unwrap().rect().unwrap().x, 80.);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_file_dropped_from_the_tree_is_written_as_its_card_and_undone() {
+        let (folder, path) = canvas_file("view-tree-drop");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let nodes = dropped_cards(
+            board.canvas(),
+            (700., 550.),
+            &[("notes/plan.md".to_string(), None)],
+        );
+        let id = nodes[0].id().unwrap().to_string();
+        for node in nodes {
+            board.edit(Op::add_node(node));
+        }
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        let disk = on_disk(&path);
+        let node = disk.node(&id).unwrap();
+        assert_eq!(node.kind(), Some(NodeKind::File));
+        assert_eq!(node.file(), Some("notes/plan.md"));
+        assert_eq!(
+            node.rect(),
+            Some(canvas::Rect {
+                x: 500.,
+                y: 350.,
+                width: 400.,
+                height: 400.,
+            })
+        );
+        // The card it had is left as it was.
+        assert_eq!(disk.node("a").unwrap().text(), Some("A"));
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert!(on_disk(&path).node(&id).is_none());
         let _ = fs::remove_dir_all(&folder);
     }
 
