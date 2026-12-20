@@ -38,8 +38,11 @@ impl Style {
     /// The style a node's or an edge's own [`FIELD`] chooses, as the canvas holds it: none for
     /// any other value, which leaves it to the configuration.
     pub fn of(field: Option<&str>) -> Option<Self> {
-        let _ = field;
-        None
+        match field? {
+            "draw" => Some(Self::Draw),
+            "clean" => Some(Self::Clean),
+            _ => None,
+        }
     }
 }
 
@@ -68,30 +71,207 @@ const ZOOM_STEP: f32 = 1.025;
 
 /// The step of zoom nearest `zoom`.
 pub fn step(zoom: f32) -> i32 {
-    let _ = (zoom, ZOOM_STEP);
-    0
+    let zoom = if zoom.is_finite() && zoom > 0. {
+        zoom
+    } else {
+        1.
+    };
+    (zoom.ln() / ZOOM_STEP.ln()).round() as i32
 }
 
 /// The zoom of `step`.
 pub fn stepped(step: i32) -> f32 {
-    let _ = step;
-    1.
+    ZOOM_STEP.powi(step)
 }
+
+/// How far a stroke strays from true, on screen, at most: with its width, never more than a
+/// small part of `side`, the shortest side of what it outlines on screen.
+fn amplitude(line: f32, side: f32) -> f32 {
+    (line * 0.9).clamp(0.6, 2.5).min(side / 12.).max(0.)
+}
+
+/// How far a side's stroke goes past its corner, at most, as a part of the amplitude; it may
+/// also stop short of it.
+const OVERSHOOT: f32 = 2.;
+/// A stroke's points, one every so many pixels on screen...
+const SPACING: f32 = 16.;
+/// ...no more than this many: the wobble is gentle.
+const MOST_POINTS: f32 = 48.;
 
 /// The outline of the card `id`, `width` by `height` in the canvas's pixels, seen at `zoom`, its
 /// strokes `line` wide on screen: inside the card's box on screen wherever its strokes wobble
 /// or overshoot, since the card clips what it holds.
 pub fn card(id: &str, width: f32, height: f32, zoom: f32, line: f32) -> Outline {
-    let _ = (id, width, height, zoom, line);
-    Outline::default()
+    let (w, h) = ((width * zoom).max(0.), (height * zoom).max(0.));
+    let mut draws = Draws::of(id, 1);
+    let a = amplitude(line, w.min(h));
+    let over = a * OVERSHOOT;
+    // Room for the furthest a stroke strays: its corner moved, its wobble, its overshoot along
+    // the side, its half width.
+    let inset = (2. * a + over + line / 2.).min(w / 4.).min(h / 4.);
+    let mut corner = |x: f32, y: f32| (x + a * draws.next(), y + a * draws.next());
+    let corners = [
+        corner(inset, inset),
+        corner(w - inset, inset),
+        corner(w - inset, h - inset),
+        corner(inset, h - inset),
+    ];
+    let mut outline = Outline::default();
+    for (i, &from) in corners.iter().enumerate() {
+        let to = corners[(i + 1) % corners.len()];
+        let run = Run::new(from, to, a, Wobble::drawn(&mut draws));
+        // Short of the corner or past it, each end its own way.
+        let (before, after) = (
+            over * (0.7 * draws.next() + 0.3),
+            over * (0.7 * draws.next() + 0.3),
+        );
+        if run.length <= f32::EPSILON {
+            outline.fill.push(from);
+            continue;
+        }
+        let points = (run.length / SPACING).ceil().clamp(2., MOST_POINTS) as usize;
+        outline
+            .fill
+            .extend((0..points).map(|k| run.at(k as f32 / points as f32)));
+        let (start, end) = (-before / run.length, 1. + after / run.length);
+        outline.strokes.push(
+            (0..=points)
+                .map(|k| run.at(start + (end - start) * k as f32 / points as f32))
+                .collect(),
+        );
+    }
+    outline
 }
 
 /// The edge `id`, its `curve` (its ends and control points) and its `arrows` in the canvas's
 /// pixels, seen at `zoom`, its stroke `line` wide on screen. Its ends stay where the curve has
 /// them, so that it still meets its arrows and its cards.
 pub fn edge(id: &str, curve: [Point; 4], arrows: &[[Point; 3]], zoom: f32, line: f32) -> Lines {
-    let _ = (id, curve, arrows, zoom, line, PI);
-    Lines::default()
+    let mut draws = Draws::of(id, 2);
+    let at = |p: Point| (p.x * zoom, p.y * zoom);
+    let [p0, c1, c2, p3] = curve.map(at);
+    let gap = |a: Pt, b: Pt| (b.0 - a.0).hypot(b.1 - a.1);
+    // The control polygon: no shorter than the curve.
+    let reach = gap(p0, c1) + gap(c1, c2) + gap(c2, p3);
+    let a = amplitude(line, reach / 2.);
+    let wobble = Wobble::drawn(&mut draws);
+    let points = (reach / SPACING).ceil().clamp(4., MOST_POINTS) as usize;
+    let stroke = (0..=points)
+        .map(|k| {
+            let t = k as f32 / points as f32;
+            let u = 1. - t;
+            let (b0, b1, b2, b3) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+            let x = b0 * p0.0 + b1 * c1.0 + b2 * c2.0 + b3 * p3.0;
+            let y = b0 * p0.1 + b1 * c1.1 + b2 * c2.1 + b3 * p3.1;
+            // The curve's direction there.
+            let (d0, d1, d2) = (3. * u * u, 6. * u * t, 3. * t * t);
+            let dx = d0 * (c1.0 - p0.0) + d1 * (c2.0 - c1.0) + d2 * (p3.0 - c2.0);
+            let dy = d0 * (c1.1 - p0.1) + d1 * (c2.1 - c1.1) + d2 * (p3.1 - c2.1);
+            let length = dx.hypot(dy);
+            if length <= f32::EPSILON {
+                return (x, y);
+            }
+            let off = a * wobble.at(t);
+            (x - dy / length * off, y + dx / length * off)
+        })
+        .collect();
+    let mut drawn = Vec::with_capacity(arrows.len());
+    for arrow in arrows {
+        let mut corners = arrow.map(at);
+        for corner in &mut corners {
+            corner.0 += 0.5 * a * draws.next();
+            corner.1 += 0.5 * a * draws.next();
+        }
+        drawn.push(corners);
+    }
+    Lines {
+        stroke,
+        arrows: drawn,
+    }
+}
+
+/// A straight run from one point to another, on screen, wobbling across it.
+struct Run {
+    from: Pt,
+    /// Along it, of length 1.
+    way: Pt,
+    length: f32,
+    amplitude: f32,
+    wobble: Wobble,
+}
+
+impl Run {
+    fn new(from: Pt, to: Pt, amplitude: f32, wobble: Wobble) -> Self {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = dx.hypot(dy);
+        let way = if length > f32::EPSILON {
+            (dx / length, dy / length)
+        } else {
+            (1., 0.)
+        };
+        Self {
+            from,
+            way,
+            length,
+            amplitude,
+            wobble,
+        }
+    }
+
+    /// Its point at `t`, from 0 at its start to 1 at its end, and beyond either.
+    fn at(&self, t: f32) -> Pt {
+        let (along, off) = (self.length * t, self.amplitude * self.wobble.at(t));
+        (
+            self.from.0 + self.way.0 * along - self.way.1 * off,
+            self.from.1 + self.way.1 * along + self.way.0 * off,
+        )
+    }
+}
+
+/// A stroke's wobble: three gentle waves of their own weights, none at its ends.
+#[derive(Clone, Copy)]
+struct Wobble([f32; 3]);
+
+impl Wobble {
+    /// The most the waves add up to: what keeps the wobble within 1.
+    const MOST: f32 = 1. + 0.6 + 0.3;
+
+    fn drawn(draws: &mut Draws) -> Self {
+        Self([draws.next(), 0.6 * draws.next(), 0.3 * draws.next()])
+    }
+
+    /// At `t`, from 0 at the start to 1 at the end: between -1 and 1.
+    fn at(self, t: f32) -> f32 {
+        let [a, b, c] = self.0;
+        (a * (PI * t).sin() + b * (2. * PI * t).sin() + c * (3. * PI * t).sin()) / Self::MOST
+    }
+}
+
+/// Numbers drawn from an id, the same at every run and on every machine: its bytes hashed by
+/// FNV-1a, then SplitMix64.
+struct Draws(u64);
+
+impl Draws {
+    /// From `id`, `salt` telling apart what different shapes draw from the same id.
+    fn of(id: &str, salt: u64) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in id.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self(hash ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    /// The next, from -1 to 1.
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        // 24 bits: what an f32 holds exactly.
+        (z >> 40) as f32 / (1u64 << 24) as f32 * 2. - 1.
+    }
 }
 
 /// What a shape is kept by: whatever changes it, and nothing else.
@@ -105,7 +285,7 @@ pub struct Key {
 
 impl Key {
     /// A card's: its `id`, its size in the canvas's pixels, its `line` on screen, and the `step`
-    /// of zoom it is built at. Not its place: a pan, or a move, draws it again where it was.
+    /// of zoom it is built at. Not its place: a pan, or a move, draws the same shape elsewhere.
     pub fn card(id: &str, width: f32, height: f32, line: f32, step: i32) -> Self {
         Self {
             id: id.to_string(),
@@ -128,6 +308,50 @@ impl Key {
             step,
         }
     }
+
+    /// The same shape dashed: kept apart from it.
+    pub fn dashed(mut self) -> Self {
+        self.shape.push(u32::MAX);
+        self
+    }
+}
+
+/// `stroke` cut into dashes `dash` long, `gap` between two, on screen; whole unless both are
+/// more than nothing.
+pub fn dashes(stroke: &[Pt], dash: f32, gap: f32) -> Vec<Vec<Pt>> {
+    if !(dash > 0. && gap > 0.) {
+        return vec![stroke.to_vec()];
+    }
+    let mut out = Vec::new();
+    let mut current: Vec<Pt> = Vec::new();
+    let (mut on, mut left) = (true, dash);
+    for pair in stroke.windows(2) {
+        let (mut from, to) = (pair[0], pair[1]);
+        let mut length = (to.0 - from.0).hypot(to.1 - from.1);
+        while length > 0. {
+            if on && current.is_empty() {
+                current.push(from);
+            }
+            let step = left.min(length);
+            let t = step / length;
+            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            if on {
+                current.push(at);
+            }
+            (from, length, left) = (at, length - step, left - step);
+            if left <= 0. {
+                if on {
+                    out.push(mem::take(&mut current));
+                }
+                on = !on;
+                left = if on { dash } else { gap };
+            }
+        }
+    }
+    if current.len() > 1 {
+        out.push(current);
+    }
+    out
 }
 
 /// Shapes built once and drawn at every frame until what they are kept by changes: those the
@@ -152,8 +376,13 @@ impl<T> Default for Kept<T> {
 impl<T> Kept<T> {
     /// The shape of `key`, built by `build` unless it is kept.
     pub fn get(&mut self, key: &Key, build: impl FnOnce() -> T) -> &T {
-        self.built += 1;
-        self.recent.insert(key.clone(), build());
+        if !self.recent.contains_key(key) {
+            let shape = self.older.remove(key).unwrap_or_else(|| {
+                self.built += 1;
+                build()
+            });
+            self.recent.insert(key.clone(), shape);
+        }
         &self.recent[key]
     }
 
@@ -331,6 +560,29 @@ mod tests {
             let built = stepped(step(zoom));
             assert!((zoom / built - 1.).abs() < 0.013, "{zoom} built at {built}");
         }
+    }
+
+    #[test]
+    fn a_place_is_dashed_along_its_strokes() {
+        let line = [(0., 0.), (60., 0.), (100., 0.)];
+        let cut = dashes(&line, 10., 5.);
+        // 0-10, 15-25, ... 90-100.
+        assert_eq!(cut.len(), 7);
+        for (i, dash) in cut.iter().enumerate() {
+            let (start, end) = (dash[0].0, dash.last().unwrap().0);
+            assert!(
+                (start - 15. * i as f32).abs() < 1e-3,
+                "dash {i} starts at {start}"
+            );
+            assert!((end - (start + 10.)).abs() < 1e-3, "dash {i} ends at {end}");
+        }
+        // Across a bend, a dash keeps the point it turns at.
+        let bent = dashes(&[(0., 0.), (5., 0.), (5., 5.)], 10., 5.);
+        assert_eq!(bent, vec![vec![(0., 0.), (5., 0.), (5., 5.)]]);
+        assert_eq!(dashes(&line, 0., 5.), vec![line.to_vec()]);
+        // The same key dashed is another shape.
+        let key = Key::card(ID, 250., 140., 2., 0);
+        assert_ne!(key.clone().dashed(), key);
     }
 
     #[test]
