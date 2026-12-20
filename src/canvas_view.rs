@@ -1063,6 +1063,37 @@ impl Files {
         })
     }
 
+    /// Why `image`, dropped onto the board for a card of the file at `path`, is not held, when
+    /// it is not: `counted` are the files of the images of the same drop let in before it,
+    /// `more` what they take besides the images the board holds. An image the board shows
+    /// already, or dropped twice, takes its room once.
+    fn let_in(
+        &self,
+        path: &Path,
+        image: &Image,
+        counted: &mut HashSet<PathBuf>,
+        more: &mut u64,
+        most: u64,
+    ) -> Option<String> {
+        if counted.contains(path) {
+            return None;
+        }
+        let why = self.past_room(path, image, *more, most);
+        if why.is_none() {
+            let shown = self
+                .previews
+                .get(path)
+                .and_then(|shown| drawn(shown.preview.as_ref()))
+                .is_some();
+            // Shown, its room is counted among the images held.
+            if !shown {
+                *more += image.bytes().len() as u64;
+            }
+            counted.insert(path.to_path_buf());
+        }
+        why
+    }
+
     /// The bytes of the images read and held for their cards, but the one at `path`'s.
     fn held(&self, path: &Path) -> u64 {
         self.previews
@@ -5069,29 +5100,27 @@ impl CanvasView {
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let (mut images, mut refused, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
-        // What the images dropped together take, besides those the board holds.
-        let mut more = 0;
+        // The images let in, besides those the board holds, and what they take.
+        let (mut counted, mut more) = (HashSet::new(), 0);
         for (path, preview) in read {
-            let preview = match preview {
-                Preview::Image(picture, image) => {
-                    match self
-                        .files
-                        .past_room(&path, &image, more, document::IMAGES_MOST)
-                    {
-                        Some(why) => Preview::Unread(why),
-                        None => {
-                            more += image.bytes().len() as u64;
-                            Preview::Image(picture, image)
-                        }
-                    }
-                }
-                other => other,
-            };
             let named = folder
                 .as_deref()
                 .and_then(|folder| model::relative(folder, &std::path::absolute(&path).ok()?));
             match (preview, named) {
-                (Preview::Image(picture, _), Some(named)) => images.push((named, picture)),
+                (Preview::Image(picture, image), Some(named)) => {
+                    // The file as the board will hold it for its card.
+                    let held = folder
+                        .as_deref()
+                        .map_or_else(|| path.clone(), |folder| model::resolve(folder, &named));
+                    let most = document::IMAGES_MOST;
+                    match self
+                        .files
+                        .let_in(&held, &image, &mut counted, &mut more, most)
+                    {
+                        Some(why) => refused.push((path, Some(why))),
+                        None => images.push((named, picture)),
+                    }
+                }
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
                 (Preview::Image(..), None) => unnamed.push(path),
                 (Preview::Unread(why), _) => refused.push((path, Some(why))),
@@ -6136,18 +6165,36 @@ mod tests {
         let asked = files.ask(std::slice::from_ref(&c));
         assert!(files.put(asked, vec![(c.clone(), read_png(1, 2))], most));
         assert!(matches!(shown(&files, &c), Preview::Image(..)));
-        // Dropped onto the board, an image needs room too, beside those dropped with it.
-        files.previews.remove(&a);
-        let dropped = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png(2, 1));
-        let d = PathBuf::from("/garden/d.png");
-        assert_eq!(files.past_room(&d, &dropped, 0, most), None);
-        let why = files
-            .past_room(&d, &dropped, 1, most)
-            .expect("room past its end");
+    }
+
+    #[test]
+    fn an_image_dropped_takes_its_room_once_beside_those_dropped_with_it() {
+        use gpui_kit::{Image, ImageFormat};
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| PathBuf::from(format!("/garden/{name}.png")));
+        // `a` shown on the board, room for one more of `b`'s size.
+        let most = (png(2, 1).len() + png(1, 2).len()) as u64;
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        let image = |width, height| Image::from_bytes(ImageFormat::Png, png(width, height));
+        let (mut counted, mut more) = (HashSet::new(), 0);
+        let mut let_in = |path: &PathBuf, image: &Image| {
+            files.let_in(path, image, &mut counted, &mut more, most)
+        };
+        // Shown already, dropped again: its room is the one it has.
+        assert_eq!(let_in(&a, &image(2, 1)), None);
+        assert_eq!(let_in(&b, &image(1, 2)), None);
+        // Named twice in one drop: once.
+        assert_eq!(let_in(&b, &image(1, 2)), None);
+        // Past the room, beside those dropped with it.
+        let why = let_in(&c, &image(1, 1)).expect("room past its end");
         assert!(
             why.contains("the images of this canvas take more than"),
             "{why}"
         );
+        assert_eq!(more, png(1, 2).len() as u64);
     }
 
     #[test]
