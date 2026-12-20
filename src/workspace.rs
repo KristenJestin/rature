@@ -103,7 +103,7 @@ impl Workspace {
                 }
             }
         });
-        let shown = reader.downgrade();
+        let (shown, edited) = (reader.downgrade(), reader.downgrade());
         let page = reader.read(cx).focus_handle().clone();
         let open_menu = cx.new(|cx| {
             OpenMenu::new(
@@ -111,7 +111,13 @@ impl Workspace {
                     let reader = shown.upgrade()?;
                     reader.read(cx).path().map(Path::to_path_buf)
                 },
+                move |window, cx| {
+                    if let Some(reader) = edited.upgrade() {
+                        reader.update(cx, |reader, cx| reader.finish_editing(window, cx));
+                    }
+                },
                 page,
+                window,
                 cx,
             )
         });
