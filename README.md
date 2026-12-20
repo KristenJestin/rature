@@ -95,8 +95,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   instead. A renamed file stays open where you were; links to it are not rewritten.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
-- A plain click on a link edits it like any text; `Ctrl`-click follows it. Outside Rature, only
-  `http`, `https` and `mailto` links open.
+- A plain click on a link edits it like any text; `Ctrl`-click follows it, and the pointer turns
+  to a hand over a link only while `Ctrl` is held. Outside Rature, only `http`, `https` and
+  `mailto` links open.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
 

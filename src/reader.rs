@@ -2773,6 +2773,8 @@ impl Reader {
         };
         div()
             .id(("block", ix))
+            // A click edits it, on a link as anywhere: the link shows the hand with Ctrl only.
+            .cursor(render::EDITABLE)
             .child(arrived)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();

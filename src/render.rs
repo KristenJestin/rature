@@ -492,8 +492,28 @@ pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
 /// held, since only then does a click follow it. Otherwise none, and the cursor of what holds
 /// the link shows what a plain click does there: `EDITABLE` over a block it edits.
 pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle> {
-    let _ = modifiers;
-    over_link.then_some(CursorStyle::PointingHand)
+    (over_link && modifiers.secondary()).then_some(CursorStyle::PointingHand)
+}
+
+/// A layer the size of what holds it, laid over links, that shows `link_cursor` where `over`
+/// says a point of the window falls on one. It reads the modifiers as it is painted, and the
+/// pointer only while Ctrl is held: GPUI paints a view again when what it read changes, so
+/// pressing or releasing Ctrl alone changes the cursor, and a move without Ctrl costs nothing.
+pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let modifiers = window.modifiers();
+            let over = modifiers.secondary() && over(window.mouse_position());
+            if let Some(cursor) = link_cursor(over, modifiers) {
+                window.set_cursor_style(cursor, &hitbox);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// The images a block draws, as they are read, to stand under its source while it is edited:
@@ -534,7 +554,9 @@ fn image<H: Host>(
     let link = link.unwrap_or(url).to_string();
     div()
         .id(ctx.id("image"))
+        .relative()
         .child(shown)
+        .child(link_layer(|_| true))
         .on_click(move |_, _, cx| {
             host.update(cx, |this, _| {
                 if drawn {
@@ -775,8 +797,32 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     }
     let host = ctx.cx.entity().downgrade();
     let (ranges, targets): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-    InteractiveText::new(ctx.id("text"), styled)
-        .on_click(ranges, move |ix, _, cx| {
+    let layout = styled.layout().clone();
+    // Not `InteractiveText`: it shows the hand over its links whatever the modifiers.
+    let link_at = move |ranges: &[Range<usize>], position| {
+        let ix = layout.index_for_position(position).ok()?;
+        link_under(ranges, ix)
+    };
+    let over = {
+        let (ranges, link_at) = (ranges.clone(), link_at.clone());
+        move |position| link_at(&ranges[..], position).is_some()
+    };
+    div()
+        .id(ctx.id("text"))
+        .relative()
+        .child(styled)
+        .child(link_layer(over))
+        .on_click(move |event, _, cx| {
+            // Pressed and released on the same link, as a link's click is.
+            let ClickEvent::Mouse(click) = event else {
+                return;
+            };
+            let Some(ix) = link_at(&ranges[..], click.down.position) else {
+                return;
+            };
+            if link_at(&ranges[..], click.up.position) != Some(ix) {
+                return;
+            }
             // The block's own click edits it, or follows this with Ctrl held.
             let link = targets[ix].to_string();
             host.update(cx, |this, _| this.link_clicked(link)).ok();
@@ -897,7 +943,8 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change) -> Any
         .when(marks.link.is_some(), |d| {
             d.text_color(if marks.broken { t.fail } else { ctx.link })
                 .underline()
-                .cursor_pointer()
+                .relative()
+                .child(link_layer(|_| true))
         })
         .when(change == Change::Inserted, |d| d.bg(t.ok.opacity(0.25)))
         .when(change == Change::Deleted, |d| {
