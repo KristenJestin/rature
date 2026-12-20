@@ -114,21 +114,77 @@ pub fn entries(drafts: Vec<Row>, recent: Vec<Row>) -> Vec<Entry> {
         .collect()
 }
 
+/// Where the keys go as the menu opens and closes, free of GPUI: `F` is a focus handle.
+///
+/// The menu's element takes the focus only while the menu is open: GPUI gives the focus to the
+/// element it tracks on the mouse down, before the click that opens the menu, and what held the
+/// keys before would be the menu itself. Closed with the focus still on it (`Esc`, a click outside,
+/// an entry chosen, the window left), the menu gives the keys back to what held them before, the
+/// page if nothing did. Closed because the focus left it (a shortcut), it lets the focus be.
+#[derive(Debug)]
+pub struct Keys<F> {
+    open: bool,
+    before: Option<F>,
+}
+
+impl<F> Default for Keys<F> {
+    fn default() -> Self {
+        Self {
+            open: false,
+            before: None,
+        }
+    }
+}
+
+impl<F: Clone + PartialEq> Keys<F> {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Whether the menu's element takes the focus a mouse down gives: only while it is open.
+    pub fn tracks(&self) -> bool {
+        self.open
+    }
+
+    /// Opened while `focused` holds the keys; the menu's own focus (`own`) is never what held
+    /// them before.
+    pub fn open(&mut self, focused: Option<F>, own: &F) {
+        self.open = true;
+        self.before = focused.filter(|focused| focused != own);
+    }
+
+    /// Closed, `holds` saying whether the menu still has the focus: the focus to give back, none
+    /// when it already went elsewhere or the menu was not open.
+    pub fn close(&mut self, holds: bool, page: &F) -> Option<F> {
+        let before = self.before.take();
+        if !std::mem::take(&mut self.open) || !holds {
+            return None;
+        }
+        Some(before.unwrap_or_else(|| page.clone()))
+    }
+}
+
 /// The file shown now, if any.
 type Shown = Rc<dyn Fn(&App) -> Option<PathBuf>>;
 
+/// What is done before the menu opens: the block being edited is left.
+type Settle = Box<dyn Fn(&mut Window, &mut App)>;
+
 pub struct OpenMenu {
-    open: bool,
     entries: Vec<Entry>,
     /// The file shown now, left out of the lists.
     shown: Shown,
+    /// A block being edited takes the page's focus back as it ends, which would close the menu
+    /// the moment it opened: it ends first.
+    settle: Settle,
     /// The entry the keys move and `Enter` chooses.
     selected: usize,
     /// The menu holds the keys while it is open; what had them gets them back, the page if
-    /// nothing had them.
+    /// nothing had them or it is gone since (a canvas card no longer typed in).
+    keys: Keys<WeakFocusHandle>,
     focus: FocusHandle,
-    before: Option<FocusHandle>,
     page: FocusHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<StartEvent> for OpenMenu {}
@@ -136,17 +192,33 @@ impl EventEmitter<StartEvent> for OpenMenu {}
 impl OpenMenu {
     pub fn new(
         shown: impl Fn(&App) -> Option<PathBuf> + 'static,
+        settle: impl Fn(&mut Window, &mut App) + 'static,
         page: FocusHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus = cx.focus_handle();
+        let subscriptions = vec![
+            // A shortcut took the focus (`Ctrl-l`, `Ctrl-h`...): the menu goes, the focus stays.
+            cx.on_focus_out(&focus, window, |this: &mut Self, _, window, cx| {
+                this.close(window, cx)
+            }),
+            // Another window: the menu goes, and the keys are back where they were on return.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.close(window, cx);
+                }
+            }),
+        ];
         Self {
-            open: false,
             entries: Vec::new(),
             shown: Rc::new(shown),
+            settle: Box::new(settle),
             selected: 0,
-            focus: cx.focus_handle(),
-            before: None,
+            keys: Keys::default(),
+            focus,
             page,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -156,19 +228,20 @@ impl OpenMenu {
             start::listed(drafts::list(), cx.global::<State>(), shown.as_deref());
         self.entries = entries(drafts, recent);
         self.selected = 0;
-        self.open = true;
-        self.before = window.focused(cx);
+        (self.settle)(window, cx);
+        let focused = window.focused(cx).map(|focused| focused.downgrade());
+        self.keys.open(focused, &self.focus.downgrade());
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open {
+        if !self.keys.is_open() {
             return;
         }
-        self.open = false;
-        let back = self.before.take().unwrap_or_else(|| self.page.clone());
-        if self.focus.is_focused(window) {
+        let holds = self.focus.is_focused(window);
+        if let Some(back) = self.keys.close(holds, &self.page.downgrade()) {
+            let back = back.upgrade().unwrap_or_else(|| self.page.clone());
             window.focus(&back, cx);
         }
         cx.notify();
@@ -195,7 +268,7 @@ impl OpenMenu {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.open {
+        match self.keys.is_open() {
             true => self.close(window, cx),
             false => self.open(window, cx),
         }
@@ -271,7 +344,7 @@ impl Render for OpenMenu {
             .leading(icons::FOLDER_OPEN)
             .align(Align::Start)
             .width(px(380.))
-            .open(self.open)
+            .open(self.keys.is_open())
             .items(self.items(cx))
             // The button's click, and a click outside the open list.
             .on_toggle(move |window, cx| {
@@ -280,8 +353,8 @@ impl Render for OpenMenu {
         let trigger = div().id("open-menu-tip").child(dropdown);
         div()
             .flex_none()
-            .when(self.open, |d| d.key_context("OpenMenu"))
-            .track_focus(&self.focus)
+            .when(self.keys.is_open(), |d| d.key_context("OpenMenu"))
+            .when(self.keys.tracks(), |d| d.track_focus(&self.focus))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::choose))
@@ -303,7 +376,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Icon, Pick, Row, Section, StartEvent, State, entries, moved, start};
+    use super::{Icon, Keys, Pick, Row, Section, StartEvent, State, entries, moved, start};
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -449,5 +522,177 @@ mod tests {
         // The chooser asks once a path is chosen, through the start page's own.
         assert_eq!(Pick::Choose(false).event(), None);
         assert_eq!(Pick::Choose(true).event(), None);
+    }
+
+    /// What can hold the keys: the reader's page, the folder's tree, a block being edited, the
+    /// menu.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Focus {
+        Page,
+        Tree,
+        Block,
+        Menu,
+    }
+
+    /// The window around the menu as GPUI runs it: a mouse down gives the focus to the element
+    /// that tracks it before the click is heard, the menu closes as `OpenMenu::close` does, and
+    /// a block being edited ends when it loses the focus, giving it to the page
+    /// (`Reader::finish_editing`).
+    struct Screen {
+        focused: Option<Focus>,
+        editing: bool,
+        menu: Keys<Focus>,
+    }
+
+    impl Screen {
+        fn with(focused: Focus) -> Self {
+            Self {
+                focused: Some(focused),
+                editing: focused == Focus::Block,
+                menu: Keys::default(),
+            }
+        }
+
+        /// The edit ends: the page takes the keys.
+        fn finish_editing(&mut self) {
+            if std::mem::take(&mut self.editing) {
+                self.shortcut(Focus::Page);
+            }
+        }
+
+        /// The next frame: a block that lost the focus hears it then.
+        fn frame(&mut self) {
+            if self.editing && self.focused != Some(Focus::Block) {
+                self.finish_editing();
+            }
+        }
+
+        fn close(&mut self) {
+            let holds = self.focused == Some(Focus::Menu);
+            if let Some(back) = self.menu.close(holds, &Focus::Page) {
+                self.focused = Some(back);
+            }
+        }
+
+        /// A click on the "Open" button: its mouse down, then the click that toggles the menu.
+        fn click_button(&mut self) {
+            if self.menu.tracks() {
+                self.focused = Some(Focus::Menu);
+            }
+            match self.menu.is_open() {
+                true => self.close(),
+                false => {
+                    // `OpenMenu::open`'s `settle`.
+                    self.finish_editing();
+                    self.menu.open(self.focused, &Focus::Menu);
+                    self.focused = Some(Focus::Menu);
+                }
+            }
+            self.frame();
+        }
+
+        /// A shortcut that gives the focus to `to` (`Ctrl-l`, `Ctrl-h`): the menu hears that
+        /// the focus left it.
+        fn shortcut(&mut self, to: Focus) {
+            let left = self.focused == Some(Focus::Menu);
+            self.focused = Some(to);
+            if left {
+                self.close();
+            }
+        }
+
+        /// The menu opened by a click while `focused` holds the keys, then `then` done: what
+        /// holds the keys after, and whether the menu is still open.
+        fn opened_then(focused: Focus, then: impl FnOnce(&mut Self)) -> (Option<Focus>, bool) {
+            let mut screen = Self::with(focused);
+            screen.click_button();
+            screen.frame();
+            assert!(screen.menu.is_open());
+            assert_eq!(screen.focused, Some(Focus::Menu));
+            then(&mut screen);
+            (screen.focused, screen.menu.is_open())
+        }
+    }
+
+    #[test]
+    fn the_menu_closed_without_a_choice_gives_the_keys_back() {
+        // `Escape` (the menu's `Dismiss`), a click outside (on the backdrop the open list draws
+        // over the window, which takes no focus) and the file chooser picked then cancelled (the
+        // menu closes before the chooser shows, which asks nothing once cancelled) all close the
+        // menu with the focus still on it: the reader holds the keys again, `j` scrolls.
+        for before in [Focus::Page, Focus::Tree] {
+            assert_eq!(
+                Screen::opened_then(before, Screen::close),
+                (Some(before), false)
+            );
+        }
+    }
+
+    #[test]
+    fn the_menu_closed_by_its_button_gives_the_keys_back() {
+        for before in [Focus::Page, Focus::Tree] {
+            assert_eq!(
+                Screen::opened_then(before, Screen::click_button),
+                (Some(before), false)
+            );
+        }
+    }
+
+    #[test]
+    fn the_menu_opened_while_a_block_is_edited_stays_open_and_gives_the_page_the_keys() {
+        // The block's edit ends as the menu opens, not a frame later, when its end would take
+        // the focus from the menu and close it.
+        assert_eq!(
+            Screen::opened_then(Focus::Block, Screen::close),
+            (Some(Focus::Page), false)
+        );
+    }
+
+    #[test]
+    fn a_shortcut_that_takes_the_focus_closes_the_menu_and_keeps_the_focus_it_gave() {
+        // `Ctrl-l` to the reader, `Ctrl-h` to the tree, from either.
+        for before in [Focus::Page, Focus::Tree] {
+            for to in [Focus::Page, Focus::Tree] {
+                assert_eq!(
+                    Screen::opened_then(before, |s| s.shortcut(to)),
+                    (Some(to), false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_menus_element_tracks_the_focus_only_while_the_menu_is_open() {
+        // Without a window to click in, a guard on the source: the menu's element tracked
+        // whether it is open or not would take the focus on the mouse down that opens it, and
+        // the keys would go back to the closed menu (#60).
+        let source = include_str!("open_menu.rs");
+        let (code, _) = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module");
+        let tracked: Vec<&str> = code
+            .lines()
+            .filter(|line| line.contains("track_focus("))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            tracked,
+            [".when(self.keys.tracks(), |d| d.track_focus(&self.focus))"]
+        );
+    }
+
+    #[test]
+    fn the_menus_own_focus_is_never_what_held_the_keys_before() {
+        let mut keys = Keys::default();
+        keys.open(Some(Focus::Menu), &Focus::Menu);
+        assert_eq!(keys.close(true, &Focus::Page), Some(Focus::Page));
+        keys.open(None, &Focus::Menu);
+        assert_eq!(keys.close(true, &Focus::Page), Some(Focus::Page));
+        // Closed already, or the focus gone elsewhere: nothing is given back.
+        assert_eq!(keys.close(true, &Focus::Page), None);
+        keys.open(Some(Focus::Tree), &Focus::Menu);
+        assert_eq!(keys.close(false, &Focus::Page), None);
+        assert!(!keys.is_open());
+        assert!(!keys.tracks());
     }
 }
