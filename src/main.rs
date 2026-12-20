@@ -76,7 +76,8 @@ typed, opened again at the next launch, and listed on the start page.
 
 `rature FILE.canvas --show ID[,ID...]` frames those cards of the canvas, in the window that shows
 it, else in a new one; it never changes the file. An id the canvas does not have is an error,
-and nothing moves or opens.";
+and so is a card with no place on the board (no position or size, or too far out): nothing
+moves or opens.";
 
 /// What `--version` prints: the version, the channel and the commit (`build.rs`).
 fn version() -> String {
@@ -357,7 +358,7 @@ fn arguments(ask: &Ask) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Ask, Command, arguments, check_show, parse, version};
+    use super::{Ask, Command, USAGE, arguments, check_show, parse, version};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -462,6 +463,23 @@ mod tests {
         assert!(check_show(&note, &ids(&["a"])).is_err(), "not a canvas");
         assert_eq!(std::fs::read(&canvas).unwrap(), before, "never changed");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_help_names_both_refusals_of_show() {
+        let (_, show) = USAGE
+            .rsplit_once("`rature FILE.canvas --show")
+            .expect("the help tells of --show");
+        let show = show.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            show.contains("An id the canvas does not have"),
+            "an unknown id: {show}"
+        );
+        assert!(
+            show.contains("a card with no place on the board"),
+            "a card left off the board: {show}"
+        );
+        assert!(show.contains("nothing moves or opens"), "{show}");
     }
 
     #[test]
