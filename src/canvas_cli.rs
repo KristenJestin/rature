@@ -32,10 +32,10 @@ FILE is relative to the current folder, or absolute. What is printed is JSON; an
 stderr, ending with its code in brackets, and the exit status is 1 (2 for a wrong command line).
 
 A file card's "file" is a path from the root of the Obsidian vault the canvas is in (the nearest
-folder up from the canvas's that holds a .obsidian folder of yours), as Obsidian writes it;
-outside a vault, from the canvas's folder. read prints it as the file has it, edit and create
-take it so. A file not found from the vault's root is looked for from the canvas's folder, where
-Rature named files before 0.2.
+folder up the canvas's path, links not followed, that holds a .obsidian folder of yours or of
+the canvas folder's owner), as Obsidian writes it; outside a vault, from the canvas's folder.
+read prints it as the file has it, edit and create take it so. A file not found from the vault's
+root is looked for from the canvas's folder, where Rature named files before 0.2.
 
 read FILE
   Prints {"revision", "nodes", "edges"}: every node and edge with all its fields, unknown ones

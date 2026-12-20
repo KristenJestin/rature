@@ -561,7 +561,15 @@ impl CanvasFile {
         {
             return None;
         }
-        let root = folder.map(model::CardRoot::new);
+        let mut root = folder.map(model::CardRoot::new);
+        // Looked for on disk here, off the main thread: the board then knows where each is.
+        if let Some(root) = &mut root {
+            for node in canvas.nodes() {
+                for file in [node.file(), node.background()].into_iter().flatten() {
+                    root.find(file);
+                }
+            }
+        }
         let mut cards: Vec<Card> = canvas
             .nodes()
             .iter()
@@ -716,7 +724,8 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
 }
 
 /// The card of the node at `index` of the canvas, a text's Markdown read by `parse`, a file's
-/// path found from `root`, the canvas's (on disk); `None` for a node without a place and a size.
+/// path where `root`, the canvas's, found it, nothing looked for on disk; `None` for a node
+/// without a place and a size.
 fn card(
     index: usize,
     node: &Node,
@@ -775,10 +784,11 @@ fn card(
     })
 }
 
-/// The file a card names `file`, found from `root`; from the current folder without one.
+/// The file a card names `file`, where `root` found it ([`model::CardRoot::known`]); from the
+/// current folder without one.
 fn found(root: Option<&model::CardRoot>, file: &str) -> PathBuf {
     match root {
-        Some(root) => root.find(file),
+        Some(root) => root.known(file),
         None => model::resolve(Path::new(""), file),
     }
 }
@@ -3032,7 +3042,6 @@ impl CanvasView {
                 }) => doc.source != text,
                 Some(_) => false,
                 // Shown empty until it is read.
-                // Its file looked for on disk here: an undo gives back a few cards at most.
                 None => match card(index, node, root.as_ref(), |_| {
                     document::parse("", "", None)
                 }) {
@@ -5686,8 +5695,6 @@ mod tests {
         let vault = top.join("v");
         std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
         std::fs::create_dir_all(vault.join("boards")).unwrap();
-        // The root is found with links followed.
-        let vault = std::fs::canonicalize(vault).unwrap();
         let text = r##"{"nodes":[
             {"id":"g","type":"group","background":"img/bg.png","x":-50,"y":-50,"width":300,"height":300},
             {"id":"f","type":"file","file":"notes/a.md","x":0,"y":0,"width":100,"height":100}

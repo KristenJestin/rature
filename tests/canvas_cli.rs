@@ -1637,3 +1637,27 @@ fn in_a_vault_a_file_cards_path_starts_from_its_root() {
     // Found from the vault's root, not the canvas's folder: sized as an image.
     assert_eq!(rect(&card), [0, 600, 400, 200]);
 }
+
+#[test]
+fn a_canvas_reached_through_a_link_from_a_vault_is_in_that_vault() {
+    let place = Place::new("vault-link");
+    // `work` is a vault; `work/ext` leads to a folder outside it, which holds the canvas.
+    place.write("work/.obsidian/app.json", "{}");
+    place.write("elsewhere/boards/a.canvas", THREE);
+    std::os::unix::fs::symlink(place.elsewhere().join("boards"), place.work().join("ext")).unwrap();
+    place.write(
+        "work/photos/harbour.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#,
+    );
+    let output = place.edit(
+        "ext/a.canvas",
+        json!([{"op": "add_node", "ref": "img", "type": "file", "file": "photos/harbour.svg", "x": 0, "y": 600}]),
+    );
+    let card = by_id(
+        &place.canvas("ext/a.canvas")["nodes"],
+        created(&output, "img"),
+    )
+    .clone();
+    // From the vault the path names, as the window opened there finds it: sized as an image.
+    assert_eq!(rect(&card), [0, 600, 400, 200]);
+}

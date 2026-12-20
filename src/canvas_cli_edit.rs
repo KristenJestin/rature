@@ -219,9 +219,10 @@ fn kind_of(value: &Value) -> &'static str {
 }
 
 /// Gives each file card added without a size whose file is an image (png, jpeg, svg) the size
-/// the window gives one dropped on it. Its file is found from `root`, the canvas's, and read here, before the canvas's lock is taken: a file that cannot be read
-/// as an image keeps a file card's size.
-fn size_images(steps: &mut [Step], root: &canvas::CardRoot) {
+/// the window gives one dropped on it. Its file is found from `root`, the canvas's, and read
+/// here, before the canvas's lock is taken: a file that cannot be read as an image keeps a file
+/// card's size.
+fn size_images(steps: &mut [Step], root: &mut canvas::CardRoot) {
     for step in steps {
         let Edit::AddNode(new) = &mut step.edit else {
             continue;
@@ -252,14 +253,24 @@ fn size_images(steps: &mut [Step], root: &canvas::CardRoot) {
     }
 }
 
+/// What the file cards of the canvas `asked` (`real`, links followed) start from: looked for up
+/// the path it was given, made absolute, links not followed, as the window looks for it from the
+/// path it opened.
+fn cards_root(asked: &Path, real: &Path) -> canvas::CardRoot {
+    let folder = std::path::absolute(asked)
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| real.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    canvas::CardRoot::new(&folder)
+}
+
 /// `rature canvas edit FILE OPS [--if-revision REV]`.
 pub(crate) fn edit(asked: &Path, ops: &str, if_revision: Option<&str>) -> Result<Value, Failure> {
     let mut steps = parse_ops(ops, false)?;
     let real = canvas_cli::canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
-    if let Some(parent) = real.parent() {
-        size_images(&mut steps, &canvas::CardRoot::new(parent));
-    }
+    size_images(&mut steps, &mut cards_root(asked, &real));
     let path = asked.display().to_string();
     let path = path.as_str();
     // What the last try found: the file is read again when it changed meanwhile.
@@ -326,9 +337,7 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     };
     let real = canvas_cli::new_canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
-    if let Some(parent) = real.parent() {
-        size_images(&mut steps, &canvas::CardRoot::new(parent));
-    }
+    size_images(&mut steps, &mut cards_root(asked, &real));
     let path = asked.display().to_string();
     let mut canvas = Canvas::default();
     let applied = apply(&mut canvas, &steps)?;

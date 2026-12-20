@@ -846,6 +846,9 @@ const PLACE: [&str; 4] = ["x", "y", "width", "height"];
 /// any vault, the path starts from the canvas's folder, as the JSON Canvas specification leaves it.
 /// A new card is named from the root ([`relative`]). Cards Rature wrote before it knew of vaults
 /// name their file from the canvas's folder: such a file is still found there.
+///
+/// The folders are taken as the canvas's path names them, links not followed, as Obsidian takes
+/// them from the vault it opened: a canvas reached through a link from a vault is in that vault.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardRoot {
     /// The vault's root, else the canvas's folder: what a card's path starts from, read and
@@ -853,6 +856,9 @@ pub struct CardRoot {
     pub root: PathBuf,
     /// The canvas's folder, as it was given.
     pub folder: PathBuf,
+    /// The files [`CardRoot::find`] found beside the canvas rather than from the root, by the
+    /// path the card names them by: what [`CardRoot::known`] gives without looking on disk.
+    beside: HashMap<String, PathBuf>,
 }
 
 impl CardRoot {
@@ -861,46 +867,60 @@ impl CardRoot {
         Self::within(folder, Path::new("/"))
     }
 
-    /// As [`CardRoot::new`], the vault looked for no higher than `top`, a folder above `folder`
-    /// (links followed): a test's own folder, whatever lies above it on the machine.
+    /// As [`CardRoot::new`], the vault looked for no higher than `top`, a folder above `folder`:
+    /// a test's own folder, whatever lies above it on the machine.
     pub fn within(folder: &Path, top: &Path) -> Self {
         Self {
             root: vault_root(folder, top).unwrap_or_else(|| folder.to_path_buf()),
             folder: folder.to_path_buf(),
+            beside: HashMap::new(),
         }
     }
 
     /// The file a card's `file` names: from the root; when it is not there and is from the
-    /// canvas's folder, from there (a card Rature wrote before it read paths from the vault's
-    /// root). Looked for on disk, once or twice.
-    pub fn find(&self, file: &str) -> PathBuf {
+    /// canvas's folder (a card Rature wrote before it read paths from the vault's root), from
+    /// there, and kept for [`CardRoot::known`]. Looked for on disk, once or twice: call it off
+    /// the main thread.
+    pub fn find(&mut self, file: &str) -> PathBuf {
         let path = resolve(&self.root, file);
         if self.root == self.folder || path.exists() {
+            self.beside.remove(file);
             return path;
         }
         let near = resolve(&self.folder, file);
-        match near.exists() {
-            true => near,
-            false => path,
+        if !near.exists() {
+            return path;
+        }
+        self.beside.insert(file.to_string(), near.clone());
+        near
+    }
+
+    /// The file a card's `file` names, nothing looked for on disk: where [`CardRoot::find`] found
+    /// it, else from the root, where Rature names a card it adds.
+    pub fn known(&self, file: &str) -> PathBuf {
+        match self.beside.get(file) {
+            Some(near) => near.clone(),
+            None => resolve(&self.root, file),
         }
     }
 }
 
 /// The root of the vault the folder `folder` is in, no higher than `top`; none outside a vault.
-/// Links are followed first, so that the window and `rature canvas`, which may name the canvas by
-/// another path, find the same root; `folder` itself when it is the vault's root, as it was given.
-/// A folder that is not there is looked up on its text.
+/// Looked for up the folder's absolute path, `..` taken out on its text and links not followed;
+/// `folder` itself when it is the vault's root, as it was given.
 fn vault_root(folder: &Path, top: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
     let start = match folder.as_os_str().is_empty() {
         true => Path::new("."),
         false => folder,
     };
-    let real = match std::fs::canonicalize(start) {
-        Ok(real) => real,
-        Err(_) => resolve(&std::path::absolute(start).ok()?, ""),
-    };
-    for (up, at) in real.ancestors().enumerate() {
-        if is_vault(at) {
+    let absolute = resolve(&std::path::absolute(start).ok()?, "");
+    // Whose the canvas's folder is: a vault of theirs, under `sudo` or on a disk mounted as
+    // root, is one too.
+    let owner = std::fs::metadata(&absolute).ok().map(|meta| meta.uid());
+    let top = resolve(&std::path::absolute(top).ok()?, "");
+    for (up, at) in absolute.ancestors().enumerate() {
+        if is_vault(at, owner) {
             return Some(match up {
                 0 => folder.to_path_buf(),
                 _ => at.to_path_buf(),
@@ -913,13 +933,15 @@ fn vault_root(folder: &Path, top: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether `folder` holds a `.obsidian` folder of the user's own: one another account made in a
-/// shared folder (`/tmp`) makes no vault of it.
-fn is_vault(folder: &Path) -> bool {
+/// Whether `folder` holds a `.obsidian` folder, itself and not a link to one, of the user's own or
+/// of `owner`'s, the canvas folder's: one another account made in a shared folder (`/tmp`) makes no
+/// vault of it, nor does its link to a folder of the user's.
+fn is_vault(folder: &Path, owner: Option<u32>) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     // SAFETY: geteuid has no precondition and cannot fail.
     let me = unsafe { libc::geteuid() };
-    std::fs::metadata(folder.join(".obsidian")).is_ok_and(|meta| meta.is_dir() && meta.uid() == me)
+    std::fs::symlink_metadata(folder.join(".obsidian"))
+        .is_ok_and(|meta| meta.is_dir() && (meta.uid() == me || Some(meta.uid()) == owner))
 }
 
 /// The file a file card's `file` names, from `folder`. `.` and `..` are
@@ -1647,7 +1669,7 @@ mod tests {
     fn in_a_vault_a_file_cards_path_starts_from_its_root() {
         let top = scratch("vault");
         let (vault, boards) = vault(&top);
-        let cards = CardRoot::within(&boards, &top);
+        let mut cards = CardRoot::within(&boards, &top);
         assert_eq!(cards.root, vault);
         assert_eq!(cards.folder, boards);
         assert_eq!(cards.find("notes/a.md"), vault.join("notes/a.md"));
@@ -1659,10 +1681,26 @@ mod tests {
         assert_eq!(root(&vault), vault);
         // `..` is taken out before going up.
         assert_eq!(root(&boards.join("deep/..")), vault);
-        // A canvas's folder reached through a link: the vault of the folder it leads to, as
-        // `rature canvas` finds it from the canonical path.
-        std::os::unix::fs::symlink(&boards, top.join("link")).unwrap();
-        assert_eq!(root(&top.join("link")), vault);
+        // Links are not followed, as Obsidian takes the folders from the vault it opened: a
+        // folder linked into the vault from outside is in it...
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("ext")).unwrap();
+        assert_eq!(root(&vault.join("ext")), vault);
+        // ...and a vault reached through a link is found by the link's path, which a file
+        // dropped there is named from.
+        std::os::unix::fs::symlink(&vault, top.join("link")).unwrap();
+        let linked = top.join("link");
+        assert_eq!(root(&linked.join("boards")), linked);
+        assert_eq!(
+            relative(&root(&linked.join("boards")), &linked.join("img/x.png")).as_deref(),
+            Some("img/x.png")
+        );
+        // A `.obsidian` that is a link to a folder makes no vault.
+        std::os::unix::fs::symlink(vault.join(".obsidian"), outside.join(".obsidian")).unwrap();
+        let inner = outside.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(CardRoot::within(&inner, &outside).root, inner);
         // A vault inside a vault: the nearest.
         std::fs::create_dir_all(boards.join(".obsidian")).unwrap();
         assert_eq!(root(&boards.join("deep")), boards);
@@ -1674,7 +1712,7 @@ mod tests {
         let top = scratch("no-vault");
         let boards = top.join("boards");
         std::fs::create_dir_all(&boards).unwrap();
-        let cards = CardRoot::within(&boards, &top);
+        let mut cards = CardRoot::within(&boards, &top);
         assert_eq!(cards.root, boards);
         assert_eq!(cards.find("notes/a.md"), boards.join("notes/a.md"));
         // A `.obsidian` that is a file makes no vault.
@@ -1690,15 +1728,19 @@ mod tests {
     fn in_a_vault_a_card_named_from_the_canvass_folder_is_still_found() {
         let top = scratch("vault-before");
         let (vault, boards) = vault(&top);
-        let cards = CardRoot::within(&boards, &top);
+        let mut cards = CardRoot::within(&boards, &top);
         // Written by Rature before it read paths from the vault's root: only beside the canvas.
         std::fs::create_dir_all(boards.join("notes")).unwrap();
         std::fs::write(boards.join("notes/old.md"), "# Old").unwrap();
+        assert_eq!(cards.known("notes/old.md"), vault.join("notes/old.md"));
         assert_eq!(cards.find("notes/old.md"), boards.join("notes/old.md"));
+        // Kept: found again without looking on disk.
+        assert_eq!(cards.known("notes/old.md"), boards.join("notes/old.md"));
         // There from both: the vault's root, as Obsidian reads it.
         std::fs::create_dir_all(vault.join("notes")).unwrap();
         std::fs::write(vault.join("notes/old.md"), "# Root").unwrap();
         assert_eq!(cards.find("notes/old.md"), vault.join("notes/old.md"));
+        assert_eq!(cards.known("notes/old.md"), vault.join("notes/old.md"));
         // Nowhere: from the vault's root, where it would be made.
         assert_eq!(cards.find("notes/none.md"), vault.join("notes/none.md"));
         let _ = std::fs::remove_dir_all(&top);
@@ -1709,7 +1751,7 @@ mod tests {
         let top = scratch("vault-named");
         let (vault, boards) = vault(&top);
         let note = vault.join("notes/c.md");
-        let cards = CardRoot::within(&boards, &top);
+        let mut cards = CardRoot::within(&boards, &top);
         let named = relative(&cards.root, &note);
         assert_eq!(named.as_deref(), Some("notes/c.md"));
         assert_eq!(cards.find(named.as_deref().unwrap()), note);
