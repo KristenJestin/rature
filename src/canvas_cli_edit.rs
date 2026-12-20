@@ -219,10 +219,9 @@ fn kind_of(value: &Value) -> &'static str {
 }
 
 /// Gives each file card added without a size whose file is an image (png, jpeg, svg) the size
-/// the window gives one dropped on it. Its file is found from `root`, the canvas's
-/// [`canvas::root`], and read here, before the canvas's lock is taken: a file that cannot be read
+/// the window gives one dropped on it. Its file is found from `root`, the canvas's, and read here, before the canvas's lock is taken: a file that cannot be read
 /// as an image keeps a file card's size.
-fn size_images(steps: &mut [Step], root: &Path) {
+fn size_images(steps: &mut [Step], root: &canvas::CardRoot) {
     for step in steps {
         let Edit::AddNode(new) = &mut step.edit else {
             continue;
@@ -238,7 +237,7 @@ fn size_images(steps: &mut [Step], root: &Path) {
         else {
             continue;
         };
-        let path = canvas::resolve(root, file);
+        let path = root.find(file);
         // A pipe would hold the read waiting.
         let regular = std::fs::metadata(&path).is_ok_and(|meta| fsio::not_a_file(&meta).is_none());
         if !formats::is_card_image(&path) || !regular {
@@ -259,7 +258,7 @@ pub(crate) fn edit(asked: &Path, ops: &str, if_revision: Option<&str>) -> Result
     let real = canvas_cli::canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
     if let Some(parent) = real.parent() {
-        size_images(&mut steps, &canvas::root(parent));
+        size_images(&mut steps, &canvas::CardRoot::new(parent));
     }
     let path = asked.display().to_string();
     let path = path.as_str();
@@ -328,7 +327,7 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     let real = canvas_cli::new_canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
     if let Some(parent) = real.parent() {
-        size_images(&mut steps, &canvas::root(parent));
+        size_images(&mut steps, &canvas::CardRoot::new(parent));
     }
     let path = asked.display().to_string();
     let mut canvas = Canvas::default();
