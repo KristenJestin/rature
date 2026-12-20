@@ -5130,6 +5130,7 @@ impl CanvasView {
     /// A file dragged from the tree: an image as one dropped from outside the window is, any
     /// other file a file card, as Obsidian makes one.
     fn dropped_from_tree(&mut self, file: &TreeFile, window: &mut Window, cx: &mut Context<Self>) {
+        file.take();
         self.drop_files(std::slice::from_ref(&file.path), true, window, cx);
     }
 

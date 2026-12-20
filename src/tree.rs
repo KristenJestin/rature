@@ -5,10 +5,13 @@
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
 //!
-//! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]).
+//! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]); let go
+//! within a few pixels of its press, on no canvas, the drag is the click it was meant to be.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use futures::StreamExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -120,6 +123,8 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeFile {
     pub path: PathBuf,
+    /// Set by the canvas it is dropped onto; otherwise a drag let go close by is a click.
+    taken: Rc<Cell<bool>>,
 }
 
 impl TreeFile {
@@ -127,8 +132,31 @@ impl TreeFile {
     fn of(entry: &Entry) -> Option<Self> {
         (!entry.dir).then(|| Self {
             path: entry.path.clone(),
+            taken: Rc::default(),
         })
     }
+
+    /// Said by the canvas it was dropped onto.
+    pub fn take(&self) {
+        self.taken.set(true);
+    }
+}
+
+/// How far from its press a drag from a row may be let go and still be a click, in pixels: a
+/// hand that shakes a little.
+const CLICK_SLOP: f32 = 8.;
+
+/// Whether a drag from a file's row, pressed at `from` and let go at `to`, opens the file as a
+/// click does: let go within [`CLICK_SLOP`], and taken by no canvas.
+fn opens_as_click(from: Point<Pixels>, to: Point<Pixels>, taken: bool) -> bool {
+    let (dx, dy) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+    !taken && dx.hypot(dy) <= CLICK_SLOP
+}
+
+/// A file being dragged from the tree, and where its row was pressed.
+struct Dragging {
+    file: TreeFile,
+    from: Point<Pixels>,
 }
 
 impl Render for TreeFile {
@@ -180,6 +208,9 @@ pub struct Tree {
     /// The menu a right click opened: where, and on which row (none: the folder shown).
     context: Option<(Point<Pixels>, Option<Entry>)>,
     naming: Option<Naming>,
+    /// Where a file's row was last pressed: where a drag from it starts.
+    pressed: Option<Point<Pixels>>,
+    dragging: Option<Dragging>,
 }
 
 impl Tree {
@@ -223,6 +254,8 @@ impl Tree {
             add,
             context: None,
             naming: None,
+            pressed: None,
+            dragging: None,
         };
         tree.load(&root, cx);
         tree.follow_open();
@@ -422,6 +455,50 @@ impl Tree {
             cx.emit(TreeEvent::Open(path));
         }
         cx.notify();
+    }
+
+    /// A file's row is dragged, `at` the pointer when it started.
+    fn drag_started(&mut self, file: TreeFile, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let from = self.pressed.take().unwrap_or(at);
+        self.dragging = Some(Dragging { file, from });
+        cx.notify();
+    }
+
+    /// The button let go `at`, a drag under way (`dragged`) or not, once any drop is done: a
+    /// drag from a row that no canvas took, let go close by, opens its file.
+    fn drag_ended(&mut self, dragged: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(Dragging { file, from }) = self.dragging.take() else {
+            return;
+        };
+        if dragged && self.naming.is_none() && opens_as_click(from, at, file.taken.get()) {
+            self.activate(file.path, cx);
+        }
+        cx.notify();
+    }
+
+    /// While a file is dragged from the tree: the button let go anywhere in the window.
+    fn drag_watch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.dragging.as_ref()?;
+        let tree = cx.entity().downgrade();
+        let watch = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let (dragged, at, tree) = (cx.has_active_drag(), event.position, tree.clone());
+                    // After the drop: a canvas has taken the file by then, or nothing has.
+                    cx.defer(move |cx| {
+                        tree.update(cx, |this, cx| this.drag_ended(dragged, at, cx))
+                            .ok();
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+        Some(watch.into_any_element())
     }
 
     fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
@@ -843,6 +920,7 @@ impl Tree {
         let path = entry.path.clone();
         let pointed = entry.clone();
         let dragged = TreeFile::of(entry);
+        let tree = cx.entity().downgrade();
         let renaming = self.naming.as_ref().filter(
             |naming| matches!(&naming.named, Named::Rename(renamed) if *renamed == entry.path),
         );
@@ -902,7 +980,18 @@ impl Tree {
             }))
             // Not while it is renamed: a drag selects the name typed.
             .when_some(dragged.filter(|_| renaming.is_none()), |d, file| {
-                d.on_drag(file, |file, _, _, cx| cx.new(|_| file.clone()))
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, _| {
+                        this.pressed = Some(event.position);
+                    }),
+                )
+                .on_drag(file, move |file, _, window, cx| {
+                    let at = window.mouse_position();
+                    tree.update(cx, |this, cx| this.drag_started(file.clone(), at, cx))
+                        .ok();
+                    cx.new(|_| file.clone())
+                })
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -1287,12 +1376,16 @@ impl Render for Tree {
                     .children(items),
             )
             .children(context)
+            .children(self.drag_watch(cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, TreeFile, list, not_openable, path_text, shown_folders};
+    use super::{
+        CLICK_SLOP, Entry, TreeFile, list, not_openable, opens_as_click, path_text, shown_folders,
+    };
+    use gpui_kit::{Point, px};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -1339,17 +1432,32 @@ mod tests {
             path: PathBuf::from("/garden/shots/wide.png"),
             dir: false,
         };
-        assert_eq!(
-            TreeFile::of(&file),
-            Some(TreeFile {
-                path: PathBuf::from("/garden/shots/wide.png"),
-            })
-        );
+        let dragged = TreeFile::of(&file).unwrap();
+        assert_eq!(dragged.path, PathBuf::from("/garden/shots/wide.png"));
+        assert!(!dragged.taken.get());
+        // The canvas it is dropped onto says so, to every copy of it.
+        dragged.clone().take();
+        assert!(dragged.taken.get());
         let folder = Entry {
             path: PathBuf::from("/garden/shots"),
             dir: true,
         };
         assert_eq!(TreeFile::of(&folder), None);
+    }
+
+    #[test]
+    fn a_drag_let_go_close_by_on_no_canvas_is_a_click() {
+        let at = |x: f32, y: f32| Point { x: px(x), y: px(y) };
+        let from = at(100., 50.);
+        // A hand that shakes: within 8 px, the file opens.
+        assert!(opens_as_click(from, at(103., 54.), false));
+        assert!(opens_as_click(from, at(100. + CLICK_SLOP, 50.), false));
+        assert!(opens_as_click(from, from, false));
+        // Further: a drag let go elsewhere, nothing opens.
+        assert!(!opens_as_click(from, at(106., 56.), false));
+        assert!(!opens_as_click(from, at(100., 80.), false));
+        // Dropped onto a canvas, however close: the card it made is enough.
+        assert!(!opens_as_click(from, at(101., 50.), true));
     }
 
     #[test]
