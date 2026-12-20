@@ -609,7 +609,7 @@ mod tests {
         let mut report = Report::default();
         let drawn = Op::add_stroke(stroke.clone());
         drawn.apply(&mut canvas, &mut report);
-        assert_eq!(canvas.strokes(), [stroke.clone()]);
+        assert_eq!(canvas.strokes(), std::slice::from_ref(&stroke));
         let after_draw = canvas.clone();
         let moved = Op::move_stroke(&canvas, "s", 40., 30.).unwrap();
         // Its place only: the points follow.

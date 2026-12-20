@@ -2223,7 +2223,7 @@ mod tests {
             "{text}"
         );
         let read = Canvas::read(&text);
-        assert_eq!(read.strokes(), [stroke.clone()]);
+        assert_eq!(read.strokes(), std::slice::from_ref(&stroke));
         let back = read.stroke("s").unwrap();
         assert_eq!(back.size(), Some(crate::pen::SIZE));
         assert_eq!(back.color(), Some(Color::Preset(1)));
