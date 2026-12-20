@@ -5187,10 +5187,8 @@ impl CanvasView {
                 .and_then(|root| model::relative(root, &std::path::absolute(&path).ok()?));
             match (preview, named) {
                 (Preview::Image(picture, image), Some(named)) => {
-                    // The file as the board will hold it for its card.
-                    let held = folder
-                        .as_deref()
-                        .map_or_else(|| path.clone(), |folder| model::resolve(folder, &named));
+                    // The file as the board will hold it for its card: found as `card` finds it.
+                    let held = found(self.file.root.as_ref(), &named);
                     let most = document::IMAGES_MOST;
                     match self
                         .files
@@ -5976,6 +5974,19 @@ mod tests {
             }
         );
         assert_eq!(file.cards[0].background, Some(vault.join("img/bg.png")));
+        // A file dropped is named from the root, and counted against the images' room under the
+        // path its card then holds, whatever path it was dropped by.
+        let dropped = vault.join("boards/../notes/./a.md");
+        let named = crate::canvas::relative(&vault, &dropped).unwrap();
+        assert_eq!(named, "notes/a.md");
+        assert_eq!(
+            super::found(file.root.as_ref(), &named),
+            vault.join("notes/a.md")
+        );
+        assert_eq!(
+            card.path.as_deref(),
+            Some(vault.join("notes/a.md").as_path())
+        );
         // A card written from the canvas's folder before: still found there.
         std::fs::create_dir_all(vault.join("boards/notes")).unwrap();
         std::fs::write(vault.join("boards/notes/a.md"), "# A").unwrap();
