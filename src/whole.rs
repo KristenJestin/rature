@@ -1,6 +1,8 @@
 //! The whole note selected, by `Ctrl-a` in a block being edited: what it holds, and what the
 //! keys that follow do with it, free of GPUI. The reader carries out what is decided here.
 
+use crate::list;
+
 /// A key pressed while the whole note is selected, as the block being edited tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -121,6 +123,29 @@ impl Replaced {
     }
 }
 
+/// How the line typed over the whole note is edited.
+#[allow(dead_code)]
+#[derive(Debug, PartialEq)]
+pub enum Typed {
+    Paragraph,
+    /// A list's item, the caret at `caret` in its text.
+    Item {
+        caret: usize,
+    },
+}
+
+/// How `line`, typed or pasted over the whole note, is edited: as a list's item when it reads
+/// as one, else as the paragraph it is. `caret` is where the caret stands in the line: in the
+/// item it stays right after what was typed, so that typing goes on there.
+#[allow(dead_code)]
+pub fn typed(line: &str, caret: usize) -> Typed {
+    if !list::is_item(line) {
+        return Typed::Paragraph;
+    }
+    let _ = caret;
+    Typed::Item { caret: 0 }
+}
+
 /// `now` with the block `original` in it replaced by `text`, when it is found there once. An
 /// empty `original` is an empty page: `text` is then the whole file, while it is still empty.
 pub fn spliced(now: &str, original: &str, text: &str) -> Option<String> {
@@ -233,6 +258,61 @@ mod tests {
         assert_eq!(replaced.undo("- \n"), None);
         replaced.retype("- \n".into());
         assert_eq!(replaced.undo("- \n").as_deref(), Some(NOTE));
+    }
+
+    /// The note once `text` is typed in the item that `line`, a bullet's typed over the note,
+    /// is edited as, the caret where `typed` puts it.
+    fn typed_in_item(line: &str, caret: usize, text: &str) -> String {
+        let Typed::Item { caret: at } = typed(line, caret) else {
+            panic!("{line:?} is edited as a list's item");
+        };
+        let mut item = line
+            .strip_prefix("- ")
+            .expect("a bullet's line")
+            .to_string();
+        item.insert_str(at, text);
+        whole_file(&format!("- {item}"))
+    }
+
+    #[test]
+    fn a_line_typed_over_the_note_and_made_a_list_keeps_what_is_typed_then_undoes_it() {
+        // Ctrl-a, "-": the note is replaced by a paragraph.
+        let Effect::Replace { mut replaced, .. } =
+            selected().key(&Key::Replace("-".into()), BLOCKS)
+        else {
+            panic!("typing replaces the note");
+        };
+        assert_eq!(typed("-", 1), Typed::Paragraph);
+        // " ": an item, edited as one at once, its text empty; written as it is.
+        assert_eq!(typed("- ", 2), Typed::Item { caret: 0 });
+        replaced.retype("- \n".into());
+        // "milk" typed in it: the note is "- milk".
+        let note = typed_in_item("- ", 2, "milk");
+        assert_eq!(note, "- milk\n");
+        // The first Ctrl-z undoes the typing in the item: the note is not brought back over it.
+        assert_eq!(replaced.undo(&note), None);
+        // The next, with the item as it was made, brings the note back.
+        assert_eq!(replaced.undo("- \n").as_deref(), Some(NOTE));
+    }
+
+    #[test]
+    fn an_item_pasted_over_the_note_keeps_the_caret_after_it() {
+        // Ctrl-a, "- milk" pasted: an item at once, the caret after "milk".
+        let Effect::Replace { replaced, .. } =
+            selected().key(&Key::Replace("- milk".into()), BLOCKS)
+        else {
+            panic!("a paste replaces the note");
+        };
+        assert_eq!(replaced.after(), "- milk\n");
+        assert_eq!(typed("- milk", 6), Typed::Item { caret: 4 });
+        // "shake" typed: "- milkshake", never "- hakemilks".
+        assert_eq!(typed_in_item("- milk", 6, "shake"), "- milkshake\n");
+        // Typed while it was still a paragraph, then made an item: the caret stays after it.
+        assert_eq!(typed("- milks", 7), Typed::Item { caret: 5 });
+        assert_eq!(typed("milk", 4), Typed::Paragraph);
+        // Typed before the bullet, "- " made it an item: the caret is at the text's start.
+        assert_eq!(typed("- milk", 2), Typed::Item { caret: 0 });
+        assert_eq!(typed("1. [ ] milk", 11), Typed::Item { caret: 4 });
     }
 
     #[test]
