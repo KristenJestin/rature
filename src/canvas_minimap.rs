@@ -1,40 +1,207 @@
 //! The minimap: the whole canvas in small, in a corner of its board, each card a block in its
 //! colour and the part the board shows as a frame; a press in it moves the camera there, a drag
-//! goes on moving it. Its geometry is free of GPUI.
-// Stubs until the board uses them.
-#![cfg_attr(not(test), allow(dead_code))]
+//! goes on moving it. Its geometry is free of GPUI; the board paints it in one element
+//! ([`painted`]), every card a quad of it, whatever their number.
 
-use crate::canvas_view::{Area, Camera};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
+use gpui_design_system::Palette;
+use gpui_kit::*;
+
+use crate::canvas_view::{Area, Camera, CanvasFile, CardKind, tint};
 
 /// The minimap's size on screen, whatever the board's.
 pub const WIDTH: f32 = 200.;
 pub const HEIGHT: f32 = 140.;
 /// The room inside it, around the canvas drawn.
 pub const PAD: f32 = 8.;
+/// How far it stands from the board's bottom right corner.
+pub const INSET: f32 = 16.;
 
-/// The part of the canvas the minimap draws.
-pub fn extent(_all: Option<Area>, seen: Area) -> Area {
-    seen
+/// The part of the canvas the minimap draws: everything on the board, `all`, and what the board
+/// shows, `seen`, so that the frame of the view never falls outside it.
+pub fn extent(all: Option<Area>, seen: Area) -> Area {
+    all.map_or(seen, |all| all.union(seen))
 }
 
-/// How `extent` is drawn in a minimap `width` by `height`.
-pub fn fit(_extent: Area, _width: f32, _height: f32) -> Option<Camera> {
-    None
+/// How `extent` is drawn in a minimap `width` by `height`: a camera onto it at the zoom that
+/// holds it whole with [`PAD`] around, in the middle, one zoom both ways so that its aspect is
+/// kept; a point drawn as one pixel of the canvas. `None` for an extent past what an `f32`
+/// holds: no minimap rather than one that sends the camera to infinity.
+pub fn fit(extent: Area, width: f32, height: f32) -> Option<Camera> {
+    let room = |side: f32| (side - 2. * PAD).max(1.);
+    let zoom = (room(width) / extent.width.max(1.)).min(room(height) / extent.height.max(1.));
+    let map = Camera {
+        x: extent.x + extent.width / 2. - width / (2. * zoom),
+        y: extent.y + extent.height / 2. - height / (2. * zoom),
+        zoom,
+    };
+    let finite = [
+        extent.x,
+        extent.y,
+        extent.width,
+        extent.height,
+        map.x,
+        map.y,
+        zoom,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    (finite && zoom > 0.).then_some(map)
 }
 
-/// Whether everything on the board, `all`, is in sight in `seen`.
-pub fn fits(_all: Option<Area>, _seen: Area) -> bool {
-    true
+/// Whether everything on the board, `all`, is in sight in `seen`, what the board shows: an empty
+/// board is.
+pub fn fits(all: Option<Area>, seen: Area) -> bool {
+    all.is_none_or(|all| {
+        seen.x <= all.x
+            && seen.y <= all.y
+            && all.x + all.width <= seen.x + seen.width
+            && all.y + all.height <= seen.y + seen.height
+    })
 }
 
-/// Whether the minimap is shown.
-pub fn shown(_asked: Option<bool>, _all: Option<Area>, _seen: Area) -> bool {
-    false
+/// Whether the minimap is shown: as `o` `asked`, else only while the whole board is not in
+/// sight, when there is something to find on it.
+pub fn shown(asked: Option<bool>, all: Option<Area>, seen: Area) -> bool {
+    asked.unwrap_or_else(|| !fits(all, seen))
 }
 
-/// The camera once the minimap `map` was pressed at `at`.
-pub fn pressed(camera: Camera, _map: Camera, _at: (f32, f32), _width: f32, _height: f32) -> Camera {
-    camera
+/// The camera once the minimap, drawn by `map`, was pressed at `at` in it, on a board `width` by
+/// `height`: centred on the canvas's point under the pointer, at the zoom it had.
+pub fn pressed(camera: Camera, map: Camera, at: (f32, f32), width: f32, height: f32) -> Camera {
+    let (x, y) = map.to_canvas(at.0, at.1);
+    Camera {
+        x: x - width / (2. * camera.zoom),
+        y: y - height / (2. * camera.zoom),
+        zoom: camera.zoom,
+    }
+}
+
+/// What the board keeps of its minimap between frames.
+#[derive(Default)]
+pub struct Minimap {
+    /// `o`'s choice, kept while the board shows its canvas; none until then, the minimap shown
+    /// only while the whole board is not in sight.
+    pub asked: Option<bool>,
+    /// How the minimap drew the canvas when the pointer pressed it, kept while it drags: the
+    /// frame the drag moves widens the extent, which would slide the map under the pointer.
+    pub held: Option<Camera>,
+    /// Each card's place and colour, worked out once rather than at each frame.
+    made: Option<Made>,
+}
+
+/// Each card's place and colour, as the minimap draws it.
+pub type Blocks = Rc<Vec<(Area, Hsla)>>;
+
+/// The blocks, and the file and the colours they were made from.
+struct Made {
+    /// Not kept alive by them: the board replaces its file whenever a card changes.
+    file: Weak<CanvasFile>,
+    colors: [Hsla; 5],
+    blocks: Blocks,
+}
+
+impl Minimap {
+    /// Each card of `file` as the minimap draws it, groups first: its place, and its colour in
+    /// `p`, a group's faint.
+    pub fn blocks(&mut self, file: &Arc<CanvasFile>, p: &Palette) -> Blocks {
+        // What `tint` and the blocks without a colour are made of.
+        let colors = [p.fail, p.wait, p.ok, p.mute, p.line2];
+        if let Some(made) = &self.made
+            && made.file.as_ptr() == Arc::as_ptr(file)
+            && made.colors == colors
+        {
+            return Rc::clone(&made.blocks);
+        }
+        let blocks: Blocks = Rc::new(
+            file.cards
+                .iter()
+                .map(|card| {
+                    let color = card.tint.map(|t| tint(p, t));
+                    let color = match card.kind {
+                        CardKind::Group => color.map_or(p.line2.opacity(0.35), |c| c.opacity(0.2)),
+                        _ => color.map_or(p.mute.opacity(0.75), |c| c.opacity(0.85)),
+                    };
+                    (card.area, color)
+                })
+                .collect(),
+        );
+        self.made = Some(Made {
+            file: Arc::downgrade(file),
+            colors,
+            blocks: Rc::clone(&blocks),
+        });
+        blocks
+    }
+}
+
+/// The minimap as `map` draws it, filling the element: the cards' `blocks`, the cards `found` by
+/// the search, and the frame of what the board shows, `seen`; painted in one element, never one
+/// per card.
+pub fn painted(
+    map: Camera,
+    blocks: Blocks,
+    found: Rc<Vec<Area>>,
+    seen: Area,
+    p: &Palette,
+) -> AnyElement {
+    let (ground, line, mark) = (p.card, p.line2, p.wait);
+    // The theme's accent, or its blue when the accent is grey: as the selection is.
+    let frame = crate::kit::link(p);
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |area: Area| {
+                let a = map.on_screen(area);
+                Bounds::new(
+                    bounds.origin + point(px(a.x), px(a.y)),
+                    size(px(a.width.max(1.)), px(a.height.max(1.))),
+                )
+            };
+            let clear = hsla(0., 0., 0., 0.);
+            window.paint_quad(quad(
+                bounds,
+                px(8.),
+                ground,
+                px(1.),
+                line,
+                BorderStyle::Solid,
+            ));
+            for &(area, color) in blocks.iter() {
+                window.paint_quad(quad(
+                    at(area),
+                    px(1.),
+                    color,
+                    px(0.),
+                    clear,
+                    BorderStyle::Solid,
+                ));
+            }
+            for &area in found.iter() {
+                window.paint_quad(quad(
+                    at(area),
+                    px(1.),
+                    mark.opacity(0.6),
+                    px(1.),
+                    mark,
+                    BorderStyle::Solid,
+                ));
+            }
+            window.paint_quad(quad(
+                at(seen),
+                px(2.),
+                frame.opacity(0.1),
+                px(1.5),
+                frame,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
 }
 
 #[cfg(test)]

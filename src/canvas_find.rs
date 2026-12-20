@@ -2,62 +2,168 @@
 //! its path as the canvas writes it, a group by its label, a link card by its address; whatever
 //! their case, as the note's search finds its blocks. The board keeps a [`Find`], worked out
 //! again when the query or the file changes, never per frame.
-// Stubs until the board uses them.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::rc::Rc;
 
-use crate::canvas_view::Card;
+use crate::canvas_view::{Area, Card, CardKind};
 
-/// Before or after in the board's order.
-pub fn board_order(_a: &Card, _b: &Card) -> Ordering {
-    Ordering::Equal
+/// Whether `card` holds `query`, lowercased: a text card in the text it shows, block by block as
+/// a note is searched, its Markdown's marks left out; a file card in its path as the canvas
+/// writes it, which is what the card shows, so that its name and its folder both find it; a
+/// group in its label; a link card in its address. A node of a type the board does not know
+/// holds nothing.
+pub fn holds(card: &Card, query: &str) -> bool {
+    match &card.kind {
+        CardKind::Text(doc) => doc.texts.iter().any(|text| text.contains(query)),
+        CardKind::File(_) | CardKind::Group | CardKind::Link => {
+            card.title.to_lowercase().contains(query)
+        }
+        CardKind::Other => false,
+    }
 }
 
-/// The cards of `cards` holding `query`, by their place in it, in the board's order.
-pub fn matches(_cards: &[Card], _query: &str) -> Vec<usize> {
-    Vec::new()
+/// Before or after in the board's order: as the board is read, by the top left corners, top to
+/// bottom, then left to right; two cards at one place in the canvas's order. The canvas's own
+/// order is when the cards were made, which `n` would jump around the board by.
+pub fn board_order(a: &Card, b: &Card) -> Ordering {
+    a.area
+        .y
+        .total_cmp(&b.area.y)
+        .then(a.area.x.total_cmp(&b.area.x))
+        .then(a.index.cmp(&b.index))
 }
 
-/// The match after `at` (or before it), among `count`, round the end.
-pub fn step(_at: Option<usize>, _count: usize, _forward: bool) -> Option<usize> {
-    None
+/// The cards of `cards` holding `query`, whatever its case, by their place in it, in the board's
+/// order; none for an empty query.
+pub fn matches(cards: &[Card], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<usize> = (0..cards.len())
+        .filter(|&i| holds(&cards[i], &query))
+        .collect();
+    found.sort_by(|&a, &b| board_order(&cards[a], &cards[b]));
+    found
+}
+
+/// The match after `at` (or before it), among `count`, round the end; from none, the first (or
+/// the last). None without a match.
+pub fn step(at: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match (at.map(|at| at.min(last)), forward) {
+        (None, true) => 0,
+        (None, false) => last,
+        (Some(at), true) => (at + 1) % count,
+        (Some(at), false) => (at + last) % count,
+    })
 }
 
 /// The search of a board: what it looks for, the cards found, the one the camera went to.
 #[derive(Default)]
-pub struct Find {}
+pub struct Find {
+    /// What is looked for, lowercased; empty when nothing is.
+    query: String,
+    /// The cards found, in the board's order.
+    found: Vec<Found>,
+    /// The same, by their node's index: what the board marks them by.
+    marked: HashSet<usize>,
+    /// Where they are on the canvas: what the minimap marks.
+    areas: Rc<Vec<Area>>,
+    /// The match the camera went to last, by its place in `found`.
+    at: Option<usize>,
+}
+
+/// A card found.
+struct Found {
+    /// Its place in the file's cards.
+    place: usize,
+    /// Its node's index.
+    node: usize,
+    /// Its node's id: what it is found by again once the file is read again, its index moving
+    /// when a node before it goes.
+    id: String,
+}
 
 impl Find {
-    /// Looks for `query` among `cards`.
-    pub fn set(&mut self, _query: &str, _cards: &[Card]) {}
+    /// Looks for `query` among `cards`, whatever its case; `n` then starts from the first match.
+    pub fn set(&mut self, query: &str, cards: &[Card]) {
+        self.query = query.to_lowercase();
+        self.at = None;
+        self.find(cards);
+    }
 
-    /// The file read again: its cards found again.
-    pub fn refresh(&mut self, _cards: &[Card]) {}
+    /// The file read again, its `cards` searched again: `n` goes on from the card the camera
+    /// went to, while it is still found.
+    pub fn refresh(&mut self, cards: &[Card]) {
+        let before = std::mem::take(&mut self.found);
+        let id = self
+            .at
+            .and_then(|at| before.get(at))
+            .map(|found| found.id.as_str())
+            .filter(|id| !id.is_empty());
+        self.find(cards);
+        self.at = id.and_then(|id| self.found.iter().position(|found| found.id == id));
+    }
+
+    fn find(&mut self, cards: &[Card]) {
+        self.found = matches(cards, &self.query)
+            .into_iter()
+            .map(|place| Found {
+                place,
+                node: cards[place].index,
+                id: cards[place].id.clone(),
+            })
+            .collect();
+        self.marked = self.found.iter().map(|found| found.node).collect();
+        self.areas = Rc::new(
+            self.found
+                .iter()
+                .map(|found| cards[found.place].area)
+                .collect(),
+        );
+    }
 
     /// What is looked for, lowercased; none when nothing is.
     pub fn query(&self) -> Option<&str> {
-        None
+        (!self.query.is_empty()).then_some(self.query.as_str())
     }
 
     /// How many cards are found.
     pub fn count(&self) -> usize {
-        0
+        self.found.len()
     }
 
-    /// Enter: the first match (or the last).
-    pub fn first(&mut self, _forward: bool) -> Option<usize> {
-        None
+    /// Where the cards found are on the canvas.
+    pub fn areas(&self) -> Rc<Vec<Area>> {
+        Rc::clone(&self.areas)
     }
 
-    /// `n` (or `Shift-N`): the next match (or the one before).
-    pub fn step(&mut self, _forward: bool) -> Option<usize> {
-        None
+    /// Enter: the first match (or the last), by its card's place in the file's cards.
+    pub fn first(&mut self, forward: bool) -> Option<usize> {
+        self.go(step(None, self.found.len(), forward))
+    }
+
+    /// `n` (or `Shift-N`): the match after the one the camera went to (or before it), round the
+    /// end, by its card's place in the file's cards.
+    pub fn step(&mut self, forward: bool) -> Option<usize> {
+        self.go(step(self.at, self.found.len(), forward))
+    }
+
+    fn go(&mut self, at: Option<usize>) -> Option<usize> {
+        let place = self.found.get(at?)?.place;
+        self.at = at;
+        Some(place)
     }
 
     /// Whether `card` is found, and whether it is the match the camera went to.
-    pub fn marks(&self, _card: &Card) -> Option<bool> {
-        None
+    pub fn marks(&self, card: &Card) -> Option<bool> {
+        let current = self.at.and_then(|at| self.found.get(at));
+        self.marked
+            .contains(&card.index)
+            .then(|| current.is_some_and(|found| found.node == card.index))
     }
 }
 
