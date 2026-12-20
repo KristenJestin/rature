@@ -1,5 +1,6 @@
-//! The files a canvas's file cards show. A card's path is found from the canvas's folder
-//! ([`crate::canvas::resolve`]); its file is read off the main thread, a Markdown file parsed
+//! The files a canvas's file cards show. A card's path is found from the vault's root, else the
+//! canvas's folder ([`crate::canvas::CardRoot`]); its file is read off the main thread, a
+//! Markdown file parsed
 //! with its links checked from its own folder, and cut to the heading the card's `subpath`
 //! names; of an image (png, jpeg, svg), its bytes, read once and checked as a page's images are
 //! ([`checked`]), and its size: GPUI is only ever given those bytes, never the path. The board
