@@ -51,7 +51,7 @@ use futures::StreamExt as _;
 
 use crate::canvas::{self as model, Canvas, Color, Edge, End, Node, NodeKind, Problem, Rect};
 use crate::canvas_board::{self, Board, Saved, Written};
-use crate::canvas_changes::{self, BoardChanges, OnBoard};
+use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
 use crate::canvas_grid as grid;
@@ -871,6 +871,10 @@ pub struct CanvasView {
     flight: Option<Flight>,
     /// Cards asked to be shown before the board was laid out, or read: framed once they are.
     showing: Option<Vec<String>>,
+    /// The comparisons of the file read again for its fresh cards, asked for off the main thread;
+    /// the last of them when the changes were last read: those asked for before light nothing.
+    fresh_asked: u64,
+    fresh_forgotten: u64,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1108,6 +1112,8 @@ impl CanvasView {
             touched: None,
             flight: None,
             showing: None,
+            fresh_asked: 0,
+            fresh_forgotten: 0,
         };
         view.set_file(file, cx);
         view
@@ -1125,21 +1131,10 @@ impl CanvasView {
         if cx.global::<Config>().changes && !cx.reduce_motion() {
             self.changes.arrived(&self.file, &file, now);
         }
-        // As the board showed it: what it had not written yet replayed on the file.
-        let disk_before = Arc::clone(&self.file.canvas);
-        let board_before = self
-            .edits
-            .board
-            .as_ref()
-            .map(|board| board.canvas().clone());
+        let read = Arc::clone(&self.file.canvas);
         self.file = file;
-        self.read_again(cx);
-        let before = board_before.as_ref().unwrap_or(&*disk_before);
-        let fresh = fresh_cards(before, self.edits.board.as_ref(), &self.file.canvas);
-        if !fresh.is_empty() {
-            self.changes.freshen(&fresh, now);
-            self.follow_to(&fresh, now, cx);
-        }
+        let (before, after) = self.read_again(read, cx);
+        self.compare_fresh(before, after, cx);
         // Asked for before the file held them: framed now, or never.
         if let Some(bounds) = self.bounds
             && let Some(ids) = self.showing.take()
@@ -1189,6 +1184,42 @@ impl CanvasView {
     /// The changes are read: no card is fresh any more.
     pub fn forget_fresh(&mut self, cx: &mut Context<Self>) {
         self.changes.forget_fresh();
+        self.fresh_forgotten = self.fresh_asked;
+        cx.notify();
+    }
+
+    /// The cards an outside write added or changed, from what the board showed `before` the
+    /// file was read again to what it shows `after`: compared off the main thread, then lit. Each
+    /// comparison lights its cards, one overtaken by a newer too, since the newer one starts from
+    /// a board that has them already; only the newest moves the camera.
+    fn compare_fresh(&mut self, before: Replayed, after: Replayed, cx: &mut Context<Self>) {
+        // The board just shown, from the file it was read from: nothing can be fresh.
+        if Arc::ptr_eq(&before.read, &after.read) && before.ops == after.ops {
+            return;
+        }
+        self.fresh_asked += 1;
+        let asked = self.fresh_asked;
+        let work = cx
+            .background_executor()
+            .spawn(async move { canvas_changes::fresh(&before, &after) });
+        cx.spawn(async move |this, cx| {
+            let fresh = work.await;
+            this.update(cx, |this, cx| this.freshened(fresh, asked, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The cards `fresh`, from the comparison `asked`, lit, and followed by the camera.
+    fn freshened(&mut self, fresh: Vec<String>, asked: u64, cx: &mut Context<Self>) {
+        if fresh.is_empty() || asked <= self.fresh_forgotten {
+            return;
+        }
+        let now = cx.background_executor().now();
+        self.changes.freshen(&fresh, now);
+        if asked == self.fresh_asked {
+            self.follow_to(&fresh, now, cx);
+        }
         cx.notify();
     }
 
@@ -2340,19 +2371,22 @@ impl CanvasView {
         }
     }
 
-    /// The file read again: what is not written yet replayed on it.
-    fn read_again(&mut self, cx: &mut Context<Self>) {
+    /// The file read again, where it was `read` before: what is not written yet replayed on it.
+    /// What the board showed before and shows now, for [`canvas_changes::fresh`].
+    fn read_again(&mut self, read: Arc<Canvas>, cx: &mut Context<Self>) -> (Replayed, Replayed) {
+        let disk = Arc::clone(&self.file.canvas);
         let Some(board) = &mut self.edits.board else {
             self.show_held();
-            return;
+            return (Replayed::read(read), Replayed::read(disk));
         };
-        board.refreshed((*self.file.canvas).clone());
+        let shown = read_into(board, read, disk);
         self.show_board();
         self.show_texts(cx);
         self.sync_typing(cx);
         if std::mem::take(&mut self.edits.stalled) {
             self.save(cx);
         }
+        shown
     }
 
     /// The cards where the canvas being edited has them (the file's, before any edit), those it
@@ -2597,11 +2631,20 @@ fn write_now(board: &mut Board) -> Option<io::Result<Saved>> {
     (!board.pending().is_empty()).then(|| board.save())
 }
 
-/// The cards the file read again added or changed that the board did not: as the board shows
-/// it now against how it showed it `before`, what it has not written yet replayed on both, so
-/// that its own changes, written or not, cancel out; with no board, the file read (`disk`).
-fn fresh_cards(before: &Canvas, board: Option<&Board>, disk: &Canvas) -> Vec<String> {
-    canvas_changes::outside(before, board.map_or(disk, Board::canvas))
+/// The file `disk` read again by `board`, which last read `read`: what it showed before, `read`
+/// with its own operations since; what it shows now, `disk` with those not written yet. Never
+/// the text a write of its own took back, which may hold another program's change already.
+fn read_into(board: &mut Board, read: Arc<Canvas>, disk: Arc<Canvas>) -> (Replayed, Replayed) {
+    let before = Replayed {
+        read,
+        ops: board.since_read().to_vec(),
+    };
+    board.refreshed((*disk).clone());
+    let after = Replayed {
+        read: disk,
+        ops: board.pending().to_vec(),
+    };
+    (before, after)
 }
 
 /// What a write made as the board is left says when it could not write: what was not written
@@ -6334,15 +6377,16 @@ mod tests {
 #[cfg(test)]
 mod typing_tests {
     use super::{
-        Camera, CanvasFile, Hit, fresh_cards, hit, new_card, text_waits, told, typing_ops,
-        write_now,
+        Camera, CanvasFile, Hit, hit, new_card, read_into, text_waits, told, typing_ops, write_now,
     };
     use crate::canvas::{self, Canvas, NodeKind};
     use crate::canvas_board::{Board, Saved};
+    use crate::canvas_changes::{Replayed, fresh};
     use crate::canvas_ops::{Op, Report};
     use serde_json::Value;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// A card `a` whose text is `A`.
     const ONE: &str = r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100}],"edges":[]}"#;
@@ -6409,57 +6453,107 @@ mod typing_tests {
         assert_eq!(hit(&made.cards, camera, 0., None, x, y), Hit::Card(id));
     }
 
+    /// Another program adds a text card `id` at `y` to the canvas at `path`, as `rature canvas
+    /// edit` would.
+    fn add_from_outside(path: &PathBuf, id: &str, y: f64) {
+        let mut theirs = on_disk(path);
+        let rect = canvas::Rect {
+            x: 0.,
+            y,
+            width: 200.,
+            height: 100.,
+        };
+        Op::add_node(canvas::Node::new_text(id, id, rect))
+            .apply(&mut theirs, &mut Report::default());
+        fs::write(path, theirs.write().unwrap()).unwrap();
+    }
+
+    /// The file at `path` read again by `board`, which last read `read`: the cards fresh, and
+    /// what it read now.
+    fn read_again(
+        board: &mut Board,
+        read: Arc<Canvas>,
+        path: &PathBuf,
+    ) -> (Vec<String>, Arc<Canvas>) {
+        let disk = Arc::new(on_disk(path));
+        let (before, after) = read_into(board, read, Arc::clone(&disk));
+        (fresh(&before, &after), disk)
+    }
+
     #[test]
     fn an_outside_write_freshens_its_cards_and_the_boards_own_writes_nothing() {
         let (folder, path) = canvas_file("view-fresh");
         let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let read = Arc::new(on_disk(&path));
         // The user moves `a`, not written yet.
         board.edit(Op::move_node(board.canvas(), "a", 40., 0.).unwrap());
         // Another program rewords `a` and adds `b`, as `rature canvas edit` would.
         let mut theirs = on_disk(&path);
-        let rect = canvas::Rect {
-            x: 0.,
-            y: 300.,
-            width: 200.,
-            height: 100.,
-        };
-        let mut ops = typing_ops(&theirs, "a", "A from outside");
-        ops.push(Op::add_node(canvas::Node::new_text("b", "B", rect)));
-        for op in ops {
+        for op in typing_ops(&theirs, "a", "A from outside") {
             op.apply(&mut theirs, &mut Report::default());
         }
         fs::write(&path, theirs.write().unwrap()).unwrap();
+        add_from_outside(&path, "b", 300.);
         // Read again: its cards are fresh, the user's move is not, and is kept.
-        let before = board.canvas().clone();
-        let disk = on_disk(&path);
-        board.refreshed(disk.clone());
-        assert_eq!(fresh_cards(&before, Some(&board), &disk), ["a", "b"]);
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["a", "b"]);
         let a = board.canvas().node("a").unwrap();
         assert_eq!(
             (a.rect().unwrap().x, a.text()),
             (40., Some("A from outside"))
         );
         // Without a board, the file as shown against the file read.
-        assert_eq!(fresh_cards(&Canvas::read(ONE), None, &disk), ["a", "b"]);
+        let shown = Replayed::read(Arc::new(Canvas::read(ONE)));
+        assert_eq!(
+            fresh(&shown, &Replayed::read(Arc::clone(&read))),
+            ["a", "b"]
+        );
         // The board writes the move: read again, nothing is fresh.
-        let before = board.canvas().clone();
         write_now(&mut board).unwrap().unwrap();
-        let disk = on_disk(&path);
-        assert_eq!(disk.node("a").unwrap().rect().unwrap().x, 40.);
-        board.refreshed(disk.clone());
-        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        assert_eq!(on_disk(&path).node("a").unwrap().rect().unwrap().x, 40.);
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
         // Read while its write runs, as the watch tells of it before the write ends: nothing.
         board.edit(Op::move_node(board.canvas(), "b", 0., 400.).unwrap());
-        let before = board.canvas().clone();
         let written = board.writing().run().unwrap();
-        let disk = on_disk(&path);
-        assert_eq!(disk.node("b").unwrap().rect().unwrap().y, 400.);
-        board.refreshed(disk.clone());
-        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        assert_eq!(on_disk(&path).node("b").unwrap().rect().unwrap().y, 400.);
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
         assert!(matches!(board.written(written), Saved::Done { .. }));
-        let disk = on_disk(&path);
-        board.refreshed(disk.clone());
-        assert!(fresh_cards(&before, Some(&board), &disk).is_empty());
+        let (fresh_now, _) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_card_added_from_outside_is_fresh_whenever_the_board_s_write_ends() {
+        let (folder, path) = canvas_file("view-fresh-written");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let read = Arc::new(on_disk(&path));
+        // The user moves `a`; just before its write runs, another program adds `b`, and the
+        // write replays the move on a file that has it.
+        board.edit(Op::move_node(board.canvas(), "a", 40., 0.).unwrap());
+        let writing = board.writing();
+        add_from_outside(&path, "b", 300.);
+        let written = writing.run().unwrap();
+        // The write ends before the file is read again: the board takes the text it wrote,
+        // `b` in it, and the reread still finds `b` fresh, never the user's move.
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        assert!(board.canvas().node("b").is_some());
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["b"]);
+        // The file read again while a write runs: `c` added before it, read before it ends.
+        board.edit(Op::move_node(board.canvas(), "a", 80., 0.).unwrap());
+        let writing = board.writing();
+        add_from_outside(&path, "c", 600.);
+        let written = writing.run().unwrap();
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["c"]);
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        // Read once more as the write ends, as the reader does: nothing new.
+        let (fresh_now, _) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        assert_eq!(on_disk(&path).node("a").unwrap().rect().unwrap().x, 80.);
         let _ = fs::remove_dir_all(&folder);
     }
 

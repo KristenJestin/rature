@@ -474,6 +474,45 @@ pub fn outside(before: &Canvas, after: &Canvas) -> Vec<String> {
         .collect()
 }
 
+/// A canvas as the board showed it: the file as read, with the board's own operations replayed
+/// on it. Owned, for [`fresh`] off the main thread.
+pub struct Replayed {
+    pub read: Arc<Canvas>,
+    pub ops: Vec<Op>,
+}
+
+impl Replayed {
+    /// The file as read, with no board.
+    pub fn read(read: Arc<Canvas>) -> Self {
+        Self {
+            read,
+            ops: Vec::new(),
+        }
+    }
+
+    fn with_ops(&self) -> Option<Canvas> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        let mut canvas = (*self.read).clone();
+        for op in &self.ops {
+            op.apply(&mut canvas, &mut Report::default());
+        }
+        Some(canvas)
+    }
+}
+
+/// The cards a write from outside added or changed: the board as it shows the file read again
+/// (`after`) against how it showed it `before`, so that its own operations, written or not,
+/// cancel out ([`outside`]). The whole canvas is replayed and compared: off the main thread.
+pub fn fresh(before: &Replayed, after: &Replayed) -> Vec<String> {
+    let (was, is) = (before.with_ops(), after.with_ops());
+    outside(
+        was.as_ref().unwrap_or(&*before.read),
+        is.as_ref().unwrap_or(&*after.read),
+    )
+}
+
 /// What the board keeps of the changes: those shown, the change `]c` last framed, the cards
 /// that rise into place, and those fresh from an outside write.
 pub struct OnBoard {
@@ -659,12 +698,13 @@ fn as_read(op: &Op, canvas: &mut Canvas) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoardChanges, FRESH, OnBoard, as_read, outside};
+    use super::{BoardChanges, FRESH, OnBoard, Replayed, as_read, fresh, outside};
     use crate::canvas::{Canvas, NodeChange};
     use crate::canvas_ops::{Op, Report};
     use crate::canvas_view::CanvasFile;
     use crate::diff::Mark;
     use gpui_design_system::Palette;
+    use std::sync::Arc;
     use std::time::Instant;
 
     const READ: &str = r##"{"nodes":[
@@ -812,6 +852,39 @@ mod tests {
         // A field the board does not draw changed: the card is fresh all the same.
         let tagged = READ.replace(r#""text":"B""#, r#""text":"B","tag":1"#);
         assert_eq!(outside(&Canvas::read(READ), &Canvas::read(&tagged)), ["b"]);
+    }
+
+    #[test]
+    fn the_fresh_cards_are_worked_out_off_the_main_thread_the_boards_own_ops_cancelling() {
+        let read = Arc::new(Canvas::read(READ));
+        // The board moved `c` where the write then put it; it wrote that, nothing waits.
+        let moved = Op::move_node(&read, "c", 420., 20.).unwrap();
+        let before = Replayed {
+            read: Arc::clone(&read),
+            ops: vec![moved.clone()],
+        };
+        let after = Replayed::read(Arc::new(Canvas::read(NOW)));
+        // What the view hands over is owned: compared on a thread of its own, the ids back.
+        let ids = std::thread::spawn(move || fresh(&before, &after))
+            .join()
+            .unwrap();
+        assert_eq!(ids, ["a", "d"], "`c` moved by the board is not fresh");
+        // Its move not written yet, replayed on the file read again: the same.
+        let before = Replayed {
+            read: Arc::clone(&read),
+            ops: vec![moved.clone()],
+        };
+        let disk = NOW.replace(r#""x":420,"y":20"#, r#""x":400,"y":0"#);
+        assert_ne!(disk, NOW);
+        let after = Replayed {
+            read: Arc::new(Canvas::read(&disk)),
+            ops: vec![moved],
+        };
+        assert_eq!(fresh(&before, &after), ["a", "d"]);
+        // Without a board, the file as read against the file read again.
+        let before = Replayed::read(read);
+        let after = Replayed::read(Arc::new(Canvas::read(NOW)));
+        assert_eq!(fresh(&before, &after), ["a", "c", "d"]);
     }
 
     #[test]
