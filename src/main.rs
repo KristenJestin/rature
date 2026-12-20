@@ -8,6 +8,7 @@ mod canvas_edges;
 mod canvas_files;
 mod canvas_grid;
 mod canvas_ops;
+mod canvas_sketch;
 mod canvas_view;
 mod config;
 mod diagram;
