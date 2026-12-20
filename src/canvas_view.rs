@@ -49,7 +49,7 @@ use gpui_design_system::{Icon, Palette, icon, palette, toast};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use futures::StreamExt as _;
+use futures::{SinkExt as _, StreamExt as _};
 
 use crate::canvas::{self as model, Canvas, Color, Edge, End, Node, NodeKind, Problem, Rect};
 use crate::canvas_board::{self, Board, Saved, Written};
@@ -1019,19 +1019,49 @@ impl Files {
     }
 
     /// Files read for the reads `asked`, each put in place unless it was asked for again since;
-    /// what GPUI had of it before is let go of. Whether any was put.
-    fn put(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>) -> bool {
+    /// what GPUI had of it before is let go of, unless its bytes are the same. An image that
+    /// would take the images held past `most` bytes ([`document::IMAGES_MOST`]) is refused, as a
+    /// page's is: each is held whole for as long as a card shows it. Whether any was put.
+    fn put(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>, most: u64) -> bool {
         let mut put = false;
-        for (path, preview) in read {
-            if let Some(shown) = self.previews.get_mut(&path)
-                && shown.asked == asked
+        for (path, mut preview) in read {
+            let Some(shown) = self
+                .previews
+                .get(&path)
+                .filter(|shown| shown.asked == asked)
+            else {
+                continue;
+            };
+            let old = drawn(shown.preview.as_ref()).map(|(_, image)| image.id());
+            if let Preview::Image(_, image) = &preview
+                && self.held(&path) + image.bytes().len() as u64 > most
             {
+                preview = Preview::Unread(format!(
+                    "It is not drawn: the images of this canvas take more than {} MiB.",
+                    most / (1024 * 1024)
+                ));
+            }
+            let new = drawn(Some(&preview)).map(|(_, image)| image.id());
+            if let Some(shown) = self.previews.get_mut(&path) {
                 shown.preview = Some(preview);
-                put = true;
+            }
+            put = true;
+            // The same bytes are the same image to GPUI, decoded or drawn already.
+            if old.is_none() || old != new {
                 self.forget(&path);
             }
         }
         put
+    }
+
+    /// The bytes of the images read and held for their cards, but the one at `path`'s.
+    fn held(&self, path: &Path) -> u64 {
+        self.previews
+            .iter()
+            .filter(|(at, _)| at.as_path() != path)
+            .filter_map(|(_, shown)| drawn(shown.preview.as_ref()))
+            .map(|(_, image)| image.bytes().len() as u64)
+            .sum()
     }
 
     /// The files read that the watch on their folders says changed (`paths`): to be read and
@@ -1065,9 +1095,20 @@ impl Files {
         }
     }
 
+    /// The images let go of that no other file still hands GPUI: two files of the same bytes
+    /// are one image to it, which the one still shown keeps.
+    fn letting_go(&mut self) -> Vec<Arc<Image>> {
+        let kept: HashSet<u64> = self.loaded.values().map(|image| image.id()).collect();
+        let mut gone = HashSet::new();
+        self.forgotten
+            .drain(..)
+            .filter(|image| !kept.contains(&image.id()) && gone.insert(image.id()))
+            .collect()
+    }
+
     /// Has `window` let go of what was let go of: the images' decodings, and their textures.
     fn let_go(&mut self, window: &mut Window, cx: &mut App) {
-        for image in self.forgotten.drain(..) {
+        for image in self.letting_go() {
             // GPUI drops a texture only when given the decoding it was made from.
             if let Some(decoded) = image.clone().get_render_image(window, cx) {
                 window.drop_image(decoded).ok();
@@ -4804,7 +4845,9 @@ impl CanvasView {
     /// The files the file cards show now: those not read yet are read, those no card shows any
     /// more let go, and their folders watched.
     fn want_files(&mut self, cx: &mut Context<Self>) {
-        let wanted: HashSet<PathBuf> = self
+        // In the canvas's order: the images read first are those the room is kept for.
+        let mut wanted: HashSet<PathBuf> = HashSet::new();
+        let ordered: Vec<PathBuf> = self
             .file
             .cards
             .iter()
@@ -4812,6 +4855,7 @@ impl CanvasView {
                 CardKind::File(file) => file.path.clone(),
                 _ => card.background.clone(),
             })
+            .filter(|path| wanted.insert(path.clone()))
             .collect();
         let files = &mut self.files;
         files.previews.retain(|path, _| wanted.contains(path));
@@ -4826,10 +4870,9 @@ impl CanvasView {
         for path in &gone {
             files.forget(path);
         }
-        let new: Vec<PathBuf> = wanted
-            .iter()
-            .filter(|path| !files.previews.contains_key(*path))
-            .cloned()
+        let new: Vec<PathBuf> = ordered
+            .into_iter()
+            .filter(|path| !files.previews.contains_key(path))
             .collect();
         if files.watch.is_none() && !wanted.is_empty() {
             files.watch = watch_files(cx);
@@ -4846,34 +4889,40 @@ impl CanvasView {
         self.read_files(new, cx);
     }
 
-    /// Reads `paths` off the main thread, each put in place unless it was asked for again
-    /// meanwhile; what they showed before stays until then.
+    /// Reads `paths` off the main thread, one after the other, each put in place as soon as it
+    /// is read unless it was asked for again meanwhile; what they showed before stays until
+    /// then.
     fn read_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
         let asked = self.files.ask(&paths);
         let ink = render::ink(cx);
-        let work = cx.background_executor().spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let preview = canvas_files::read(&path, &ink);
-                    (path, preview)
-                })
-                .collect::<Vec<_>>()
-        });
+        let (send, mut read) = futures::channel::mpsc::channel(READ_AHEAD);
+        cx.background_executor()
+            .spawn(read_each(paths, ink, send))
+            .detach();
         cx.spawn(async move |this, cx| {
-            let read = work.await;
-            this.update(cx, |this, cx| this.files_read(asked, read, cx))
-                .ok();
+            while let Some(first) = read.next().await {
+                // What was read meanwhile is put in place in the same frame.
+                let mut batch = vec![first];
+                while let Ok(more) = read.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |this, cx| this.files_read(asked, batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
         })
         .detach();
     }
 
     /// Files read off the main thread, for the reads `asked`.
     fn files_read(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>, cx: &mut Context<Self>) {
-        if self.files.put(asked, read) {
+        if self.files.put(asked, read, document::IMAGES_MOST) {
             self.fill_drawn(cx);
             cx.notify();
         }
@@ -5017,14 +5066,12 @@ impl CanvasView {
                 (Preview::Image(picture, _), Some(named)) => images.push((named, picture)),
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
                 (Preview::Image(..), None) => unnamed.push(path),
-                _ => refused.push(path),
+                (Preview::Unread(why), _) => refused.push((path, Some(why))),
+                _ => refused.push((path, None)),
             }
         }
         if !refused.is_empty() {
-            toast(
-                Toast::failure(format!("Not an image it can show: {}", names(&refused))),
-                cx,
-            );
+            toast(Toast::failure(refusals(&refused)), cx);
         }
         if !unnamed.is_empty() {
             toast(
@@ -5056,6 +5103,25 @@ impl CanvasView {
             self.edits.edge = None;
             self.show_texts(cx);
             self.save(cx);
+        }
+    }
+}
+
+/// How many files a card shows are read ahead of the board putting them in place.
+const READ_AHEAD: usize = 2;
+
+/// Reads `paths` as their cards show them, one after the other, each sent as soon as it is read:
+/// the first are drawn while the others are read. `send` holds a few at most, waiting for the
+/// board to take them: an image is held whole until then. Ends when the board lets go.
+async fn read_each(
+    paths: Vec<PathBuf>,
+    ink: String,
+    mut send: futures::channel::mpsc::Sender<(PathBuf, Preview)>,
+) {
+    for path in paths {
+        let preview = canvas_files::read(&path, &ink);
+        if send.send((path, preview)).await.is_err() {
+            break;
         }
     }
 }
@@ -5099,14 +5165,30 @@ pub fn dropped_cards(canvas: &Canvas, at: (f32, f32), images: &[(String, Picture
 fn names(paths: &[PathBuf]) -> String {
     paths
         .iter()
-        .map(|path| {
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|path| name(path))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A file's own name, without its folder.
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// What is said of images dropped that make no card: each named, with why it is not drawn when
+/// that is known (too large, not a regular file...).
+fn refusals(refused: &[(PathBuf, Option<String>)]) -> String {
+    let said: Vec<String> = refused
+        .iter()
+        .map(|(path, why)| match why {
+            Some(why) => format!("{} ({})", name(path), why.trim_end_matches('.')),
+            None => name(path),
+        })
+        .collect();
+    format!("Not an image it can show: {}", said.join(", "))
 }
 
 /// A watch on the folders of a canvas's files, its events read on the board; none when the
@@ -5885,7 +5967,7 @@ mod tests {
             .iter()
             .map(|path| (path.clone(), crate::canvas_files::read(path, "#000000")))
             .collect();
-        assert!(files.put(asked, read));
+        assert!(files.put(asked, read, crate::document::IMAGES_MOST));
     }
 
     #[test]
@@ -5933,9 +6015,10 @@ mod tests {
         let asked = files.ask(&touched);
         let again = || vec![(sky.clone(), canvas_files::read(&sky, "#000000"))];
         // A read asked for before this one is not put in place.
-        assert!(!files.put(asked - 1, again()));
+        let most = crate::document::IMAGES_MOST;
+        assert!(!files.put(asked - 1, again(), most));
         assert!(Arc::ptr_eq(files.card_image(card).unwrap().1, &before));
-        assert!(files.put(asked, again()));
+        assert!(files.put(asked, again(), most));
         // Refused now: drawn neither in the card nor behind the group, said, and what GPUI had
         // of it let go of.
         assert!(files.card_image(card).is_none());
@@ -5949,7 +6032,7 @@ mod tests {
         // Another image: its own bytes, checked.
         std::fs::write(&sky, png(1, 3)).unwrap();
         let asked = files.ask(&touched);
-        assert!(files.put(asked, again()));
+        assert!(files.put(asked, again(), most));
         let (size, image) = files.card_image(card).expect("not drawn again");
         assert_eq!(size, picture(1., 3.));
         assert_eq!(image.bytes(), png(1, 3).as_slice());
@@ -5979,6 +6062,150 @@ mod tests {
         files.forget(&path);
         assert!(files.loaded.is_empty());
         assert_eq!(files.forgotten.len(), 2);
+    }
+
+    /// A png `width` by `height`, as `read` gives it.
+    fn read_png(width: u32, height: u32) -> crate::canvas_files::Preview {
+        use gpui_kit::{Image, ImageFormat};
+        let image = Image::from_bytes(ImageFormat::Png, png(width, height));
+        crate::canvas_files::Preview::Image(
+            picture(width as f32, height as f32),
+            std::sync::Arc::new(image),
+        )
+    }
+
+    #[test]
+    fn the_images_of_a_canvas_past_their_room_are_refused() {
+        use crate::canvas_files::Preview;
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| PathBuf::from(format!("/garden/{name}.png")));
+        // Room for the first two only.
+        let most = (png(2, 1).len() + png(1, 2).len()) as u64;
+        let asked = files.ask(&[a.clone(), b.clone(), c.clone()]);
+        let read = vec![
+            (a.clone(), read_png(2, 1)),
+            (b.clone(), read_png(1, 2)),
+            (c.clone(), read_png(3, 1)),
+        ];
+        assert!(files.put(asked, read, most));
+        let shown = |files: &super::Files, path: &PathBuf| {
+            files.previews[path].preview.clone().expect("not put")
+        };
+        assert!(matches!(shown(&files, &a), Preview::Image(..)));
+        assert!(matches!(shown(&files, &b), Preview::Image(..)));
+        // Not held: said as a page says it, never handed to GPUI.
+        assert!(matches!(
+            shown(&files, &c),
+            Preview::Unread(why) if why.contains("the images of this canvas take more than")
+        ));
+        // Read again, an image takes no more room than it had.
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        assert!(matches!(shown(&files, &a), Preview::Image(..)));
+        // Once a card no longer holds its image, another one has its room.
+        files.previews.remove(&b);
+        let asked = files.ask(std::slice::from_ref(&c));
+        assert!(files.put(asked, vec![(c.clone(), read_png(1, 2))], most));
+        assert!(matches!(shown(&files, &c), Preview::Image(..)));
+    }
+
+    #[test]
+    fn an_image_two_files_share_is_let_go_of_once_neither_shows_it() {
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let (a, b) = (
+            PathBuf::from("/garden/a.png"),
+            PathBuf::from("/garden/b.png"),
+        );
+        let most = crate::document::IMAGES_MOST;
+        let asked = files.ask(&[a.clone(), b.clone()]);
+        // The same bytes under two names: one image to GPUI.
+        let read = vec![(a.clone(), read_png(2, 1)), (b.clone(), read_png(2, 1))];
+        assert!(files.put(asked, read, most));
+        for path in [&a, &b] {
+            let image = super::drawn(files.previews[path].preview.as_ref())
+                .unwrap()
+                .1
+                .clone();
+            files.load(path.clone(), &image);
+        }
+        // Read again with the same bytes: what GPUI has of it stays.
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        assert!(files.loaded.contains_key(&a));
+        assert!(files.letting_go().is_empty());
+        // One file goes: the other still shows the image.
+        files.forget(&a);
+        assert!(files.letting_go().is_empty());
+        assert!(files.forgotten.is_empty());
+        // Both: let go of, once.
+        files.forget(&b);
+        files.forget(&b);
+        assert_eq!(files.letting_go().len(), 1);
+    }
+
+    #[test]
+    fn the_files_are_sent_one_by_one_as_each_is_read_a_few_ahead_at_most() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+        let folder = std::env::temp_dir().join(format!("rature-board-each-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<std::path::PathBuf> = (0..6)
+            .map(|i| {
+                let path = folder.join(format!("{i}.png"));
+                std::fs::write(&path, png(i + 1, 1)).unwrap();
+                path
+            })
+            .collect();
+        let (send, mut read) = futures::channel::mpsc::channel(super::READ_AHEAD);
+        let mut work = std::pin::pin!(super::read_each(paths.clone(), "#000000".into(), send));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Not taken yet: it waits, a few files read ahead, before reading them all.
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+        let mut sent = Vec::new();
+        while let Ok((path, preview)) = read.try_recv() {
+            assert!(matches!(preview, crate::canvas_files::Preview::Image(..)));
+            sent.push(path);
+        }
+        assert!(!sent.is_empty());
+        assert!(sent.len() <= super::READ_AHEAD + 1, "{} ahead", sent.len());
+        assert_eq!(sent, paths[..sent.len()]);
+        // Taken, the others follow, in their order.
+        while work.as_mut().poll(&mut cx).is_pending() {
+            while let Ok((path, _)) = read.try_recv() {
+                sent.push(path);
+            }
+        }
+        while let Ok((path, _)) = read.try_recv() {
+            sent.push(path);
+        }
+        assert_eq!(sent, paths);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_dropped_that_is_not_drawn_is_said_with_why() {
+        let folder = std::env::temp_dir().join(format!("rature-board-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let huge = folder.join("huge.png");
+        let mut bytes = png(2, 1);
+        bytes.resize(crate::formats::LARGEST as usize + 1, 0);
+        std::fs::write(&huge, bytes).unwrap();
+        let crate::canvas_files::Preview::Unread(why) = crate::canvas_files::read(&huge, "#000000")
+        else {
+            panic!("a png larger than 10 MiB read")
+        };
+        let said = super::refusals(&[(huge, Some(why)), (folder.join("notes.png"), None)]);
+        assert!(
+            said.starts_with("Not an image it can show: huge.png ("),
+            "{said}"
+        );
+        assert!(said.contains("too large"), "{said}");
+        assert!(said.ends_with("), notes.png"), "{said}");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

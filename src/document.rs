@@ -535,9 +535,9 @@ pub struct Links {
     room: Cell<u64>,
 }
 
-/// The most bytes a document's images take, all together: each is held whole, up to
-/// [`crate::formats::LARGEST`].
-const IMAGES_MOST: u64 = 256 * 1024 * 1024;
+/// The most bytes a document's images take, all together, or a canvas's: each is held whole,
+/// up to [`crate::formats::LARGEST`].
+pub const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
     pub fn new(folder: PathBuf, anchors: Vec<String>) -> Self {
