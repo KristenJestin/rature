@@ -92,8 +92,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Caret {
     Start,
     End,
-    /// At this offset of the text: where typing goes on in a line made a list's item. A list
-    /// gives it to its first line.
+    /// At this offset of the text: where typing goes on in a line made a list. A list gives it
+    /// to the line it falls on (`list::line_caret`).
     Offset(usize),
     /// Where the block was clicked, in the window.
     At(Point<Pixels>),

@@ -98,11 +98,18 @@ impl ListEdit {
             })
             .collect();
         let last = parsed.len().saturating_sub(1);
+        let offset = match caret {
+            Caret::Offset(at) => Some(line_caret(&source, at)),
+            _ => None,
+        };
         for (ix, (blank, (indent, bullet, task, text))) in parsed.into_iter().enumerate() {
             let at = match caret {
                 Caret::At(position) | Caret::Inside(position) => Caret::Inside(position),
                 Caret::Start if ix == 0 => Caret::Start,
-                Caret::Offset(at) if ix == 0 => Caret::Offset(at),
+                Caret::Offset(_) => match offset {
+                    Some((line, at)) if line == ix => Caret::Offset(at),
+                    _ => Caret::Nowhere,
+                },
                 Caret::End if ix == last => Caret::End,
                 _ => Caret::Nowhere,
             };
@@ -115,8 +122,10 @@ impl ListEdit {
                 cell,
             });
         }
-        if let Caret::End = caret {
-            this.at = last;
+        match (caret, offset) {
+            (Caret::End, _) => this.at = last,
+            (_, Some((line, _))) => this.at = line,
+            _ => {}
         }
         this.tail = source[source.trim_end_matches('\n').len()..].to_string();
         this.source = source;
@@ -404,6 +413,28 @@ pub fn is_item(text: &str) -> bool {
     indent.is_empty() && bullet.is_some_and(|b| b.ends_with(' '))
 }
 
+/// Where the offset `at` of the list `source` falls once it is edited: the line it is on (blank
+/// lines left out, as the list leaves them), and the offset in that line's text, past its
+/// marker. Past the end, the last line's end.
+pub fn line_caret(source: &str, at: usize) -> (usize, usize) {
+    let (mut start, mut ix, mut last) = (0, 0, (0, 0));
+    for raw in source.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.trim().is_empty() {
+            let text = text_start(line);
+            let length = line.len() - text;
+            if at <= start + line.len() {
+                return (ix, at.saturating_sub(start + text).min(length));
+            }
+            last = (ix, length);
+            ix += 1;
+        }
+        start += raw.len();
+    }
+    last
+}
+
 /// Where the text of the line `line` starts: past its indent, its bullet and its task box.
 pub fn text_start(line: &str) -> usize {
     let (indent, bullet, task, _) = split(line);
@@ -538,7 +569,7 @@ impl Render for ListEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_bullet, split, text_start};
+    use super::{line_caret, next_bullet, split, text_start};
 
     #[test]
     fn a_line_is_cut_into_its_indent_bullet_box_and_text() {
@@ -559,6 +590,17 @@ mod tests {
         assert_eq!(text_start("- milk"), 2);
         assert_eq!(text_start("  1. [x] done"), 9);
         assert_eq!(text_start("   more"), 3);
+    }
+
+    #[test]
+    fn an_offset_of_the_list_falls_on_its_line_past_the_marker() {
+        assert_eq!(line_caret("- milk", 6), (0, 4));
+        assert_eq!(line_caret("- milk", 1), (0, 0));
+        // A blank line is no line of the list: the one below takes the caret.
+        assert_eq!(line_caret("- a\n\n- b", 4), (1, 0));
+        assert_eq!(line_caret("- a\n\n- bc", 8), (1, 1));
+        assert_eq!(line_caret("- a\r\n- b", 8), (1, 1));
+        assert_eq!(line_caret("- a", 99), (0, 1));
     }
 
     #[test]

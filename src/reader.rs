@@ -32,7 +32,7 @@ use crate::start::key_hint;
 use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
-use crate::whole::{self, Effect, Key, Replaced, Typed, Whole};
+use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, ToggleTree};
 use crate::{drafts, files, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
@@ -1727,14 +1727,12 @@ impl Reader {
             {
                 replaced.retype(after);
             }
-            // Edited at once as the item it is, the caret right after what was typed: the keys
+            // Edited at once as the list it is, the caret right after what was typed: the keys
             // that follow reach it, and its undos, never the reader's own while the file is
             // read again.
-            if let Typed::Item { caret } = whole::typed(&line, caret) {
-                self.abandon_editing(cx);
-                self.edit(block, Caret::Offset(caret), Some(line), window, cx);
-                return;
-            }
+            self.abandon_editing(cx);
+            self.edit(block, Caret::Offset(caret), Some(line), window, cx);
+            return;
         }
         self.finish_editing(window, cx);
         // Edited again once the file is read again, as the list it is now.

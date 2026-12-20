@@ -1,8 +1,6 @@
 //! The whole note selected, by `Ctrl-a` in a block being edited: what it holds, and what the
 //! keys that follow do with it, free of GPUI. The reader carries out what is decided here.
 
-use crate::list;
-
 /// A key pressed while the whole note is selected, as the block being edited tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -123,31 +121,6 @@ impl Replaced {
     }
 }
 
-/// How the line typed over the whole note is edited.
-#[derive(Debug, PartialEq)]
-pub enum Typed {
-    Paragraph,
-    /// A list's item, the caret at `caret` in its text.
-    Item {
-        caret: usize,
-    },
-}
-
-/// How `line`, typed or pasted over the whole note, is edited: as a list's item when it reads
-/// as one, else as the paragraph it is. `caret` is where the caret stands in the line: in the
-/// item it stays right after what was typed, so that typing goes on there.
-pub fn typed(line: &str, caret: usize) -> Typed {
-    if !list::is_item(line) {
-        return Typed::Paragraph;
-    }
-    let first = line.lines().next().unwrap_or("");
-    Typed::Item {
-        caret: caret
-            .min(first.len())
-            .saturating_sub(list::text_start(first)),
-    }
-}
-
 /// `now` with the block `original` in it replaced by `text`, when it is found there once. An
 /// empty `original` is an empty page: `text` is then the whole file, while it is still empty.
 pub fn spliced(now: &str, original: &str, text: &str) -> Option<String> {
@@ -169,6 +142,7 @@ fn whole_file(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list::{self, line_caret};
 
     /// A heading, a paragraph and a list of three items.
     const NOTE: &str = "# Groceries\n\nWhat the week needs.\n\n- bread\n- milk\n- eggs\n";
@@ -263,10 +237,11 @@ mod tests {
     }
 
     /// The note once `text` is typed in the item that `line`, a bullet's typed over the note,
-    /// is edited as, the caret where `typed` puts it.
+    /// is edited as, the caret where the list puts it from `caret`, the paragraph's.
     fn typed_in_item(line: &str, caret: usize, text: &str) -> String {
-        let Typed::Item { caret: at } = typed(line, caret) else {
-            panic!("{line:?} is edited as a list's item");
+        assert!(list::is_item(line), "{line:?} is edited as a list's item");
+        let (0, at) = line_caret(line, caret) else {
+            panic!("the caret stays on the item's line");
         };
         let mut item = line
             .strip_prefix("- ")
@@ -284,9 +259,10 @@ mod tests {
         else {
             panic!("typing replaces the note");
         };
-        assert_eq!(typed("-", 1), Typed::Paragraph);
+        assert!(!list::is_item("-"));
         // " ": an item, edited as one at once, its text empty; written as it is.
-        assert_eq!(typed("- ", 2), Typed::Item { caret: 0 });
+        assert!(list::is_item("- "));
+        assert_eq!(line_caret("- ", 2), (0, 0));
         replaced.retype("- \n".into());
         // "milk" typed in it: the note is "- milk".
         let note = typed_in_item("- ", 2, "milk");
@@ -306,15 +282,17 @@ mod tests {
             panic!("a paste replaces the note");
         };
         assert_eq!(replaced.after(), "- milk\n");
-        assert_eq!(typed("- milk", 6), Typed::Item { caret: 4 });
+        assert_eq!(line_caret("- milk", 6), (0, 4));
         // "shake" typed: "- milkshake", never "- hakemilks".
         assert_eq!(typed_in_item("- milk", 6, "shake"), "- milkshake\n");
         // Typed while it was still a paragraph, then made an item: the caret stays after it.
-        assert_eq!(typed("- milks", 7), Typed::Item { caret: 5 });
-        assert_eq!(typed("milk", 4), Typed::Paragraph);
+        assert_eq!(line_caret("- milks", 7), (0, 5));
+        assert!(!list::is_item("milk"));
         // Typed before the bullet, "- " made it an item: the caret is at the text's start.
-        assert_eq!(typed("- milk", 2), Typed::Item { caret: 0 });
-        assert_eq!(typed("1. [ ] milk", 11), Typed::Item { caret: 4 });
+        assert_eq!(line_caret("- milk", 2), (0, 0));
+        assert_eq!(line_caret("1. [ ] milk", 11), (0, 4));
+        // Lines pasted in the paragraph, the caret on the last: it stays there in the list.
+        assert_eq!(line_caret("- a\nbx", 5), (1, 1));
     }
 
     #[test]
