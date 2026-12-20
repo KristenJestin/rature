@@ -1165,7 +1165,8 @@ struct Inks {
     shade: Hsla,
 }
 
-/// How `len` bytes of the text are drawn, in `font`.
+/// How `len` bytes of the text are drawn, in `font`. A link keeps its colour but no underline:
+/// in a block being edited a click places the caret, it never follows the link.
 fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
     TextRun {
         len,
@@ -1177,11 +1178,7 @@ fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
             Ink::Broken => inks.broken,
         },
         background_color: look.shade.then_some(inks.shade),
-        underline: matches!(look.ink, Ink::Link | Ink::Broken).then_some(UnderlineStyle {
-            thickness: px(1.),
-            color: None,
-            wavy: false,
-        }),
+        underline: None,
         strikethrough: look.strike.then_some(StrikethroughStyle {
             thickness: px(1.),
             color: None,
