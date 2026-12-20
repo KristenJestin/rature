@@ -102,6 +102,7 @@ impl ListEdit {
             let at = match caret {
                 Caret::At(position) | Caret::Inside(position) => Caret::Inside(position),
                 Caret::Start if ix == 0 => Caret::Start,
+                Caret::Offset(at) if ix == 0 => Caret::Offset(at),
                 Caret::End if ix == last => Caret::End,
                 _ => Caret::Nowhere,
             };
@@ -403,6 +404,12 @@ pub fn is_item(text: &str) -> bool {
     indent.is_empty() && bullet.is_some_and(|b| b.ends_with(' '))
 }
 
+/// Where the text of the line `line` starts: past its indent, its bullet and its task box.
+pub fn text_start(line: &str) -> usize {
+    let (indent, bullet, task, _) = split(line);
+    indent.len() + bullet.map_or(0, |bullet| bullet.len()) + task.map_or(0, |_| "[ ] ".len())
+}
+
 /// A line cut into its indent, bullet, task box and text.
 fn split(line: &str) -> (String, Option<String>, Option<bool>, String) {
     let text = line.trim_start();
@@ -531,7 +538,7 @@ impl Render for ListEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_bullet, split};
+    use super::{next_bullet, split, text_start};
 
     #[test]
     fn a_line_is_cut_into_its_indent_bullet_box_and_text() {
@@ -545,6 +552,13 @@ mod tests {
         );
         assert_eq!(split("   more"), ("   ".into(), None, None, "more".into()));
         assert_eq!(split("-dash"), ("".into(), None, None, "-dash".into()));
+    }
+
+    #[test]
+    fn a_line_s_text_starts_past_its_marker() {
+        assert_eq!(text_start("- milk"), 2);
+        assert_eq!(text_start("  1. [x] done"), 9);
+        assert_eq!(text_start("   more"), 3);
     }
 
     #[test]

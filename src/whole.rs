@@ -124,7 +124,6 @@ impl Replaced {
 }
 
 /// How the line typed over the whole note is edited.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq)]
 pub enum Typed {
     Paragraph,
@@ -137,13 +136,16 @@ pub enum Typed {
 /// How `line`, typed or pasted over the whole note, is edited: as a list's item when it reads
 /// as one, else as the paragraph it is. `caret` is where the caret stands in the line: in the
 /// item it stays right after what was typed, so that typing goes on there.
-#[allow(dead_code)]
 pub fn typed(line: &str, caret: usize) -> Typed {
     if !list::is_item(line) {
         return Typed::Paragraph;
     }
-    let _ = caret;
-    Typed::Item { caret: 0 }
+    let first = line.lines().next().unwrap_or("");
+    Typed::Item {
+        caret: caret
+            .min(first.len())
+            .saturating_sub(list::text_start(first)),
+    }
 }
 
 /// `now` with the block `original` in it replaced by `text`, when it is found there once. An

@@ -92,6 +92,9 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Caret {
     Start,
     End,
+    /// At this offset of the text: where typing goes on in a line made a list's item. A list
+    /// gives it to its first line.
+    Offset(usize),
     /// Where the block was clicked, in the window.
     At(Point<Pixels>),
     /// Where a table was clicked: the cell under it takes the caret, the others none.
@@ -313,7 +316,7 @@ impl LiveBlock {
         &self.focus
     }
 
-    fn caret(&self) -> usize {
+    pub fn caret(&self) -> usize {
         if self.reversed {
             self.selected.start
         } else {
@@ -705,6 +708,7 @@ impl LiveBlock {
         let at = match self.pending.take() {
             Some(Caret::Start) => 0,
             Some(Caret::End) => self.text.len(),
+            Some(Caret::Offset(at)) => floor_char(&self.text, at),
             Some(Caret::At(position)) => self.index_at(position),
             Some(Caret::Inside(position))
                 if self
