@@ -2,9 +2,10 @@
 //! canvas's folder ([`crate::canvas::CardRoot`]); its file is read off the main thread, a
 //! Markdown file parsed
 //! with its links checked from its own folder, and cut to the heading the card's `subpath`
-//! names; of an image (png, jpeg, svg), its size, read from its header: GPUI decodes a png or a
-//! jpeg from its path, an SVG from the bytes checked ([`svg`]). The board keeps what was read by path, and reads a file again when the
-//! watch on its folder says it changed.
+//! names; of an image (png, jpeg, svg), its bytes, read once and checked as a page's images are
+//! ([`checked`]), and its size: GPUI is only ever given those bytes, never the path. The board
+//! keeps what was read by path, and reads and checks a file again when the watch on its folder
+//! says it changed.
 
 use std::io::{self, Cursor, ErrorKind, Read as _};
 use std::ops::Range;
@@ -12,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gpui_kit::{Image, ImageFormat};
 use image::ImageDecoder as _;
 use image::metadata::Orientation;
 
@@ -28,11 +30,13 @@ pub enum Preview {
     Folder,
     /// A Markdown file, parsed.
     Markdown(Arc<Document>),
-    /// An image: drawn in the card, its aspect kept.
-    Image(Picture),
+    /// An image: its size, and its bytes as they were read and checked ([`checked`]), which GPUI
+    /// draws in the card, its aspect kept, or behind a group.
+    Image(Picture, Arc<Image>),
     /// Any other file: its icon and its name.
     Other,
-    /// A Markdown file that is not shown, and why (too large, not text, not readable).
+    /// A file that is not shown, and why: a Markdown file too large, not text or not readable;
+    /// an image its checks refuse ([`checked`]), or one past the room a canvas's images have.
     Unread(String),
 }
 
@@ -52,7 +56,7 @@ pub struct Picture {
 }
 
 /// Reads the file at `path` as a file card shows it, its formulas drawn in `ink`. Only a Markdown
-/// file is read, and an image's header: of any other, its name says enough. Reads and parses:
+/// file is read, and an image, checked; of any other, its name says enough. Reads and parses:
 /// call it off the main thread.
 pub fn read(path: &Path, ink: &str) -> Preview {
     let gone = |kind: ErrorKind| matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory);
@@ -69,10 +73,11 @@ pub fn read(path: &Path, ink: &str) -> Preview {
         if let Some(what) = fsio::not_a_file(&meta) {
             return Preview::Unread(format!("It is {what}: only regular files are read here."));
         }
-        return match picture(path) {
-            Ok(picture) => Preview::Image(picture),
+        return match checked(path) {
+            Ok((image, picture)) => Preview::Image(picture, Arc::new(image)),
             Err(error) if gone(error.kind()) => Preview::Missing,
-            Err(error) => Preview::Unread(format!("It cannot be read as an image: {error}.")),
+            // Said as a page says an image it does not draw.
+            Err(error) => Preview::Unread(format!("It cannot be drawn: {error}.")),
         };
     }
     if !formats::is_markdown(path) {
@@ -128,6 +133,58 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
         width: width as f32,
         height: height as f32,
         svg: false,
+    })
+}
+
+/// The image at `path`, read once and checked as GPUI will draw it, by its content and never by
+/// its name, with its size: a regular file of at most [`formats::LARGEST`] bytes, opened without
+/// waiting; a png, a jpeg... of at most [`MOST_PIXELS`] a side ([`raster_size`]), or else an SVG
+/// that names no file and is not compressed ([`svg_size`]). GPUI is given these bytes, never the
+/// path: it would read the file again when it first draws it, whatever it has become by then (a
+/// pipe, `/dev/zero`). A page's images and a canvas's are checked here alike. Reads and parses:
+/// call it off the main thread.
+pub fn checked(path: &Path) -> io::Result<(Image, Picture)> {
+    let bytes = fsio::read_regular(path, formats::LARGEST)?;
+    let (format, picture) = match image::guess_format(&bytes) {
+        Ok(known) => {
+            let format = raster(known)
+                .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
+            // GPUI decodes it whole, four bytes a pixel.
+            let (width, height) = raster_size(&bytes)?;
+            let picture = Picture {
+                width: width as f32,
+                height: height as f32,
+                svg: false,
+            };
+            (format, picture)
+        }
+        // What GPUI would try as an SVG.
+        Err(_) => {
+            let (width, height) = svg_size(&bytes)?;
+            let picture = Picture {
+                width,
+                height,
+                svg: true,
+            };
+            (ImageFormat::Svg, picture)
+        }
+    };
+    Ok((Image::from_bytes(format, bytes), picture))
+}
+
+/// GPUI's name of a kind of image it decodes.
+fn raster(format: image::ImageFormat) -> Option<ImageFormat> {
+    use image::ImageFormat as Known;
+    Some(match format {
+        Known::Png => ImageFormat::Png,
+        Known::Jpeg => ImageFormat::Jpeg,
+        Known::WebP => ImageFormat::Webp,
+        Known::Gif => ImageFormat::Gif,
+        Known::Bmp => ImageFormat::Bmp,
+        Known::Tiff => ImageFormat::Tiff,
+        Known::Ico => ImageFormat::Ico,
+        Known::Pnm => ImageFormat::Pnm,
+        _ => return None,
     })
 }
 
@@ -427,7 +484,7 @@ mod tests {
         let mark = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/brand/png/mark-512.png");
         std::fs::copy(mark, root.join("mark.PNG")).unwrap();
         let image = |name: &str| match read(&root.join(name), INK) {
-            Preview::Image(picture) => picture,
+            Preview::Image(picture, _) => picture,
             _ => panic!("{name} not read as an image"),
         };
         assert_eq!(
@@ -498,7 +555,7 @@ mod tests {
         std::fs::write(root.join("own.svg"), own).unwrap();
         assert!(matches!(
             read(&root.join("own.svg"), INK),
-            Preview::Image(Picture { svg: true, .. })
+            Preview::Image(Picture { svg: true, .. }, _)
         ));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -528,7 +585,7 @@ mod tests {
             let path = root.join(format!("turned-{orientation}.jpg"));
             std::fs::write(&path, jpeg(4, 2, orientation)).unwrap();
             match read(&path, INK) {
-                Preview::Image(picture) => (picture.width, picture.height),
+                Preview::Image(picture, _) => (picture.width, picture.height),
                 _ => panic!("orientation {orientation} not read as an image"),
             }
         };
@@ -544,16 +601,7 @@ mod tests {
 
     #[test]
     fn an_image_larger_than_8192_a_side_is_refused_from_its_header() {
-        use image::ImageEncoder as _;
         let root = folder("large");
-        let png = |width: u32, height: u32| {
-            let mut encoded = Vec::new();
-            let pixels = vec![0u8; (width * height) as usize];
-            image::codecs::png::PngEncoder::new(&mut encoded)
-                .write_image(&pixels, width, height, image::ExtendedColorType::L8)
-                .unwrap();
-            encoded
-        };
         std::fs::write(root.join("wide.png"), png(MOST_PIXELS + 1, 1)).unwrap();
         std::fs::write(root.join("tall.png"), png(1, MOST_PIXELS + 1)).unwrap();
         std::fs::write(root.join("most.png"), png(MOST_PIXELS, 1)).unwrap();
@@ -562,8 +610,125 @@ mod tests {
         unread(&root.join("tall.png"));
         assert!(matches!(
             read(&root.join("most.png"), INK),
-            Preview::Image(Picture { width: 8192., .. })
+            Preview::Image(Picture { width: 8192., .. }, _)
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A grey png `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut encoded = Vec::new();
+        let pixels = vec![0u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
+
+    /// An SVG that names `/dev/zero`: GPUI's parser, drawing it, would read it forever.
+    const ZERO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#;
+
+    /// The size and the bytes `read` gives of a file it shows as an image.
+    fn drawn(path: &Path) -> (Picture, Arc<Image>) {
+        match read(path, INK) {
+            Preview::Image(picture, image) => (picture, image),
+            _ => panic!("{} not read as an image", path.display()),
+        }
+    }
+
+    #[test]
+    fn a_cards_image_is_drawn_from_the_bytes_read_never_from_its_file_again() {
+        let root = folder("bytes");
+        let file = root.join("a.png");
+        std::fs::write(&file, png(2, 1)).unwrap();
+        let (picture, image) = drawn(&file);
+        assert_eq!(
+            picture,
+            Picture {
+                width: 2.,
+                height: 1.,
+                svg: false
+            }
+        );
+        // Changed after it was read: what GPUI is given is what was checked.
+        std::fs::write(&file, ZERO_SVG).unwrap();
+        assert_eq!(image.format, ImageFormat::Png);
+        assert_eq!(image.bytes(), png(2, 1).as_slice());
+        // An SVG's bytes too, whatever its name says.
+        let own = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 10"><rect width="30" height="10"/></svg>"#;
+        let named = root.join("own.png");
+        std::fs::write(&named, own).unwrap();
+        let (picture, image) = drawn(&named);
+        assert!(picture.svg);
+        assert_eq!((picture.width, picture.height), (30., 10.));
+        assert_eq!(image.format, ImageFormat::Svg);
+        assert_eq!(image.bytes(), own.as_bytes());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_image_is_refused_with_its_reason_as_a_pages_is() {
+        let root = folder("refused");
+        // A pipe: read, it would wait for a writer forever.
+        let pipe = root.join("pipe.png");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let why = unread(&pipe);
+        assert!(why.contains("named pipe"), "{why}");
+        // Larger than 10 MiB, though its header is a png's.
+        let mut huge = png(2, 1);
+        huge.resize(formats::LARGEST as usize + 1, 0);
+        std::fs::write(root.join("huge.png"), huge).unwrap();
+        let why = unread(&root.join("huge.png"));
+        assert!(why.contains("too large"), "{why}");
+        // Compressed: usvg would inflate it without bound, whatever its name.
+        let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00";
+        for name in ["big.svg", "big.png", "big.jpg"] {
+            std::fs::write(root.join(name), gzip).unwrap();
+            let why = unread(&root.join(name));
+            assert!(why.contains("compressed"), "{name}: {why}");
+        }
+        // Larger than the side a page's images have at most.
+        std::fs::write(root.join("wide.png"), png(MOST_PIXELS + 1, 1)).unwrap();
+        let why = unread(&root.join("wide.png"));
+        assert!(why.contains("8193 by 1 pixels"), "{why}");
+        // An SVG naming a file, under a png's name.
+        std::fs::write(root.join("zero.png"), ZERO_SVG).unwrap();
+        let why = unread(&root.join("zero.png"));
+        assert!(why.contains("names an image outside itself"), "{why}");
+        // Each said as a page says it.
+        assert!(why.starts_with("It cannot be drawn: "), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_image_changed_on_disk_is_read_and_checked_again() {
+        let root = folder("changed");
+        let file = root.join("a.png");
+        std::fs::write(&file, png(2, 1)).unwrap();
+        let (_, before) = drawn(&file);
+        // Another image: its own bytes, and its own size.
+        std::fs::write(&file, png(1, 3)).unwrap();
+        let (picture, after) = drawn(&file);
+        assert_eq!((picture.width, picture.height), (1., 3.));
+        assert_eq!(after.bytes(), png(1, 3).as_slice());
+        assert_ne!(before.id(), after.id());
+        // Something it refuses now: refused, not drawn.
+        std::fs::write(&file, ZERO_SVG).unwrap();
+        let why = unread(&file);
+        assert!(why.contains("names an image outside itself"), "{why}");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let why = unread(&file);
+        assert!(why.contains("named pipe"), "{why}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
