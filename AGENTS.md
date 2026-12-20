@@ -51,6 +51,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
+| `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
 | `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, or code |
 | `canvas.rs` | JSON Canvas 1.0 (Obsidian's `.canvas`), read and written without losing anything: unknown fields, key order and node order kept; a text's revision; where a new card goes, and its default size, or an image's; a file card's path, found from the canvas's folder and written from it; what changed between two canvases, by id and by value, never by text |
 | `canvas_ops.rs` | Operations on a canvas by id, replayed on the disk's canvas with a field-by-field three-way merge (the disk wins a conflict), and their inverses for undo |

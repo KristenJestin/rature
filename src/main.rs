@@ -38,6 +38,7 @@ mod transition;
 mod trash;
 mod tree;
 mod watch;
+mod whole;
 mod windows;
 mod workspace;
 
