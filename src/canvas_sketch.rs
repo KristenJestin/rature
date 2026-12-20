@@ -316,10 +316,20 @@ impl Key {
     }
 }
 
+/// The most dashes a stroke is cut into: a longer one stays whole. A card of a canvas may be
+/// as wide as an `f32` holds, and the board would cut it for ever.
+const MOST_DASHES: f32 = 2000.;
+
 /// `stroke` cut into dashes `dash` long, `gap` between two, on screen; whole unless both are
-/// more than nothing.
+/// more than nothing, or when it would take more than [`MOST_DASHES`].
 pub fn dashes(stroke: &[Pt], dash: f32, gap: f32) -> Vec<Vec<Pt>> {
-    if !(dash > 0. && gap > 0.) {
+    let length: f32 = stroke
+        .windows(2)
+        .map(|pair| (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1))
+        .sum();
+    // Also what keeps each step of the cut taking something off a segment: no segment is
+    // long enough for a dash to vanish in its rounding.
+    if !(dash > 0. && gap > 0. && length / (dash + gap) <= MOST_DASHES) {
         return vec![stroke.to_vec()];
     }
     let mut out = Vec::new();
@@ -580,6 +590,11 @@ mod tests {
         let bent = dashes(&[(0., 0.), (5., 0.), (5., 5.)], 10., 5.);
         assert_eq!(bent, vec![vec![(0., 0.), (5., 0.), (5., 5.)]]);
         assert_eq!(dashes(&line, 0., 5.), vec![line.to_vec()]);
+        // A card as wide as an f32 holds: whole, never cut for ever.
+        let far = [(0., 0.), (1e9, 0.), (1e9, 2e8)];
+        assert_eq!(dashes(&far, 3., 2.), vec![far.to_vec()]);
+        let nan = [(0., 0.), (f32::NAN, 0.)];
+        assert_eq!(dashes(&nan, 3., 2.).len(), 1);
         // The same key dashed is another shape.
         let key = Key::card(ID, 250., 140., 2., 0);
         assert_ne!(key.clone().dashed(), key);
