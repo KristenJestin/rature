@@ -31,6 +31,12 @@ link or group) joined by edges. No window opens; one open on the canvas shows ea
 FILE is relative to the current folder, or absolute. What is printed is JSON; an error goes to
 stderr, ending with its code in brackets, and the exit status is 1 (2 for a wrong command line).
 
+A file card's "file" is a path from the root of the Obsidian vault the canvas is in (the nearest
+folder up the canvas's path, links not followed, that holds a .obsidian folder of yours or of
+the canvas folder's owner), as Obsidian writes it; outside a vault, from the canvas's folder.
+read prints it as the file has it, edit and create take it so. A file not found from the vault's
+root is looked for from the canvas's folder, where Rature named files before 0.2.
+
 read FILE
   Prints {"revision", "nodes", "edges"}: every node and edge with all its fields, unknown ones
   included, in the file's order (the first node is drawn below the others). "revision" is a hash
@@ -54,7 +60,7 @@ create FILE [OPS]
 Operations, each a JSON object with "op":
 
   add_node {type, text | file, subpath? | url | label?, x?, y?, width?, height?, color?, near?, ref?}
-    A card: type text (its Markdown in "text"), file ("file", relative to the canvas's folder or
+    A card: type text (its Markdown in "text"), file ("file", from the vault's root, see above, or
     absolute, and a heading or block in "subpath", "#..."), link ("url") or group ("label").
     Without x and y, Rature places it where it overlaps no card, right of "near" (a node's id or
     ref) or of all the cards; without a size, one that fits its text, or an image's aspect.
