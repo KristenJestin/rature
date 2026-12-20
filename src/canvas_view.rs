@@ -144,6 +144,8 @@ actions!(
         Redo,
         /// The camera follows the cards outside writes add or change, or no more.
         ToggleFollow,
+        /// The minimap shown, or hidden.
+        ToggleMinimap,
     ]
 );
 
@@ -186,6 +188,8 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("enter", EditCard, at),
         // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
         KeyBinding::new("f", ToggleFollow, at),
+        // In place of the workspace's `o`, the outline, which a canvas has none of.
+        KeyBinding::new("o", ToggleMinimap, at),
     ]
 }
 
