@@ -26,6 +26,9 @@ markdown = "1"
 merman = { version = "=0.10.0-alpha.2", default-features = false, features = ["all-diagrams", "complete-svg"] }
 notify = { version = "8", default-features = false }
 nucleo-matcher = "0.3.1"
+# A stroke's outline drawn around the points of the pen, its thickness from the speed (MIT, no
+# dependency of its own).
+perfect_freehand = "0.1.1"
 ratex-layout = "0.1.15"
 ratex-parser = "0.1.15"
 ratex-svg = { version = "0.1.15", features = ["embed-fonts"] }

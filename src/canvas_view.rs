@@ -25,6 +25,9 @@
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
 //! back returning to the board; the address by the desktop, as a link of a page is.
 //!
+//! With the pen on (`P`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
+//! stroke is selected, moved and deleted as a card is.
+//!
 //! A file card whose file is a png, a jpeg or an SVG shows the image, contained in the card and
 //! centred, from the bytes read and checked as a page's images are, never from its path: a png
 //! or a jpeg decoded by GPUI off the main thread as the reader's images are; an SVG drawn off
@@ -58,6 +61,7 @@ use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
 use crate::canvas_grid as grid;
 use crate::canvas_ops::{Op, Report, Target};
+use crate::canvas_pen::{self, Drawing, Ink, Pen};
 use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
@@ -142,6 +146,9 @@ actions!(
         Redo,
         /// The camera follows the cards outside writes add or change, or no more.
         ToggleFollow,
+        /// The pen on, or off.
+        TogglePen,
+        LeavePen,
     ]
 );
 
@@ -184,6 +191,9 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("enter", EditCard, at),
         // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
         KeyBinding::new("f", ToggleFollow, at),
+        KeyBinding::new("p", TogglePen, at),
+        // In place of the reader's, which clears its search, while the pen is on.
+        KeyBinding::new("escape", LeavePen, Some("Canvas && Pen")),
     ]
 }
 
@@ -212,6 +222,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
     let (alt, followed) = (board.clone(), board.clone());
+    let (pen, left_pen) = (board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
         .on_action(nudge::<NudgeLeft>(board, left, false, false))
@@ -242,6 +253,8 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         .on_action(move |_: &ToggleFollow, _, cx| {
             followed.update(cx, |board, cx| board.toggle_follow(cx))
         })
+        .on_action(move |_: &TogglePen, _, cx| pen.update(cx, |board, cx| board.toggle_pen(cx)))
+        .on_action(move |_: &LeavePen, _, cx| left_pen.update(cx, |board, cx| board.leave_pen(cx)))
         .on_action(on_edit_card(board))
 }
 
@@ -531,6 +544,8 @@ pub struct CanvasFile {
     pub all: Option<Area>,
     /// The edges between two cards that have a place and a size, in the canvas's order.
     pub edges: Vec<EdgeLine>,
+    /// The pen's strokes, in the order they were drawn, their outlines worked out.
+    pub strokes: Vec<Ink>,
 }
 
 /// An edge between two cards, as the board draws it.
@@ -572,17 +587,20 @@ impl CanvasFile {
         // Stable: each kind keeps the canvas's order.
         cards.sort_by_key(|card| !matches!(card.kind, CardKind::Group));
         let edges = lines(&canvas, &node_rects(&canvas));
+        let strokes = canvas_pen::inks(&canvas, &[]);
         // The curves too: one may bulge out of its cards.
         let all = cards
             .iter()
             .map(|card| card.area)
             .chain(edges.iter().map(|edge| area(edge.line.extent())))
+            .chain(strokes.iter().map(Ink::area))
             .reduce(Area::union);
         Some(Self {
             canvas: Arc::new(canvas),
             cards,
             all,
             edges,
+            strokes,
         })
     }
 
@@ -880,6 +898,8 @@ pub struct CanvasView {
     /// The newest comparison that found cards and was put in place: an older one's result,
     /// arriving after it, does not move the camera.
     fresh_followed: u64,
+    /// The pen (`P`): on or off, its colour, its strokes' paths.
+    pen: Pen,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1174,7 +1194,8 @@ impl Files {
 struct Edits {
     /// The canvas's file.
     path: PathBuf,
-    /// The cards selected, by id, in the order they were.
+    /// The cards selected, by id, in the order they were, and the pen's strokes: they share
+    /// their ids.
     selected: Vec<String>,
     /// The edge selected, by id: never with cards.
     edge: Option<String>,
@@ -1217,14 +1238,18 @@ struct Typing {
 /// What the pointer holds.
 enum Held {
     /// Cards, from where they were when pressed, moved by `by` in the canvas's pixels; `anchor`
-    /// the top left corner of the card pressed, which the grid takes.
+    /// the top left corner of the card pressed, which the grid takes. The pen's strokes held
+    /// with them, from their places.
     Moving {
         from: Point<Pixels>,
         start: Vec<(String, Area)>,
+        strokes: Vec<(String, (f64, f64))>,
         anchor: (f32, f32),
         by: (f32, f32),
         going: bool,
     },
+    /// A stroke being drawn with the pen.
+    Drawing(Drawing),
     /// A card by a corner, its area `now`.
     Resizing {
         from: Point<Pixels>,
@@ -1305,6 +1330,7 @@ impl CanvasView {
             fresh_asked: 0,
             fresh_forgotten: 0,
             fresh_followed: 0,
+            pen: Pen::default(),
         };
         view.set_file(file, cx);
         view
@@ -1369,6 +1395,84 @@ impl CanvasView {
         cx.defer(move |cx| {
             reader.update(cx, |reader, cx| reader.say(said, cx)).ok();
         });
+        cx.notify();
+    }
+
+    /// `P`: the pen on, or off. What was selected is let go: a drag draws now.
+    pub fn toggle_pen(&mut self, cx: &mut Context<Self>) {
+        if self.pen.on {
+            self.leave_pen(cx);
+            return;
+        }
+        if self.edits.held.is_some() {
+            return;
+        }
+        self.pen.on = true;
+        self.edits.selected.clear();
+        self.edits.edge = None;
+        self.hovered_card = None;
+        cx.notify();
+    }
+
+    /// `Esc`, or `P` again: the pen off. A stroke being drawn is let go of, not written.
+    pub fn leave_pen(&mut self, cx: &mut Context<Self>) {
+        if !self.pen.on {
+            return;
+        }
+        self.pen.on = false;
+        if matches!(self.edits.held, Some(Held::Drawing(_))) {
+            self.edits.held = None;
+        }
+        cx.notify();
+    }
+
+    /// Whether the pen is on: the page's keys know it, `Esc` leaving it.
+    pub fn pen_on(&self) -> bool {
+        self.pen.on
+    }
+
+    /// The pen draws in the preset `color` from now on, or in the text's colour.
+    pub(crate) fn pen_color(&mut self, color: Option<u8>, cx: &mut Context<Self>) {
+        self.pen.color = color;
+        cx.notify();
+    }
+
+    /// The pen's strokes in the canvas's area `seen`, each in its change's colour or its own, and
+    /// the one being drawn, in the pen's.
+    fn strokes_layer(&self, seen: &Area, camera: Camera, p: &Palette) -> Option<AnyElement> {
+        let changes = self.changes.changes();
+        let shown: Vec<(Ink, Hsla)> = (self.file.strokes.iter())
+            .filter(|ink| ink.area().meets(seen))
+            .map(|ink| {
+                let changed = changes.and_then(|c| c.stroke_color(&ink.id, p));
+                (ink.clone(), canvas_pen::color(ink, changed, p))
+            })
+            .collect();
+        let drawn = match &self.edits.held {
+            Some(Held::Drawing(drawing)) => {
+                let color = self.pen.color.map_or(p.text, |n| tint(p, Tint::Preset(n)));
+                Some((drawing.points.clone(), color))
+            }
+            _ => None,
+        };
+        self.pen.layer(shown, drawn, camera)
+    }
+
+    /// A press with the pen on: a stroke starts there, ending whatever card was typed in.
+    fn press_pen(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return;
+        };
+        if self.typing() {
+            self.stop_typing(cx);
+        }
+        self.edits.click = None;
+        self.pointer = None;
+        let (x, y) = local(event.position, bounds);
+        let (x, y) = camera.to_canvas(x, y);
+        let mut drawing = Drawing::default();
+        drawing.to(x, y);
+        self.edits.held = Some(Held::Drawing(drawing));
         cx.notify();
     }
 
@@ -1590,6 +1694,10 @@ impl CanvasView {
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pen.on && !self.space {
+            self.press_pen(event, cx);
+            return;
+        }
         if self.press_typing(event, window, cx) {
             return;
         }
@@ -2065,6 +2173,35 @@ impl CanvasView {
             cx.notify();
             return false;
         }
+        // Drawn above the cards: a press near a stroke's line takes it, as one on a card would.
+        let (on_x, on_y) = camera.to_canvas(x, y);
+        let stroke = canvas_pen::ink_at(&self.file.strokes, on_x, on_y, HOVER / camera.zoom)
+            .map(|ink| ink.id.clone());
+        if let Some(id) = stroke {
+            let edits = &mut self.edits;
+            edits.edge = None;
+            if shift {
+                match edits.selected.iter().position(|s| *s == id) {
+                    Some(index) => {
+                        edits.selected.remove(index);
+                        cx.notify();
+                        return false;
+                    }
+                    None => edits.selected.push(id.clone()),
+                }
+            } else if edits.selected.contains(&id) {
+                // A drag moves the whole selection; a click selects this stroke alone.
+                edits.click = Some(Click {
+                    at,
+                    pick: Pick::Only(id.clone()),
+                });
+            } else {
+                edits.selected = vec![id.clone()];
+            }
+            self.hold_selection(at, &id);
+            cx.notify();
+            return false;
+        }
         // Found only where no card is: on empty space or a group's background.
         if let Some(id) = self.edge_id_under(at, cx) {
             self.edits.selected.clear();
@@ -2143,18 +2280,36 @@ impl CanvasView {
     /// going if they slide.
     fn hold_selection(&mut self, at: Point<Pixels>, pressed: &str) {
         let start = self.settled();
-        let anchor = start
-            .iter()
-            .find(|(id, _)| id == pressed)
-            .or(start.first())
-            .map_or((0., 0.), |(_, area)| (area.x, area.y));
-        self.edits.held = (!start.is_empty()).then_some(Held::Moving {
+        let strokes = self.held_strokes();
+        let stroke = strokes.iter().find(|(id, _)| id == pressed);
+        let anchor = match stroke {
+            Some((_, (x, y))) => (*x as f32, *y as f32),
+            None => start
+                .iter()
+                .find(|(id, _)| id == pressed)
+                .or(start.first())
+                .map_or((0., 0.), |(_, area)| (area.x, area.y)),
+        };
+        let any = !start.is_empty() || !strokes.is_empty();
+        self.edits.held = any.then_some(Held::Moving {
             from: at,
             start,
+            strokes,
             anchor,
             by: (0., 0.),
             going: false,
         });
+    }
+
+    /// The strokes selected, each from its place as the canvas being edited has it.
+    fn held_strokes(&self) -> Vec<(String, (f64, f64))> {
+        let disk = self.file.canvas.clone();
+        let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
+        self.edits
+            .selected
+            .iter()
+            .filter_map(|id| Some((id.clone(), canvas.stroke(id)?.place()?)))
+            .collect()
     }
 
     /// Whether what is moved now snaps to the grid: there is one, and Alt is not held.
@@ -2270,13 +2425,22 @@ impl CanvasView {
         let Some(camera) = self.camera else {
             return;
         };
+        if let Some(Held::Drawing(drawing)) = &mut edits.held {
+            if let Some(bounds) = self.bounds {
+                let (x, y) = local(position, bounds);
+                let (x, y) = camera.to_canvas(x, y);
+                drawing.to(x, y);
+                cx.notify();
+            }
+            return;
+        }
         let (from, going) = match &mut edits.held {
             Some(
                 Held::Moving { from, going, .. }
                 | Held::Resizing { from, going, .. }
                 | Held::Linking { from, going, .. },
             ) => (*from, going),
-            None => return,
+            Some(Held::Drawing(_)) | None => return,
         };
         let delta = position - from;
         if !*going && !far(delta) {
@@ -2308,7 +2472,7 @@ impl CanvasView {
                 *at = position;
                 Vec::new()
             }
-            None => Vec::new(),
+            Some(Held::Drawing(_)) | None => Vec::new(),
         };
         let shown = self.drawn_at(&ids);
         self.show_held();
@@ -2340,35 +2504,62 @@ impl CanvasView {
             edits.edge = None;
             cx.notify();
         }
-        let to: Vec<(String, Area)> = match edits.held.take() {
-            Some(Held::Linking {
-                id,
-                side,
-                at,
-                going: true,
-                ..
-            }) => {
-                self.link(&id, side, at, cx);
-                return;
-            }
-            Some(Held::Moving {
-                start,
-                by,
-                going: true,
-                ..
-            }) => start
-                .into_iter()
-                .map(|(id, area)| (id, moved(area, by.0, by.1)))
-                .collect(),
-            Some(Held::Resizing {
-                id,
-                now,
-                going: true,
-                ..
-            }) => vec![(id, now)],
-            _ => return,
+        let (to, strokes): (Vec<(String, Area)>, Vec<(String, (f64, f64))>) =
+            match edits.held.take() {
+                Some(Held::Linking {
+                    id,
+                    side,
+                    at,
+                    going: true,
+                    ..
+                }) => {
+                    self.link(&id, side, at, cx);
+                    return;
+                }
+                Some(Held::Drawing(drawing)) => {
+                    let color = self.pen.color;
+                    let drawn = self.edit(
+                        |canvas| {
+                            let stroke = drawing.stroke(canvas, color);
+                            stroke.map(Op::add_stroke).into_iter().collect()
+                        },
+                        cx,
+                    );
+                    if drawn {
+                        self.save(cx);
+                    }
+                    return;
+                }
+                Some(Held::Moving {
+                    start,
+                    strokes,
+                    by,
+                    going: true,
+                    ..
+                }) => (
+                    start
+                        .into_iter()
+                        .map(|(id, area)| (id, moved(area, by.0, by.1)))
+                        .collect(),
+                    strokes
+                        .into_iter()
+                        .map(|(id, place)| (id, stroke_moved(place, by)))
+                        .collect(),
+                ),
+                Some(Held::Resizing {
+                    id,
+                    now,
+                    going: true,
+                    ..
+                }) => (vec![(id, now)], Vec::new()),
+                _ => return,
+            };
+        let placed = |canvas: &Canvas| {
+            let mut ops = placing(canvas, &to);
+            ops.extend(stroke_placing(canvas, &strokes));
+            ops
         };
-        if self.edit(|canvas| placing(canvas, &to), cx) {
+        if self.edit(placed, cx) {
             self.save(cx);
         }
     }
@@ -2379,7 +2570,9 @@ impl CanvasView {
                 Corner::TopLeft | Corner::BottomRight => CursorStyle::ResizeUpLeftDownRight,
                 Corner::TopRight | Corner::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
             }),
-            Some(Held::Linking { .. }) => Some(CursorStyle::Crosshair),
+            Some(Held::Linking { .. } | Held::Drawing(_)) => Some(CursorStyle::Crosshair),
+            // The pen's: where the stroke will start.
+            _ if self.pen.on && !self.space => Some(CursorStyle::Crosshair),
             _ => None,
         }
     }
@@ -2393,12 +2586,17 @@ impl CanvasView {
         }
         // The theme's accent, or its blue when the accent is grey: as links are.
         let accent = crate::kit::link(p);
+        let strokes = (self.file.strokes.iter())
+            .filter(|ink| !ink.id.is_empty() && selected.contains(&ink.id))
+            .map(Ink::area);
         let outlines: Vec<Area> = self
             .file
             .cards
             .iter()
             .filter(|card| selected.contains(&card.id))
-            .map(|card| camera.on_screen(card.area))
+            .map(|card| card.area)
+            .chain(strokes)
+            .map(|area| camera.on_screen(area))
             .collect();
         let handles: Vec<Area> = self
             .edits
@@ -2465,12 +2663,22 @@ impl CanvasView {
             return;
         }
         let held = self.settled();
+        let strokes = self.held_strokes();
         let first = self.edits.selected[0].as_str();
+        // A stroke goes on the grid by its place, as a card by its corner.
+        let place = |(_, (x, y)): &(String, (f64, f64))| Area {
+            x: *x as f32,
+            y: *y as f32,
+            width: 0.,
+            height: 0.,
+        };
         let Some(anchor) = held
             .iter()
             .find(|(id, _)| id == first)
-            .or(held.first())
             .map(|(_, area)| *area)
+            .or_else(|| strokes.iter().find(|(id, _)| id == first).map(place))
+            .or_else(|| held.first().map(|(_, area)| *area))
+            .or_else(|| strokes.first().map(place))
         else {
             return;
         };
@@ -2482,7 +2690,16 @@ impl CanvasView {
             .into_iter()
             .map(|(id, area)| (id, moved(area, dx, dy)))
             .collect();
-        if self.edit(|canvas| placing(canvas, &to), cx) {
+        let strokes: Vec<(String, (f64, f64))> = strokes
+            .into_iter()
+            .map(|(id, place)| (id, stroke_moved(place, (dx, dy))))
+            .collect();
+        let placed = |canvas: &Canvas| {
+            let mut ops = placing(canvas, &to);
+            ops.extend(stroke_placing(canvas, &strokes));
+            ops
+        };
+        if self.edit(placed, cx) {
             self.save_later(NUDGE_REST, cx);
         }
         self.glide(&shown, cx);
@@ -2621,6 +2838,11 @@ impl CanvasView {
                 !gone.contains(&(index - 1))
             });
         }
+        let strokes = canvas_pen::inks(canvas, &self.file.strokes);
+        if strokes != self.file.strokes {
+            self.pen.forget(&strokes);
+            Arc::make_mut(&mut self.file).strokes = strokes;
+        }
         self.show_held();
         self.keep_glides();
         self.relay_edges();
@@ -2646,10 +2868,27 @@ impl CanvasView {
             }) => vec![(id.as_str(), *now)],
             _ => return,
         };
+        let strokes: Vec<(&str, (f64, f64))> = match &self.edits.held {
+            Some(Held::Moving {
+                strokes,
+                by,
+                going: true,
+                ..
+            }) => strokes
+                .iter()
+                .map(|(id, place)| (id.as_str(), stroke_moved(*place, *by)))
+                .collect(),
+            _ => Vec::new(),
+        };
         let file = Arc::make_mut(&mut self.file);
         for (id, area) in areas {
             if let Some(card) = file.cards.iter_mut().find(|card| card.id == id) {
                 card.area = area;
+            }
+        }
+        for (id, (x, y)) in strokes {
+            if let Some(ink) = file.strokes.iter_mut().find(|ink| ink.id == id) {
+                (ink.x, ink.y) = (x, y);
             }
         }
         self.relay_edges();
@@ -3697,14 +3936,26 @@ fn placing(canvas: &Canvas, to: &[(String, Area)]) -> Vec<Op> {
     ops
 }
 
-/// The operations that delete the nodes `ids` of `canvas` with their edges, each made against
-/// the canvas the ones before it leave, as [`Board::edit_all`] wants them: an edge between two
-/// of them is deleted once.
+/// Where a stroke at `place` goes, moved by `by`: to the pixel, as a card's place is kept.
+fn stroke_moved((x, y): (f64, f64), by: (f32, f32)) -> (f64, f64) {
+    ((x + f64::from(by.0)).round(), (y + f64::from(by.1)).round())
+}
+
+/// The operations that put each stroke of `to` at its place, from where `canvas` has it.
+fn stroke_placing(canvas: &Canvas, to: &[(String, (f64, f64))]) -> Vec<Op> {
+    to.iter()
+        .filter_map(|(id, (x, y))| Op::move_stroke(canvas, id, *x, *y))
+        .collect()
+}
+
+/// The operations that delete the nodes `ids` of `canvas` with their edges, and the strokes
+/// among them, each made against the canvas the ones before it leave, as [`Board::edit_all`]
+/// wants them: an edge between two of them is deleted once.
 fn deleting(canvas: &Canvas, ids: &[String]) -> Vec<Op> {
     let mut left = canvas.clone();
     ids.iter()
         .filter_map(|id| {
-            let op = Op::delete_node(&left, id)?;
+            let op = Op::delete_node(&left, id).or_else(|| Op::delete_stroke(&left, id))?;
             op.apply(&mut left, &mut Report::default());
             Some(op)
         })
@@ -4159,6 +4410,7 @@ impl CanvasView {
             return None;
         };
         if self.space
+            || self.pen.on
             || self.panning.is_some()
             || self.edits.held.is_some()
             || !bounds.contains(&position)
@@ -5532,6 +5784,8 @@ impl Render for CanvasView {
                     ))
             }
         };
+        // The pen's marks lie on the cards, as a proofreader's on the page.
+        board = board.children(self.strokes_layer(&seen, camera, &p));
         // Lit above the cards, so that it shows on any of them.
         if self.changes.glowing(now) {
             window.request_animation_frame();
@@ -5541,6 +5795,7 @@ impl Render for CanvasView {
         board = board.children(self.selection(camera, &p));
         board = board.children(self.link_layer(camera, &p, cx));
         board = board.children(self.edge_tools(camera, &p, cx));
+        board = board.children(self.pen.tools(&p, cx));
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
             // Painted last: the frame's cost on the main thread, its layout included.
@@ -7362,6 +7617,86 @@ mod edge_tests {
         write_now(&mut board).unwrap().unwrap();
         assert!(find_edge(&on_disk(), &id).is_none());
         assert_eq!(on_disk(), Canvas::read(TWO));
+        let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod pen_tests {
+    use super::{Area, CanvasFile, deleting, placing, stroke_moved, stroke_placing, write_now};
+    use crate::canvas::Canvas;
+    use crate::canvas_board::Board;
+    use crate::canvas_ops::Op;
+    use crate::canvas_pen::Drawing;
+    use std::fs;
+
+    const CARD: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100}
+    ],"edges":[]}"##;
+
+    #[test]
+    fn a_stroke_drawn_moved_and_deleted_is_written_and_undone_with_ctrl_z() {
+        let folder = std::env::temp_dir().join(format!("rature-view-pen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, CARD).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        // A drag across the card: one point for each move of the pointer.
+        let mut drawing = Drawing::default();
+        for i in 0..20 {
+            drawing.to(i as f32 * 5., 50. + (i % 3) as f32);
+        }
+        let stroke = drawing.stroke(board.canvas(), Some(1)).unwrap();
+        let id = stroke.id().unwrap().to_string();
+        board.edit(Op::add_stroke(stroke));
+        write_now(&mut board).unwrap().unwrap();
+        let drawn = on_disk().stroke(&id).cloned().unwrap();
+        assert_eq!(drawn.points().unwrap(), drawing.points);
+        assert_eq!(drawn.place(), Some((0., 50.)));
+        // The file read again draws it.
+        let text = fs::read_to_string(&path).unwrap();
+        let file = CanvasFile::read(&text, "#000000", None).unwrap();
+        assert_eq!(file.strokes.len(), 1);
+        assert_eq!(file.strokes[0].id, id);
+        // Dragged with the card: one action, the stroke by its place, rounded.
+        let mut ops = placing(
+            board.canvas(),
+            &[(
+                "a".to_string(),
+                Area {
+                    x: 10.,
+                    y: 0.,
+                    width: 200.,
+                    height: 100.,
+                },
+            )],
+        );
+        let to = [(id.clone(), stroke_moved((0., 50.), (10.4, 0.)))];
+        ops.extend(stroke_placing(board.canvas(), &to));
+        assert_eq!(ops.len(), 2);
+        board.edit_all(ops);
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk().stroke(&id).unwrap().place(), Some((10., 50.)));
+        // Deleted with the card, both selected.
+        let ops = deleting(board.canvas(), &["a".to_string(), id.clone()]);
+        assert!(matches!(
+            ops.as_slice(),
+            [Op::DeleteNode { .. }, Op::DeleteStroke { .. }]
+        ));
+        board.edit_all(ops);
+        write_now(&mut board).unwrap().unwrap();
+        assert!(on_disk().stroke(&id).is_none() && on_disk().node("a").is_none());
+        // `Ctrl-z` three times: the file as it was, without the key the stroke brought.
+        for _ in 0..3 {
+            assert!(board.undo());
+            write_now(&mut board).unwrap().unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(CARD).write().unwrap()
+        );
         let _ = fs::remove_dir_all(&folder);
     }
 }

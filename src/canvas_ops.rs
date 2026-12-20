@@ -1,5 +1,5 @@
-//! Operations on a canvas by `id`, replayed on what the file holds when they are written rather
-//! than written over it.
+//! Operations on a canvas by `id` (a node's, an edge's or a stroke's of the pen), replayed on
+//! what the file holds when they are written rather than written over it.
 //!
 //! An operation is made against the canvas Rature shows, and keeps what it found there: the
 //! base. Replayed on the disk's canvas, each field it sets is merged three ways, from the base,
@@ -19,13 +19,14 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::canvas::{Canvas, Edge, Node, integer};
+use crate::canvas::{Canvas, Edge, Node, Stroke, integer};
 
-/// Whether an operation is about a node or an edge.
+/// Whether an operation is about a node, an edge or a stroke of the pen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Node,
     Edge,
+    Stroke,
 }
 
 /// Where a node or an edge goes in its list: last (on top), first (below the others), or at an
@@ -92,6 +93,15 @@ pub enum Op {
         from: Place,
         to: Place,
     },
+    /// Adds a stroke of the pen.
+    AddStroke {
+        stroke: Stroke,
+        place: Place,
+    },
+    DeleteStroke {
+        stroke: Stroke,
+        place: Place,
+    },
 }
 
 impl Op {
@@ -144,6 +154,34 @@ impl Op {
                 ("height", number(now, "height", height)),
             ],
         )
+    }
+
+    /// Moves a stroke: its place, which its points are kept from, as [`Op::move_node`] moves a
+    /// node.
+    pub fn move_stroke(canvas: &Canvas, id: &str, x: f64, y: f64) -> Option<Self> {
+        let now = canvas.stroke(id)?.fields();
+        Self::set(
+            canvas,
+            Target::Stroke,
+            id,
+            [("x", number(now, "x", x)), ("y", number(now, "y", y))],
+        )
+    }
+
+    /// Adds a stroke on top of the others.
+    pub fn add_stroke(stroke: Stroke) -> Self {
+        Self::AddStroke {
+            stroke,
+            place: Place::Front,
+        }
+    }
+
+    pub fn delete_stroke(canvas: &Canvas, id: &str) -> Option<Self> {
+        let index = canvas.strokes().iter().position(|s| s.id() == Some(id))?;
+        Some(Self::DeleteStroke {
+            stroke: canvas.strokes()[index].clone(),
+            place: Place::At(index),
+        })
     }
 
     /// Sets a text card's Markdown.
@@ -247,6 +285,8 @@ impl Op {
                 from: to,
                 to: from,
             },
+            Self::AddStroke { stroke, place } => Self::DeleteStroke { stroke, place },
+            Self::DeleteStroke { stroke, place } => Self::AddStroke { stroke, place },
         }
     }
 
@@ -357,6 +397,22 @@ impl Op {
                 let node = nodes.remove(index);
                 nodes.insert(to.index(nodes.len()), node);
             }
+            Self::AddStroke { stroke, place } => {
+                let Some(id) = stroke.id() else { return };
+                if taken(canvas, id) {
+                    report.conflicts.push(Conflict::Taken { id: id.into() });
+                    return;
+                }
+                let strokes = canvas.strokes_mut();
+                strokes.insert(place.index(strokes.len()), stroke.clone());
+            }
+            Self::DeleteStroke { stroke, .. } => {
+                // Gone already: what was asked is done.
+                let strokes = canvas.strokes_mut();
+                if let Some(index) = strokes.iter().position(|s| s.id() == stroke.id()) {
+                    strokes.remove(index);
+                }
+            }
         }
     }
 }
@@ -410,6 +466,7 @@ fn entry<'a>(canvas: &'a Canvas, target: Target, id: &str) -> Option<&'a Map<Str
             .iter()
             .find(|edge| edge.id() == Some(id))
             .map(Edge::fields),
+        Target::Stroke => canvas.stroke(id).map(Stroke::fields),
     }
 }
 
@@ -425,6 +482,11 @@ fn entry_mut<'a>(
             .iter_mut()
             .find(|edge| edge.id() == Some(id))
             .map(Edge::fields_mut),
+        Target::Stroke => canvas
+            .strokes_mut()
+            .iter_mut()
+            .find(|stroke| stroke.id() == Some(id))
+            .map(Stroke::fields_mut),
     }
 }
 
@@ -448,9 +510,11 @@ fn add_edge(canvas: &mut Canvas, edge: &Edge, place: Place, report: &mut Report)
     edges.insert(place.index(edges.len()), edge.clone());
 }
 
-/// Whether a node or an edge has this id.
+/// Whether a node, an edge or a stroke has this id.
 fn taken(canvas: &Canvas, id: &str) -> bool {
-    canvas.node(id).is_some() || canvas.edges().iter().any(|edge| edge.id() == Some(id))
+    canvas.node(id).is_some()
+        || canvas.edges().iter().any(|edge| edge.id() == Some(id))
+        || canvas.stroke(id).is_some()
 }
 
 fn touches(edge: &Edge, node: &str) -> bool {
@@ -535,5 +599,59 @@ mod tests {
         assert_eq!(Op::set_text(&canvas, "z", "A"), None);
         assert_eq!(Op::to_front(&canvas, "a"), None);
         assert_eq!(Op::to_back(&canvas, "a"), None);
+    }
+
+    #[test]
+    fn a_stroke_drawn_moved_and_deleted_is_undone_by_each_inverse() {
+        let start = Canvas::read(TEXT);
+        let stroke = Stroke::new("s", &[[10., 10.], [20., 15.]], 4., Some("1"));
+        let mut canvas = start.clone();
+        let mut report = Report::default();
+        let drawn = Op::add_stroke(stroke.clone());
+        drawn.apply(&mut canvas, &mut report);
+        assert_eq!(canvas.strokes(), [stroke.clone()]);
+        let after_draw = canvas.clone();
+        let moved = Op::move_stroke(&canvas, "s", 40., 30.).unwrap();
+        // Its place only: the points follow.
+        assert!(
+            matches!(&moved, Op::Set { target: Target::Stroke, fields, .. } if fields.len() == 2)
+        );
+        moved.apply(&mut canvas, &mut report);
+        let points = canvas.stroke("s").unwrap().points().unwrap();
+        assert_eq!(points, [[40., 30.], [50., 35.]]);
+        let after_move = canvas.clone();
+        let deleted = Op::delete_stroke(&canvas, "s").unwrap();
+        deleted.apply(&mut canvas, &mut report);
+        assert!(canvas.strokes().is_empty());
+        assert!(report.is_clean());
+        for (op, before) in [(deleted, after_move), (moved, after_draw), (drawn, start)] {
+            op.inverse().apply(&mut canvas, &mut report);
+            assert_eq!(canvas, before);
+        }
+        assert!(report.is_clean());
+        assert_eq!(Op::move_stroke(&canvas, "s", 0., 0.), None);
+        assert_eq!(Op::delete_stroke(&canvas, "s"), None);
+    }
+
+    #[test]
+    fn a_stroke_moved_on_disk_meanwhile_stays_where_the_disk_has_it() {
+        let mut mine = Canvas::read(TEXT);
+        mine.strokes_mut()
+            .push(Stroke::new("s", &[[10., 10.]], 4., None));
+        let mut disk = mine.clone();
+        let mut report = Report::default();
+        Op::move_stroke(&disk, "s", 90., 90.)
+            .unwrap()
+            .apply(&mut disk, &mut report);
+        Op::move_stroke(&mine, "s", 50., 50.)
+            .unwrap()
+            .apply(&mut disk, &mut report);
+        assert_eq!(disk.stroke("s").unwrap().place(), Some((90., 90.)));
+        assert!(matches!(report.conflicts.as_slice(), [Conflict::Kept { id, .. }] if id == "s"));
+        // A stroke given an id a card took meanwhile is not added.
+        let mut report = Report::default();
+        Op::add_stroke(Stroke::new("a", &[[0., 0.]], 4., None)).apply(&mut disk, &mut report);
+        assert_eq!(report.conflicts, [Conflict::Taken { id: "a".into() }]);
+        assert!(disk.write().is_ok());
     }
 }

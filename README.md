@@ -188,7 +188,8 @@ shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leav
 where it is.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
-window: everything the window can do to a canvas has an operation, given by id as a JSON array.
+window: everything the window can do to a canvas's cards and edges has an operation, given by id
+as a JSON array.
 A change is merged with the file as it is on disk, under the same lock as the window's own writes,
 so an open window shows it at once and neither loses the other's changes.
 
@@ -213,6 +214,12 @@ read again at once, and the window shows where the change went:
 - `rature trip.canvas --show ID[,ID...]` frames those cards, the camera moving there, in the
   window that shows the canvas, else in a new window. An id the canvas does not have, or a card
   with no place on the board, is an error, and nothing moves or opens. It never changes the file.
+
+The pen (`p`) draws freehand on a canvas: thinner where the hand goes fast, in the preset chosen
+in its tools (red at first). A stroke is selected, moved and deleted as a card is, and lies above
+the cards. Strokes are kept in the canvas itself, in one key of their own beside `nodes` and
+`edges`, `"rature": {"strokes": [...]}`, as the points the pen recorded: Obsidian keeps that key
+when it writes the file, but does not draw it.
 
 ## Keys
 
@@ -280,8 +287,9 @@ read again at once, and the window shows where the change went:
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
-| `Delete` | delete the cards or the edge selected |
+| `Delete` | delete the cards, the strokes or the edge selected |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
+| `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
 | `]c` `[c` | next, previous change, or card just written from outside |
 
@@ -358,6 +366,8 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP
   shows its first frame.
+- The pen's strokes are drawn and changed in the window only: `rature canvas` keeps them as they
+  are, and has no operation for them yet. Obsidian does not show them.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.
@@ -418,7 +428,8 @@ elements; Mermaid diagrams by [Merman](https://crates.io/crates/merman) and math
 diffs by [similar](https://crates.io/crates/similar); files followed by
 [notify](https://github.com/notify-rs/notify); the file finder matched by
 [nucleo](https://github.com/helix-editor/nucleo); Markdown formatted by
-[dprint](https://dprint.dev).
+[dprint](https://dprint.dev); the pen's strokes outlined by
+[perfect_freehand](https://crates.io/crates/perfect_freehand).
 
 ## License
 

@@ -22,6 +22,11 @@
 //!
 //! Compared to the canvas as it was last read ([`compare`]) by id and by value, never by text:
 //! another writer's layout, its order of keys or of nodes, change nothing.
+//!
+//! The pen's strokes are Rature's own: they live in one top-level key beside `nodes` and
+//! `edges`, `"rature": {"strokes": [...]}`, which Obsidian keeps without drawing it, never on a
+//! group, which Obsidian would move without them. Each stroke is kept whole as a node is; the
+//! other keys of `rature` are kept as they are.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +40,9 @@ use serde_json::{Map, Number, Value};
 
 const NODES: &str = "nodes";
 const EDGES: &str = "edges";
+/// Rature's own top-level key, and the list of strokes in it.
+const RATURE: &str = "rature";
+const STROKES: &str = "strokes";
 
 /// What a canvas's text is known by, the same from one process and one build to the next:
 /// another text, another revision. FNV-1a on 128 bits, in 32 hexadecimal digits: it tells one
@@ -48,14 +56,17 @@ pub fn revision(text: &str) -> String {
     format!("{hash:032x}")
 }
 
-/// A canvas: its nodes in z order, its edges, and the rest of its top-level object.
+/// A canvas: its nodes in z order, its edges, its strokes, and the rest of its top-level object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     /// The top-level keys, in the file's order, with their values; `nodes` and `edges` hold
-    /// `null` here, their entries being in `nodes` and `edges` below.
+    /// `null` here, their entries being in `nodes` and `edges` below, and so does `strokes` in
+    /// the object of `rature`.
     top: Map<String, Value>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    /// The pen's strokes, in the order they were drawn: the last one on top.
+    strokes: Vec<Stroke>,
     /// What kept the file from being read whole. A change to the canvas cannot mend it (what
     /// was not read is not in the canvas), so it stays, and the canvas is never written.
     broken: Vec<Problem>,
@@ -71,6 +82,7 @@ impl Default for Canvas {
             top,
             nodes: Vec::new(),
             edges: Vec::new(),
+            strokes: Vec::new(),
             broken: Vec::new(),
         }
     }
@@ -87,6 +99,7 @@ impl Canvas {
             top: Map::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            strokes: Vec::new(),
             broken: Vec::new(),
         };
         match serde_json::from_str::<Value>(text) {
@@ -115,6 +128,21 @@ impl Canvas {
         for key in [NODES, EDGES] {
             canvas.top.entry(key).or_insert(Value::Null);
         }
+        match canvas.top.get_mut(RATURE) {
+            None => {}
+            Some(Value::Object(rature)) => {
+                canvas.strokes = take_list(rature, STROKES, &mut canvas.broken)
+                    .into_iter()
+                    .map(|fields| Stroke { fields })
+                    .collect();
+            }
+            // Rature's own key holding something else: what Rature would write there is not
+            // known, and the file is never written.
+            Some(other) => canvas.broken.push(Problem::Shape(format!(
+                "`{RATURE}` is {} rather than an object",
+                what(other)
+            ))),
+        }
         canvas
     }
 
@@ -134,6 +162,22 @@ impl Canvas {
 
     pub(crate) fn edges_mut(&mut self) -> &mut Vec<Edge> {
         &mut self.edges
+    }
+
+    /// The pen's strokes, the first drawn below the others.
+    pub fn strokes(&self) -> &[Stroke] {
+        &self.strokes
+    }
+
+    /// The strokes, for the operations (`canvas_ops`): their order is the order they were
+    /// drawn in, never sorted.
+    pub(crate) fn strokes_mut(&mut self) -> &mut Vec<Stroke> {
+        &mut self.strokes
+    }
+
+    /// The first stroke with this id.
+    pub fn stroke(&self, id: &str) -> Option<&Stroke> {
+        self.strokes.iter().find(|stroke| stroke.id() == Some(id))
     }
 
     /// The first node with this id.
@@ -156,7 +200,7 @@ impl Canvas {
         self.edges.push(edge);
     }
 
-    /// A new id, 16 hexadecimal digits as Obsidian makes them, that no node or edge has.
+    /// A new id, 16 hexadecimal digits as Obsidian makes them, that no node, edge or stroke has.
     pub fn new_id(&self) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let taken: HashSet<&str> = self
@@ -164,6 +208,7 @@ impl Canvas {
             .iter()
             .filter_map(Node::id)
             .chain(self.edges.iter().filter_map(Edge::id))
+            .chain(self.strokes.iter().filter_map(Stroke::id))
             .collect();
         loop {
             // Keys of their own for each `RandomState`, a counter and the time: no two ids alike
@@ -185,7 +230,8 @@ impl Canvas {
     /// What is wrong with the canvas, as it is now: empty when it can be written.
     pub fn problems(&self) -> Vec<Problem> {
         let mut problems = self.broken.clone();
-        // One set of ids for the nodes and the edges together: each is unique in the file.
+        // One set of ids for the nodes, the edges and the strokes together: each is unique in
+        // the file, so that an operation by id finds one thing.
         let mut ids = HashSet::new();
         let mut nodes = HashSet::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -230,6 +276,19 @@ impl Canvas {
                 }
             }
         }
+        for (index, stroke) in self.strokes.iter().enumerate() {
+            match stroke.id() {
+                None => problems.push(Problem::NoId {
+                    what: "stroke",
+                    index,
+                }),
+                Some(id) if !ids.insert(id) => problems.push(Problem::DuplicateId {
+                    what: "stroke",
+                    id: id.into(),
+                }),
+                Some(_) => {}
+            }
+        }
         problems
     }
 
@@ -247,21 +306,69 @@ impl Canvas {
     /// the file: [`Canvas::write`] is.
     pub fn snapshot(&self) -> String {
         let mut out = String::from("{");
-        for (index, (key, value)) in self.top.iter().enumerate() {
-            out.push_str(if index == 0 { "\n\t" } else { ",\n\t" });
+        let mut any = false;
+        let mut key_of = |out: &mut String, key: &str| {
+            out.push_str(if any { ",\n\t" } else { "\n\t" });
             out.push_str(&compact(key));
             out.push(':');
-            match key.as_str() {
-                NODES => list(&mut out, self.nodes.iter().map(|node| &node.fields)),
-                EDGES => list(&mut out, self.edges.iter().map(|edge| &edge.fields)),
-                _ => out.push_str(&compact(value)),
+            any = true;
+        };
+        for (key, value) in &self.top {
+            match (key.as_str(), value) {
+                (NODES, _) => {
+                    key_of(&mut out, key);
+                    list(&mut out, self.nodes.iter().map(|node| &node.fields));
+                }
+                (EDGES, _) => {
+                    key_of(&mut out, key);
+                    list(&mut out, self.edges.iter().map(|edge| &edge.fields));
+                }
+                (RATURE, Value::Object(rature)) => {
+                    // Left out once it holds nothing: the last stroke undone leaves the file
+                    // as it was before the first.
+                    if self.strokes.is_empty() && rature.keys().all(|key| key == STROKES) {
+                        continue;
+                    }
+                    key_of(&mut out, key);
+                    self.rature(&mut out, rature);
+                }
+                _ => {
+                    key_of(&mut out, key);
+                    out.push_str(&compact(value));
+                }
             }
         }
-        if !self.top.is_empty() {
+        // The first stroke of a canvas without the key: it goes last.
+        if !self.top.contains_key(RATURE) && !self.strokes.is_empty() {
+            key_of(&mut out, RATURE);
+            self.rature(&mut out, &Map::new());
+        }
+        if any {
             out.push('\n');
         }
         out.push('}');
         out
+    }
+
+    /// Writes the object of `rature`, its other keys as they are and its strokes one a line,
+    /// as nodes are; `strokes` last when it was not there.
+    fn rature(&self, out: &mut String, rature: &Map<String, Value>) {
+        let strokes = Value::Null;
+        let last = (!rature.contains_key(STROKES)).then_some((STROKES, &strokes));
+        let keys = rature.iter().map(|(key, value)| (key.as_str(), value));
+        out.push('{');
+        for (index, (key, value)) in keys.chain(last).enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&compact(key));
+            out.push(':');
+            match key {
+                STROKES => list(out, self.strokes.iter().map(|stroke| &stroke.fields)),
+                _ => out.push_str(&compact(value)),
+            }
+        }
+        out.push('}');
     }
 
     /// Where a new card of this size goes when nobody says: right of `near` (or of all the
@@ -802,6 +909,107 @@ impl Edge {
     }
 }
 
+/// A stroke of the pen: its object in `rature.strokes`, whole, and the typed view of it. Its
+/// points are kept from its place (`x`, `y`), so that moving it sets two numbers, merged as a
+/// card's place is; they are the points the pen recorded, never an outline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    fields: Map<String, Value>,
+}
+
+impl Stroke {
+    /// A new stroke through `points`, in the canvas's pixels: placed at its first point rounded,
+    /// its points kept from there; `size` thick, in `color` (a preset or `#RRGGBB`) or none.
+    pub fn new(id: &str, points: &[[f64; 2]], size: f64, color: Option<&str>) -> Self {
+        let [x, y] = points
+            .first()
+            .map_or([0., 0.], |[x, y]| [x.round(), y.round()]);
+        let mut fields = Map::new();
+        fields.insert("id".into(), id.into());
+        fields.insert("x".into(), integer(x));
+        fields.insert("y".into(), integer(y));
+        fields.insert("size".into(), number(size));
+        if let Some(color) = color {
+            fields.insert("color".into(), color.into());
+        }
+        // To a tenth, as the pen keeps them: `16.3 - 3.` is not `13.3` in binary.
+        let from = |v: f64, origin: f64| number(((v - origin) * 10.).round() / 10.);
+        let points = points
+            .iter()
+            .map(|&[px, py]| Value::Array(vec![from(px, x), from(py, y)]))
+            .collect();
+        fields.insert("points".into(), Value::Array(points));
+        Self { fields }
+    }
+
+    /// The stroke's object, as the file has it.
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// The stroke's object, for the operations (`canvas_ops`).
+    pub(crate) fn fields_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.fields
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        string(&self.fields, "id")
+    }
+
+    /// Where its points are kept from, when both are numbers.
+    pub fn place(&self) -> Option<(f64, f64)> {
+        let number = |key| self.fields.get(key).and_then(Value::as_f64);
+        Some((number("x")?, number("y")?))
+    }
+
+    /// How thick it is at an even speed, when the file says.
+    pub fn size(&self) -> Option<f64> {
+        self.fields
+            .get("size")
+            .and_then(Value::as_f64)
+            .filter(|size| size.is_finite() && *size > 0.)
+    }
+
+    pub fn color(&self) -> Option<Color<'_>> {
+        string(&self.fields, "color").map(Color::parse)
+    }
+
+    /// Its points from its place, as the file keeps them: those that are not two numbers left
+    /// out. What its outline is drawn from, wherever it is moved.
+    pub fn offsets(&self) -> Vec<[f64; 2]> {
+        let Some(points) = self.fields.get("points").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        points
+            .iter()
+            .filter_map(|point| match point.as_array()?.as_slice() {
+                [x, y] => Some([x.as_f64()?, y.as_f64()?]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Its points on the canvas, its place added; none without a place.
+    pub fn points(&self) -> Option<Vec<[f64; 2]>> {
+        let (x, y) = self.place()?;
+        Some(
+            self.offsets()
+                .into_iter()
+                .map(|[dx, dy]| [x + dx, y + dy])
+                .collect(),
+        )
+    }
+}
+
+/// A number as a stroke keeps it: a whole one without a fraction, as Obsidian writes them.
+fn number(value: f64) -> Value {
+    if value.fract() == 0. && value.abs() < 1e15 {
+        integer(value)
+    } else {
+        Number::from_f64(value).map_or(Value::Null, Value::Number)
+    }
+}
+
 fn string<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     fields.get(key).and_then(Value::as_str)
 }
@@ -924,6 +1132,9 @@ pub struct Changes {
     pub deleted_nodes: Vec<String>,
     pub edges: HashMap<String, EdgeChange>,
     pub deleted_edges: Vec<String>,
+    /// The strokes new or changed, as a card is: `moved` when its place changed.
+    pub strokes: HashMap<String, NodeChange>,
+    pub deleted_strokes: Vec<String>,
 }
 
 impl Changes {
@@ -933,6 +1144,8 @@ impl Changes {
             && self.deleted_nodes.is_empty()
             && self.edges.is_empty()
             && self.deleted_edges.is_empty()
+            && self.strokes.is_empty()
+            && self.deleted_strokes.is_empty()
     }
 }
 
@@ -971,6 +1184,21 @@ pub fn compare(before: &Canvas, now: &Canvas) -> Changes {
         }
     }
     changes.deleted_edges = gone(&old.1, &new.0);
+    let old = by_id(before.strokes.iter().map(|s| (s.id(), &s.fields)));
+    let new = by_id(now.strokes.iter().map(|s| (s.id(), &s.fields)));
+    for (id, fields) in &new.1 {
+        let change = match old.0.get(id) {
+            None => Some(NodeChange::Added),
+            Some(was) => {
+                let (content, moved) = differences(was, fields);
+                (content || moved).then_some(NodeChange::Changed { content, moved })
+            }
+        };
+        if let Some(change) = change {
+            changes.strokes.insert((*id).into(), change);
+        }
+    }
+    changes.deleted_strokes = gone(&old.1, &new.0);
     changes
 }
 
@@ -1732,5 +1960,189 @@ mod tests {
         let changes = compare(&kept, &Canvas::read(&text.replacen("\"1\"", "\"9\"", 1)));
         assert_eq!(changes.nodes.len(), 1);
         assert!(compare(&kept, &Canvas::read(&text.replace("\"2\"", "\"9\""))).is_empty());
+    }
+
+    /// A canvas with what Rature does not know: a plugin's top-level key before the lists, a
+    /// node's unknown field, and another key of Rature's own beside its strokes.
+    const WITH_STROKES: &str = r##"{
+	"plugin":{"zoom":2},
+	"nodes":[
+		{"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50,"meta":1}
+	],
+	"edges":[],
+	"rature":{"later":true,"strokes":[
+		{
+			"id":"s1",
+			"x":10,
+			"y":20,
+			"size":4,
+			"color":"1",
+			"points":[[0,0],[2.5,1],[6,-3.5]],
+			"by":"pen"
+		}
+	]}
+}"##;
+
+    #[test]
+    fn a_stroke_written_and_read_back_is_the_same() {
+        let points = [[12.3, 40.7], [15.3, 41.1], [16.3, 39.9], [30.1, 20.]];
+        let stroke = Stroke::new("s", &points, crate::pen::SIZE, Some("1"));
+        // Placed at its first point rounded, its points kept from there to a tenth.
+        assert_eq!(stroke.place(), Some((12., 41.)));
+        assert_eq!(
+            compact(&stroke.fields()["points"]),
+            "[[0.3,-0.3],[3.3,0.1],[4.3,-1.1],[18.1,-21]]"
+        );
+        let mut canvas = Canvas::default();
+        canvas.strokes_mut().push(stroke.clone());
+        let text = canvas.write().unwrap();
+        assert!(
+            text.contains("\n\t\"rature\":{\"strokes\":[\n\t\t{"),
+            "{text}"
+        );
+        let read = Canvas::read(&text);
+        assert_eq!(read.strokes(), [stroke.clone()]);
+        let back = read.stroke("s").unwrap();
+        assert_eq!(back.size(), Some(crate::pen::SIZE));
+        assert_eq!(back.color(), Some(Color::Preset(1)));
+        // The points read back are those written: the same outline.
+        let (now, was) = (back.points().unwrap(), stroke.points().unwrap());
+        assert_eq!(now, was);
+        for (a, b) in now.iter().zip(points) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+        }
+        assert_eq!(
+            crate::pen::outline(&now, crate::pen::SIZE, true),
+            crate::pen::outline(&was, crate::pen::SIZE, true)
+        );
+        assert_eq!(Canvas::read(&text).write().unwrap(), text);
+    }
+
+    #[test]
+    fn strokes_keep_everything_rature_does_not_know_around_them() {
+        let canvas = Canvas::read(WITH_STROKES);
+        assert!(canvas.problems().is_empty(), "{:?}", canvas.problems());
+        assert_eq!(canvas.nodes().len(), 1);
+        let stroke = canvas.stroke("s1").unwrap();
+        assert_eq!(
+            stroke.points(),
+            Some(vec![[10., 20.], [12.5, 21.], [16., 16.5]])
+        );
+        // Written back byte for byte: the plugin's key, the node's field, `later`, `by`.
+        assert_eq!(canvas.write().unwrap(), WITH_STROKES);
+        // A stroke added keeps them all, the last on top.
+        let mut more = canvas.clone();
+        more.strokes_mut()
+            .push(Stroke::new("s2", &[[0., 0.], [5., 5.]], 4., None));
+        let text = more.write().unwrap();
+        let read = Canvas::read(&text);
+        let ids: Vec<_> = read.strokes().iter().filter_map(Stroke::id).collect();
+        assert_eq!(ids, ["s1", "s2"]);
+        assert!(text.starts_with("{\n\t\"plugin\":{\"zoom\":2},"));
+        assert!(text.contains("\"rature\":{\"later\":true,\"strokes\":["));
+        assert!(text.contains("\"meta\":1") && text.contains("\"by\":\"pen\""));
+        // Both deleted: what else `rature` holds stays.
+        more.strokes_mut().clear();
+        let text = more.write().unwrap();
+        assert!(
+            text.contains("\"rature\":{\"later\":true,\"strokes\":[]}"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_last_stroke_deleted_leaves_the_file_as_it_was_before_the_first() {
+        let before = Canvas::read(SAMPLE);
+        let mut canvas = before.clone();
+        let id = canvas.new_id();
+        canvas
+            .strokes_mut()
+            .push(Stroke::new(&id, &[[1., 2.], [3., 4.]], 4., Some("4")));
+        let drawn = canvas.write().unwrap();
+        assert!(drawn.ends_with("\n\t]}\n}"), "{drawn}");
+        let mut canvas = Canvas::read(&drawn);
+        canvas.strokes_mut().clear();
+        assert_eq!(canvas.write().unwrap(), before.write().unwrap());
+    }
+
+    #[test]
+    fn a_stroke_shares_its_ids_with_the_nodes_and_edges() {
+        let shared = WITH_STROKES.replace(r#""id":"s1""#, r#""id":"a""#);
+        assert_eq!(
+            Canvas::read(&shared).problems(),
+            [Problem::DuplicateId {
+                what: "stroke",
+                id: "a".into()
+            }]
+        );
+        let nameless = WITH_STROKES.replace(r#""id":"s1","#, "");
+        assert_eq!(
+            Canvas::read(&nameless).problems(),
+            [Problem::NoId {
+                what: "stroke",
+                index: 0
+            }]
+        );
+        // Rature's key holding anything but an object, or strokes not a list: never written.
+        for broken in [
+            WITH_STROKES.replace(
+                r#""rature":{"later":true,"strokes":["#,
+                r#""rature":3,"x":{"strokes":["#,
+            ),
+            WITH_STROKES
+                .replace(r#""strokes":["#, r#""strokes":{"s":["#)
+                .replace("]}\n}", "]}}\n}"),
+        ] {
+            let canvas = Canvas::read(&broken);
+            assert!(
+                canvas
+                    .problems()
+                    .iter()
+                    .any(|p| matches!(p, Problem::Shape(_))),
+                "{broken}"
+            );
+            assert!(canvas.write().is_err());
+        }
+        // A new id is no stroke's.
+        let canvas = Canvas::read(WITH_STROKES);
+        assert!(canvas.stroke(&canvas.new_id()).is_none());
+    }
+
+    #[test]
+    fn a_stroke_drawn_moved_recoloured_or_deleted_is_a_change() {
+        let before = Canvas::read(WITH_STROKES);
+        let changes = compare(
+            &before,
+            &Canvas::read(&WITH_STROKES.replace("\"x\":10,", "\"x\":30,")),
+        );
+        assert_eq!(
+            changes.strokes["s1"],
+            NodeChange::Changed {
+                content: false,
+                moved: true
+            }
+        );
+        assert!(changes.nodes.is_empty());
+        let changes = compare(
+            &before,
+            &Canvas::read(&WITH_STROKES.replace("\"color\":\"1\"", "\"color\":\"3\"")),
+        );
+        assert_eq!(
+            changes.strokes["s1"],
+            NodeChange::Changed {
+                content: true,
+                moved: false
+            }
+        );
+        let mut drawn = before.clone();
+        drawn
+            .strokes_mut()
+            .push(Stroke::new("s2", &[[0., 0.]], 4., None));
+        let changes = compare(&before, &drawn);
+        assert_eq!(changes.strokes["s2"], NodeChange::Added);
+        assert_eq!(changes.strokes.len(), 1);
+        let changes = compare(&drawn, &before);
+        assert_eq!(changes.deleted_strokes, ["s2"]);
+        assert!(compare(&before, &Canvas::read(WITH_STROKES)).is_empty());
     }
 }

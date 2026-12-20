@@ -1119,8 +1119,11 @@ fn run(canvas: &mut Canvas, step: &Step, op: Op) -> Result<(), Failure> {
     ))
 }
 
+/// Whether a node, an edge or a stroke of the pen has this id: they share them.
 fn is_taken(canvas: &Canvas, id: &str) -> bool {
-    canvas.node(id).is_some() || canvas.edges().iter().any(|e| e.id() == Some(id))
+    canvas.node(id).is_some()
+        || canvas.edges().iter().any(|e| e.id() == Some(id))
+        || canvas.stroke(id).is_some()
 }
 
 /// The id of the node `name` names (an id, or a ref of this call), in `field`.
@@ -1139,7 +1142,8 @@ fn node_id(
             ));
         }
         Some((Target::Node, id)) => id.as_str(),
-        None => name,
+        // A call adds no stroke.
+        Some((Target::Stroke, _)) | None => name,
     };
     if canvas.node(id).is_some() {
         return Ok(id.into());
@@ -1168,7 +1172,8 @@ fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<Stri
             ));
         }
         Some((Target::Edge, id)) => id.as_str(),
-        None => name,
+        // A call adds no stroke.
+        Some((Target::Stroke, _)) | None => name,
     };
     if canvas.edges().iter().any(|e| e.id() == Some(id)) {
         return Ok(id.into());
