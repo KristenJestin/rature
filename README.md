@@ -296,6 +296,7 @@ when it writes the file, but does not draw it.
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
 | `Delete` | delete the cards, the strokes or the edge selected |
+| a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
