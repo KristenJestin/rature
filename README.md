@@ -350,8 +350,10 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   scrolls sideways.
 - An image in a page, opened on its own, in a canvas's file card or behind a canvas's group, is
   not drawn when it is not a regular file (a pipe, a device), when it is larger than 10 MiB, or
-  when it is larger than 8192 pixels a side; nor are the images of a page, or of a canvas, past
-  256 MiB in all (on a canvas, those read last; one is tried again when its file changes). An SVG
+  when it is larger than 8192 pixels a side; nor are the images of a page past 256 MiB in all, as
+  read from their files, nor those of a canvas's image cards and groups together (those read
+  last; one is tried again when its file changes). A Markdown card's images count as its page's,
+  apart. The images decoded to be drawn take more: up to four bytes a pixel. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP

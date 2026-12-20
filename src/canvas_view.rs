@@ -1034,12 +1034,9 @@ impl Files {
             };
             let old = drawn(shown.preview.as_ref()).map(|(_, image)| image.id());
             if let Preview::Image(_, image) = &preview
-                && self.held(&path) + image.bytes().len() as u64 > most
+                && let Some(why) = self.past_room(&path, image, 0, most)
             {
-                preview = Preview::Unread(format!(
-                    "It is not drawn: the images of this canvas take more than {} MiB.",
-                    most / (1024 * 1024)
-                ));
+                preview = Preview::Unread(why);
             }
             let new = drawn(Some(&preview)).map(|(_, image)| image.id());
             if let Some(shown) = self.previews.get_mut(&path) {
@@ -1052,6 +1049,18 @@ impl Files {
             }
         }
         put
+    }
+
+    /// Why `image`, read at `path`, is not held, when the images held, `more` bytes besides,
+    /// would take with it more than `most` bytes, as they were read from their files.
+    fn past_room(&self, path: &Path, image: &Image, more: u64, most: u64) -> Option<String> {
+        let all = self.held(path) + more + image.bytes().len() as u64;
+        (all > most).then(|| {
+            format!(
+                "It is not drawn: the images of this canvas take more than {} MiB.",
+                most / (1024 * 1024)
+            )
+        })
     }
 
     /// The bytes of the images read and held for their cards, but the one at `path`'s.
@@ -1096,7 +1105,9 @@ impl Files {
     }
 
     /// The images let go of that no other file still hands GPUI: two files of the same bytes
-    /// are one image to it, which the one still shown keeps.
+    /// are one image to it, which the one still shown keeps. An image a Markdown card or the
+    /// reader draws from the same bytes is not known here: GPUI decodes it again as it paints
+    /// it.
     fn letting_go(&mut self) -> Vec<Arc<Image>> {
         let kept: HashSet<u64> = self.loaded.values().map(|image| image.id()).collect();
         let mut gone = HashSet::new();
@@ -5058,7 +5069,24 @@ impl CanvasView {
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let (mut images, mut refused, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
+        // What the images dropped together take, besides those the board holds.
+        let mut more = 0;
         for (path, preview) in read {
+            let preview = match preview {
+                Preview::Image(picture, image) => {
+                    match self
+                        .files
+                        .past_room(&path, &image, more, document::IMAGES_MOST)
+                    {
+                        Some(why) => Preview::Unread(why),
+                        None => {
+                            more += image.bytes().len() as u64;
+                            Preview::Image(picture, image)
+                        }
+                    }
+                }
+                other => other,
+            };
             let named = folder
                 .as_deref()
                 .and_then(|folder| model::relative(folder, &std::path::absolute(&path).ok()?));
@@ -6108,6 +6136,18 @@ mod tests {
         let asked = files.ask(std::slice::from_ref(&c));
         assert!(files.put(asked, vec![(c.clone(), read_png(1, 2))], most));
         assert!(matches!(shown(&files, &c), Preview::Image(..)));
+        // Dropped onto the board, an image needs room too, beside those dropped with it.
+        files.previews.remove(&a);
+        let dropped = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png(2, 1));
+        let d = PathBuf::from("/garden/d.png");
+        assert_eq!(files.past_room(&d, &dropped, 0, most), None);
+        let why = files
+            .past_room(&d, &dropped, 1, most)
+            .expect("room past its end");
+        assert!(
+            why.contains("the images of this canvas take more than"),
+            "{why}"
+        );
     }
 
     #[test]

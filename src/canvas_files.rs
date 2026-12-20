@@ -34,7 +34,8 @@ pub enum Preview {
     Image(Picture, Arc<Image>),
     /// Any other file: its icon and its name.
     Other,
-    /// A Markdown file that is not shown, and why (too large, not text, not readable).
+    /// A file that is not shown, and why: a Markdown file too large, not text or not readable;
+    /// an image its checks refuse ([`checked`]), or one past the room a canvas's images have.
     Unread(String),
 }
 
