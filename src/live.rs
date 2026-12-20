@@ -1330,6 +1330,12 @@ fn link_at(text: &str, at: usize) -> Option<String> {
     )
 }
 
+/// Whether the character `shown` of what is drawn of `text`, its `hidden` marks left out, falls
+/// in a link, which a Ctrl-click there follows.
+fn over_link(text: &str, hidden: &[Range<usize>], shown: usize) -> bool {
+    link_at(text, floor_char(text, from_shown(hidden, shown))).is_some()
+}
+
 fn paint(each: &mut [Look], range: Range<usize>, change: impl Fn(&mut Look)) {
     let end = range.end.min(each.len());
     for look in &mut each[range.start.min(end)..end] {
@@ -1421,9 +1427,12 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Ink, Inks, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks, text_run,
-        to_shown,
+        Ink, Inks, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks,
+        over_link, text_run, to_shown,
     };
+    use crate::render::{EDITABLE, link_cursor};
+    use gpui_kit::CursorStyle;
+    use std::ops::Range;
 
     fn marked(text: &str) -> String {
         looks(text, &[], &|_| false)
@@ -1485,6 +1494,51 @@ mod tests {
             for (shown, run) in &runs {
                 assert!(run.underline.is_none(), "{shown:?} in {text}");
             }
+        }
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_link_being_edited_only_while_ctrl_is_held() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        // The block's own cursor, unless the link asks for one.
+        let cursor = |over: bool, modifiers| link_cursor(over, modifiers).unwrap_or(EDITABLE);
+        // A paragraph, a heading, a list item's line and a table's cell: each is edited in a
+        // block of its own. A link and a broken one.
+        for text in [
+            "see [here](a.md) and [lost](gone.md)",
+            "## [here](a.md) and [lost](gone.md)",
+            "- [ ] [here](a.md) and **[lost](gone.md)**",
+            "[here](a.md) and [lost](gone.md)",
+        ] {
+            // Away from the caret, the marks hidden.
+            let looks = looks(text, &[], &|link| link == "gone.md");
+            let hidden: Vec<Range<usize>> = looks
+                .iter()
+                .filter(|(_, look)| look.ink == Ink::Mark && look.zone.is_some())
+                .map(|(range, _)| range.clone())
+                .collect();
+            let shown: String = looks
+                .iter()
+                .filter(|(range, _)| !hidden.contains(range))
+                .map(|(range, _)| &text[range.clone()])
+                .collect();
+            for word in ["here", "lost"] {
+                let at = shown.find(word).unwrap() + 1;
+                assert!(over_link(text, &hidden, at), "{word} in {text}");
+                let over = over_link(text, &hidden, at);
+                // A plain click places the caret: the text cursor.
+                assert_eq!(cursor(over, Modifiers::default()), CursorStyle::IBeam);
+                // Ctrl held, a click follows the link: the hand, and the text cursor again
+                // once it is released, the pointer still.
+                assert_eq!(cursor(over, ctrl), CursorStyle::PointingHand, "{text}");
+                assert_eq!(cursor(over, Modifiers::default()), CursorStyle::IBeam);
+            }
+            let at = shown.find("and").unwrap() + 1;
+            assert!(!over_link(text, &hidden, at), "{text}");
+            assert_eq!(cursor(false, ctrl), CursorStyle::IBeam);
         }
     }
 

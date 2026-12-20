@@ -485,6 +485,17 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
     }
 }
 
+/// The cursor over a block a click edits.
+pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
+
+/// The cursor over a link, or over an image a Ctrl-click follows: the hand only while Ctrl is
+/// held, since only then does a click follow it. Otherwise none, and the cursor of what holds
+/// the link shows what a plain click does there: `EDITABLE` over a block it edits.
+pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle> {
+    let _ = modifiers;
+    over_link.then_some(CursorStyle::PointingHand)
+}
+
 /// The images a block draws, as they are read, to stand under its source while it is edited:
 /// the page below does not move up when the source takes their place. An image not found is
 /// left out, its address no more than its source says. None when none is left.
@@ -701,19 +712,7 @@ fn text_between<H: Host>(ctx: &Ctx<H>, mut text: Vec<Inline>) -> Option<Div> {
 /// edit, it keeps its width to the pixel.
 fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let t = ctx.theme;
-    let mut text = String::new();
-    let mut pieces = Vec::new();
-    for inline in inlines {
-        if let Inline::Text(piece, marks) = inline {
-            let start = text.len();
-            if piece == "\n" {
-                text.push('\n');
-            } else {
-                text.push_str(&piece.replace('\n', " "));
-            }
-            pieces.push((start..text.len(), marks));
-        }
-    }
+    let (text, pieces) = laid_out(inlines);
     let mut each = vec![HighlightStyle::default(); text.len()];
     let mut code = Vec::new();
     let mut links = Vec::new();
@@ -783,6 +782,30 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             host.update(cx, |this, _| this.link_clicked(link)).ok();
         })
         .into_any_element()
+}
+
+/// The text of a paragraph without formulas, as it is laid out, and the range each of its
+/// pieces takes in it, with their marks.
+fn laid_out(inlines: &[Inline]) -> (String, Vec<(Range<usize>, &Marks)>) {
+    let mut text = String::new();
+    let mut pieces = Vec::new();
+    for inline in inlines {
+        if let Inline::Text(piece, marks) = inline {
+            let start = text.len();
+            if piece == "\n" {
+                text.push('\n');
+            } else {
+                text.push_str(&piece.replace('\n', " "));
+            }
+            pieces.push((start..text.len(), marks));
+        }
+    }
+    (text, pieces)
+}
+
+/// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
+fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
+    links.iter().position(|range| range.contains(&ix))
 }
 
 /// Text with formulas: laid out word by word, a formula kept on the line of what follows it.
@@ -1256,12 +1279,83 @@ pub fn image_file(path: &Path) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Click, LINE, REM, click, data_lines, formula_drop, line_height, node_at, one_line,
+        Click, EDITABLE, LINE, REM, click, data_lines, formula_drop, laid_out, line_height,
+        link_cursor, link_under, node_at, one_line,
     };
     use crate::config::Config;
+    use crate::document::{Inline, Marks};
     use crate::formats::{Kind, Node, Value};
-    use gpui_kit::{DefiniteLength, px, rems};
+    use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, px, rems};
     use std::collections::HashSet;
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// The cursor shown over a block a click edits, with `modifiers` held, over a link or not:
+    /// the link's own when it asks for one, else the block's.
+    fn shown(over_link: bool, modifiers: Modifiers) -> CursorStyle {
+        link_cursor(over_link, modifiers).unwrap_or(EDITABLE)
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_link_only_while_ctrl_is_held() {
+        // A plain click edits the block, the link's text as the rest: the text cursor.
+        assert_eq!(shown(true, Modifiers::default()), CursorStyle::IBeam);
+        // Ctrl held, a click follows the link: the hand.
+        assert_eq!(shown(true, ctrl()), CursorStyle::PointingHand);
+        // Off the link, Ctrl changes nothing.
+        assert_eq!(shown(false, ctrl()), CursorStyle::IBeam);
+        assert_eq!(shown(false, Modifiers::default()), CursorStyle::IBeam);
+        // Shift or Alt alone follow nothing.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(shown(true, shift), CursorStyle::IBeam);
+        // The pointer still over the link, Ctrl pressed then released: the modifiers alone
+        // change the cursor.
+        let held = [Modifiers::default(), ctrl(), Modifiers::default()];
+        assert_eq!(
+            held.map(|modifiers| shown(true, modifiers)),
+            [
+                CursorStyle::IBeam,
+                CursorStyle::PointingHand,
+                CursorStyle::IBeam
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_link_shows_the_hand_only_while_ctrl_is_held_too() {
+        let gone = Marks {
+            link: Some("gone.md".into()),
+            broken: true,
+            ..Marks::default()
+        };
+        let inlines = [
+            Inline::Text("See ".into(), Marks::default()),
+            Inline::Text("the plan".into(), gone),
+            Inline::Text(" now.".into(), Marks::default()),
+        ];
+        let (text, pieces) = laid_out(&inlines);
+        assert_eq!(text, "See the plan now.");
+        let links: Vec<_> = pieces
+            .into_iter()
+            .filter(|(_, marks)| marks.link.is_some())
+            .map(|(range, _)| range)
+            .collect();
+        assert_eq!(links, [4..12]);
+        assert_eq!(link_under(&links, 6), Some(0));
+        assert_eq!(link_under(&links, 1), None);
+        assert_eq!(link_under(&links, 12), None);
+        let over = link_under(&links, 6).is_some();
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        assert_eq!(shown(over, ctrl()), CursorStyle::PointingHand);
+    }
 
     /// The line of 16 px text at `zoom`, where the rem is `rem`.
     fn line_under(zoom: f32, rem: f32) -> f32 {
