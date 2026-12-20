@@ -1613,3 +1613,27 @@ fn window_an_image_dropped_add_node_file_sized_as_the_window_sizes_it() {
     // 400 wide, as high as the image's aspect makes it.
     assert_eq!(rect(&card), [0, 600, 400, 200]);
 }
+
+#[test]
+fn in_a_vault_a_file_cards_path_starts_from_its_root() {
+    let place = Place::new("vault-image");
+    // `work` is an Obsidian vault, the canvas in a folder of it.
+    place.write("work/.obsidian/app.json", "{}");
+    place.write("work/boards/a.canvas", THREE);
+    place.write(
+        "work/photos/harbour.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#,
+    );
+    let output = place.edit(
+        "boards/a.canvas",
+        json!([{"op": "add_node", "ref": "img", "type": "file", "file": "photos/harbour.svg", "x": 0, "y": 600}]),
+    );
+    let card = by_id(
+        &place.canvas("boards/a.canvas")["nodes"],
+        created(&output, "img"),
+    )
+    .clone();
+    assert_eq!(card["file"], "photos/harbour.svg");
+    // Found from the vault's root, not the canvas's folder: sized as an image.
+    assert_eq!(rect(&card), [0, 600, 400, 200]);
+}

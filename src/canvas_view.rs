@@ -494,7 +494,7 @@ pub enum CardKind {
 /// What a file card points to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileCard {
-    /// Its `file` found from the canvas's folder; none when the card names no file.
+    /// Its `file` found from the canvas's [`model::root`]; none when the card names no file.
     pub path: Option<PathBuf>,
     /// Its heading (`#Heading`) or Obsidian's block (`#^id`).
     pub subpath: Option<String>,
@@ -512,8 +512,8 @@ pub struct Card {
     /// What the light version shows: a text's first heading, else its first line; a group's
     /// label, a file's path, a link's address.
     pub title: String,
-    /// A group's background image, found from the canvas's folder, drawn to cover it: with
-    /// `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
+    /// A group's background image, found from the canvas's [`model::root`], drawn to cover it:
+    /// with `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
     pub background: Option<PathBuf>,
 }
 
@@ -529,6 +529,9 @@ pub struct CanvasFile {
     pub all: Option<Area>,
     /// The edges between two cards that have a place and a size, in the canvas's order.
     pub edges: Vec<EdgeLine>,
+    /// What its file cards' paths start from ([`model::root`]): the vault's root, else the
+    /// canvas's folder; none without a folder.
+    pub root: Option<PathBuf>,
 }
 
 /// An edge between two cards, as the board draws it.
@@ -545,7 +548,8 @@ pub struct EdgeLine {
 
 impl CanvasFile {
     /// Reads the text of a `.canvas` file, each text card's Markdown parsed, its formulas drawn in
-    /// `ink` and its links checked from `folder`, the canvas's own. `None` when it is not JSON:
+    /// `ink` and its links checked from `folder`, the canvas's own, from which its file cards'
+    /// root is looked for on disk. `None` when it is not JSON:
     /// it is shown as code then. A canvas otherwise wrong (a duplicate id, an edge to nowhere)
     /// is shown as far as it could be read. Slow on a large canvas: call it off the main thread.
     pub fn read(text: &str, ink: &str, folder: Option<&Path>) -> Option<Self> {
@@ -557,12 +561,13 @@ impl CanvasFile {
         {
             return None;
         }
+        let root = folder.map(model::root);
         let mut cards: Vec<Card> = canvas
             .nodes()
             .iter()
             .enumerate()
             .filter_map(|(index, node)| {
-                card(index, node, folder, |text| {
+                card(index, node, root.as_deref(), |text| {
                     document::parse(text, ink, folder)
                 })
             })
@@ -581,6 +586,7 @@ impl CanvasFile {
             cards,
             all,
             edges,
+            root,
         })
     }
 
@@ -710,11 +716,12 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
 }
 
 /// The card of the node at `index` of the canvas, a text's Markdown read by `parse`, a file's
-/// path found from `folder`, the canvas's; `None` for a node without a place and a size.
+/// path found from `root`, the canvas's [`model::root`]; `None` for a node without a place and a
+/// size.
 fn card(
     index: usize,
     node: &Node,
-    folder: Option<&Path>,
+    root: Option<&Path>,
     parse: impl FnOnce(&str) -> Document,
 ) -> Option<Card> {
     let area = board_area(node.rect()?)?;
@@ -735,7 +742,7 @@ fn card(
         Some(NodeKind::File) => {
             let file = node.file().filter(|file| !file.trim().is_empty());
             let subpath = node.subpath().filter(|s| !s.trim().is_empty());
-            let path = file.map(|file| model::resolve(folder.unwrap_or(Path::new("")), file));
+            let path = file.map(|file| model::resolve(root.unwrap_or(Path::new("")), file));
             // The path as the canvas writes it: two files of one name stay apart.
             let title = format!(
                 "{}{}",
@@ -754,7 +761,7 @@ fn card(
     };
     let background = match (&kind, node.background(), node.background_style()) {
         (CardKind::Group, Some(image), None | Some("cover")) if !image.trim().is_empty() => {
-            Some(model::resolve(folder.unwrap_or(Path::new("")), image))
+            Some(model::resolve(root.unwrap_or(Path::new("")), image))
         }
         _ => None,
     };
@@ -3005,7 +3012,7 @@ impl CanvasView {
             .filter(|typing| !typing.label)
             .map(|typing| typing.id.as_str());
         let (mut added, mut read) = (Vec::new(), Vec::new());
-        let folder = self.edits.path.parent();
+        let root = self.file.root.clone();
         for (index, node) in board.canvas().nodes().iter().enumerate() {
             let Some(id) = node.id() else {
                 continue;
@@ -3018,7 +3025,9 @@ impl CanvasView {
                 }) => doc.source != text,
                 Some(_) => false,
                 // Shown empty until it is read.
-                None => match card(index, node, folder, |_| document::parse("", "", None)) {
+                None => match card(index, node, root.as_deref(), |_| {
+                    document::parse("", "", None)
+                }) {
                     Some(new) => {
                         let text = matches!(new.kind, CardKind::Text(_));
                         added.push(new);
@@ -4925,22 +4934,26 @@ impl CanvasView {
     }
 
     /// Images dropped at the canvas's point `at`, read: a file card for each, written at once
-    /// and selected, its path from the canvas's folder; one that is not an image it can show
-    /// said.
+    /// and selected, its path from the canvas's [`model::root`]; one that is not an image it can
+    /// show said.
     fn drop_images(
         &mut self,
         at: (f32, f32),
         read: Vec<(PathBuf, Preview)>,
         cx: &mut Context<Self>,
     ) {
-        let folder = std::path::absolute(&self.edits.path)
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf));
+        // From the root the canvas was read with, as Obsidian names it.
+        let root = match self.file.root.as_deref() {
+            Some(root) if !root.as_os_str().is_empty() => std::path::absolute(root).ok(),
+            _ => std::path::absolute(&self.edits.path)
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+        };
         let (mut images, mut refused, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
         for (path, preview) in read {
-            let named = folder
+            let named = root
                 .as_deref()
-                .and_then(|folder| model::relative(folder, &std::path::absolute(&path).ok()?));
+                .and_then(|root| model::relative(root, &std::path::absolute(&path).ok()?));
             match (preview, named) {
                 (Preview::Image(picture), Some(named)) => images.push((named, picture)),
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
@@ -4992,8 +5005,8 @@ impl CanvasView {
 const DROP_GAP: f32 = 40.;
 
 /// The file cards of images dropped at the canvas's point `at`, each named by its path from the
-/// canvas's folder: [`model::IMAGE_CARD_WIDTH`] wide and as high as its image's aspect makes it,
-/// the first centred on the point, the others in a row to its right, their tops in line.
+/// canvas's [`model::root`]: [`model::IMAGE_CARD_WIDTH`] wide and as high as its image's aspect
+/// makes it, the first centred on the point, the others in a row to its right, their tops in line.
 pub fn dropped_cards(canvas: &Canvas, at: (f32, f32), images: &[(String, Picture)]) -> Vec<Node> {
     let mut x = f64::from(at.0) - model::IMAGE_CARD_WIDTH / 2.;
     let mut top = None;
@@ -5654,6 +5667,41 @@ mod tests {
         ));
         assert!(matches!(file.cards[2].kind, CardKind::Link));
         assert_eq!(file.cards[2].title, "https://example.org");
+    }
+
+    #[test]
+    fn in_a_vault_a_file_card_finds_its_file_from_the_vaults_root() {
+        use super::{CardKind, FileCard};
+        let top = std::env::temp_dir().join(format!("rature-view-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let vault = top.join("v");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join("boards")).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"g","type":"group","background":"img/bg.png","x":-50,"y":-50,"width":300,"height":300},
+            {"id":"f","type":"file","file":"notes/a.md","x":0,"y":0,"width":100,"height":100}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&vault.join("boards"))).unwrap();
+        assert_eq!(file.root.as_deref(), Some(vault.as_path()));
+        let CardKind::File(card) = &file.cards[1].kind else {
+            panic!("not a file card")
+        };
+        assert_eq!(
+            *card,
+            FileCard {
+                path: Some(vault.join("notes/a.md")),
+                subpath: None,
+            }
+        );
+        assert_eq!(file.cards[0].background, Some(vault.join("img/bg.png")));
+        // The same canvas outside a vault: from its own folder.
+        std::fs::remove_dir(vault.join(".obsidian")).unwrap();
+        let file = CanvasFile::read(text, "#000000", Some(&vault.join("boards"))).unwrap();
+        let CardKind::File(card) = &file.cards[1].kind else {
+            panic!("not a file card")
+        };
+        assert_eq!(card.path, Some(vault.join("boards/notes/a.md")));
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     fn picture(width: f32, height: f32) -> super::Picture {
