@@ -324,13 +324,19 @@ impl Canvas {
                     list(&mut out, self.edges.iter().map(|edge| &edge.fields));
                 }
                 (RATURE, Value::Object(rature)) => {
-                    // Left out once it holds nothing: the last stroke undone leaves the file
-                    // as it was before the first.
-                    if self.strokes.is_empty() && rature.keys().all(|key| key == STROKES) {
+                    // Left out once it holds no stroke and nothing else: the last stroke undone
+                    // leaves the file as it was before the first.
+                    let only_strokes = rature.keys().eq([STROKES]);
+                    if self.strokes.is_empty() && only_strokes {
                         continue;
                     }
                     key_of(&mut out, key);
-                    self.rature(&mut out, rature);
+                    // Never given strokes: written as it was, as any key Rature does not know.
+                    if self.strokes.is_empty() && !rature.contains_key(STROKES) {
+                        out.push_str(&compact(value));
+                    } else {
+                        self.rature(&mut out, rature);
+                    }
                 }
                 _ => {
                     key_of(&mut out, key);
@@ -2279,6 +2285,14 @@ mod tests {
         let mut canvas = Canvas::read(&drawn);
         canvas.strokes_mut().clear();
         assert_eq!(canvas.write().unwrap(), before.write().unwrap());
+    }
+
+    #[test]
+    fn a_rature_key_without_strokes_is_written_as_it_was() {
+        for rature in [r#"{"v":2}"#, "{}"] {
+            let text = format!("{{\n\t\"nodes\":[],\n\t\"edges\":[],\n\t\"rature\":{rature}\n}}");
+            assert_eq!(Canvas::read(&text).write().unwrap(), text);
+        }
     }
 
     #[test]

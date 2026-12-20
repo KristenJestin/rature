@@ -1374,6 +1374,7 @@ impl CanvasView {
         }
         let read = Arc::clone(&self.file.canvas);
         self.file = file;
+        self.pen.forget(&self.file.strokes);
         let (before, after) = self.read_again(read, cx);
         self.compare_fresh(before, after, cx);
         // Asked for before the file held them: framed now, or never.

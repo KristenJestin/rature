@@ -15,6 +15,10 @@ pub const SIZE: f64 = 4.;
 const THINNING: f64 = 0.6;
 /// What a point is kept to, in the canvas's pixels: a tenth of one.
 const PRECISION: f64 = 10.;
+/// The most points an outline is drawn around: past them (a minute of drawing, or a file made
+/// to freeze the window), they are taken evenly, so that the outline stays a polygon the
+/// window fills in a frame.
+pub const MOST: usize = 4096;
 
 /// A point of a stroke as it is kept: rounded to [`PRECISION`], so that the stroke drawn while
 /// the pen moves is the one the file gives back.
@@ -30,9 +34,13 @@ pub fn outline(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
     if !size.is_finite() || size <= 0. || points.iter().flatten().any(|v| !v.is_finite()) {
         return Vec::new();
     }
+    let step = points.len().div_ceil(MOST).max(1);
+    let last = points.len().saturating_sub(1);
     let input: Vec<InputPoint> = points
         .iter()
-        .map(|&point| InputPoint::Array(point, None))
+        .enumerate()
+        .filter(|(i, _)| i % step == 0 || *i == last)
+        .map(|(_, &point)| InputPoint::Array(point, None))
         .collect();
     let options = StrokeOptions {
         size: Some(size),
@@ -149,6 +157,18 @@ mod tests {
         // A press let go where it was: a dot.
         assert!(!outline(&[[10., 10.]], SIZE, true).is_empty());
         assert!(outline(&[[f64::NAN, 0.]], SIZE, true).is_empty());
+    }
+
+    #[test]
+    fn a_stroke_of_too_many_points_is_outlined_around_some_of_them() {
+        // A zigzag of 100,000 points, as a file could hold.
+        let points: Vec<[f64; 2]> = (0..100_000)
+            .map(|i| [f64::from(i % 2) * 100., f64::from(i) / 1000.])
+            .collect();
+        let most = outline(&points[..MOST], SIZE, true).len();
+        let all = outline(&points, SIZE, true);
+        assert!(!all.is_empty());
+        assert!(all.len() <= most * 2, "{} points for {most}", all.len());
     }
 
     #[test]

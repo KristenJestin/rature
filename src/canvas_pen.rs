@@ -162,7 +162,14 @@ pub struct Pen {
     pub on: bool,
     /// The preset it draws in, `1` red to `6` purple; none: the text's colour.
     pub color: Option<u8>,
-    paths: Rc<RefCell<HashMap<String, Built>>>,
+    /// By outline ([`key`]): a stroke without an id, or two of one id, keep their own.
+    paths: Rc<RefCell<HashMap<usize, Built>>>,
+}
+
+/// What an outline's path is kept by: where it is, which no other outline has while the path
+/// holds it.
+fn key(outline: &Points) -> usize {
+    Arc::as_ptr(outline).cast::<u8>() as usize
 }
 
 impl Default for Pen {
@@ -186,9 +193,10 @@ struct Built {
 impl Pen {
     /// The canvas was read again: paths of strokes no more there let go.
     pub fn forget(&self, inks: &[Ink]) {
-        self.paths
-            .borrow_mut()
-            .retain(|id, _| inks.iter().any(|ink| ink.id == *id));
+        self.paths.borrow_mut().retain(|_, built| {
+            inks.iter()
+                .any(|ink| Arc::ptr_eq(&ink.outline, &built.outline))
+        });
     }
 
     /// The strokes `shown`, each in its colour, and the one being `drawn`, painted at
@@ -216,8 +224,8 @@ impl Pen {
                             point(px(x as f32 * zoom), px(y as f32 * zoom))
                         }),
                     };
-                    let kept = paths.entry(ink.id.clone()).or_insert_with(|| built(ink));
-                    if kept.zoom != zoom || !Arc::ptr_eq(&kept.outline, &ink.outline) {
+                    let kept = paths.entry(key(&ink.outline)).or_insert_with(|| built(ink));
+                    if kept.zoom != zoom {
                         *kept = built(ink);
                     }
                     if let Some(path) = &kept.path {
