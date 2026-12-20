@@ -476,9 +476,10 @@ impl Tree {
         cx.notify();
     }
 
-    /// While a file is dragged from the tree: the button let go anywhere in the window.
-    fn drag_watch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.dragging.as_ref()?;
+    /// The button let go anywhere in the window, for a drag from the tree. Listened to at every
+    /// frame, whatever is dragged: gpui-fast does not draw between two events, and a drag may
+    /// start and end before the next frame.
+    fn drag_watch(&self, cx: &mut Context<Self>) -> AnyElement {
         let tree = cx.entity().downgrade();
         let watch = canvas(
             |_, _, _| (),
@@ -498,7 +499,7 @@ impl Tree {
         )
         .absolute()
         .size_0();
-        Some(watch.into_any_element())
+        watch.into_any_element()
     }
 
     fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
@@ -1376,7 +1377,7 @@ impl Render for Tree {
                     .children(items),
             )
             .children(context)
-            .children(self.drag_watch(cx))
+            .child(self.drag_watch(cx))
     }
 }
 
