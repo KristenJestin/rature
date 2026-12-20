@@ -662,6 +662,26 @@ mod tests {
     }
 
     #[test]
+    fn the_menus_element_tracks_the_focus_only_while_the_menu_is_open() {
+        // Without a window to click in, a guard on the source: the menu's element tracked
+        // whether it is open or not would take the focus on the mouse down that opens it, and
+        // the keys would go back to the closed menu (#60).
+        let source = include_str!("open_menu.rs");
+        let (code, _) = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module");
+        let tracked: Vec<&str> = code
+            .lines()
+            .filter(|line| line.contains("track_focus("))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            tracked,
+            [".when(self.keys.tracks(), |d| d.track_focus(&self.focus))"]
+        );
+    }
+
+    #[test]
     fn the_menus_own_focus_is_never_what_held_the_keys_before() {
         let mut keys = Keys::default();
         keys.open(Some(Focus::Menu), &Focus::Menu);
