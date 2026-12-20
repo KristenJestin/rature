@@ -29,8 +29,9 @@
 //! centred: a png or a jpeg decoded by GPUI off the main thread as the reader's images are; an
 //! SVG drawn off the main thread at the size it is seen at once the board rests, so that it
 //! stays sharp, a tinted box until it is. In the light versions, a tinted box. A group's `background` covers it. An image dropped onto
-//! the board from outside the window makes a file card where it was dropped, as wide as
-//! [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it.
+//! the board from outside the window, or dragged from the tree, makes a file card where it was
+//! dropped, as wide as [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any other
+//! file dragged from the tree, a file card of Obsidian's size.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -61,6 +62,7 @@ use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
+use crate::tree::TreeFile;
 use crate::{formats, icons, timing, watch};
 
 /// The closest and the furthest the camera goes.
@@ -4930,19 +4932,40 @@ impl CanvasView {
 
 /// Files dropped onto the board: each image a file card.
 impl CanvasView {
-    /// Files dropped from outside the window (the file manager): their sizes read off the main
-    /// thread, then each image a file card where it was dropped; what is not one said.
+    /// Files dropped from outside the window (the file manager): each image a file card where it
+    /// was dropped; what is not one said.
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_files(paths.paths(), false, window, cx);
+    }
+
+    /// A file dragged from the tree: an image as one dropped from outside the window is, any
+    /// other file a file card, as Obsidian makes one.
+    fn dropped_from_tree(&mut self, file: &TreeFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_files(std::slice::from_ref(&file.path), true, window, cx);
+    }
+
+    /// `paths` dropped where the pointer is: the images' sizes read off the main thread, then each
+    /// a file card there; with `any`, each other file a file card too, else said left out.
+    fn drop_files(
+        &mut self,
+        paths: &[PathBuf],
+        any: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return;
         };
-        let (x, y) = local(window.mouse_position(), bounds);
-        let at = camera.to_canvas(x, y);
-        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = paths
-            .paths()
+        let at = drop_point(camera, bounds, window.mouse_position());
+        let (images, mut others): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
             .partition(|path| formats::is_card_image(path));
+        let files = if any {
+            std::mem::take(&mut others)
+        } else {
+            Vec::new()
+        };
         if !others.is_empty() {
             toast(
                 Toast::failure(format!(
@@ -4952,7 +4975,7 @@ impl CanvasView {
                 cx,
             );
         }
-        if images.is_empty() {
+        if images.is_empty() && files.is_empty() {
             return;
         }
         let ink = render::ink(cx);
@@ -4967,19 +4990,20 @@ impl CanvasView {
         });
         cx.spawn(async move |this, cx| {
             let read = work.await;
-            this.update(cx, |this, cx| this.drop_images(at, read, cx))
+            this.update(cx, |this, cx| this.drop_images(at, read, files, cx))
                 .ok();
         })
         .detach();
     }
 
-    /// Images dropped at the canvas's point `at`, read: a file card for each, written at once
-    /// and selected, its path from the canvas's folder; one that is not an image it can show
+    /// Images dropped at the canvas's point `at`, read, and other `files`: a file card for each,
+    /// written at once and selected, its path named by [`card_name`]; an image it cannot show
     /// said.
     fn drop_images(
         &mut self,
         at: (f32, f32),
         read: Vec<(PathBuf, Preview)>,
+        files: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         let folder = std::path::absolute(&self.edits.path)
@@ -4987,14 +5011,18 @@ impl CanvasView {
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let (mut images, mut refused, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
         for (path, preview) in read {
-            let named = folder
-                .as_deref()
-                .and_then(|folder| model::relative(folder, &std::path::absolute(&path).ok()?));
+            let named = card_name(folder.as_deref(), &path);
             match (preview, named) {
-                (Preview::Image(picture), Some(named)) => images.push((named, picture)),
+                (Preview::Image(picture), Some(named)) => images.push((named, Some(picture))),
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
                 (Preview::Image(_), None) => unnamed.push(path),
                 _ => refused.push(path),
+            }
+        }
+        for path in files {
+            match card_name(folder.as_deref(), &path) {
+                Some(named) => images.push((named, None)),
+                None => unnamed.push(path),
             }
         }
         if !refused.is_empty() {
@@ -5037,21 +5065,42 @@ impl CanvasView {
     }
 }
 
+/// The canvas's point under the window's `position`, on a board at `bounds` seen by `camera`.
+fn drop_point(camera: Camera, bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
+    let (x, y) = local(position, bounds);
+    camera.to_canvas(x, y)
+}
+
+/// The path a file card dropped onto the canvas names `path` by, from `folder`, the canvas's:
+/// none without a folder, or when it is not UTF-8.
+fn card_name(folder: Option<&Path>, path: &Path) -> Option<String> {
+    folder.and_then(|folder| model::relative(folder, &std::path::absolute(path).ok()?))
+}
+
 /// The room between two images dropped together, in the canvas's pixels.
 const DROP_GAP: f32 = 40.;
 
-/// The file cards of images dropped at the canvas's point `at`, each named by its path from the
-/// canvas's folder: [`model::IMAGE_CARD_WIDTH`] wide and as high as its image's aspect makes it,
-/// the first centred on the point, the others in a row to its right, their tops in line.
-pub fn dropped_cards(canvas: &Canvas, at: (f32, f32), images: &[(String, Picture)]) -> Vec<Node> {
+/// The file cards of files dropped at the canvas's point `at`, each named by its path from the
+/// canvas's folder: an image's [`model::IMAGE_CARD_WIDTH`] wide and as high as its aspect makes
+/// it, another file's (no picture) of Obsidian's size; the first centred on the point, the others
+/// in a row to its right, their tops in line.
+pub fn dropped_cards(
+    canvas: &Canvas,
+    at: (f32, f32),
+    files: &[(String, Option<Picture>)],
+) -> Vec<Node> {
     let mut x = f64::from(at.0) - model::IMAGE_CARD_WIDTH / 2.;
     let mut top = None;
     let mut taken = HashSet::new();
-    images
+    files
         .iter()
         .map(|(file, picture)| {
-            let (width, height) =
-                model::image_card_size(f64::from(picture.width), f64::from(picture.height));
+            let (width, height) = match picture {
+                Some(picture) => {
+                    model::image_card_size(f64::from(picture.width), f64::from(picture.height))
+                }
+                None => model::default_size(NodeKind::File, None),
+            };
             let y = *top.get_or_insert((f64::from(at.1) - height / 2.).round());
             let rect = Rect {
                 x: x.round(),
@@ -5198,7 +5247,12 @@ impl Render for CanvasView {
             .bg(p.bg)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_drop(cx.listener(Self::dropped))
+            .on_drop(cx.listener(Self::dropped_from_tree))
             .drag_over::<ExternalPaths>({
+                let tint = mix(p.bg, p.mute, 0.08);
+                move |style, _, _, _| style.bg(tint)
+            })
+            .drag_over::<TreeFile>({
                 let tint = mix(p.bg, p.mute, 0.08);
                 move |style, _, _, _| style.bg(tint)
             })

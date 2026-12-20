@@ -4,6 +4,8 @@
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
+//!
+//! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -111,6 +113,46 @@ impl EventEmitter<TreeEvent> for Tree {}
 struct Entry {
     path: PathBuf,
     dir: bool,
+}
+
+/// A file dragged from the tree: dropped onto a canvas, it makes a card there. Drawn under the
+/// pointer as it goes, its icon and its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeFile {
+    pub path: PathBuf,
+}
+
+impl TreeFile {
+    /// What a row gives to drag: a file, never a folder.
+    fn of(entry: &Entry) -> Option<Self> {
+        (!entry.dir).then(|| Self {
+            path: entry.path.clone(),
+        })
+    }
+}
+
+impl Render for TreeFile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(ROW))
+            .px(space::SM)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.side)
+            .bg(p.bg)
+            .text_color(p.text)
+            .child(icon(formats::file_icon(&self.path)).text_color(p.faint))
+            .child(name)
+    }
 }
 
 pub struct Tree {
@@ -800,6 +842,7 @@ impl Tree {
         };
         let path = entry.path.clone();
         let pointed = entry.clone();
+        let dragged = TreeFile::of(entry);
         let renaming = self.naming.as_ref().filter(
             |naming| matches!(&naming.named, Named::Rename(renamed) if *renamed == entry.path),
         );
@@ -857,6 +900,10 @@ impl Tree {
                     this.activate(path.clone(), cx)
                 }
             }))
+            // Not while it is renamed: a drag selects the name typed.
+            .when_some(dragged.filter(|_| renaming.is_none()), |d, file| {
+                d.on_drag(file, |file, _, _, cx| cx.new(|_| file.clone()))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1245,7 +1292,7 @@ impl Render for Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, list, not_openable, path_text, shown_folders};
+    use super::{Entry, TreeFile, list, not_openable, path_text, shown_folders};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
@@ -1284,6 +1331,25 @@ mod tests {
             .collect();
         assert_eq!(names, ["specs", "a.md", "README.md"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_dragged_from_its_row_never_a_folder() {
+        let file = Entry {
+            path: PathBuf::from("/garden/shots/wide.png"),
+            dir: false,
+        };
+        assert_eq!(
+            TreeFile::of(&file),
+            Some(TreeFile {
+                path: PathBuf::from("/garden/shots/wide.png"),
+            })
+        );
+        let folder = Entry {
+            path: PathBuf::from("/garden/shots"),
+            dir: true,
+        };
+        assert_eq!(TreeFile::of(&folder), None);
     }
 
     #[test]

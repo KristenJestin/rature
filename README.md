@@ -281,6 +281,7 @@ read again at once, and the window shows where the change went:
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
 | `Delete` | delete the cards or the edge selected |
+| a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
 | `]c` `[c` | next, previous change, or card just written from outside |
