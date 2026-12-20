@@ -1166,7 +1166,7 @@ struct Inks {
 }
 
 /// How `len` bytes of the text are drawn, in `font`. A link keeps its colour but no underline:
-/// in a block being edited a click places the caret, it never follows the link.
+/// in a block being edited a plain click places the caret; only Ctrl-click follows the link.
 fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
     TextRun {
         len,
