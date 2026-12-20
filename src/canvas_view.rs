@@ -875,6 +875,9 @@ pub struct CanvasView {
     /// the last of them when the changes were last read: those asked for before light nothing.
     fresh_asked: u64,
     fresh_forgotten: u64,
+    /// The newest comparison that found cards and was put in place: an older one's result,
+    /// arriving after it, does not move the camera.
+    fresh_followed: u64,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1114,6 +1117,7 @@ impl CanvasView {
             showing: None,
             fresh_asked: 0,
             fresh_forgotten: 0,
+            fresh_followed: 0,
         };
         view.set_file(file, cx);
         view
@@ -1191,7 +1195,8 @@ impl CanvasView {
     /// The cards an outside write added or changed, from what the board showed `before` the
     /// file was read again to what it shows `after`: compared off the main thread, then lit. Each
     /// comparison lights its cards, one overtaken by a newer too, since the newer one starts from
-    /// a board that has them already; only the newest moves the camera.
+    /// a board that has them already; only the newest that found cards moves the camera, a newer
+    /// one that found none never keeping it from them.
     fn compare_fresh(&mut self, before: Replayed, after: Replayed, cx: &mut Context<Self>) {
         // The board just shown, from the file it was read from: nothing can be fresh.
         if Arc::ptr_eq(&before.read, &after.read) && before.ops == after.ops {
@@ -1217,7 +1222,8 @@ impl CanvasView {
         }
         let now = cx.background_executor().now();
         self.changes.freshen(&fresh, now);
-        if asked == self.fresh_asked {
+        if asked > self.fresh_followed {
+            self.fresh_followed = asked;
             self.follow_to(&fresh, now, cx);
         }
         cx.notify();
