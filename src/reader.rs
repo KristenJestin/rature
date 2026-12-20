@@ -1602,8 +1602,8 @@ impl Reader {
         self.edit(block, caret, None, window, cx);
     }
 
-    /// [`Reader::edit_block`], or, given `written`, the paragraph the file was just written
-    /// to hold there, before it is read again.
+    /// [`Reader::edit_block`], or, given `written`, the line the file was just written to hold
+    /// there, before it is read again.
     fn edit(
         &mut self,
         block: usize,
@@ -1619,11 +1619,14 @@ impl Reader {
         let (Some(path), Content::Markdown(doc)) = (&self.path, &self.content) else {
             return self.say("Only Markdown is edited here: `e` opens nvim", cx);
         };
-        // A line typed over the whole note is a paragraph, whatever the file read before or
-        // after the write says block 0 is.
         let typed_over = written.is_some();
-        let (original, kind) = match written {
-            Some(written) => (written, None),
+        let (original, table, listed) = match written {
+            // A line typed over the whole note is a list's item when it reads as one, else a
+            // paragraph, whatever the file read before or after the write says block 0 is.
+            Some(written) => {
+                let listed = list::is_item(&written);
+                (written, false, listed)
+            }
             None => {
                 // An empty page has its first line to write on.
                 let blank = doc.blocks.is_empty() && block == 0;
@@ -1635,7 +1638,12 @@ impl Reader {
                 } else {
                     doc.source_of(block).to_string()
                 };
-                (original, doc.blocks.get(block))
+                let kind = doc.blocks.get(block);
+                (
+                    original,
+                    matches!(kind, Some(Block::Table(_))),
+                    matches!(kind, Some(Block::List { .. })),
+                )
             }
         };
         let links = Rc::new(Links::new(
@@ -1658,13 +1666,13 @@ impl Reader {
                 LiveEvent::NothingToUndo => this.undo_note(window, cx),
             }
         };
-        let (field, events) = if matches!(kind, Some(Block::Table(_))) {
+        let (field, events) = if table {
             let table = cx.new(|cx| TableEdit::new(original.clone(), caret, links, window, cx));
             let events = cx.subscribe_in(&table, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
             });
             (Field::Table(table), events)
-        } else if matches!(kind, Some(Block::List { .. })) {
+        } else if listed {
             let list = cx.new(|cx| ListEdit::new(original.clone(), caret, links, window, cx));
             let events = cx.subscribe_in(&list, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
@@ -1703,7 +1711,7 @@ impl Reader {
     }
 
     /// The block being edited changed. A paragraph given a bullet is a list: written, it is
-    /// edited again as one. `typed_over`: the block is a line typed over the whole note.
+    /// edited again as one, at once for a line typed over the whole note (`typed_over`).
     fn changed(
         &mut self,
         block: usize,
@@ -1722,27 +1730,38 @@ impl Reader {
         else {
             return;
         };
+        let (line, caret) = {
+            let text = text.read(cx);
+            (text.value().to_string(), text.caret())
+        };
         let paragraph = typed_over
             || self
                 .document()
                 .is_some_and(|doc| matches!(doc.blocks.get(block), Some(Block::Paragraph(_))));
-        if paragraph && list::is_item(text.read(cx).value()) {
-            let original = self.editing.as_ref().map(|e| e.original.clone());
-            let written = self.write_edit(cx);
+        if !paragraph || !list::is_item(&line) {
+            return;
+        }
+        let original = self.editing.as_ref().map(|e| e.original.clone());
+        let written = self.write_edit(cx);
+        if typed_over && let Some((before, after)) = written {
             // A line typed over the whole note, and nothing else in the file: its undos go with
             // its field, so what it is written as now is what one undo writes the note over.
-            if typed_over
-                && let (Some((before, after)), Some(original)) = (written, original)
-                && before.trim_end_matches('\n') == original
+            if original.is_some_and(|original| before.trim_end_matches('\n') == original)
                 && let Some((replaced, _)) = &mut self.replaced
             {
                 replaced.retype(after);
             }
-            self.finish_editing(window, cx);
-            // Edited again once the file is read again, as the list it is now.
-            self.pending_edit = Some((block, Caret::Start));
-            self.reload(cx);
+            // Edited at once as the list it is, the caret right after what was typed: the keys
+            // that follow reach it, and its undos, never the reader's own while the file is
+            // read again.
+            self.abandon_editing(cx);
+            self.edit(block, Caret::Offset(caret), Some(line), window, cx);
+            return;
         }
+        self.finish_editing(window, cx);
+        // Edited again once the file is read again, as the list it is now.
+        self.pending_edit = Some((block, Caret::Start));
+        self.reload(cx);
     }
 
     fn autosave_later(&mut self, cx: &mut Context<Self>) {
@@ -1960,9 +1979,10 @@ impl Reader {
                 // What the block held went with the rest: it is not written back.
                 self.abandon_editing(cx);
                 self.replaced = Some((replaced, read));
-                // A line typed over the note is edited at once, as the paragraph it is: the
-                // keys that follow reach it, never the reader's own (`q` quits). Lines pasted
-                // wait for the file to be read again, to be edited as the blocks they are.
+                // A line typed over the note is edited at once, as the paragraph or the list's
+                // item it is: the keys that follow reach it, never the reader's own (`q`
+                // quits). Lines pasted wait for the file to be read again, to be edited as the
+                // blocks they are.
                 let line = after.trim_end_matches('\n');
                 if line.contains('\n') {
                     window.focus(&self.focus, cx);
