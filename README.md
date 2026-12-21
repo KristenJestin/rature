@@ -120,6 +120,25 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   word. With `Ctrl` held over it, a tooltip shows its address, cut in its middle when it is
   long, and characters that would not show (controls, right-to-left marks) written as their
   `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
+- Obsidian's wikilinks are links: `[[note]]`, `[[note|text]]`, `[[note#Heading]]`,
+  `[[note#Heading|text]]` and `[[#Heading]]` (a heading of the same note). They show their text,
+  else their target (`note > Heading`), are followed with `Ctrl`-click to the file and its
+  heading, and show in red when nothing is found. The file is looked for as Obsidian does: a path
+  from the note's folder, then from the vault's root (the nearest folder up holding a
+  `.obsidian`), each as written and then with `.md` added; else, in any case, the file of that
+  name, or whose path ends with it, nearest the note in the folder shown (the tree's; else the
+  vault, else the note's folder), what `.gitignore` hides left out. No path leads out of the
+  vault, the folder shown or the note's folder. `#^block` opens the note at its top. In a
+  canvas's card, a wikilink's file is looked for by its path only.
+- A paragraph that is only `![[file]]` shows the file in the page, read only: `![[note]]` (or
+  `![[note#Heading]]`, cut to that heading) its text in a frame; `![[board.canvas]]`, and a lone
+  `![](board.canvas)`, the canvas drawn as its board draws it, framed whole to the page's width
+  and 160 to 420 px high, which a click opens; `![[image.png]]` (`|300` for a size is ignored)
+  the image, as `![](image.png)`. A file changed on disk changes in the page. A note embedded
+  embeds in turn, three deep at most; a page embeds 32 notes and canvases, 10 MB of them and 8
+  canvases at most, the images it embeds held within its own images' room. One not found, refused, too deep, or
+  holding the note that embeds it shows in red, with why. Among other text, `![[image.png]]`
+  is an image and any other embed a link. A block being edited shows its Markdown as written.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
 
@@ -507,6 +526,11 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   are decoded once read, four bytes a pixel, and count as such against the 256 MiB of a page's
   images, or of a canvas's image cards and groups.
 - Obsidian does not show the pen's strokes.
+- A canvas embedded in a page is a picture of it: it is not moved, zoomed nor edited there, and
+  its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
+  cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block
+  references (`#^id`) show the whole note. A wikilink's name not yet found is not looked for
+  again until the page is read again; the folder listed for names holds 50,000 files at most.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.

@@ -1,9 +1,10 @@
 //! What the reader shows, built from a file's content: GPUI elements, nothing kept.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,11 +24,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cache::{Cache, Slot};
+use crate::canvas_view::{self, CanvasView};
 use crate::config::Config;
 use crate::delimited::{self, Sheet};
 use crate::diagram;
 use crate::diff::{Change, Word};
 use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture};
+use crate::embed::{Embed, Embedded};
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
@@ -50,6 +53,12 @@ pub trait Host: Sized + 'static {
     }
     /// Follows a link, Ctrl-clicked.
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
+    /// A file embedded in the page was clicked, `link` what leads to it: a click on it opens it
+    /// (`opens`, a canvas drawn), or a Ctrl-click does, unless a link inside it was clicked.
+    fn embed_clicked(&mut self, link: String, opens: bool) {
+        let _ = opens;
+        self.link_clicked(link)
+    }
     /// Puts `text` in the clipboard, and says so with `what`.
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>);
     /// Whether an animated image plays here by itself, or shows its first frame unless
@@ -73,6 +82,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub cx: &'a Context<'b, H>,
     /// The colour of links in this theme.
     pub link: Hsla,
+    /// The boards the canvases the page embeds are drawn on, by their place among them, with
+    /// their file: none where no canvas is drawn (a canvas's cards).
+    pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
     ids: Cell<u64>,
@@ -95,6 +107,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             query,
             cx,
             link: crate::kit::link(theme),
+            boards: None,
             animations: None,
             ids: Cell::new(0),
         }
@@ -475,7 +488,124 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         // Found on disk when the file was read, not while it is drawn.
         Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
+        Block::Embed(embed) => embedded(ctx, embed),
     }
+}
+
+/// A file the page embeds, as it was read with the page: a note's blocks in a frame, a canvas
+/// drawn on its board, an image as the page's are; else its name in red, as a broken link is,
+/// and why it is not shown.
+fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
+    let t = ctx.theme;
+    let link = embed.link();
+    match &embed.shown {
+        Embedded::Image(file) => image(ctx, &embed.target, &embed.alt, Some(file), link.as_deref()),
+        Embedded::Broken(why) => broken_image(ctx, embed.name(), why).into_any_element(),
+        // Read where nothing but an image is embedded: its name says what it is.
+        Embedded::Unread => div()
+            .text_color(t.mute)
+            .child(format!("![[{}]]", embed.name()))
+            .into_any_element(),
+        Embedded::Note {
+            doc,
+            blocks,
+            missing,
+            ..
+        } => {
+            let name = match missing {
+                true => format!("{}: no such heading, all of it shown", embed.name()),
+                false => embed.name(),
+            };
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(doc.blocks[blocks.clone()].iter().map(|b| block(ctx, b)));
+            let host = ctx.cx.entity().downgrade();
+            embed_frame(ctx, Icon::Text, name, *missing, body.into_any_element())
+                .id(ctx.id("embed"))
+                .when_some(link, |frame, link| {
+                    frame.on_click(move |_, _, cx| {
+                        host.update(cx, |this, _| this.embed_clicked(link.clone(), false))
+                            .ok();
+                    })
+                })
+                .into_any_element()
+        }
+        Embedded::Canvas { file, board } => {
+            let height = ctx.px(canvas_view::embedded_height(file.all, ctx.config.column));
+            let board = ctx
+                .boards
+                .and_then(|boards| boards.get(board))
+                .filter(|(path, _)| embed.path.as_ref() == Some(path))
+                .map(|(_, board)| board);
+            let drawn = div()
+                .id(ctx.id("embedded-board"))
+                .h(height)
+                .w_full()
+                .rounded_md()
+                .overflow_hidden()
+                .cursor(CursorStyle::PointingHand);
+            let drawn = match board {
+                Some(board) => drawn.child(board.clone()),
+                None => drawn
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.card)
+                    .text_color(t.mute)
+                    .child(embed.name()),
+            };
+            let host = ctx.cx.entity().downgrade();
+            let drawn = drawn.when_some(link, |drawn, link| {
+                drawn.on_click(move |_, _, cx| {
+                    host.update(cx, |this, _| this.embed_clicked(link.clone(), true))
+                        .ok();
+                })
+            });
+            embed_frame(
+                ctx,
+                crate::icons::NEW_CANVAS,
+                embed.name(),
+                false,
+                drawn.into_any_element(),
+            )
+            .into_any_element()
+        }
+    }
+}
+
+/// The frame a note or a canvas embedded in the page is drawn in: its name and kind above what
+/// it shows, `missing` when it names a heading the note does not have.
+fn embed_frame<H: Host>(
+    ctx: &Ctx<H>,
+    glyph: Icon,
+    name: String,
+    missing: bool,
+    body: AnyElement,
+) -> Div {
+    let t = ctx.theme;
+    let ink = if missing { t.wait } else { t.mute };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_1()
+        .border_color(t.line2)
+        .rounded_md()
+        .px_4()
+        .py_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ctx.size(0.85))
+                .text_color(ink)
+                .child(icon(glyph).size(ctx.size(0.9)).text_color(ink))
+                .child(name),
+        )
+        .child(body)
 }
 
 pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
@@ -502,6 +632,21 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
         Some(link) if secondary => Click::Follow(link),
         _ if image => Click::EditImage,
         _ => Click::Edit,
+    }
+}
+
+/// What a click on a block does when it may have fallen on a canvas the page embeds, `open` what
+/// that opens: the canvas opens, Ctrl held or not, since it is never edited there; else as
+/// [`click`].
+pub fn click_in_page(
+    open: Option<String>,
+    link: Option<String>,
+    image: bool,
+    secondary: bool,
+) -> Click {
+    match open {
+        Some(open) => Click::Follow(open),
+        None => click(link, image, secondary),
     }
 }
 
@@ -2007,10 +2152,10 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 mod tests {
     use super::{
         ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
-        address_under, block_cursor, click, data_lines, forget_link_press, formula_drop, hand_at,
-        icon_after, icon_box, image_cursor, image_layer_cursor, laid_out, line_height, lines,
-        link_cursor, link_pressed, link_ranges, link_under, next_word, node_at, note_press,
-        one_line, redraws, sheet_column, shown_address,
+        address_under, block_cursor, click, click_in_page, data_lines, forget_link_press,
+        formula_drop, hand_at, icon_after, icon_box, image_cursor, image_layer_cursor, laid_out,
+        line_height, lines, link_cursor, link_pressed, link_ranges, link_under, next_word, node_at,
+        note_press, one_line, redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2558,6 +2703,49 @@ mod tests {
         assert_eq!(click(link(), false, false), Click::Edit);
         assert_eq!(click(link(), false, true), Click::Follow("pump.png".into()));
         assert_eq!(click(None, false, true), Click::Edit);
+    }
+
+    #[test]
+    fn a_click_on_a_canvas_embedded_opens_it_and_a_note_embedded_edits_unless_ctrl_is_held() {
+        let canvas = || Some("/v/board.canvas".to_string());
+        // Opened, Ctrl held or not: it is never edited in the page.
+        for secondary in [false, true] {
+            assert_eq!(
+                click_in_page(canvas(), None, false, secondary),
+                Click::Follow("/v/board.canvas".into())
+            );
+        }
+        // A note's frame leads to it as a link does; a link inside it comes first.
+        let note = || Some("/v/beds.md".to_string());
+        assert_eq!(click_in_page(None, note(), false, false), Click::Edit);
+        assert_eq!(
+            click_in_page(None, note(), false, true),
+            Click::Follow("/v/beds.md".into())
+        );
+        assert_eq!(click_in_page(None, None, false, true), Click::Edit);
+    }
+
+    #[test]
+    fn a_canvas_embedded_is_as_high_as_its_cards_within_bounds() {
+        use crate::canvas_view::{Area, embedded_height};
+        let area = |width: f32, height: f32| {
+            Some(Area {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            })
+        };
+        // As high as its cards for the column's width.
+        assert_eq!(embedded_height(area(1000., 400.), 760.), 304.);
+        // Never lower nor higher than its bounds.
+        assert_eq!(embedded_height(area(1000., 10.), 760.), 160.);
+        assert_eq!(embedded_height(area(100., 4000.), 760.), 420.);
+        // Nothing on it, or of no size, or past what a number holds: the lowest.
+        assert_eq!(embedded_height(None, 760.), 160.);
+        assert_eq!(embedded_height(area(0., 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(f32::INFINITY, 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(1e-30, f32::MAX), 760.), 160.);
     }
 
     #[test]

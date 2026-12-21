@@ -23,6 +23,7 @@ mod diagram;
 mod diff;
 mod document;
 mod drafts;
+mod embed;
 mod files;
 mod format;
 mod formats;
@@ -50,6 +51,7 @@ mod trash;
 mod tree;
 mod watch;
 mod whole;
+mod wikilink;
 mod windows;
 mod workspace;
 

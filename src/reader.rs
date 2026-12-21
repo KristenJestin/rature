@@ -1,7 +1,7 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, and the block being edited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -354,6 +354,17 @@ pub struct Reader {
     raw: Option<RawFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// The folder shown beside the reader, the tree's: where a page's wikilinks' names are looked
+    /// for.
+    shown: Option<PathBuf>,
+    /// The boards the canvases a page embeds are drawn on, read only, by their place among them,
+    /// with their file.
+    boards: HashMap<usize, (PathBuf, Entity<CanvasView>)>,
+    /// The files a page embeds, watched through their folders: one changed reads the page again.
+    embedded: HashSet<PathBuf>,
+    embeds_watch: Option<(watch::Folders, Task<()>, Task<()>)>,
+    /// The last click fell on a canvas embedded in the page: what it opens, Ctrl held or not.
+    clicked_open: Option<String>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -465,6 +476,11 @@ impl Reader {
             view: View::Drawn,
             raw: None,
             board: None,
+            shown: None,
+            boards: HashMap::new(),
+            embedded: HashSet::new(),
+            embeds_watch: None,
+            clicked_open: None,
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -511,6 +527,18 @@ impl Reader {
 
     pub fn set_open_menu(&mut self, menu: AnyView) {
         self.open_menu = Some(menu);
+    }
+
+    /// The folder shown beside the reader is now `shown`: a page's wikilinks' names are looked for
+    /// there, the page read again to find them.
+    pub fn set_folder(&mut self, shown: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if matches!(self.content, Content::Markdown(_)) {
+            self.reload(cx);
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -711,10 +739,10 @@ impl Reader {
         };
         let (load, compare) = (self.loads.next(), self.compares.next());
         let (ink, baseline, cached) = (render::ink(cx), self.baseline(cx), self.old.clone());
-        let view = self.view;
+        let (view, shown) = (self.view, self.shown.clone());
         let work = cx.background_executor().spawn(async move {
             timing::mark("  file read begins, off the main thread");
-            let done = load::load(path, ink, view, baseline, cached);
+            let done = load::load(path, ink, view, shown, baseline, cached);
             timing::mark("  file read ends, off the main thread");
             done
         });
@@ -870,7 +898,8 @@ impl Reader {
         // Its colours too.
         self.raw = None;
         self.drawn.clear();
-        if let Some(board) = &self.board {
+        let embedded = self.boards.values().map(|(_, board)| board);
+        for board in self.board.iter().chain(embedded) {
             board.update(cx, |board, _| board.restyle());
         }
         // Only a file read is shown: read again, its formulas in the new ink.
@@ -928,6 +957,7 @@ impl Reader {
             }
             (_, None) => None,
         };
+        self.embeds(&content, cx);
         // The same animation read again is the same frames ([`crate::animation`]): kept drawn.
         let kept = animations(&content);
         self.retired.extend(
@@ -943,6 +973,80 @@ impl Reader {
         self.prints = prints;
         self.relist(cx);
         cx.notify();
+    }
+
+    /// The canvases the page `content` embeds drawn on their boards, read only: a board kept for
+    /// the same canvas at the same place, its file read again; the others let go. The files it
+    /// embeds watched, the others no more.
+    fn embeds(&mut self, content: &Content, cx: &mut Context<Self>) {
+        let mut canvases = Vec::new();
+        let mut watched = HashSet::new();
+        if let Content::Markdown(doc) = content {
+            document::canvases(&doc.blocks, &mut canvases);
+            watched.extend(doc.embedded.iter().cloned());
+        }
+        let mut boards = HashMap::new();
+        for (place, path, file) in canvases {
+            let board = match self.boards.remove(&place) {
+                Some((was, board)) if was == path => {
+                    board.update(cx, |board, cx| board.set_file(file, cx));
+                    board
+                }
+                _ => {
+                    let (reader, at) = (cx.entity().downgrade(), path.clone());
+                    cx.new(|cx| CanvasView::embedded(file, at, reader, cx))
+                }
+            };
+            boards.insert(place, (path, board));
+        }
+        self.boards = boards;
+        self.watch_embeds(watched, cx);
+    }
+
+    /// Watches the files `watched` a page embeds through their folders, off the main thread: a
+    /// change to one of them reads the page again, as a change to the page does.
+    fn watch_embeds(&mut self, watched: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        if watched.is_empty() && self.embeds_watch.is_none() {
+            return;
+        }
+        let folders: HashSet<PathBuf> = watched
+            .iter()
+            .filter_map(|path| path.parent())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        self.embedded = watched;
+        if self.embeds_watch.is_none() {
+            self.embeds_watch = match watch::Folders::new() {
+                Ok((folders, mut events, work)) => {
+                    let worker = cx.background_executor().spawn(work);
+                    let task = cx.spawn(async move |this, cx| {
+                        while let Some(mut paths) = events.next().await {
+                            // A burst of writes is read once.
+                            while let Ok(more) = events.try_recv() {
+                                paths.extend(more);
+                            }
+                            let read = this.update(cx, |this, cx| {
+                                if paths.iter().any(|path| this.embedded.contains(path)) {
+                                    this.reload(cx);
+                                }
+                            });
+                            if read.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Some((folders, task, worker))
+                }
+                Err(error) => {
+                    eprintln!("rature: the files this page embeds are not followed: {error}");
+                    None
+                }
+            };
+        }
+        if let Some((watching, ..)) = &mut self.embeds_watch {
+            watching.set(folders);
+        }
     }
 
     /// The page's blocks changed in number or in height: laid out again, the reading position
@@ -2819,7 +2923,8 @@ impl Reader {
         // Not the list's own count: it is being laid out, its state borrowed.
         let count = self.items_count();
         let element = {
-            let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
+            let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
+            ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
         // The page's own margins: above its first item, below its last.
@@ -3156,7 +3261,9 @@ impl Reader {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
                 let image = std::mem::take(&mut this.clicked_image);
-                match render::click(link, image, event.modifiers().secondary()) {
+                let open = this.clicked_open.take();
+                let secondary = event.modifiers().secondary();
+                match render::click_in_page(open, link, image, secondary) {
                     Click::Follow(link) => this.follow(&link, window, cx),
                     Click::Edit => this.edit_block(ix, Caret::At(event.position()), window, cx),
                     // Its link is edited where it is written; the image stays drawn under it.
@@ -3225,6 +3332,14 @@ impl Host for Reader {
     fn image_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
         self.clicked_image = true;
+    }
+
+    fn embed_clicked(&mut self, link: String, opens: bool) {
+        if opens {
+            self.clicked_open = Some(link);
+        } else if self.clicked_link.is_none() {
+            self.clicked_link = Some(link);
+        }
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {

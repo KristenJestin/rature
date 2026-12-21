@@ -61,6 +61,11 @@ pub enum Kind {
 
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
 
+/// Whether the file at `path` is shown as an image, by its name: a page shows it as one.
+pub fn is_image(path: &Path) -> bool {
+    IMAGES.contains(&extension(path).as_str())
+}
+
 /// How a file is shown: drawn as its kind says, or raw, its text as it is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
@@ -165,8 +170,31 @@ impl Loaded {
 
 /// Reads the file at `path`, as its kind says, or as its text in its raw view (`view`), within
 /// the same bounds. Formulas are drawn in `ink`. Only a regular file is read: a pipe or a device
-/// would hold the window waiting. It reads, parses and draws: call it off the main thread.
+/// would hold the window waiting. It reads, parses and draws: call it off the main thread. A
+/// Markdown file is read as a canvas's card shows it: [`load_page`] reads the page the reader
+/// shows.
 pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, None)
+}
+
+/// As [`load`], a Markdown file read as the page the reader shows, beside the folder `shown`:
+/// what it embeds read too, its wikilinks' names looked for in `shown`
+/// ([`document::parse_page`]).
+pub fn load_page(
+    path: &Path,
+    ink: &str,
+    view: View,
+    shown: Option<&Path>,
+) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, Some(shown))
+}
+
+fn load_in(
+    path: &Path,
+    ink: &str,
+    view: View,
+    page: Option<Option<&Path>>,
+) -> std::io::Result<Loaded> {
     use std::io::Read as _;
     if let Some(what) = fsio::not_a_file(&std::fs::metadata(path)?) {
         return Ok(Loaded::shown(not_read(what)));
@@ -213,12 +241,15 @@ pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
             false,
         ),
     };
-    let content = match raw {
-        Some(lang) => Content::Raw {
+    let content = match (raw, page) {
+        (Some(lang), _) => Content::Raw {
             lang,
             text: text.into(),
         },
-        None => read(path, &ext, text, ink),
+        (None, Some(shown)) if is_markdown(path) => {
+            Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
+        }
+        (None, _) => read(path, &ext, text, ink),
     };
     Ok(Loaded { content, editable })
 }
