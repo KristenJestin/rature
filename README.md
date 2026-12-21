@@ -288,7 +288,7 @@ read again at once, and the window shows where the change went:
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
-| `Enter` on an image card, a double click on its caption | type its caption; `Enter` or `Esc` stops, a blank caption is removed |
+| `Enter` on an image card, a double click on its caption | type its caption (a click on it selects the card); `Enter` or `Esc` stops, a blank caption is removed |
 | `Delete` | delete the cards or the edge selected |
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
