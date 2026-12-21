@@ -12,7 +12,7 @@ use crate::formats::is_markdown;
 use crate::instance::Ask;
 use crate::open_menu::{self, OpenMenu, Place};
 use crate::picker::{Choice, Picker, PickerEvent, Target};
-use crate::reader::{Jump, Reader, ReaderEvent};
+use crate::reader::{self, Jump, Reader, ReaderEvent};
 use crate::settings::{Settings, SettingsEvent};
 use crate::start::{Listed, Start, StartEvent};
 use crate::state::{Opening, State};
@@ -756,6 +756,29 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The mouse's back and forward buttons, heard in the capture phase, before what is under
+    /// the pointer (the page, the tree, a canvas's cards) could take them: a step through the
+    /// reader's history, as its keys take. Not while the reader is hidden (the settings page,
+    /// the start page), nor under a picker or a dialog.
+    fn mouse_navigate(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(direction) = reader::navigation(event.button) else {
+            return;
+        };
+        let hidden = self.settings.is_some() || self.start.is_some() || self.launching();
+        let covered = self.picker.is_some() || self.discarding.is_some() || self.deleting;
+        if hidden || covered {
+            return;
+        }
+        cx.stop_propagation();
+        self.reader
+            .update(cx, |reader, cx| reader.navigate(direction, window, cx));
+    }
+
     /// The dialog that asks before a file or a folder of the tree is deleted.
     fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Confirm> {
         let asked = self.delete_asked.as_ref()?;
@@ -872,6 +895,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             // The root, on the way of every focus: Ctrl shows the hand over links.
             .on_modifiers_changed(|event, window, _| render::modifiers_changed(event, window))
+            .capture_any_mouse_down(cx.listener(Self::mouse_navigate))
             .on_action(cx.listener(Self::find_file))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::search_folder))
@@ -955,6 +979,21 @@ mod tests {
         assert_eq!(code.matches(from).count(), 1, "{from}");
         let after = &code[code.find(from).unwrap()..];
         &after[..after.find(to).expect(to)]
+    }
+
+    #[test]
+    fn the_mouse_side_buttons_are_heard_before_anything_under_the_pointer() {
+        // Without a window, a guard on the source: the root hears them in the capture phase,
+        // its listener met before any of its children's, so that neither the page, the tree nor
+        // a canvas's cards, which stop the presses they take, can swallow them first; and the
+        // reader steps through its history with them.
+        let root = between(".key_context(\"Workspace\")", ".size_full()");
+        let listener = ".capture_any_mouse_down(cx.listener(Self::mouse_navigate))";
+        assert!(root.contains(listener), "{listener}");
+        let heard = between("fn mouse_navigate(", "fn delete_dialog(");
+        assert!(heard.contains("reader::navigation(event.button)"));
+        assert!(heard.contains("cx.stop_propagation();"));
+        assert!(heard.contains("reader.navigate(direction, window, cx)"));
     }
 
     #[test]
