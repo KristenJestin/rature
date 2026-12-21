@@ -81,11 +81,17 @@ impl gpui_kit::Global for State {}
 impl State {
     /// The state kept, and what was kept too long let go.
     pub fn load() -> Self {
+        Self::load_from(&folder())
+    }
+
+    /// The state kept in `folder`, as [`State::load`] reads it: a test's own folder, never the
+    /// user's.
+    fn load_from(folder: &Path) -> Self {
         crate::timing::time("  state: read copies pruned", || {
-            prune_read(&folder().join("read"), READ_FILES, KEPT, SystemTime::now())
+            prune_read(&folder.join("read"), READ_FILES, KEPT, SystemTime::now())
         });
         let mut state: Self = crate::timing::time("  state: state.json read", || {
-            std::fs::read_to_string(folder().join("state.json"))
+            std::fs::read_to_string(folder.join("state.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default()
@@ -622,6 +628,25 @@ mod tests {
             state.recent[RECENT - 1],
             PathBuf::from(format!("/{}.md", RECENT - 1))
         );
+    }
+
+    #[test]
+    fn a_state_json_with_too_many_recent_ones_loads_with_the_latest_only() {
+        let folder =
+            std::env::temp_dir().join(format!("rature-state-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<String> = (0..RECENT + 10).map(|ix| format!("/{ix}.md")).collect();
+        let text = serde_json::json!({ "positions": {}, "recent": paths }).to_string();
+        std::fs::write(folder.join("state.json"), text).unwrap();
+        let state = State::load_from(&folder);
+        assert_eq!(state.recent.len(), RECENT);
+        assert_eq!(state.recent[0], PathBuf::from("/0.md"));
+        assert_eq!(
+            state.recent[RECENT - 1],
+            PathBuf::from(format!("/{}.md", RECENT - 1))
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
