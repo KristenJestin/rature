@@ -62,7 +62,8 @@ pub fn keys() -> Vec<KeyBinding> {
         ]);
     }
     keys.extend([
-        KeyBinding::new("o", Outline, Some("Reader")),
+        // A canvas has no headings: there `o` shows or hides its minimap (`canvas_view`).
+        KeyBinding::new("o", Outline, Some("Reader && !Canvas")),
         KeyBinding::new("ctrl-p", FindFile, Some("Workspace")),
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),

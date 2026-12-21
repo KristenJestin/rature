@@ -62,7 +62,9 @@ use crate::canvas_board::{self, Board, Saved, Written};
 use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
+use crate::canvas_find::Find;
 use crate::canvas_grid as grid;
+use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
 use crate::canvas_sketch::{self as sketch, Style};
@@ -155,6 +157,8 @@ actions!(
         ToggleStyle,
         /// The cards or the edge selected drawn as the canvas is.
         ResetStyle,
+        /// The minimap shown, or hidden.
+        ToggleMinimap,
         /// The pen on, or off.
         TogglePen,
         LeavePen,
@@ -202,6 +206,8 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("f", ToggleFollow, at),
         KeyBinding::new("w", ToggleStyle, at),
         KeyBinding::new("shift-w", ResetStyle, at),
+        // In place of the workspace's `o`, the outline, which a canvas has none of.
+        KeyBinding::new("o", ToggleMinimap, at),
         KeyBinding::new("p", TogglePen, at),
         // In place of the reader's, which clears its search, while the pen is on.
         KeyBinding::new("escape", LeavePen, Some("Canvas && Pen")),
@@ -232,7 +238,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, far, free, cx))
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
-    let (alt, followed) = (board.clone(), board.clone());
+    let (alt, followed, mapped) = (board.clone(), board.clone(), board.clone());
     let (toggled, reset) = (board.clone(), board.clone());
     let (pen, left_pen) = (board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
@@ -270,6 +276,9 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         })
         .on_action(move |_: &ResetStyle, _, cx| {
             reset.update(cx, |board, cx| board.style_selection(Restyle::Reset, cx))
+        })
+        .on_action(move |_: &ToggleMinimap, _, cx| {
+            mapped.update(cx, |board, cx| board.toggle_minimap(cx))
         })
         .on_action(move |_: &TogglePen, _, cx| pen.update(cx, |board, cx| board.toggle_pen(cx)))
         .on_action(move |_: &LeavePen, _, cx| left_pen.update(cx, |board, cx| board.leave_pen(cx)))
@@ -951,6 +960,10 @@ pub struct CanvasView {
     /// The newest comparison that found cards and was put in place: an older one's result,
     /// arriving after it, does not move the camera.
     fresh_followed: u64,
+    /// The minimap: shown or not, held by the pointer.
+    minimap: Minimap,
+    /// The cards the reader's search finds, while it is on.
+    find: Find,
     /// The pen (`p`): on or off, its colour, its strokes' paths.
     pen: Pen,
 }
@@ -1385,6 +1398,8 @@ impl CanvasView {
             fresh_asked: 0,
             fresh_forgotten: 0,
             fresh_followed: 0,
+            minimap: Minimap::default(),
+            find: Find::default(),
             pen: Pen::default(),
         };
         view.set_file(file, cx);
@@ -1408,6 +1423,7 @@ impl CanvasView {
         // Read off the main thread, its outlines all worked out anew: a stroke as it was keeps
         // its path all the same.
         self.pen.forget(&was.strokes, &self.file.strokes);
+        self.find.refresh(&self.file.cards);
         let (before, after) = self.read_again(read, cx);
         self.compare_fresh(before, after, cx);
         // Asked for before the file held them: framed now, or never.
@@ -1643,10 +1659,10 @@ impl CanvasView {
         let Some(stop) = self.changes.step(forward, &self.file.cards) else {
             return false;
         };
+        let now = cx.background_executor().now();
         self.touch(cx);
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        self.camera = Some(Camera::framing(stop, width, height));
-        cx.notify();
+        self.fly(Camera::framing(stop, width, height), now, cx);
         true
     }
 
@@ -6164,6 +6180,223 @@ impl Host for CanvasView {
     }
 }
 
+/// The minimap ([`minimap`]) and the search of the cards ([`Find`]).
+impl CanvasView {
+    /// `o`: the minimap shown, or hidden, whether the whole board is in sight or not.
+    pub fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        let shown = match (self.camera, self.bounds) {
+            (Some(camera), Some(bounds)) => {
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let seen = camera.seen(width, height, 0.);
+                minimap::shown(self.minimap.asked, self.file.all, seen)
+            }
+            _ => self.minimap.asked.unwrap_or(false),
+        };
+        self.minimap.asked = Some(!shown);
+        self.minimap.held = None;
+        cx.notify();
+    }
+
+    /// The minimap at the board's bottom right corner, when it is shown and the board has room
+    /// for it: a press in it moves the camera there, a drag goes on moving it.
+    fn minimap_layer(
+        &mut self,
+        camera: Camera,
+        bounds: Bounds<Pixels>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let room = width >= minimap::WIDTH + 2. * minimap::INSET
+            && height >= minimap::HEIGHT + 2. * minimap::INSET;
+        let seen = camera.seen(width, height, 0.);
+        if !room || !minimap::shown(self.minimap.asked, self.file.all, seen) {
+            return None;
+        }
+        let map = match self.minimap.held {
+            Some(map) => map,
+            None => {
+                let extent = minimap::extent(self.file.all, seen);
+                minimap::fit(extent, minimap::WIDTH, minimap::HEIGHT)?
+            }
+        };
+        let blocks = self.minimap.blocks(&self.file, p);
+        let painted = minimap::painted(map, blocks, self.find.areas(), seen, p);
+        // While it drags, the pointer is followed wherever it goes, over the board or not.
+        let follow = self.minimap.held.is_some().then(|| {
+            let this = cx.entity().downgrade();
+            let (moved, released) = (this.clone(), this);
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        moved
+                            .update(cx, |this, cx| {
+                                if event.pressed_button == Some(MouseButton::Left) {
+                                    this.drag_minimap(event.position, cx);
+                                } else {
+                                    // Its release was missed.
+                                    this.release_minimap(cx);
+                                }
+                            })
+                            .ok();
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                            released
+                                .update(cx, |this, cx| this.release_minimap(cx))
+                                .ok();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+        });
+        let element = div()
+            .id("minimap")
+            .absolute()
+            .right(px(minimap::INSET))
+            .bottom(px(minimap::INSET))
+            .w(px(minimap::WIDTH))
+            .h(px(minimap::HEIGHT))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .shadow_md()
+            // The board below sees neither the pointer nor its press: no selection, no pan.
+            .occlude()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press_minimap(map, event.position, cx);
+                }),
+            )
+            .child(painted)
+            .children(follow);
+        Some(element.into_any_element())
+    }
+
+    /// The pointer pressed the minimap, drawn by `map`, at `position` in the window: the camera
+    /// goes there at once, and follows the pointer while it drags, the map held as it was.
+    fn press_minimap(&mut self, map: Camera, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.minimap.held = Some(map);
+        self.drag_minimap(position, cx);
+    }
+
+    /// The pointer, holding the minimap, at `position` in the window: the camera centred on the
+    /// canvas's point under it, at its zoom.
+    fn drag_minimap(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(map), Some(camera), Some(bounds)) = (self.minimap.held, self.camera, self.bounds)
+        else {
+            return;
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let at = position - minimap_origin(bounds);
+        let at = (f32::from(at.x), f32::from(at.y));
+        self.touch(cx);
+        self.camera = Some(minimap::pressed(camera, map, at, width, height));
+        cx.notify();
+    }
+
+    fn release_minimap(&mut self, cx: &mut Context<Self>) {
+        if self.minimap.held.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The reader's search looks for `query` now: the cards holding it found, and marked.
+    pub fn search(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.find.set(query, &self.file.cards);
+        cx.notify();
+    }
+
+    /// How many cards the search finds.
+    pub fn found(&self) -> usize {
+        self.find.count()
+    }
+
+    /// Enter in the search's field (`first`): the camera frames the first match, or the last
+    /// when not `forward`; `n` or `Shift-N`: the next match, or the one before, round the end.
+    /// False when nothing is found.
+    pub fn go_to_match(&mut self, first: bool, forward: bool, cx: &mut Context<Self>) -> bool {
+        // Cards moved, made or deleted on the board since it was read: found where they are.
+        self.find.refresh(&self.file.cards);
+        let place = if first {
+            self.find.first(forward)
+        } else {
+            self.find.step(forward)
+        };
+        let Some(area) = place
+            .and_then(|place| self.file.cards.get(place))
+            .map(|card| card.area)
+        else {
+            return false;
+        };
+        cx.notify();
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
+        let now = cx.background_executor().now();
+        // Asked for, as `--show`: an outside write does not take the camera away at once.
+        self.touched = Some(now);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(Camera::framing(area, width, height), now, cx);
+        true
+    }
+
+    /// The cards among `shown` the search finds, outlined while it is on, the one the camera
+    /// went to the stronger; painted over the cards, in one element.
+    fn found_layer(&self, shown: &[&Card], camera: Camera, p: &Palette) -> Option<AnyElement> {
+        self.find.query()?;
+        let marked: Vec<(Area, bool)> = shown
+            .iter()
+            .filter_map(|card| Some((camera.on_screen(card.area), self.find.marks(card)?)))
+            .collect();
+        if marked.is_empty() {
+            return None;
+        }
+        // The note's hits are marked in its yellow.
+        let (ink, zoom, clear) = (p.wait, camera.zoom, hsla(0., 0., 0., 0.));
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                for (area, current) in marked {
+                    let (out, width) = if current { (4., 3.) } else { (2., 1.5) };
+                    let at = Bounds::new(
+                        bounds.origin + point(px(area.x - out), px(area.y - out)),
+                        size(px(area.width + 2. * out), px(area.height + 2. * out)),
+                    );
+                    window.paint_quad(quad(
+                        at,
+                        px(8. * zoom + out),
+                        clear,
+                        px(width),
+                        ink,
+                        BorderStyle::Solid,
+                    ));
+                }
+            },
+        );
+        Some(layer.absolute().size_full().into_any_element())
+    }
+}
+
+/// Where the minimap stands in the window, at the bottom right corner of the board laid out at
+/// `bounds`.
+fn minimap_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    bounds.origin
+        + point(
+            px(width - minimap::INSET - minimap::WIDTH),
+            px(height - minimap::INSET - minimap::HEIGHT),
+        )
+}
+
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = timing::on().then(Instant::now);
@@ -6257,6 +6490,7 @@ impl Render for CanvasView {
             MARGIN,
         );
         let detail = Detail::at(camera.zoom, self.gesturing);
+        let minimap = self.minimap_layer(camera, bounds, &p, cx);
         if self.slide(cx.background_executor().now()) {
             window.request_animation_frame();
         }
@@ -6298,7 +6532,8 @@ impl Render for CanvasView {
         board = match detail {
             Detail::Full => {
                 let zoom = camera.text_zoom(config.font_size);
-                let ctx = Ctx::new(&p, &config, zoom, &self.drawn, None, cx);
+                let query = self.find.query();
+                let ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
                 board
                     .children(marks.into_iter().flat_map(|m| {
                         m.ghosts(Some(&ctx), camera, &seen, &p, self.style, &self.sketches)
@@ -6343,11 +6578,13 @@ impl Render for CanvasView {
             window.request_animation_frame();
             board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
         }
+        board = board.children(self.found_layer(&shown, camera, &p));
         board = board.children(self.typed_card(detail, camera, &p, &config, cx));
         board = board.children(self.selection(camera, &p));
         board = board.children(self.link_layer(camera, &p, cx));
         board = board.children(self.edge_tools(camera, &p, cx));
         board = board.children(self.pen.tools(&p, cx));
+        board = board.children(minimap);
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
             let sketches = self.sketches.clone();

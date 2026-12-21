@@ -226,6 +226,18 @@ read again at once, and the window shows where the change went:
   window that shows the canvas, else in a new window. An id the canvas does not have, or a card
   with no place on the board, is an error, and nothing moves or opens. It never changes the file.
 
+A large board is got around with its minimap and its search:
+
+- the minimap, at the board's bottom right corner, shows every card in its colour and the part
+  of the board in sight as a frame. A click in it moves the view there, a drag goes on moving it.
+  It shows by itself while the whole board is not in sight; `o` shows or hides it.
+- `Ctrl-f` finds cards: a text card by its text, a file card by its path, a group by its label, a
+  link card by its address, whatever the case. `Enter` frames the first one found, `n` and `N`
+  the next and the previous, round the end, in the board's order: top to bottom, then left to
+  right. The cards found are outlined, on the board and in the minimap, until `Esc`.
+
+The camera moves to a card found, a change (`]c` `[c`) or the cards of `--show` smoothly.
+
 The pen (`p`) draws freehand on a canvas: thinner where the hand goes fast, in the preset chosen
 in its tools (red at first). A stroke is selected, moved and deleted as a card is, and lies above
 the cards. Strokes are kept in the canvas itself, in one key of their own beside `nodes` and
@@ -246,7 +258,7 @@ as they are when it changes anything else.
 | `Shift-Space`, `PageUp`, `Ctrl-b` | a page up |
 | `gg` `G`, `Home` `End` | top, bottom |
 | `Ctrl-o` `Ctrl-i`, `Alt-Left` `Alt-Right` | back, forward |
-| `o` | outline |
+| `o` | outline (on a canvas: the minimap) |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
@@ -256,7 +268,7 @@ as they are when it changes anything else.
 
 | Keys | Action |
 |---|---|
-| `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear |
+| `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear (on a canvas: its cards) |
 | `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one); on a canvas `f` follows its changes instead, `Ctrl-p` still finds a file |
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
@@ -308,6 +320,8 @@ as they are when it changes anything else.
 | `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
 | `W` | give their outline back to the canvas's setting |
 | `]c` `[c` | next, previous change, or card just written from outside |
+| `o` | show or hide the minimap; in it, a click or a drag moves the view |
+| `Ctrl-f`, `Enter`, `n` `N`, `Esc` | find a card, frame the first one found, the next and previous, clear |
 
 **Folder tree**
 
