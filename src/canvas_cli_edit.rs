@@ -9,8 +9,8 @@
 //! and the command line never lose each other's changes; through the canvas's folder opened, its
 //! lock named after the path that folder has, as the window names it.
 //!
-//! An operation names a node or an edge by its `id`, or by the `ref` an earlier operation of
-//! the call gave the one it added. It touches only the fields it names, set on the canvas as it
+//! An operation names a node or an edge by its `id` (`set_style` several, in `ids`), or by the
+//! `ref` an earlier operation of the call gave the one it added. It touches only the fields it names, set on the canvas as it
 //! is when it is written: what the user changed elsewhere meanwhile stays.
 
 use std::collections::{HashMap, HashSet};
@@ -23,10 +23,11 @@ use crate::canvas_board;
 use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
+use crate::canvas_sketch::{self as sketch, Style};
 use crate::formats;
 use crate::fsio::{self, Update};
 
-const OPS: [&str; 8] = [
+const OPS: [&str; 9] = [
     "add_node",
     "update_node",
     "delete_node",
@@ -35,6 +36,7 @@ const OPS: [&str; 8] = [
     "delete_edge",
     "to_front",
     "to_back",
+    "set_style",
 ];
 
 /// The fields an operation takes, besides `op`.
@@ -55,6 +57,8 @@ const UPDATE_EDGE: [&str; 9] = [
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const ENDS: [&str; 2] = ["none", "arrow"];
 const COLOR: &str = "\"1\" to \"6\" (red, orange, yellow, green, cyan, purple) or \"#RRGGBB\"";
+/// The values of a node's or an edge's own style.
+const STYLES: [&str; 2] = [Style::Draw.name(), Style::Clean.name()];
 
 /// The fields of each type of card, besides those of every card.
 const CONTENT: [(&str, &[&str]); 4] = [
@@ -95,6 +99,11 @@ enum Edit {
     },
     ToBack {
         id: String,
+    },
+    /// Nodes and edges given their own outline style, or left to the canvas's (`None`).
+    SetStyle {
+        ids: Vec<String>,
+        style: Option<String>,
     },
 }
 
@@ -595,7 +604,8 @@ fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Ste
         "update_edge" => update_edge(&args)?,
         "delete_edge" => Edit::DeleteEdge { id: id(&args)? },
         "to_front" => Edit::ToFront { id: id(&args)? },
-        _ => Edit::ToBack { id: id(&args)? },
+        "to_back" => Edit::ToBack { id: id(&args)? },
+        _ => set_style(&args)?,
     };
     Ok(Step { label, edit })
 }
@@ -831,6 +841,45 @@ fn update_edge(args: &Args) -> Result<Edit, Failure> {
     })
 }
 
+/// `set_style`: what the window's style key does to the cards or the edge selected.
+fn set_style(args: &Args) -> Result<Edit, Failure> {
+    args.only("set_style", &["ids", "style"])?;
+    let ids = match args.fields.get("ids") {
+        None | Some(Value::Null) => {
+            return Err(args.invalid(
+                "`ids` is required: the ids of the nodes and edges, or the refs of ones added before."
+                    .into(),
+            ));
+        }
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|id| match id {
+                Value::String(id) if !id.is_empty() => Ok(id.clone()),
+                other => Err(args.invalid(format!(
+                    "`ids` must be an array of ids, each a string not empty, not one holding {other}."
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(args.invalid(format!("`ids` must be an array of ids, not {other}.")));
+        }
+    };
+    if ids.is_empty() {
+        return Err(args.invalid("`ids` must hold at least one id.".into()));
+    }
+    // Left out is no removal: `null` says it.
+    if !args.has("style") {
+        return Err(args.invalid(format!(
+            "`style` is required: one of {}, or null to leave them to the canvas's.",
+            STYLES.join(", ")
+        )));
+    }
+    Ok(Edit::SetStyle {
+        ids,
+        style: args.one_of("style", &STYLES)?,
+    })
+}
+
 /// The refs of a call, with what each names.
 type Refs = HashMap<String, (Target, String)>;
 
@@ -1027,6 +1076,17 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
                     applied.changed(&id);
                 }
             }
+            Edit::SetStyle { ids, style } => {
+                let value = style.clone().map(Value::from);
+                for name in ids {
+                    let (target, id) = any_id(canvas, &refs, step, name)?;
+                    if let Some(op) = Op::set(canvas, target, &id, [(sketch::FIELD, value.clone())])
+                    {
+                        run(canvas, step, op)?;
+                        applied.changed(&id);
+                    }
+                }
+            }
         }
     }
     Ok(applied)
@@ -1191,6 +1251,28 @@ fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<Stri
         "not_found",
         format!(
             "`id`: no edge has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
+        ),
+    ))
+}
+
+/// The node or the edge `name` names (an id, or a ref of this call), in `ids`.
+fn any_id(
+    canvas: &Canvas,
+    refs: &Refs,
+    step: &Step,
+    name: &str,
+) -> Result<(Target, String), Failure> {
+    let id = refs.get(name).map_or(name, |(_, id)| id.as_str());
+    if canvas.node(id).is_some() {
+        return Ok((Target::Node, id.into()));
+    }
+    if canvas.edges().iter().any(|e| e.id() == Some(id)) {
+        return Ok((Target::Edge, id.into()));
+    }
+    Err(step.fail(
+        "not_found",
+        format!(
+            "`ids`: no node or edge has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
         ),
     ))
 }

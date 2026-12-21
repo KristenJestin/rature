@@ -104,10 +104,17 @@ Operations, each a JSON object with "op":
       {"op":"to_front","id":"6f0c2a91d4e83b57"}
       {"op":"to_back","id":"0d9e17a2c5b64f38"}
 
-"ref" names what an operation adds, for the operations after it ("id", "from", "to", "near").
-null removes an optional field (color, label, subpath, sides, ends). A colour is "1" to "6"
-(red, orange, yellow, green, cyan, purple) or "#RRGGBB". Positions and sizes are canvas pixels,
-y growing downwards.
+  set_style {ids, style}
+    The outline of nodes and edges (by id or ref, together): "draw" drawn by hand, "clean"
+    ruled, null back to the canvas's own (canvas_style in the config). It is their
+    "rature-style" field, which Obsidian keeps; another change leaves it as it is.
+      {"op":"set_style","ids":["6f0c2a91d4e83b57","a41c7e09b2d5f866"],"style":"draw"}
+      {"op":"set_style","ids":["0d9e17a2c5b64f38"],"style":null}
+
+"ref" names what an operation adds, for the operations after it ("id", "ids", "from", "to",
+"near"). null removes an optional field (color, label, subpath, sides, ends, style). A colour is
+"1" to "6" (red, orange, yellow, green, cyan, purple) or "#RRGGBB". Positions and sizes are
+canvas pixels, y growing downwards.
 
 Examples:
   rature canvas read plan.canvas --ids 6f0c2a91d4e83b57 --summary

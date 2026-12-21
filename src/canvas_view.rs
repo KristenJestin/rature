@@ -6,7 +6,8 @@
 //! Cards are selected, moved, resized, nudged and deleted on it, each change an operation of
 //! [`crate::canvas_ops`] done on a [`Board`] and written by it, off the window's thread. A double
 //! click on empty space makes a text card there; a text card's Markdown is typed whole in a
-//! [`LiveBlock`], written 800 ms after the last key.
+//! [`LiveBlock`], written 800 ms after the last key. `w` gives the cards or the edge selected an
+//! outline style of their own, or gives them back to the canvas's ([`sketch::Style::after`]).
 //!
 //! An edge is drawn from a handle at the middle of a side of the card under the pointer onto
 //! another card, both sides kept. A click selects an edge: its tools give it a colour of the
@@ -145,6 +146,8 @@ actions!(
         Redo,
         /// The camera follows the cards outside writes add or change, or no more.
         ToggleFollow,
+        /// The cards or the edge selected drawn by hand, ruled, or as the canvas is.
+        CycleStyle,
     ]
 );
 
@@ -187,6 +190,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("enter", EditCard, at),
         // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
         KeyBinding::new("f", ToggleFollow, at),
+        KeyBinding::new("w", CycleStyle, at),
     ]
 }
 
@@ -214,7 +218,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, far, free, cx))
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
-    let (alt, followed) = (board.clone(), board.clone());
+    let (alt, followed, styled) = (board.clone(), board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
         .on_action(nudge::<NudgeLeft>(board, left, false, false))
@@ -244,6 +248,9 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         .on_action(move |_: &Redo, _, cx| redone.update(cx, |board, cx| board.undo(true, cx)))
         .on_action(move |_: &ToggleFollow, _, cx| {
             followed.update(cx, |board, cx| board.toggle_follow(cx))
+        })
+        .on_action(move |_: &CycleStyle, _, cx| {
+            styled.update(cx, |board, cx| board.cycle_style(cx))
         })
         .on_action(on_edit_card(board))
 }
@@ -2631,20 +2638,41 @@ impl CanvasView {
         }
     }
 
+    /// `w`: the cards or the edge selected given the outline style after the first one's
+    /// ([`styling`]); one action, written.
+    fn cycle_style(&mut self, cx: &mut Context<Self>) {
+        if self.edits.held.is_some() {
+            return;
+        }
+        let (cards, edge) = (self.edits.selected.clone(), self.edits.edge.clone());
+        let configured = self.style;
+        // Never joined: each press is undone on its own, even before a write.
+        let make = |canvas: &Canvas| styling(canvas, &cards, edge.as_deref(), configured);
+        if self.edit_as(make, false, cx) {
+            self.save(cx);
+        }
+    }
+
     /// Does the operations `make` makes against the canvas being edited, as one action. False
     /// when there were none.
     fn edit(&mut self, make: impl FnOnce(&Canvas) -> Vec<Op>, cx: &mut Context<Self>) -> bool {
+        self.edit_as(make, true, cx)
+    }
+
+    /// As [`CanvasView::edit`]; `joins` says whether one operation alone may join the one
+    /// before it ([`act`]).
+    fn edit_as(
+        &mut self,
+        make: impl FnOnce(&Canvas) -> Vec<Op>,
+        joins: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.open_board(cx);
         let mut done = false;
         if let Some(board) = &mut self.edits.board {
-            let mut ops = make(board.canvas());
+            let ops = make(board.canvas());
             done = !ops.is_empty();
-            // One operation alone may join the one before it: nudges one after the other.
-            match ops.len() {
-                0 => {}
-                1 => board.edit(ops.remove(0)),
-                _ => board.edit_all(ops),
-            }
+            act(board, ops, joins);
         }
         self.show_board();
         cx.notify();
@@ -2917,6 +2945,16 @@ impl Edits {
             [id] => Some(id),
             _ => None,
         }
+    }
+}
+
+/// Does `ops` on `board` as one action. With `joins`, one operation alone may join the one
+/// before it: nudges one after the other.
+fn act(board: &mut Board, mut ops: Vec<Op>, joins: bool) {
+    match ops.len() {
+        0 => {}
+        1 if joins => board.edit(ops.remove(0)),
+        _ => board.edit_all(ops),
     }
 }
 
@@ -4824,6 +4862,31 @@ fn coloring(canvas: &Canvas, id: &str, color: Option<u8>) -> Vec<Op> {
     let color = color.map(|n| n.to_string());
     Op::set_color(canvas, Target::Edge, id, color.as_deref())
         .into_iter()
+        .collect()
+}
+
+/// The operations that give the cards `cards`, or the edge `edge`, the outline style
+/// [`Style::after`] gives the first of them still there, on a canvas drawn `configured`:
+/// [`sketch::FIELD`] set, or removed to leave them to the canvas's. A value Rature does not
+/// know is none, and replaced.
+fn styling(canvas: &Canvas, cards: &[String], edge: Option<&str>, configured: Style) -> Vec<Op> {
+    let targets: Vec<(Target, &str)> = cards
+        .iter()
+        .map(|id| (Target::Node, id.as_str()))
+        .chain(edge.map(|id| (Target::Edge, id)))
+        .collect();
+    let own = |&(target, id): &(Target, &str)| match target {
+        Target::Node => canvas.node(id).map(Node::style),
+        Target::Edge => find_edge(canvas, id).map(Edge::style),
+    };
+    let Some(first) = targets.iter().find_map(own) else {
+        return Vec::new();
+    };
+    let next = Style::after(Style::of(first), configured)
+        .map(|style| serde_json::Value::from(style.name()));
+    targets
+        .iter()
+        .filter_map(|&(target, id)| Op::set(canvas, target, id, [(sketch::FIELD, next.clone())]))
         .collect()
 }
 
@@ -7995,6 +8058,168 @@ mod edge_tests {
         write_now(&mut board).unwrap().unwrap();
         assert!(find_edge(&on_disk(), &id).is_none());
         assert_eq!(on_disk(), Canvas::read(TWO));
+        let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::{CycleStyle, act, find_edge, keys, styling, write_now};
+    use crate::canvas::Canvas;
+    use crate::canvas_board::Board;
+    use crate::canvas_ops::Op;
+    use crate::canvas_sketch::{FIELD, Style};
+    use serde_json::Value;
+    use std::fs;
+
+    /// A card, a group around it, a card whose style Rature does not know, and an edge.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","label":"G","x":-50,"y":-50,"width":800,"height":300},
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","rature-style":"wavy","x":400,"y":0,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","toNode":"b","rature-style":2}
+    ]}"##;
+
+    /// The style field of the node or edge `id`.
+    fn style(canvas: &Canvas, id: &str) -> Option<Value> {
+        let fields = match canvas.node(id) {
+            Some(node) => node.fields(),
+            None => find_edge(canvas, id).unwrap().fields(),
+        };
+        fields.get(FIELD).cloned()
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    #[test]
+    fn w_cycles_the_style_on_a_canvas_only() {
+        use crate::workspace;
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(workspace::keys());
+        let w = [Keystroke::parse("w").unwrap()];
+        let bound = |contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, pending) = keymap.bindings_for_input(&w, &stack);
+            assert!(!pending, "no key begins with w");
+            bindings
+                .iter()
+                .map(|binding| binding.action().as_any().type_id())
+                .collect::<Vec<_>>()
+        };
+        let cycle = std::any::TypeId::of::<CycleStyle>();
+        assert_eq!(bound(&["Workspace", "Reader Canvas"]), [cycle]);
+        assert!(bound(&["Workspace", "Reader"]).is_empty());
+        assert!(bound(&["Workspace", "Tree"]).is_empty());
+    }
+
+    #[test]
+    fn the_style_of_the_selection_follows_the_first_and_an_unknown_one_is_none() {
+        let canvas = Canvas::read(BOARD);
+        let first = |names: &[&str], edge: Option<&str>, configured| {
+            let ops = styling(&canvas, &ids(names), edge, configured);
+            let mut done = canvas.clone();
+            for op in &ops {
+                op.apply(&mut done, &mut Default::default());
+            }
+            (ops.len(), done)
+        };
+        // A card and its group: the other style than the canvas's.
+        let (count, done) = first(&["a", "g"], None, Style::Clean);
+        assert_eq!(count, 2);
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+        assert_eq!(style(&done, "g"), Some("draw".into()));
+        let (_, done) = first(&["a"], None, Style::Draw);
+        assert_eq!(style(&done, "a"), Some("clean".into()));
+        // A value Rature does not know, a string or not, is none: replaced by the next one.
+        let (_, done) = first(&["b", "a"], None, Style::Clean);
+        assert_eq!(style(&done, "b"), Some("draw".into()));
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+        let (count, done) = first(&[], Some("ab"), Style::Clean);
+        assert_eq!(count, 1);
+        assert_eq!(style(&done, "ab"), Some("draw".into()));
+        // Nothing selected, or what was is gone: nothing.
+        assert_eq!(first(&[], None, Style::Clean).0, 0);
+        assert_eq!(first(&["gone"], Some("gone"), Style::Clean).0, 0);
+        // The first that is there decides.
+        let (count, done) = first(&["gone", "a"], None, Style::Clean);
+        assert_eq!(count, 1);
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+    }
+
+    #[test]
+    fn each_press_of_w_is_one_action_written_and_undone_by_one_ctrl_z() {
+        let folder = std::env::temp_dir().join(format!("rature-view-style-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, BOARD).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let cards = ids(&["a", "g"]);
+        let press = |board: &mut Board, cards: &[String], edge: Option<&str>| {
+            let ops = styling(board.canvas(), cards, edge, Style::Clean);
+            assert!(!ops.is_empty());
+            act(board, ops, false);
+        };
+        // Drawn, written.
+        press(&mut board, &cards, None);
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        assert_eq!(style(&disk, "a"), Some("draw".into()));
+        assert_eq!(style(&disk, "g"), Some("draw".into()));
+        assert_eq!(style(&disk, "b"), Some("wavy".into()), "not selected");
+        // Clean, then the canvas's again, before any write: two actions all the same.
+        let before = board.actions();
+        press(&mut board, &cards, None);
+        assert_eq!(style(board.canvas(), "a"), Some("clean".into()));
+        press(&mut board, &cards, None);
+        assert_eq!(board.actions(), before + 2);
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        assert_eq!(style(&disk, "a"), None);
+        assert_eq!(style(&disk, "g"), None);
+        // One Ctrl-z: the fields as they were before the last press, both cards.
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        assert_eq!(style(&disk, "a"), Some("clean".into()));
+        assert_eq!(style(&disk, "g"), Some("clean".into()));
+        // An edge alone: one operation each press, never joined with the one before.
+        let before = board.actions();
+        press(&mut board, &[], Some("ab"));
+        press(&mut board, &[], Some("ab"));
+        assert_eq!(board.actions(), before + 2);
+        assert_eq!(style(board.canvas(), "ab"), Some("clean".into()));
+        assert!(board.undo());
+        assert_eq!(style(board.canvas(), "ab"), Some("draw".into()));
+        assert!(board.undo());
+        assert_eq!(
+            style(board.canvas(), "ab"),
+            Some(2.into()),
+            "given back as it was"
+        );
+        // A change that is no style keeps the field.
+        let moved = Op::move_node(board.canvas(), "a", 20., 0.).unwrap();
+        board.edit(moved);
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        assert_eq!(style(&disk, "a"), Some("clean".into()));
+        assert_eq!(style(&disk, "b"), Some("wavy".into()));
+        assert_eq!(style(&disk, "ab"), Some(2.into()));
+        // Undone to the end: the file as it was, byte for byte.
+        while board.undo() {}
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(BOARD).write().unwrap()
+        );
         let _ = fs::remove_dir_all(&folder);
     }
 }

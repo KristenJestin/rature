@@ -44,6 +44,28 @@ impl Style {
             _ => None,
         }
     }
+
+    /// The value of [`FIELD`] that chooses this style.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Draw => "draw",
+        }
+    }
+
+    /// The style the board's key gives what has `own` on a canvas drawn `configured`: the
+    /// other style, then the canvas's own written in, then none (the field removed), so that
+    /// the first press always changes what is seen.
+    pub fn after(own: Option<Self>, configured: Self) -> Option<Self> {
+        match own {
+            None => Some(match configured {
+                Self::Clean => Self::Draw,
+                Self::Draw => Self::Clean,
+            }),
+            Some(own) if own != configured => Some(configured),
+            Some(_) => None,
+        }
+    }
 }
 
 /// A point on screen.
@@ -598,6 +620,23 @@ mod tests {
         // The same key dashed is another shape.
         let key = Key::card(ID, 250., 140., 2., 0);
         assert_ne!(key.clone().dashed(), key);
+    }
+
+    #[test]
+    fn the_style_key_goes_to_the_other_style_then_the_canvass_then_back_to_it() {
+        use Style::{Clean, Draw};
+        // The first press changes what is seen, whatever the canvas's style.
+        for configured in [Clean, Draw] {
+            let other = if configured == Clean { Draw } else { Clean };
+            assert_eq!(Style::after(None, configured), Some(other));
+            assert_eq!(Style::after(Some(other), configured), Some(configured));
+            assert_eq!(Style::after(Some(configured), configured), None);
+        }
+        assert_eq!(Draw.name(), "draw");
+        assert_eq!(Clean.name(), "clean");
+        for style in [Clean, Draw] {
+            assert_eq!(Style::of(Some(style.name())), Some(style));
+        }
     }
 
     #[test]
