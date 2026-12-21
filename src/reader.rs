@@ -386,7 +386,9 @@ impl Reader {
                 },
             ),
             // Each frame of a theme's cross-fade touches it: drawn again only for a new ink.
-            cx.observe_global::<gpui_design_system::theme::Theme>(|this, cx| {
+            // The kit's palette in use (`Colours`), its global: `theme::Theme`, a look the
+            // application gives, never is one, and would never be heard.
+            cx.observe_global::<gpui_design_system::theme::Colours>(|this, cx| {
                 if this.ink != render::ink(cx) {
                     this.restyle(cx)
                 }
