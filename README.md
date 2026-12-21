@@ -28,8 +28,8 @@ you read it. Keyboard first, no webview.
 
 **Reading**
 
-- Tables, task lists, footnotes, YAML front matter, GitHub alerts, highlighted code with a copy
-  button, Mermaid diagrams, and math, inline and display.
+- Tables, task lists, footnotes, YAML and TOML front matter, GitHub alerts, highlighted code with
+  a copy button, Mermaid diagrams, and math, inline and display.
 - Parsing, formulas, diagrams, highlighting, link checks and diffs are worked out in the
   background; only the blocks in sight are built.
 - Your reading position is kept for each file.
@@ -139,7 +139,8 @@ Images:
   a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
   keeps and does not show. Only a file card that shows an image takes one: its file named as a
   png, jpeg, gif, webp or svg, and an image the window draws, by its content. `rature canvas
-  edit` reads the file's header as the window does, and refuses to give a caption to any other
+  edit` reads the file's header as the window does, counts an animation's frames without
+  decoding them, refuses one past the window's bounds, and refuses to give a caption to any other
   card; it removes the caption of a card it gives a file that is not such an image. It removes
   it with `""` or `null` from a file card, whatever its file, and refuses to name it on a text,
   link or group card. A caption left on a card that shows no image, written by another program,
@@ -643,6 +644,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- Code is coloured up to 4 KB of each line, in a raw view, a code file or a code block: the rest
+  of a longer line is drawn plain.
 
 ## Development
 

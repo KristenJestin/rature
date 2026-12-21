@@ -1112,18 +1112,18 @@ struct Sharp {
     drawn: Option<(u32, Arc<RenderImage>)>,
     /// The width of the drawing under way, if one is.
     asked: Option<u32>,
-    /// The last drawing could not be made: not asked again until the file changes, or comes
-    /// back into sight.
-    failed: bool,
+    /// The width at which the last drawing could not be made: not asked again at it until the
+    /// file changes, or comes back into sight (the entry is made again then).
+    failed: Option<u32>,
 }
 
 impl Sharp {
     /// Whether the SVG is drawn again for a width of `width` device pixels: not while a drawing
-    /// near it is under way or done, nor after a drawing failed. One that is too small, or more
-    /// than twice too large, is drawn again.
+    /// near it is under way or done, nor at the width a drawing failed at. One that is too small,
+    /// or more than twice too large, is drawn again.
     fn wants(&self, width: u32) -> bool {
         let near = |had: u32| width <= had && width.saturating_mul(2) >= had;
-        if self.failed {
+        if self.failed == Some(width) {
             return false;
         }
         match (self.asked, &self.drawn) {
@@ -1919,6 +1919,7 @@ impl CanvasView {
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Asked at every press, so that a later one is never taken for this one.
         let on_link = render::link_pressed(event.position);
+        new_click(&mut self.clicked_link);
         if self.pen.on && !self.space {
             self.press_pen(event, cx);
             return;
@@ -6462,8 +6463,8 @@ impl CanvasView {
 
     /// An SVG drawn `width` wide off the main thread from the bytes whose id is `drawn_from`, put
     /// in place unless another width was asked for meanwhile, or its file read again since; one
-    /// that could not be drawn stays a tinted box, and is not asked again (each frame would ask
-    /// for it, and fail, again).
+    /// that could not be drawn stays a tinted box, and is not asked again at that width (each
+    /// frame would ask for it, and fail, again).
     fn sharpened(
         &mut self,
         path: PathBuf,
@@ -6499,9 +6500,10 @@ impl CanvasView {
         }
         sharp.asked = None;
         let Some(image) = image else {
-            sharp.failed = true;
+            sharp.failed = Some(width);
             return;
         };
+        sharp.failed = None;
         if let Some((_, old)) = sharp.drawn.replace((width, image)) {
             files.retired.push(old);
         }
@@ -6716,13 +6718,7 @@ impl CanvasView {
             Vec::new()
         };
         if !others.is_empty() {
-            toast(
-                Toast::failure(format!(
-                    "Only a png, jpeg or svg image makes a card here: {} left out",
-                    names(&others)
-                )),
-                cx,
-            );
+            toast(Toast::failure(left_out(&names(&others))), cx);
         }
         if images.is_empty() && files.is_empty() {
             return;
@@ -6906,6 +6902,12 @@ pub fn dropped_cards(
         .collect()
 }
 
+/// What is said of the files dropped that make no card, by their `names`: the images that make
+/// one, as [`model::is_card_image`] finds them.
+fn left_out(names: &str) -> String {
+    format!("Only a png, jpeg, gif, webp or svg image makes a card here: {names} left out")
+}
+
 /// The names of `paths`, for a message: the files' own, without their folders.
 fn names(paths: &[PathBuf]) -> String {
     paths
@@ -6985,6 +6987,13 @@ fn opens_card(double: bool, control: bool, on_link: bool) -> bool {
 /// Ctrl held only. Taken at every click, so that one is never followed by a later click.
 fn followed(clicked: Option<String>, modifiers: Modifiers) -> Option<String> {
     clicked.filter(|_| modifiers.secondary())
+}
+
+/// A press on the board starts a new click: the link an earlier click fell on, which no card's
+/// Markdown took, is dropped. A deleted card's ghost has no click of its own to take the link
+/// of its text: kept, the next Ctrl-click on a card, off any link, would follow it.
+fn new_click(clicked: &mut Option<String>) {
+    *clicked = None;
 }
 
 impl Host for CanvasView {
@@ -8276,7 +8285,7 @@ mod tests {
     }
 
     #[test]
-    fn an_svg_that_could_not_be_drawn_is_not_asked_again() {
+    fn an_svg_that_could_not_be_drawn_is_asked_again_only_at_another_width() {
         use super::Sharp;
         // Never drawn: drawn.
         assert!(Sharp::default().wants(800));
@@ -8287,16 +8296,48 @@ mod tests {
         };
         assert!(!asked.wants(800) && !asked.wants(400));
         assert!(asked.wants(801) && asked.wants(399));
-        // Failed: not again, whatever the size, until the file changes or comes back into
-        // sight (the entry is made again then). Asking again at each frame, each failing and
-        // asking for a frame, never ended.
+        // Failed: not again at that width until the file changes or comes back into sight (the
+        // entry is made again then): asking again at each frame, each failing and asking for a
+        // frame, never ended. Wanted at another width, it is drawn again.
         let failed = Sharp {
-            failed: true,
+            failed: Some(800),
             ..Sharp::default()
         };
         assert!(!failed.wants(800));
-        assert!(!failed.wants(1));
-        assert!(!failed.wants(u32::MAX));
+        assert!(failed.wants(1));
+        assert!(failed.wants(801));
+        assert!(failed.wants(u32::MAX));
+    }
+
+    #[test]
+    fn an_svg_that_could_not_be_drawn_is_drawn_again_once_its_file_changes() {
+        use super::Sharp;
+        let folder =
+            std::env::temp_dir().join(format!("rature-board-sharp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("plan.svg");
+        let svg = |width: u32| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 10"><rect width="{width}" height="10"/></svg>"#
+            )
+        };
+        std::fs::write(&path, svg(30)).unwrap();
+        let mut files = super::Files::default();
+        read_into(&mut files, std::slice::from_ref(&path));
+        files.sharp.insert(
+            path.clone(),
+            Sharp {
+                failed: Some(800),
+                ..Sharp::default()
+            },
+        );
+        assert!(!files.sharp[&path].wants(800));
+        // Its new bytes read: drawn again, at the same width.
+        std::fs::write(&path, svg(40)).unwrap();
+        read_into(&mut files, std::slice::from_ref(&path));
+        assert!(files.sharp.get(&path).is_none_or(|sharp| sharp.wants(800)));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -8666,6 +8707,18 @@ mod tests {
         assert!(said.contains("too large"), "{said}");
         assert!(said.ends_with("), notes.png"), "{said}");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_dropped_that_makes_no_card_is_said_with_every_image_that_does() {
+        let said = super::left_out("notes.txt");
+        assert!(said.ends_with(": notes.txt left out"), "{said}");
+        // Each image a card draws, named; each named, one that makes a card.
+        for kind in ["png", "jpeg", "gif", "webp", "svg"] {
+            assert!(said.contains(kind), "{kind}: {said}");
+            let file = std::path::PathBuf::from(format!("sky.{kind}"));
+            assert!(crate::canvas::is_card_image(&file), "{kind}");
+        }
     }
 
     #[test]
@@ -10590,6 +10643,43 @@ mod animation_tests {
     }
 
     #[test]
+    fn an_animated_card_plays_on_a_canvas_embedded_in_a_page() {
+        use super::{Detail, EMBEDDED_ROOM, embedded_height};
+        let folder = std::env::temp_dir().join(format!(
+            "rature-board-animated-embedded-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let pump = folder.join("pump.gif");
+        std::fs::write(&pump, gif(64, 48, &[(RED, 100), (BLUE, 200)])).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"pump","type":"file","file":"pump.gif","x":0,"y":0,"width":400,"height":300}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&folder)).unwrap();
+        // Its files read as an embedded board reads them, within its share of the room: the
+        // frames kept.
+        let mut files = Files::default();
+        let asked = files.ask(std::slice::from_ref(&pump));
+        let read = vec![(pump.clone(), crate::canvas_files::read(&pump, "#000000"))];
+        assert!(files.put(asked, read, EMBEDDED_ROOM));
+        // Framed whole in a page's column, as the page lays it out.
+        let board = (700., embedded_height(file.all, 700.));
+        let camera = Camera::framing(file.all.unwrap(), board.0, board.1);
+        // Nothing gestures on it: the full detail, which draws images, at this zoom.
+        assert_eq!(Detail::at(camera.zoom, false), Detail::Full);
+        let shown: Vec<_> = file.cards.iter().collect();
+        let all = animations(&shown, &files, camera, board, true);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].plays && all[0].fill);
+        assert_eq!(asks(&all[0]), (0, true));
+        // With motion off, its first frame, as on the board.
+        let still = animations(&shown, &files, camera, board, false);
+        assert!(!still[0].plays);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_visible_animated_card_asks_for_its_frames() {
         let (file, files, folder) = pump_board("visible");
         let all = wanted(&file, &files, true);
@@ -10722,7 +10812,7 @@ mod contrast_tests {
 
 #[cfg(test)]
 mod link_tests {
-    use super::{CanvasFile, CanvasView, CardKind, followed, opens_card};
+    use super::{CanvasFile, CanvasView, CardKind, followed, new_click, opens_card};
     use crate::canvas_files::{self, Preview};
     use crate::document::{Block, Document, Inline};
     use crate::render::{self, Host};
@@ -10896,6 +10986,44 @@ mod link_tests {
         assert_eq!(followed(Some("plan.md".into()), Modifiers::default()), None);
         assert!(!opens_card(false, false, false));
         assert_eq!(followed(None, ctrl()), None);
+    }
+
+    #[test]
+    fn a_link_of_a_deleted_card_s_ghost_is_never_followed_by_a_later_click() {
+        // A Ctrl-click on a link of a ghost's text: the link is noted, and no card's click
+        // takes it.
+        let mut clicked = Some("gone.md".to_string());
+        // The next Ctrl-click, on a text card off any link: its press drops the link, its
+        // click follows nothing.
+        new_click(&mut clicked);
+        assert_eq!(followed(clicked.take(), ctrl()), None);
+        // A Ctrl-click on a card's own link still follows it: noted after the press.
+        new_click(&mut clicked);
+        clicked = Some("plan.md".to_string());
+        assert_eq!(followed(clicked.take(), ctrl()).as_deref(), Some("plan.md"));
+
+        // The board goes through these steps: no test here builds a window, so its source is
+        // held to them. A press drops the link first, a link's click notes it, a text card's
+        // click follows it only with Ctrl.
+        let source = include_str!("canvas_view.rs");
+        let body = |head: &str| {
+            let start = source.find(head).expect(head);
+            let rest = &source[start + head.len()..];
+            &rest[..rest.find("\n    fn ").unwrap_or(rest.len())]
+        };
+        let press = body("    fn press(&mut self, event: &MouseDownEvent,");
+        let dropped = press
+            .find("new_click(&mut self.clicked_link);")
+            .expect("a press drops the link");
+        assert!(press.find("return").is_none_or(|ret| dropped < ret));
+        assert!(
+            body("    fn link_clicked(&mut self, link: String) {")
+                .contains("self.clicked_link = Some(link);")
+        );
+        assert!(
+            body("    fn click_markdown(&mut self,")
+                .contains("followed(self.clicked_link.take(), event.modifiers())")
+        );
     }
 }
 

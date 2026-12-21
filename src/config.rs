@@ -136,9 +136,10 @@ pub struct Problem(pub Option<SharedString>);
 impl Global for Problem {}
 
 impl Config {
-    /// A file's text, its widths and text size numbers Rature can draw: a text size of 1 px at
-    /// least (a canvas's zoom divides by it), a width that is not a number or not above nothing is
-    /// the default one.
+    /// A file's text, its widths and text size numbers Rature can draw: a text size within the
+    /// settings page's bounds (a canvas's zoom divides by it, and a huge one lays nothing out), one
+    /// that is not a number the smallest; a width that is not a number or not above nothing is the
+    /// default one.
     pub(crate) fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         let fallback = Self::default();
@@ -148,9 +149,11 @@ impl Config {
         if !(config.column.is_finite() && config.column > 0.) {
             config.column = fallback.column;
         }
-        config.font_size = match config.font_size.is_finite() {
-            true => config.font_size.max(1.),
-            false => 1.,
+        let (low, high) = Key::FontSize.bounds().unwrap_or((1., f64::MAX));
+        let (low, high) = (low as f32, high as f32);
+        config.font_size = match config.font_size.is_nan() {
+            true => low,
+            false => config.font_size.clamp(low, high),
         };
         Ok(config)
     }
@@ -250,7 +253,7 @@ impl Key {
     }
 
     /// The bounds of a number, in pixels: what the settings page accepts. A file written by hand
-    /// may hold another, which is used as it is.
+    /// may hold another: a width is used as it is, a text size brought within them.
     pub fn bounds(self) -> Option<(f64, f64)> {
         match self {
             Key::TreeWidth => Some((120., 800.)),
@@ -651,11 +654,14 @@ mod tests {
     }
 
     #[test]
-    fn a_text_size_of_nothing_is_one_pixel() {
-        assert_eq!(Config::parse("font_size = 0\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = -4\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = nan\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = inf\n").unwrap().font_size, 1.);
+    fn a_text_size_written_by_hand_is_brought_within_the_settings_bounds() {
+        assert_eq!(Config::parse("font_size = 1e30\n").unwrap().font_size, 48.);
+        assert_eq!(Config::parse("font_size = inf\n").unwrap().font_size, 48.);
+        assert_eq!(Config::parse("font_size = 4\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = 0\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = -4\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = -inf\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = nan\n").unwrap().font_size, 8.);
         assert_eq!(Config::parse("font_size = 15\n").unwrap().font_size, 15.);
     }
 

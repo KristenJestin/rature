@@ -208,6 +208,7 @@ fn makes_block(node: &Node) -> bool {
             | Node::Blockquote(_)
             | Node::Table(_)
             | Node::Yaml(_)
+            | Node::Toml(_)
             | Node::FootnoteDefinition(_)
             | Node::Html(_)
             | Node::ThematicBreak(_)
@@ -255,7 +256,9 @@ pub(crate) fn parse_embedded(source: &str, ink: &str, path: &Path, page: &Page) 
 fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> Document {
     let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
     let nodes = root.children().map(Vec::as_slice).unwrap_or_default();
-    let reader = Reader { ink };
+    let mut definitions = HashMap::new();
+    collect_definitions(&root, &mut definitions);
+    let reader = Reader { ink, definitions };
     let mut doc = Document {
         source: source.to_string(),
         blocks: Vec::new(),
@@ -305,9 +308,32 @@ fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> 
 
 struct Reader<'a> {
     ink: &'a str,
+    /// Where each reference's definition leads, by its identifier.
+    definitions: HashMap<String, String>,
+}
+
+/// The address of each definition under `node`, by its identifier, into `out`: a definition may
+/// sit in a quote or a list, and the first of an identifier wins, as in CommonMark.
+fn collect_definitions(node: &Node, out: &mut HashMap<String, String>) {
+    if let Node::Definition(definition) = node {
+        out.entry(definition.identifier.clone())
+            .or_insert_with(|| definition.url.clone());
+    }
+    for child in node.children().map(Vec::as_slice).unwrap_or_default() {
+        collect_definitions(child, out);
+    }
 }
 
 impl Reader<'_> {
+    /// Where the reference `identifier` leads. markdown-rs makes a reference only of a label
+    /// that is defined, leaving any other as its text, so it is always found.
+    fn defined(&self, identifier: &str) -> String {
+        self.definitions
+            .get(identifier)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn blocks(&self, nodes: &[Node]) -> Vec<Block> {
         nodes.iter().filter_map(|node| self.block(node)).collect()
     }
@@ -321,6 +347,11 @@ impl Reader<'_> {
             Node::Paragraph(p) => match p.children.as_slice() {
                 [Node::Image(image)] => Block::Image {
                     url: image.url.clone(),
+                    alt: image.alt.clone(),
+                    file: None,
+                },
+                [Node::ImageReference(image)] => Block::Image {
+                    url: self.defined(&image.identifier),
                     alt: image.alt.clone(),
                     file: None,
                 },
@@ -390,6 +421,7 @@ impl Reader<'_> {
                     .collect(),
             ),
             Node::Yaml(y) => Block::FrontMatter(front_matter(&y.value)),
+            Node::Toml(t) => Block::FrontMatter(toml_front_matter(&t.value)),
             Node::FootnoteDefinition(f) => Block::Footnote {
                 label: f.label.clone().unwrap_or_else(|| f.identifier.clone()),
                 blocks: self.blocks(&f.children),
@@ -430,8 +462,19 @@ impl Reader<'_> {
                     linked.link = Some(l.url.as_str().into());
                     out.extend(self.inlines(&l.children, &linked));
                 }
+                Node::LinkReference(l) => {
+                    let mut linked = marks.clone();
+                    linked.link = Some(self.defined(&l.identifier).into());
+                    out.extend(self.inlines(&l.children, &linked));
+                }
                 Node::Image(i) => out.push(Inline::Image {
                     url: i.url.clone(),
+                    alt: i.alt.clone(),
+                    file: None,
+                    marks: marks.clone(),
+                }),
+                Node::ImageReference(i) => out.push(Inline::Image {
+                    url: self.defined(&i.identifier),
                     alt: i.alt.clone(),
                     file: None,
                     marks: marks.clone(),
@@ -636,6 +679,43 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
             })
             .collect(),
         _ => vec![(String::new(), yaml.to_string())],
+    }
+}
+
+/// `+++` front matter, read as [`front_matter`] reads YAML's: its keys in their order, a list of
+/// plain values joined, a deeper value `…`, and the whole text when it does not parse.
+fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
+    use toml_edit::{DocumentMut, Item, Value};
+    fn scalar(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.value().clone()),
+            Value::Integer(i) => Some(i.value().to_string()),
+            Value::Float(f) => Some(f.value().to_string()),
+            Value::Boolean(b) => Some(b.value().to_string()),
+            Value::Datetime(d) => Some(d.value().to_string()),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Array(_) | Value::InlineTable(_) => None,
+                    item => scalar(item),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join(", ")),
+            Value::InlineTable(_) => None,
+        }
+    }
+    match toml.parse::<DocumentMut>() {
+        Ok(doc) => doc
+            .iter()
+            .map(|(key, item)| {
+                let value = match item {
+                    Item::Value(value) => scalar(value),
+                    Item::None | Item::Table(_) | Item::ArrayOfTables(_) => None,
+                };
+                (key.to_string(), value.unwrap_or_else(|| "…".into()))
+            })
+            .collect(),
+        Err(_) => vec![(String::new(), toml.to_string())],
     }
 }
 
@@ -1474,6 +1554,58 @@ mod tests {
         };
         assert_eq!(pairs[0], ("title".into(), "Gardening".into()));
         assert_eq!(pairs[1], ("tags".into(), "seeds, soil".into()));
+    }
+
+    #[test]
+    fn toml_front_matter_reads_as_yaml_s_does() {
+        let doc = parse("+++\ntitle = \"x\"\n+++\n\n# Heading\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[("title".to_string(), "x".to_string())]);
+        assert!(matches!(&doc.blocks[1], Block::Heading(1, _)));
+        assert_eq!(doc.blocks.len(), 2);
+        // Its source is a block of its own, as YAML's is: the heading keeps its line.
+        assert_eq!(doc.lines, [1, 5]);
+        assert_eq!(block_spans(&doc.source), doc.spans);
+        let doc = parse(
+            "+++\ntags = [\"seeds\", \"soil\"]\nn = 3\n[deep]\na = 1\n+++\n",
+            INK,
+            None,
+        );
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(pairs, [("tags", "seeds, soil"), ("n", "3"), ("deep", "…")]);
+        // TOML that does not parse shows whole, as YAML that does not.
+        let doc = parse("+++\nnot toml\n+++\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[(String::new(), "not toml".to_string())]);
+    }
+
+    #[test]
+    fn a_reference_link_leads_to_its_definition_and_an_undefined_one_stays_text() {
+        let doc = parse(
+            "[text][ref], [Ref][], [ref] and [none][missing].\n\n[ref]: https://example.com\n",
+            INK,
+            None,
+        );
+        assert_eq!(doc.blocks.len(), 1, "a definition shows nothing");
+        let site = |text: &str| (text.to_string(), "https://example.com".to_string(), false);
+        assert_eq!(links_of(&doc), [site("text"), site("Ref"), site("ref")]);
+        assert_eq!(plain(&doc.blocks[0]), "text, Ref, ref and [none][missing].");
+        // An image by reference is an image.
+        let doc = parse("![sky][s]\n\n[s]: sky.png\n", INK, None);
+        let Block::Image { url, alt, .. } = &doc.blocks[0] else {
+            panic!("not an image")
+        };
+        assert_eq!((url.as_str(), alt.as_str()), ("sky.png", "sky"));
     }
 
     #[test]

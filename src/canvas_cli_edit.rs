@@ -317,12 +317,13 @@ fn kind_of(value: &Value) -> &'static str {
 }
 
 /// Why a file card's file is no image, by its name alone.
-const NOT_NAMED: &str = "its name is not a png's, a jpeg's or an svg's";
+const NOT_NAMED: &str = "its name is not a png's, a jpeg's, an svg's, a gif's or a webp's";
 
 /// The files the operations' file cards show, looked at as the window looks at them: an image
-/// when its name is a png's, a jpeg's or an svg's ([`canvas::is_card_image`]) and its content
-/// one the window draws, read from its header ([`canvas_files::picture`]); else why not. Each
-/// file is looked at once a call, found from the canvas's [`canvas::CardRoot`].
+/// when its name is a png's, a jpeg's, an svg's, a gif's or a webp's ([`canvas::is_card_image`])
+/// and its content one the window draws, read from its header, an animation's frames counted
+/// ([`canvas_files::picture`]); else why not. Each file is looked at once a call, found from the
+/// canvas's [`canvas::CardRoot`].
 struct Images {
     root: canvas::CardRoot,
     seen: HashMap<String, Result<canvas_files::Picture, String>>,
@@ -379,9 +380,9 @@ impl Images {
     }
 }
 
-/// Gives each file card added without a size whose file is an image (png, jpeg, svg) the size
-/// the window gives one dropped on it ([`Images`]): a file that cannot be read as an image keeps
-/// a file card's size.
+/// Gives each file card added without a size whose file is an image (png, jpeg, svg, gif, webp)
+/// the size the window gives one dropped on it ([`Images`]): a file that cannot be read as an
+/// image keeps a file card's size.
 fn size_images(steps: &mut [Step], images: &mut Images) {
     for step in steps {
         let Edit::AddNode(new) = &mut step.edit else {
@@ -1487,7 +1488,7 @@ fn apply(canvas: &mut Canvas, steps: &[Step], images: &mut Images) -> Result<App
 /// reason `why` ([`Images`]).
 fn no_caption(card: &str, file: &str, why: &str) -> String {
     format!(
-        "`{}` is the caption of a card showing an image (a png, jpeg or svg file the window draws), and {card} shows {file:?}, which is not one ({why}): give it to an image card, or leave it out.",
+        "`{}` is the caption of a card showing an image (a png, jpeg, svg, gif or webp file the window draws), and {card} shows {file:?}, which is not one ({why}): give it to an image card, or leave it out.",
         canvas_caption::FIELD
     )
 }
