@@ -99,6 +99,11 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   to a hand over a link only while `Ctrl` is held. Over an image it is an arrow, a hand with
   `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. Outside Rature, only
   `http`, `https` and `mailto` links open.
+- A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
+  not) shows an arrow out of a box after its text, which goes to the next line with its last
+  word. With `Ctrl` held over it, a tooltip shows its address, cut in its middle when it is
+  long, and characters that would not show (controls, right-to-left marks) written as their
+  `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
 
