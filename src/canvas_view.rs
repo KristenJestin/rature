@@ -10794,6 +10794,29 @@ mod link_tests {
         new_click(&mut clicked);
         clicked = Some("plan.md".to_string());
         assert_eq!(followed(clicked.take(), ctrl()).as_deref(), Some("plan.md"));
+
+        // The board goes through these steps: no test here builds a window, so its source is
+        // held to them. A press drops the link first, a link's click notes it, a text card's
+        // click follows it only with Ctrl.
+        let source = include_str!("canvas_view.rs");
+        let body = |head: &str| {
+            let start = source.find(head).expect(head);
+            let rest = &source[start + head.len()..];
+            &rest[..rest.find("\n    fn ").unwrap_or(rest.len())]
+        };
+        let press = body("    fn press(&mut self, event: &MouseDownEvent,");
+        let dropped = press
+            .find("new_click(&mut self.clicked_link);")
+            .expect("a press drops the link");
+        assert!(press.find("return").is_none_or(|ret| dropped < ret));
+        assert!(
+            body("    fn link_clicked(&mut self, link: String) {")
+                .contains("self.clicked_link = Some(link);")
+        );
+        assert!(
+            body("    fn click_markdown(&mut self,")
+                .contains("followed(self.clicked_link.take(), event.modifiers())")
+        );
     }
 }
 
