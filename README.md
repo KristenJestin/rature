@@ -78,6 +78,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
+- A CSV file's separator (`,`, `;`, tab or `|`) is found from its first rows, quotes kept whole;
+  a `.tsv` file is split on tabs. Each column is as wide as its content, within bounds, and a
+  numeric one (`1,5`, `2.25`, `-3`, `40 %`) is aligned right. The head stays in sight as the rows
+  scroll, and the table scrolls sideways. A cell cut to its column is read whole by hovering it,
+  or by clicking it: it shows under the table until clicked again or `Esc`. The line under the
+  table gives its rows, its columns and its separator.
 - Code opens in an editor, highlighted by its extension.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
@@ -301,8 +307,12 @@ file each).
   shifts by their width. `Enter` splits a block only once it is saved.
 - "What changed" covers Markdown files only. A paragraph holding math is shown old and new, not
   word by word. Your own edits count as changes until you mark the file read.
-- A CSV cell or a JSON or YAML value stays on one line: a cell is cut to its column, a long value
-  scrolls sideways.
+- A JSON or YAML value stays on one line: a long value scrolls sideways. A CSV cell stays on one
+  line too, its line breaks shown as `↵`, cut to its column (40 characters at most): hovering or
+  selecting it shows it whole. Columns are sized by counting characters, not measuring them.
+- A CSV file shows its first 100,000 rows, 1,000,000 cells and 256 columns, and 4 KB of each
+  cell; the line under the table says what is left out. A quote not closed within 64 KB is read
+  as a plain character.
 
 ## Development
 

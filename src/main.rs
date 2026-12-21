@@ -7,6 +7,7 @@ mod canvas_files;
 mod canvas_ops;
 mod canvas_view;
 mod config;
+mod delimited;
 mod diagram;
 mod diff;
 mod document;
