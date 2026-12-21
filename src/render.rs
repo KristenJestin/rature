@@ -31,6 +31,10 @@ use gpui_design_system::{Icon, Palette, icon};
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
 /// asks of it.
 pub trait Host: Sized + 'static {
+    /// Whether a click on a block drawn edits it, the block showing `EDITABLE` (the reader's,
+    /// when its file is edited at all): an image drawn in it shows `IMAGE`, since no text is
+    /// edited there.
+    const CLICK_EDITS: bool = false;
     /// A link was clicked: the click on its block, which comes next, edits the block, or
     /// follows the link with Ctrl held.
     fn link_clicked(&mut self, link: String);
@@ -488,6 +492,27 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
 /// The cursor over a block a click edits.
 pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
 
+/// The cursor over an image drawn in a block a click edits: a click there places no caret in
+/// any text.
+pub const IMAGE: CursorStyle = CursorStyle::Arrow;
+
+/// The cursor over a block read: `EDITABLE` where a click edits it, the arrow over a file shown
+/// but never edited (text that is not UTF-8), where a click does nothing but follow a link with
+/// Ctrl held.
+pub fn block_cursor(editable: bool) -> CursorStyle {
+    if editable {
+        EDITABLE
+    } else {
+        CursorStyle::Arrow
+    }
+}
+
+/// The cursor over an image drawn: `IMAGE`, and the hand while Ctrl is held when a Ctrl-click
+/// follows it (`follows`), as over a link.
+pub fn image_cursor(follows: bool, modifiers: Modifiers) -> CursorStyle {
+    link_cursor(follows, modifiers).unwrap_or(IMAGE)
+}
+
 /// The cursor over a link, or over an image a Ctrl-click follows: the hand only while Ctrl is
 /// held, since only then does a click follow it. Otherwise none, and the cursor of what holds
 /// the link shows what a plain click does there: `EDITABLE` over a block it edits.
@@ -507,6 +532,25 @@ pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoEl
             let over = modifiers.secondary() && over(window.mouse_position());
             if let Some(cursor) = link_cursor(over, modifiers) {
                 window.set_cursor_style(cursor, &hitbox);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// A layer the size of an image drawn that shows `image_cursor`, a Ctrl-click on it following
+/// something always: the image's own where the block holding it shows `EDITABLE` (`edits`),
+/// else the cursor of what holds it but the hand while Ctrl is held.
+fn image_layer(edits: bool) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let modifiers = window.modifiers();
+            if edits || modifiers.secondary() {
+                window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
             }
         },
     )
@@ -552,11 +596,18 @@ fn image<H: Host>(
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
+    // Not the block's text cursor over the picture; over its address, as over a link's text, it
+    // stays.
+    let layer = if drawn {
+        image_layer(H::CLICK_EDITS).into_any_element()
+    } else {
+        link_layer(|_| true).into_any_element()
+    };
     div()
         .id(ctx.id("image"))
         .relative()
         .child(shown)
-        .child(link_layer(|_| true))
+        .child(layer)
         .on_click(move |_, _, cx| {
             host.update(cx, |this, _| {
                 if drawn {
@@ -1326,8 +1377,8 @@ pub fn image_file(path: &Path) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Click, EDITABLE, LINE, REM, click, data_lines, formula_drop, laid_out, line_height,
-        link_cursor, link_under, node_at, one_line,
+        Click, EDITABLE, IMAGE, LINE, REM, block_cursor, click, data_lines, formula_drop,
+        image_cursor, laid_out, line_height, link_cursor, link_under, node_at, one_line,
     };
     use crate::config::Config;
     use crate::document::{Block, Inline, Marks};
@@ -1431,6 +1482,63 @@ mod tests {
         assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
         let off = link_under(&links, 1).is_some();
         assert_eq!(shown(off, ctrl()), CursorStyle::IBeam);
+    }
+
+    #[test]
+    fn an_image_shows_the_arrow_and_the_hand_only_while_ctrl_follows_it() {
+        // An image in a link, or alone: a Ctrl-click follows the link, or the image itself.
+        for link in [Some("plan.md"), Some("pump.png")] {
+            let follows = matches!(
+                click(link.map(str::to_string), true, true),
+                Click::Follow(_)
+            );
+            assert!(follows, "{link:?}");
+            // A plain click places no caret in any text: the arrow, not the block's text cursor.
+            assert_eq!(
+                image_cursor(follows, Modifiers::default()),
+                CursorStyle::Arrow
+            );
+            assert_ne!(image_cursor(follows, Modifiers::default()), EDITABLE);
+            assert_eq!(image_cursor(follows, ctrl()), CursorStyle::PointingHand);
+            // Ctrl released, the pointer still: the arrow again.
+            assert_eq!(
+                image_cursor(follows, Modifiers::default()),
+                CursorStyle::Arrow
+            );
+        }
+        // An image a Ctrl-click would not follow: the arrow, Ctrl held or not.
+        let follows = matches!(click(None, true, true), Click::Follow(_));
+        assert!(!follows);
+        assert_eq!(
+            image_cursor(follows, Modifiers::default()),
+            CursorStyle::Arrow
+        );
+        assert_eq!(image_cursor(follows, ctrl()), CursorStyle::Arrow);
+        assert_eq!(IMAGE, CursorStyle::Arrow);
+    }
+
+    #[test]
+    fn a_file_never_edited_shows_the_arrow_over_its_blocks() {
+        // Text that is not UTF-8: shown, but a click edits nothing, so no text cursor.
+        let folder =
+            std::env::temp_dir().join(format!("rature-render-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.md");
+        std::fs::write(&file, b"# Caf\xe9\n\nSee [the plan](plan.md).\n").unwrap();
+        let loaded = crate::formats::load(&file, "#ffffff").unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!loaded.editable);
+        assert_eq!(block_cursor(loaded.editable), CursorStyle::Arrow);
+        assert_eq!(block_cursor(true), EDITABLE);
+        // Its links still followed with Ctrl: the hand then, the arrow without.
+        let over = |modifiers| link_cursor(true, modifiers).unwrap_or(block_cursor(false));
+        assert_eq!(over(Modifiers::default()), CursorStyle::Arrow);
+        assert_eq!(over(ctrl()), CursorStyle::PointingHand);
+        assert_eq!(
+            link_cursor(false, ctrl()).unwrap_or(block_cursor(false)),
+            CursorStyle::Arrow
+        );
     }
 
     /// The line of 16 px text at `zoom`, where the rem is `rem`.
