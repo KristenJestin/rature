@@ -12,7 +12,7 @@ use crate::instance::Ask;
 use crate::open_menu::OpenMenu;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
-use crate::start::{Start, StartEvent};
+use crate::start::{Listed, Start, StartEvent};
 use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
@@ -221,11 +221,13 @@ impl Workspace {
         if shown {
             self.reader.update(cx, |reader, cx| reader.drop_draft(cx));
         }
-        if let Err(error) = drafts::discard(&path) {
-            toast(
+        match drafts::discard(&path) {
+            // The start page shown again lists it no more while its lists are read again.
+            Ok(()) => cx.default_global::<Listed>().forget(&path),
+            Err(error) => toast(
                 Toast::failure(format!("Cannot discard the draft: {error}")),
                 cx,
-            );
+            ),
         }
         if shown || self.start.is_some() {
             self.open(None, window, cx);
