@@ -503,7 +503,10 @@ rature canvas --help                                  # every operation, with an
   `problems` when the canvas has flaws.
 - `edit` applies a JSON array of operations, in order, all or none, in one write, replayed by id
   on the file as it is then: what changed meanwhile, in the window too, stays. With
-  `--if-revision`, it is refused as stale if the file changed since that revision.
+  `--if-revision`, it is refused as stale if the file changed since that revision; with `[]`
+  and `--if-revision`, it checks the revision and writes nothing. A file card given a file that
+  is not there is written, and named in `problems`. Positions and sizes are rounded to whole
+  pixels.
 - `create` makes a new canvas, never over a file that exists, and no folder.
 - The operations: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`,
   `delete_edge`, `to_front`, `to_back`, `set_style`, `add_stroke`, `move_stroke`,

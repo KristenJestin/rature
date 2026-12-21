@@ -52,8 +52,10 @@ edit FILE OPS
   in one write. Each touches only the fields it names, replayed by id on the file as it is when
   it is written: what was changed elsewhere meanwhile (in the window too) stays. Prints
   {"revision", "created", "changed", "deleted"}: "created" gives the id of each node, edge or
-  stroke added, by its "ref" (or its place, "ops[2]").
-  --if-revision REV  refused, as stale, if the file's revision is no longer REV
+  stroke added, by its "ref" (or its place, "ops[2]"). A file card given a file that is not
+  there is written all the same, and named in "problems", added to what is printed.
+  --if-revision REV  refused, as stale, if the file's revision is no longer REV; with OPS [],
+                     the revision is checked and nothing is written
 
 create FILE [OPS]
   Makes a new canvas, with the operations of OPS (or - for stdin) applied to an empty one.
@@ -139,7 +141,8 @@ Operations, each a JSON object with "op":
 "near"). null removes an optional field (color, label, subpath, rature-caption, sides, ends,
 style); "" removes a file card's caption too, whatever its file (rature-caption is refused on
 any other card). A colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or
-"#RRGGBB". Positions and sizes are canvas pixels, y growing downwards.
+"#RRGGBB". Positions and sizes are canvas pixels, y growing downwards, rounded to whole pixels
+(199.3 is written 199); a stroke's points to a tenth of a pixel.
 
 Examples:
   rature canvas read plan.canvas --ids 6f0c2a91d4e83b57 --summary
