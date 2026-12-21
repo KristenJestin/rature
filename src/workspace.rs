@@ -1360,9 +1360,9 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Two text cards, an edge between them.
+    /// Two text cards, the first filled by its text, an edge between them.
     const BOARD: &str = r#"{"nodes":[
-        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"a","type":"text","text":"A\n\nA\n\nA","x":0,"y":0,"width":200,"height":100},
         {"id":"b","type":"text","text":"B","x":500,"y":0,"width":200,"height":100}
     ],"edges":[
         {"id":"ab","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left"}
@@ -1573,6 +1573,7 @@ mod tests {
         cx.simulate_click(card, Modifiers::default());
         cx.simulate_keystrokes("enter");
         draw(cx);
+        assert_eq!(holds(&workspace, cx), (false, false), "typed in");
         cx.simulate_click(card, Modifiers::default());
         draw(cx);
         let typing = board(&workspace, cx).read_with(cx, |board, _| board.typing());
