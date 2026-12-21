@@ -10753,8 +10753,10 @@ mod selection_tests {
 
     impl File {
         fn new(name: &str) -> (Self, Board) {
-            let folder = std::env::temp_dir()
-                .join(format!("rature-view-selection-{name}-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!(
+                "rature-view-selection-{name}-{}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(&folder).unwrap();
             let path = folder.join("a.canvas");
