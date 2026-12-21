@@ -442,6 +442,7 @@ Rature, but Obsidian does not find it.
 | `Shift-Space`, `PageUp`, `Ctrl-b` | a page up |
 | `gg` `G`, `Home` `End` | top, bottom |
 | `Ctrl-o` `Ctrl-i`, `Alt-Left` `Alt-Right` | back, forward |
+| the mouse's back and forward buttons | back, forward, from anywhere in the window: the page, the tree, a canvas |
 | `o` | outline (on a canvas: the minimap) |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
@@ -556,7 +557,8 @@ canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
 to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
-folders folding, fades and slides. Left on, the desktop's wish for reduced motion is followed.
+folders opening and closing, fades and slides. Left on, the desktop's wish for reduced motion is
+followed.
 
 A canvas's grid has a step of 20, a stronger line every 5; it thins out as the board zooms out.
 Cards moved, resized or nudged on the board snap to it (`Alt` held while dragging, or `Ctrl`

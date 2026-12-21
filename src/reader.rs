@@ -147,6 +147,38 @@ pub fn keys() -> Vec<KeyBinding> {
     ]
 }
 
+/// A place the back and forward keys return to: a file, the top-level block at the top of the
+/// page, and how far into it.
+type Visit = (PathBuf, usize, f32);
+
+/// One step through the history, back or forward: the place taken from that side, and `here`,
+/// the place left, kept on the other for the step the other way. Nothing moves when there is
+/// nowhere to step to.
+fn step(
+    direction: NavigationDirection,
+    back: &mut Vec<Visit>,
+    forward: &mut Vec<Visit>,
+    here: Option<Visit>,
+) -> Option<Visit> {
+    let (from, to) = match direction {
+        NavigationDirection::Back => (back, forward),
+        NavigationDirection::Forward => (forward, back),
+    };
+    let place = from.pop()?;
+    to.extend(here);
+    Some(place)
+}
+
+/// The step a mouse button asks for: its side buttons, back and forward, as GPUI names them on
+/// X11 (buttons 8 and 9) and on Wayland (`BTN_SIDE` and `BTN_BACK`, `BTN_EXTRA` and
+/// `BTN_FORWARD`).
+pub fn navigation(button: MouseButton) -> Option<NavigationDirection> {
+    match button {
+        MouseButton::Navigate(direction) => Some(direction),
+        _ => None,
+    }
+}
+
 pub enum ReaderEvent {
     Opened(PathBuf),
     MarkedRead(PathBuf),
@@ -343,8 +375,8 @@ pub struct Reader {
     cell: Option<(usize, usize)>,
     focus: FocusHandle,
     watch: Option<(notify::RecommendedWatcher, Task<()>)>,
-    back: Vec<(PathBuf, usize, f32)>,
-    forward: Vec<(PathBuf, usize, f32)>,
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
     search_field: Entity<InputState>,
     searching: bool,
     query: String,
@@ -1503,10 +1535,24 @@ impl Reader {
     }
 
     fn go_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((path, block, within)) = self.back.pop() {
-            if let Some(here) = self.here() {
-                self.forward.push(here);
-            }
+        self.travel(NavigationDirection::Back, window, cx);
+    }
+
+    fn go_forward(&mut self, _: &Forward, window: &mut Window, cx: &mut Context<Self>) {
+        self.travel(NavigationDirection::Forward, window, cx);
+    }
+
+    /// One step through the history, back or forward: the place stepped to is shown where it
+    /// was left.
+    fn travel(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here = self.here();
+        let (back, forward) = (&mut self.back, &mut self.forward);
+        if let Some((path, block, within)) = step(direction, back, forward, here) {
             self.open(
                 path,
                 Jump::Block(block, within),
@@ -1517,19 +1563,24 @@ impl Reader {
         }
     }
 
-    fn go_forward(&mut self, _: &Forward, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((path, block, within)) = self.forward.pop() {
-            if let Some(here) = self.here() {
-                self.back.push(here);
-            }
-            self.open(
-                path,
-                Jump::Block(block, within),
-                Opening::Inside,
-                window,
-                cx,
-            );
+    /// A step back or forward asked by the mouse's side buttons, from anywhere in the window:
+    /// the keys' own, the block being edited written and left first, as the keys do not
+    /// reach the page while it is. Nothing is left when there is nowhere to step to.
+    pub fn navigate(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nowhere = match direction {
+            NavigationDirection::Back => self.back.is_empty(),
+            NavigationDirection::Forward => self.forward.is_empty(),
+        };
+        if nowhere {
+            return;
         }
+        self.finish_editing(window, cx);
+        self.travel(direction, window, cx);
     }
 
     /// The result of what was asked, in a toast that leaves by itself.
@@ -3610,5 +3661,93 @@ impl Reader {
     /// The board of the canvas shown.
     pub fn board(&self) -> Option<Entity<CanvasView>> {
         self.board.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
+    use super::{Visit, navigation, step};
+    use gpui_kit::{MouseButton, NavigationDirection};
+    use std::path::PathBuf;
+
+    const BACK: MouseButton = MouseButton::Navigate(NavigationDirection::Back);
+    const FORWARD: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
+
+    fn at(file: &str, block: usize, within: f32) -> Visit {
+        (PathBuf::from(file), block, within)
+    }
+
+    /// The history as `Reader::open_linked` leaves it: the place left on the back side, the
+    /// forward side emptied.
+    fn followed(from: Visit) -> (Vec<Visit>, Vec<Visit>) {
+        (vec![from], Vec::new())
+    }
+
+    /// Where a mouse button pressed at `here` leads, as `Reader::navigate` steps.
+    fn press(
+        button: MouseButton,
+        back: &mut Vec<Visit>,
+        forward: &mut Vec<Visit>,
+        here: Visit,
+    ) -> Option<Visit> {
+        step(navigation(button)?, back, forward, Some(here))
+    }
+
+    #[test]
+    fn only_the_side_buttons_step_through_the_history() {
+        assert_eq!(navigation(BACK), Some(NavigationDirection::Back));
+        assert_eq!(navigation(FORWARD), Some(NavigationDirection::Forward));
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            assert_eq!(navigation(button), None, "{button:?}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_goes_back_after_a_link_and_forward_again() {
+        let (note, linked) = (at("notes/a.md", 3, 12.), at("notes/b.md", 0, 0.));
+        let (mut back, mut forward) = followed(note.clone());
+
+        let shown = press(BACK, &mut back, &mut forward, linked.clone());
+        assert_eq!(shown, Some(note.clone()));
+        assert!(back.is_empty());
+        assert_eq!(forward, vec![linked.clone()]);
+
+        let shown = press(FORWARD, &mut back, &mut forward, note.clone());
+        assert_eq!(shown, Some(linked));
+        assert_eq!(back, vec![note]);
+        assert!(forward.is_empty());
+    }
+
+    #[test]
+    fn the_mouse_goes_back_to_a_canvas_and_forward_again() {
+        // A file card followed from a canvas, as a link is: the canvas is the place left.
+        let (board, card) = (at("plan.canvas", 0, 0.), at("notes/b.md", 2, 40.));
+        let (mut back, mut forward) = followed(board.clone());
+
+        let shown = press(BACK, &mut back, &mut forward, card.clone());
+        assert_eq!(shown, Some(board.clone()));
+        assert_eq!(forward, vec![card.clone()]);
+
+        // Back on the canvas: forward again to the card's file.
+        let shown = press(FORWARD, &mut back, &mut forward, board.clone());
+        assert_eq!(shown, Some(card));
+        assert_eq!(back, vec![board]);
+    }
+
+    #[test]
+    fn with_nowhere_to_go_the_mouse_leaves_the_history_as_it_is() {
+        let here = at("notes/a.md", 1, 0.);
+        let (mut back, mut forward) = (Vec::new(), Vec::new());
+        let shown = press(BACK, &mut back, &mut forward, here.clone());
+        assert_eq!(shown, None);
+        let shown = press(FORWARD, &mut back, &mut forward, here.clone());
+        assert_eq!(shown, None);
+        assert!(back.is_empty() && forward.is_empty());
+        // Another button steps nowhere either.
+        let (mut back, mut forward) = followed(at("notes/b.md", 0, 0.));
+        let left = MouseButton::Left;
+        assert_eq!(press(left, &mut back, &mut forward, here), None);
+        assert_eq!(back.len(), 1);
     }
 }

@@ -46,7 +46,8 @@ usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
 
 [dev-dependencies]
-# GPUI's test platform: a window without a screen, for the tests of the settings.
+# GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened,
+# for the tests of the tree and of the settings.
 gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast", "test-support"] }
 
 [profile.release]

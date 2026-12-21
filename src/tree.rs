@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,7 +28,8 @@ use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
 use gpui_design_system::field::follow_theme;
-use gpui_design_system::listing::{Item, Listing};
+use gpui_design_system::listing::{Item, Listing, Placement};
+use gpui_design_system::motion::PANEL;
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
 use gpui_design_system::{
@@ -195,8 +197,17 @@ pub struct Tree {
     changed: HashSet<PathBuf>,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The rows as drawn: a folder's rows rise in as it opens and fold away as it closes.
+    /// The rows as drawn: a folder's rows unfold as it opens and fold away as it closes, so that
+    /// what is below slides both ways.
     list: Listing<(Entry, usize)>,
+    /// The rows of the last frame but those leaving, by key; none before the first frame.
+    drawn: Option<HashSet<String>>,
+    /// The rows of the first frame that never left: nothing is below them to slide, and they rise
+    /// in at their full size.
+    first: HashSet<String>,
+    /// The folders of the file being read were opened for it: until when the scroll follows its
+    /// row as they unfold, known from the first frame that draws them.
+    revealing: Option<Option<Instant>>,
     /// The background of the file being read, drawn under the rows: it slides from one row to
     /// the next as another file is opened.
     highlight: Highlight<PathBuf>,
@@ -254,6 +265,9 @@ impl Tree {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             list: Listing::default(),
+            drawn: None,
+            first: HashSet::new(),
+            revealing: None,
             highlight: Highlight::default(),
             watch,
             actions,
@@ -382,6 +396,7 @@ impl Tree {
             // Not watched while it was closed: listed again.
             if !shown.contains(&f) {
                 self.load(&f, cx);
+                self.revealing = Some(None);
             }
             self.open.insert(f);
         }
@@ -1190,6 +1205,39 @@ impl Tree {
     }
 }
 
+/// Where a row stands among the tree's rows, counted in rows.
+#[derive(Debug, PartialEq)]
+struct Place {
+    /// How many are above it once those that leave are gone.
+    above: usize,
+    /// It is folding away.
+    leaving: bool,
+    /// It was not in the last frame: how many of those above it were, which it unfolds under.
+    from: Option<usize>,
+}
+
+/// Where `path` stands in `rows`, `drawn` the keys of the last frame's.
+fn place(
+    rows: &[(String, Entry, usize, Placement)],
+    path: &Path,
+    drawn: Option<&HashSet<String>>,
+) -> Option<Place> {
+    let was_there = |key: &str| drawn.is_none_or(|drawn| drawn.contains(key));
+    let at = rows.iter().position(|(_, entry, ..)| entry.path == path)?;
+    let (key, .., placement) = &rows[at];
+    let above: Vec<&str> = rows[..at]
+        .iter()
+        .filter(|(.., placement)| !placement.is_gone())
+        .map(|(key, ..)| key.as_str())
+        .collect();
+    let from = above.iter().filter(|key| was_there(key)).count();
+    Some(Place {
+        above: above.len(),
+        leaving: placement.is_gone(),
+        from: (!was_there(key)).then_some(from),
+    })
+}
+
 /// Why a name typed is refused, under its field.
 fn refusal(why: String, depth: usize, p: &gpui_design_system::Palette) -> AnyElement {
     div()
@@ -1222,7 +1270,7 @@ impl Render for Tree {
             now,
             reduce,
         );
-        let shown: Vec<(String, Entry, usize, gpui_design_system::listing::Placement)> = self
+        let shown: Vec<(String, Entry, usize, Placement)> = self
             .list
             .rows()
             .map(|row| {
@@ -1234,19 +1282,37 @@ impl Render for Tree {
                 )
             })
             .collect();
-        // Where the file being read is once the rows that leave are gone.
-        let current = self.current.as_ref().and_then(|current| {
-            shown
-                .iter()
-                .filter(|(.., placement)| !placement.is_gone())
-                .position(|(_, entry, ..)| &entry.path == current)
-        });
+        let live: HashSet<String> = shown
+            .iter()
+            .filter(|(.., placement)| !placement.is_gone())
+            .map(|(key, ..)| key.clone())
+            .collect();
+        match &self.drawn {
+            Some(_) => self.first.retain(|key| live.contains(key)),
+            None => self.first = live.clone(),
+        }
+        // Rows unfolding push the file's row down: the scroll is asked for again until they are
+        // at their full size.
+        if let Some(until) = &mut self.revealing {
+            let until = *until.get_or_insert(if reduce { now } else { now + PANEL });
+            self.show_selected();
+            if now < until {
+                window.request_animation_frame();
+            } else {
+                self.revealing = None;
+            }
+        }
+        let current = self
+            .current
+            .as_ref()
+            .and_then(|current| place(&shown, current, self.drawn.as_ref()));
+        self.drawn = Some(live);
         // A new item's row pushes those under it: the highlight waits for it to go.
         let adding = self.naming.as_ref().and_then(|naming| match &naming.named {
             Named::New(kind, folder) => Some((*kind, folder.clone())),
             Named::Rename(_) => None,
         });
-        let highlight = match (current, &self.current) {
+        match (current, &self.current) {
             (Some(at), Some(path)) if adding.is_none() => {
                 let pad = f32::from(space::SM);
                 let sight = Sight {
@@ -1254,28 +1320,34 @@ impl Render for Tree {
                     height: f32::from(self.scroll.bounds().size.height),
                     row: ROW,
                 };
-                let top = pad + ROW * at as f32;
-                self.highlight.follow(path.clone(), top, sight, now, reduce);
-                let (top, moving) = self.highlight.top(now);
-                if moving {
-                    window.request_animation_frame();
+                let top = pad + ROW * at.above as f32;
+                if at.leaving {
+                    self.highlight.leave(path, top, now, reduce);
+                } else {
+                    if let Some(from) = at.from {
+                        let from = pad + ROW * from as f32;
+                        self.highlight.arrive(path.clone(), from);
+                    }
+                    self.highlight.follow(path.clone(), top, sight, now, reduce);
                 }
-                Some(
-                    div()
-                        .absolute()
-                        .top(px(top))
-                        .left(px(6.))
-                        .right(px(6.))
-                        .h(px(ROW))
-                        .rounded(px(6.))
-                        .bg(p.sel),
-                )
             }
-            _ => {
-                self.highlight.clear();
-                None
+            _ => self.highlight.clear(),
+        }
+        let highlight = self.highlight.is_shown().then(|| {
+            let (top, moving) = self.highlight.top(now);
+            if moving {
+                window.request_animation_frame();
             }
-        };
+            let grown = self.highlight.grown(now);
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(6.))
+                .right(px(6.))
+                .h(px(ROW * grown))
+                .rounded(px(6.))
+                .bg(p.sel.opacity(grown))
+        });
         let mut items: Vec<AnyElement> = Vec::new();
         if let Some((kind, folder)) = &adding
             && *folder == self.root
@@ -1284,15 +1356,13 @@ impl Render for Tree {
         }
         for (key, entry, depth, placement) in shown {
             let row = self.row(&entry, depth, focused, window, cx);
-            items.push(
-                Item::new(
-                    ElementId::Name(format!("tree-{key}").into()),
-                    placement,
-                    row,
-                )
-                .rising()
-                .into_any_element(),
-            );
+            let id = ElementId::Name(format!("tree-{key}").into());
+            let item = Item::new(id, placement, row);
+            let item = match self.first.contains(&key) {
+                true => item.rising(),
+                false => item,
+            };
+            items.push(item.into_any_element());
             if let Some((kind, folder)) = &adding
                 && *folder == entry.path
             {
@@ -1405,12 +1475,221 @@ impl Render for Tree {
 
 #[cfg(test)]
 mod tests {
+    // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        CLICK_SLOP, Entry, TreeFile, list, not_openable, opens_as_click, path_text, shown_folders,
+        CLICK_SLOP, Entry, ROW, Tree, TreeFile, list, not_openable, opens_as_click, path_text,
+        shown_folders,
     };
-    use gpui_kit::{Point, px};
+    use gpui_design_system::motion::PANEL;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Entity, Point, TestAppContext, VisualTestContext, px};
     use std::collections::{HashMap, HashSet};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// A folder of `inside` files, `docs`, above two files.
+    fn notes(name: &str, inside: usize) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rature-tree-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        // Not Markdown, which the tree looks up in the user's state.
+        for n in 0..inside {
+            std::fs::write(root.join(format!("docs/{n:02}.txt")), "").unwrap();
+        }
+        for name in ["y.txt", "z.txt"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        root
+    }
+
+    /// The tree of `root` on GPUI's test platform, once its first rows have come.
+    fn tree<'a>(
+        root: &Path,
+        reduce: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Tree>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(reduce);
+        });
+        let root = root.to_path_buf();
+        let (tree, cx) = cx.add_window_view(move |_, cx| {
+            let mut tree = Tree::new(root, cx);
+            // Its events come from a thread the test's clock does not hold.
+            tree.watch = None;
+            tree
+        });
+        advance(cx, Duration::from_secs(1));
+        (tree, cx)
+    }
+
+    fn advance(cx: &mut VisualTestContext, by: Duration) {
+        let step = Duration::from_millis(10);
+        let mut gone = Duration::ZERO;
+        while gone < by {
+            cx.executor().advance_clock(step);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            gone += step;
+        }
+    }
+
+    /// Opens or closes `docs`, as a click on it does, and draws the first frame that follows.
+    fn press(tree: &Entity<Tree>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            tree.update(cx, |tree, cx| tree.activate(tree.root.join("docs"), cx));
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn reveal(tree: &Entity<Tree>, file: &Path, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            tree.update(cx, |tree, cx| tree.reveal(file, cx));
+        });
+    }
+
+    /// The rows as laid out, from the top of the list: each one's top and height. The highlight,
+    /// drawn before them, is the first when a file is read.
+    fn laid_out(tree: &Entity<Tree>, cx: &mut VisualTestContext) -> Vec<(f32, f32)> {
+        cx.update(|window, cx| window.render_frame(cx));
+        tree.read_with(cx, |tree, _| {
+            let top = tree.scroll.bounds().origin.y;
+            (0..)
+                .map_while(|ix| tree.scroll.bounds_for_item(ix))
+                .map(|row| (row.origin.y - top, row.size.height))
+                .map(|(top, height)| (f32::from(top), f32::from(height)))
+                .collect()
+        })
+    }
+
+    /// The height `docs` takes open: that of all the rows but its own and the two files'.
+    fn room(tree: &Entity<Tree>, cx: &mut VisualTestContext) -> f32 {
+        let rows = laid_out(tree, cx);
+        rows.iter().map(|(_, height)| height).sum::<f32>() - 3. * ROW
+    }
+
+    /// How far apart two heights of four rows may be, each row laid out on whole pixels.
+    const NEAR: f32 = 4.;
+
+    #[gpui_kit::test]
+    fn a_folder_opening_grows_its_height_as_closing_shrinks_it(cx: &mut TestAppContext) {
+        let root = notes("grows", 4);
+        let (tree, cx) = tree(&root, false, cx);
+        let full = 4. * ROW;
+        assert_eq!(room(&tree, cx), 0.);
+
+        press(&tree, cx);
+        assert_eq!(room(&tree, cx), 0., "nothing is taken at once");
+        let below = laid_out(&tree, cx).last().unwrap().0;
+        advance(cx, PANEL / 2);
+        let opening = room(&tree, cx);
+        // Eased out: past half way at half time.
+        assert!(opening > full / 2. && opening < full, "{opening}");
+        let slid = laid_out(&tree, cx).last().unwrap().0 - below;
+        assert!((slid - opening).abs() <= NEAR, "{slid} for {opening}");
+        advance(cx, PANEL / 2);
+        assert_eq!(room(&tree, cx), full);
+
+        press(&tree, cx);
+        assert_eq!(room(&tree, cx), full, "nothing is given back at once");
+        advance(cx, PANEL / 2);
+        let closing = room(&tree, cx);
+        assert!(
+            (closing - (full - opening)).abs() <= NEAR,
+            "{closing} closing, {opening} opening"
+        );
+        advance(cx, PANEL / 2);
+        assert_eq!(room(&tree, cx), 0.);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_pressed_again_part_way_goes_back_from_its_height(cx: &mut TestAppContext) {
+        let root = notes("back", 4);
+        let (tree, cx) = tree(&root, false, cx);
+        press(&tree, cx);
+        advance(cx, PANEL / 4);
+        let opening = room(&tree, cx);
+        assert!(opening > 0. && opening < 4. * ROW, "{opening}");
+
+        press(&tree, cx);
+        let turned = room(&tree, cx);
+        assert!((turned - opening).abs() <= NEAR, "{turned} from {opening}");
+        advance(cx, PANEL / 4);
+        let closing = room(&tree, cx);
+        assert!(closing > 0. && closing < opening, "{closing}");
+
+        press(&tree, cx);
+        let turned = room(&tree, cx);
+        assert!((turned - closing).abs() <= NEAR, "{turned} from {closing}");
+        advance(cx, PANEL);
+        assert_eq!(room(&tree, cx), 4. * ROW);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn without_motion_a_folder_has_its_height_at_once(cx: &mut TestAppContext) {
+        let root = notes("still", 4);
+        let (tree, cx) = tree(&root, true, cx);
+        press(&tree, cx);
+        assert_eq!(room(&tree, cx), 4. * ROW);
+        press(&tree, cx);
+        assert_eq!(room(&tree, cx), 0.);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_highlight_stays_on_its_row_as_a_folder_opens_and_closes(cx: &mut TestAppContext) {
+        let root = notes("highlight", 4);
+        let (tree, cx) = tree(&root, false, cx);
+        let on_its_row = |row: usize, cx: &mut VisualTestContext| {
+            let rows = laid_out(&tree, cx);
+            let ((top, height), (at, tall)) = (rows[0], rows[1 + row]);
+            assert!((top - at).abs() <= NEAR, "at {top}, its row at {at}");
+            assert!((height - tall).abs() <= 1., "{height} for {tall}");
+        };
+        // A file below the folder, then one inside it.
+        for (file, row) in [("z.txt", 6), ("docs/02.txt", 3)] {
+            reveal(&tree, &root.join(file), cx);
+            if file == "z.txt" {
+                press(&tree, cx);
+            }
+            advance(cx, PANEL * 2);
+            on_its_row(row, cx);
+            press(&tree, cx);
+            advance(cx, PANEL / 4);
+            on_its_row(row, cx);
+            press(&tree, cx);
+            advance(cx, PANEL / 4);
+            on_its_row(row, cx);
+            advance(cx, PANEL);
+            on_its_row(row, cx);
+        }
+        // Closed to the end, then opened: the highlight unfolds with its row.
+        press(&tree, cx);
+        advance(cx, PANEL * 2);
+        press(&tree, cx);
+        advance(cx, PANEL / 4);
+        on_its_row(3, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_revealed_in_a_closed_folder_is_scrolled_to_as_it_unfolds(cx: &mut TestAppContext) {
+        let root = notes("reveal", 80);
+        let (tree, cx) = tree(&root, false, cx);
+        let scrolled = |cx: &mut VisualTestContext| {
+            reveal(&tree, &root.join("docs/70.txt"), cx);
+            advance(cx, PANEL * 2);
+            tree.read_with(cx, |tree, _| f32::from(tree.scroll.offset().y))
+        };
+        let unfolded = scrolled(cx);
+        assert!(unfolded < 0., "{unfolded}");
+        // Its rows there at their full size: the same place.
+        assert!((scrolled(cx) - unfolded).abs() <= 1., "{unfolded}");
+        assert!(tree.read_with(cx, |tree, _| tree.revealing.is_none()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn only_the_folders_shown_open_are_watched() {

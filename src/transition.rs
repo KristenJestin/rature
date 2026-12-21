@@ -82,6 +82,8 @@ impl Arrival {
 pub struct Highlight<K> {
     key: Option<K>,
     top: Motion,
+    /// How much of its row's height it has: a row that comes or goes unfolds or folds with it.
+    grown: Motion,
 }
 
 impl<K> Default for Highlight<K> {
@@ -89,6 +91,7 @@ impl<K> Default for Highlight<K> {
         Self {
             key: None,
             top: Motion::settled(0.),
+            grown: Motion::settled(1.),
         }
     }
 }
@@ -111,14 +114,13 @@ impl Sight {
 
 impl<K: PartialEq> Highlight<K> {
     /// Puts the highlight on the row `key`, at `top`: it slides there from the row it was on when
-    /// both are in sight; otherwise it is simply there. The same row moving up, as a folder above
-    /// it folds away, follows it the same way; moving down, rows came above it at their full size
-    /// at once, and it goes there at once too.
+    /// both are in sight; otherwise it is simply there. The same row moving, as a folder above it
+    /// opens or folds away, follows it the same way: rows come and go over [`SLIDE`] too.
     pub fn follow(&mut self, key: K, top: f32, sight: Sight, now: Instant, reduce: bool) {
         let target = self.top.target();
         let slides = match &self.key {
             Some(was) if *was != key => sight.sees(target) && sight.sees(top),
-            Some(_) => top < target,
+            Some(_) => top != target,
             None => false,
         };
         if slides {
@@ -126,7 +128,36 @@ impl<K: PartialEq> Highlight<K> {
         } else if top != target || !self.top.is_running(now) {
             self.top = Motion::settled(top);
         }
+        if self.key.is_none() {
+            self.grown = Motion::settled(1.);
+        } else if self.grown.target() != 1. {
+            self.grown.animate(1., SLIDE, now, reduce);
+        }
         self.key = Some(key);
+    }
+
+    /// The row `key` was not there and comes at `top`, where it unfolds from: a highlight not
+    /// drawn yet unfolds with it, once [`Highlight::follow`] says where the row goes.
+    pub fn arrive(&mut self, key: K, top: f32) {
+        if self.key.is_none() {
+            self.key = Some(key);
+            self.top = Motion::settled(top);
+            self.grown = Motion::settled(0.);
+        }
+    }
+
+    /// The row `key` folds away toward `top`, and the highlight on it with it.
+    pub fn leave(&mut self, key: &K, top: f32, now: Instant, reduce: bool) {
+        if self.key.as_ref() != Some(key) {
+            self.key = None;
+            return;
+        }
+        if self.top.target() != top {
+            self.top.animate(top, SLIDE, now, reduce);
+        }
+        if self.grown.target() != 0. {
+            self.grown.animate(0., SLIDE, now, reduce);
+        }
     }
 
     /// No row is highlighted: the next one is simply there.
@@ -134,9 +165,22 @@ impl<K: PartialEq> Highlight<K> {
         self.key = None;
     }
 
+    /// Whether a row has it.
+    pub fn is_shown(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// Where the highlight is drawn at `now`, and whether it still moves.
     pub fn top(&self, now: Instant) -> (f32, bool) {
-        (self.top.value(now), self.top.is_running(now))
+        (
+            self.top.value(now),
+            self.top.is_running(now) || self.grown.is_running(now),
+        )
+    }
+
+    /// How much of its row's height it has at `now`, from 0 to 1.
+    pub fn grown(&self, now: Instant) -> f32 {
+        self.grown.value(now)
     }
 }
 
@@ -251,6 +295,47 @@ mod tests {
         highlight.follow("c", 56., SIGHT, later, false);
         assert_eq!(highlight.top(later), (at, true));
         assert_eq!(highlight.top(later + SLIDE), (56., false));
+    }
+
+    #[test]
+    fn the_highlight_follows_its_row_down_as_it_does_up() {
+        let now = Instant::now();
+        let mut highlight = Highlight::default();
+        highlight.follow("a", 28., SIGHT, now, false);
+        // A folder of three opens above it.
+        highlight.follow("a", 112., SIGHT, now, false);
+        assert_eq!(highlight.top(now), (28., true));
+        let half = now + SLIDE / 2;
+        let (down, _) = highlight.top(half);
+        assert!(down > 28. && down < 112., "{down}");
+        // Closed half way: it goes back from where it is.
+        highlight.follow("a", 28., SIGHT, half, false);
+        assert_eq!(highlight.top(half), (down, true));
+        assert_eq!(highlight.top(half + SLIDE), (28., false));
+    }
+
+    #[test]
+    fn the_highlight_unfolds_and_folds_with_its_row() {
+        let now = Instant::now();
+        let mut highlight = Highlight::default();
+        highlight.arrive("a", 28.);
+        highlight.follow("a", 84., SIGHT, now, false);
+        assert_eq!(highlight.top(now), (28., true));
+        assert_eq!(highlight.grown(now), 0.);
+        let half = now + SLIDE / 2;
+        let grown = highlight.grown(half);
+        assert!(grown > 0. && grown < 1., "{grown}");
+        // Its folder closes half way, then opens again.
+        highlight.leave(&"a", 28., half, false);
+        assert_eq!(highlight.grown(half), grown);
+        let later = half + SLIDE / 4;
+        let folded = highlight.grown(later);
+        assert!(folded < grown);
+        highlight.follow("a", 84., SIGHT, later, false);
+        assert_eq!(highlight.grown(later), folded);
+        let end = later + SLIDE;
+        assert_eq!(highlight.top(end), (84., false));
+        assert_eq!(highlight.grown(end), 1.);
     }
 
     #[test]
