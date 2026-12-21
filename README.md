@@ -267,6 +267,12 @@ A large board:
   followed live: a theme change cross-fades the window, and formulas and diagrams are drawn again
   in the new colours.
 
+**Settings**
+
+- A settings page, the ⚙ button at the end of the bar or `Ctrl-,`, shows every key of the
+  config with what it does and its default, and writes a change into `config.toml` at once,
+  keeping the rest of the file as it is (see Config).
+
 ## Install
 
 Rature is installed from a built release: no Rust, no build, no root.
@@ -469,7 +475,7 @@ Rature, but Obsidian does not find it.
 | arrows, `Shift` and an arrow | nudge the cards and strokes selected a step of the grid, five steps; with nothing selected, pan |
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
 | double click | on empty space or a group: a new text card; on a text card: type it; on a file or link card: open it; on an edge: type its label |
-| `Ctrl`-click | open a file or link card |
+| `Ctrl`-click | open a file or link card; on a link or an image of a card's text or a file card's preview, follow it |
 | a drag from the handle at the middle of a card's side | an edge to the card it is let go on |
 | `Enter` | type the text card selected, or the edge's label |
 | `Esc`, `Ctrl-Enter`, `Ctrl-s` | stop typing; write what was typed now |
