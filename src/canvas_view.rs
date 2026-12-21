@@ -157,13 +157,18 @@ actions!(
 /// The board's keys, in the reader's `Canvas` context; [`on_keys`] takes them.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(keys());
-    // Around a card's text being typed, inside the reader's page.
+    cx.bind_keys(card_keys());
+}
+
+/// The keys around a card's text, an edge's label or an image card's caption being typed, inside
+/// the reader's page.
+fn card_keys() -> Vec<KeyBinding> {
     let card = Some("CanvasCard");
-    cx.bind_keys([
+    vec![
         KeyBinding::new("escape", StopTyping, card),
         KeyBinding::new("ctrl-enter", StopTyping, card),
         KeyBinding::new("ctrl-s", WriteCard, card),
-    ]);
+    ]
 }
 
 /// The board's own keys, in the reader's `Canvas` context.
@@ -3154,22 +3159,22 @@ impl CanvasView {
     }
 
     /// Enter: the label of the edge selected, the text card selected alone, or the caption of the
-    /// image card selected alone, is typed in, the caret at its end.
+    /// image card selected alone, is typed in, the caret at its end ([`typed_on_enter`]).
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edits.held.is_some() || self.typing() {
             return;
         }
-        if let Some(id) = self.edits.edge.clone() {
-            self.type_label(id, Caret::End, window, cx);
-            return;
-        }
-        let Some(id) = self.edits.alone().map(str::to_string) else {
-            return;
-        };
-        if self.is_text(&id) {
-            self.type_in(id, Caret::End, window, cx);
-        } else if (self.file.cards.iter()).any(|card| card.id == id && self.shows_image(card)) {
-            self.type_caption(id, Caret::End, window, cx);
+        let typed = typed_on_enter(
+            &self.file.cards,
+            self.edits.edge.as_deref(),
+            self.edits.alone(),
+            |card| self.shows_image(card),
+        );
+        match typed {
+            Some((Typed::Label, id)) => self.type_label(id, Caret::End, window, cx),
+            Some((Typed::Text, id)) => self.type_in(id, Caret::End, window, cx),
+            Some((Typed::Caption, id)) => self.type_caption(id, Caret::End, window, cx),
+            None => {}
         }
     }
 
@@ -3657,7 +3662,7 @@ impl CanvasView {
         let mut out = Vec::new();
         for card in shown {
             let field = typed.filter(|typing| typing.id == card.id);
-            if field.is_none() && (detail != Detail::Full || card.caption.is_none()) {
+            if !caption_shown(detail, card.caption.as_deref(), field.is_some()) {
                 continue;
             }
             if !self.shows_image(card) {
@@ -3721,6 +3726,12 @@ fn caption_spot(area: Area, zoom: f32, line: f32) -> Spot {
     Spot::under(card, zoom, line)
 }
 
+/// Whether a caption is drawn under an image card at `detail`: the card's own (`caption`) close
+/// up only; the one typed in (`typed`), as its field, at every detail, even blank.
+fn caption_shown(detail: Detail, caption: Option<&str>, typed: bool) -> bool {
+    typed || (detail == Detail::Full && caption.is_some())
+}
+
 /// The card whose caption lies at the screen's point (`x`, `y`) in the board, `line` high under
 /// it: the topmost of the cards with a caption that `shows_image` says show their image, as they
 /// are drawn. None but at the full `detail`, the only one captions are drawn at.
@@ -3752,6 +3763,26 @@ fn with_caption(hit: Hit, caption: Option<String>) -> Hit {
     match (hit, caption) {
         (hit @ Hit::Handle(..), _) | (hit, None) => hit,
         (_, Some(id)) => Hit::Card(id),
+    }
+}
+
+/// What `Enter` types in, nothing held nor typed: the label of the edge selected (`edge`), else
+/// the text of the card selected alone (`alone`), or its caption when it is a file card that
+/// `shows_image` says shows its image; nothing on any other card.
+fn typed_on_enter(
+    cards: &[Card],
+    edge: Option<&str>,
+    alone: Option<&str>,
+    shows_image: impl Fn(&Card) -> bool,
+) -> Option<(Typed, String)> {
+    if let Some(id) = edge {
+        return Some((Typed::Label, id.to_string()));
+    }
+    let card = cards.iter().find(|card| Some(card.id.as_str()) == alone)?;
+    match card.kind {
+        CardKind::Text(_) => Some((Typed::Text, card.id.clone())),
+        CardKind::File(_) if shows_image(card) => Some((Typed::Caption, card.id.clone())),
+        _ => None,
     }
 }
 
@@ -7375,6 +7406,84 @@ mod tests {
         };
         assert_eq!(caption("p").as_deref(), Some("The harbour"));
         assert_eq!(caption("m"), None);
+    }
+
+    #[test]
+    fn enter_types_the_caption_of_the_image_card_selected_alone() {
+        use super::typed_on_enter;
+        let file = CanvasFile::read(CAPTIONS, "#000000", None).unwrap();
+        let enter = |edge: Option<&str>, alone: Option<&str>| {
+            typed_on_enter(&file.cards, edge, alone, shows_image)
+        };
+        assert_eq!(
+            enter(None, Some("p")),
+            Some((Typed::Caption, "p".to_string()))
+        );
+        // An image card without a caption yet: Enter gives it one.
+        let bare = CAPTIONS.replacen(r#","rature-caption":"The harbour""#, "", 1);
+        let file = CanvasFile::read(&bare, "#000000", None).unwrap();
+        assert_eq!(file.cards[0].caption, None);
+        assert_eq!(
+            typed_on_enter(&file.cards, None, Some("p"), shows_image),
+            Some((Typed::Caption, "p".to_string()))
+        );
+        // An image not drawn, a file that is no image, a link: nothing is typed.
+        for id in ["q", "m", "l"] {
+            assert_eq!(enter(None, Some(id)), None, "{id}");
+        }
+        // A text card's text, the edge's label before any card, nothing with nothing selected.
+        assert_eq!(enter(None, Some("t")), Some((Typed::Text, "t".to_string())));
+        assert_eq!(
+            enter(Some("e"), Some("p")),
+            Some((Typed::Label, "e".to_string()))
+        );
+        assert_eq!(enter(None, None), None);
+    }
+
+    /// `Esc` (and `Ctrl-Enter`) ends what is typed in a card's field, a caption's among them,
+    /// and only there; `Enter` on the board starts it.
+    #[test]
+    fn esc_ends_a_caption_typed_and_enter_on_the_board_starts_it() {
+        use super::{EditCard, StopTyping, card_keys, keys};
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        use std::any::TypeId;
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(card_keys());
+        let first = |key: &str, contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let input = [Keystroke::parse(key).unwrap()];
+            let (bindings, _) = keymap.bindings_for_input(&input, &stack);
+            bindings
+                .first()
+                .map(|binding| binding.action().as_any().type_id())
+        };
+        let field = ["Workspace", "Reader Canvas", "CanvasCard"];
+        let board = ["Workspace", "Reader Canvas"];
+        let stop = Some(TypeId::of::<StopTyping>());
+        assert_eq!(first("escape", &field), stop);
+        assert_eq!(first("ctrl-enter", &field), stop);
+        assert_eq!(first("escape", &board), None);
+        assert_eq!(first("enter", &board), Some(TypeId::of::<EditCard>()));
+    }
+
+    #[test]
+    fn a_caption_is_drawn_close_up_only_and_its_field_at_every_detail() {
+        use super::caption_shown;
+        let caption = Some("The harbour");
+        assert!(caption_shown(Detail::Full, caption, false));
+        assert!(!caption_shown(Detail::Full, None, false));
+        for detail in [Detail::Light, Detail::Rects] {
+            assert!(!caption_shown(detail, caption, false), "{detail:?}");
+            assert!(caption_shown(detail, None, true), "{detail:?}");
+        }
+        assert!(caption_shown(Detail::Full, None, true));
+        // Close up: from half the size up, never while a gesture zooms.
+        assert_eq!(Detail::at(0.5, false), Detail::Full);
+        assert_ne!(Detail::at(0.49, false), Detail::Full);
+        assert_ne!(Detail::at(2., true), Detail::Full);
     }
 
     #[test]
