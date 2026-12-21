@@ -54,9 +54,11 @@ mod whole;
 mod wikilink;
 mod windows;
 mod workspace;
+mod writing;
 
 use std::ffi::OsString;
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -73,6 +75,7 @@ const USAGE: &str = "usage: rature [file or folder]
        rature FILE.canvas --show ID[,ID...]
        rature --new
        rature canvas read|edit|create FILE ...
+       rature --help-writing
        rature --version
 
 Reads Markdown (and JSON, YAML, CSV, images, code) and follows its changes.
@@ -86,6 +89,10 @@ typed, opened again at the next launch, and listed on the start page.
 
 `rature canvas` reads, changes and makes canvases (.canvas) from the command line, in JSON
 (`rature canvas --help`): no window opens. A file named `canvas` opens as `./canvas`.
+
+`rature --help-writing` prints the writing guide: what Rature draws of a note or a canvas
+written for it (Markdown, links and wikilinks, embeds, images, canvases' fields), and what it
+shows as source or leaves out, each with an example.
 
 `rature FILE.canvas --show ID[,ID...]` frames those cards of the canvas, in the window that shows
 it, else in a new one; it never changes the file. An id the canvas does not have is an error,
@@ -126,6 +133,14 @@ fn main() {
         }
         Command::Version => {
             println!("{}", version());
+            return;
+        }
+        Command::HelpWriting => {
+            // Read through `head`, the pipe may close before the guide's end: no error, and no
+            // panic as `print!` would.
+            let _ = std::io::stdout()
+                .lock()
+                .write_all(writing::GUIDE.as_bytes());
             return;
         }
         Command::Unknown(command) => {
@@ -274,6 +289,8 @@ fn canonical(path: &Path) -> PathBuf {
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
+    /// The writing guide.
+    HelpWriting,
     Version,
     /// A command Rature no longer has.
     Unknown(&'static str),
@@ -288,6 +305,7 @@ fn parse(args: &[OsString]) -> Command {
     let first = args.first();
     match first.and_then(|a| a.to_str()) {
         Some("-h" | "--help") => return Command::Help,
+        Some("--help-writing") => return Command::HelpWriting,
         Some("-V" | "--version") => return Command::Version,
         Some("-n" | "--new") => return Command::Window(Ask::New),
         // The MCP server, which `rature canvas` replaced.
@@ -389,6 +407,7 @@ mod tests {
         assert_eq!(parsed(Some("-n")), Command::Window(Ask::New));
         assert_eq!(parsed(None), Command::Window(Ask::Window));
         assert_eq!(parsed(Some("-h")), Command::Help);
+        assert_eq!(parsed(Some("--help-writing")), Command::HelpWriting);
         assert_eq!(parsed(Some("--version")), Command::Version);
         assert_eq!(parsed(Some("mcp")), Command::Unknown("mcp"));
         assert_eq!(
@@ -495,6 +514,16 @@ mod tests {
             "a card left off the board: {show}"
         );
         assert!(show.contains("nothing moves or opens"), "{show}");
+    }
+
+    #[test]
+    fn the_help_names_the_writing_guide() {
+        assert_eq!(
+            parse_all(&["--help-writing"]),
+            Command::HelpWriting,
+            "not a file to open"
+        );
+        assert!(USAGE.contains("rature --help-writing"), "{USAGE}");
     }
 
     #[test]
