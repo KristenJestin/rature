@@ -293,6 +293,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_text_of_a_raw_view_is_coloured() {
+        let texts = [
+            ("md", "# Notes\n\nSome *text*.\n"),
+            ("json", "{\"a\": [1, true]}\n"),
+            ("yaml", "a:\n  - 1\n"),
+            ("svg", "<svg width=\"4\"><rect/></svg>\n"),
+        ];
+        for (lang, text) in texts {
+            let lines = highlight(lang, text, true).unwrap_or_else(|| panic!("{lang}"));
+            assert!(lines.iter().any(|spans| spans.len() > 1), "{lang}");
+        }
+    }
+
     struct NoStyles;
 
     impl HighlightStyleResolver for NoStyles {

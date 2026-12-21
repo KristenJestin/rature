@@ -1,4 +1,5 @@
-//! The window: the reader, a folder's tree beside it, and the picker over them.
+//! The window: the reader, a folder's tree beside it, and the picker over them; the settings page
+//! in their place while it is open.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ use crate::instance::Ask;
 use crate::open_menu::OpenMenu;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
+use crate::settings::{Settings, SettingsEvent};
 use crate::start::{Listed, Start, StartEvent};
 use crate::state::{Opening, State};
 use crate::timing;
@@ -35,7 +37,8 @@ actions!(
         FocusReader,
         NewNote,
         NewWindow,
-        DiscardDraft
+        DiscardDraft,
+        OpenSettings
     ]
 );
 
@@ -72,11 +75,18 @@ pub fn keys() -> Vec<KeyBinding> {
         // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
         KeyBinding::new("ctrl-shift-n", NewWindow, Some("Workspace")),
+        settings_key(),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
     ]);
     keys
+}
+
+/// `Ctrl-,`, from anywhere too; again, it leaves the page. The bar's ⚙ button sends the same
+/// action (`reader::settings_button`).
+fn settings_key() -> KeyBinding {
+    KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
 }
 
 pub struct Workspace {
@@ -87,6 +97,8 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
+    /// The settings page, shown in place of the rest while it is open.
+    settings: Option<(Entity<Settings>, Subscription)>,
     /// The draft asked to be thrown away, while the dialog that confirms it is open; the last one
     /// asked, so that the dialog fades out with its name.
     discarding: Option<PathBuf>,
@@ -95,6 +107,10 @@ pub struct Workspace {
     /// fades out with its name; and whether the dialog is open.
     delete_asked: Option<Deleting>,
     deleting: bool,
+    /// At launch with nothing asked, the drafts being read off the main thread, to open the one
+    /// written last, else the start page; the window shows nothing meanwhile. Anything shown
+    /// before they are read drops it, which lets the read go.
+    launching: Option<Task<()>>,
     toasts: Entity<ToastStack>,
     /// The bar's "Open" menu, which the reader draws.
     _open_menu: Entity<OpenMenu>,
@@ -140,6 +156,11 @@ impl Workspace {
         reader.update(cx, |reader, _| {
             reader.set_open_menu(open_menu.clone().into())
         });
+        // The tree's side, from the settings page or the file edited by hand.
+        let configured = cx.observe_global::<Config>(|this, cx| {
+            this.tree_changed(cx);
+            cx.notify();
+        });
         Self {
             reader,
             tree: None,
@@ -147,13 +168,15 @@ impl Workspace {
             tree_subscription: None,
             picker: None,
             start: None,
+            settings: None,
             discarding: None,
             asked: None,
             delete_asked: None,
             deleting: false,
+            launching: None,
             toasts: cx.new(ToastStack::new),
             _open_menu: open_menu,
-            _subscriptions: vec![subscription, picked],
+            _subscriptions: vec![subscription, picked, configured],
         }
     }
 
@@ -163,7 +186,7 @@ impl Workspace {
 
     /// What the window shows first: what the command line asked for; with nothing asked, the
     /// start page, or in the `first` window of the process the draft written last if there is
-    /// one: no other window shows it yet.
+    /// one (no other window shows it yet), else the start page, once the drafts are read.
     pub fn launch(&mut self, ask: Ask, first: bool, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::New => self.new_note(window, cx),
@@ -174,8 +197,28 @@ impl Workspace {
                     .update(cx, |reader, cx| reader.show_cards(ids, cx));
             }
             Ask::Window if first => {
-                let latest = drafts::list().into_iter().next().map(|(path, _)| path);
-                self.open(latest, window, cx)
+                // The drafts' folder can be on a slow disk: the window never waits for it.
+                let latest = cx.background_executor().spawn(async { drafts::latest() });
+                let handle = window.window_handle();
+                self.launching = Some(cx.spawn(async move |this, cx| {
+                    let latest = latest.await;
+                    timing::mark("latest draft read (off the main thread)");
+                    cx.update_window(handle, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            // This very task, let run to its end rather than cancelled within.
+                            if let Some(own) = this.launching.take() {
+                                own.detach();
+                            }
+                            // The start page has no file to read: the timings wait for none.
+                            if latest.is_none() {
+                                timing::end();
+                            }
+                            this.open(latest, window, cx)
+                        })
+                    })
+                    .ok();
+                }));
+                cx.notify();
             }
             Ask::Window => self.open(None, window, cx),
         }
@@ -202,8 +245,14 @@ impl Workspace {
         });
     }
 
+    /// Whether the drafts are being read at launch, before anything is shown.
+    pub fn launching(&self) -> bool {
+        self.launching.is_some()
+    }
+
     /// A blank note, a new draft, its first line being written. The folder's tree stays.
     pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         let path = match drafts::create() {
             Ok(path) => path,
             Err(error) => {
@@ -213,6 +262,8 @@ impl Workspace {
                 );
             }
         };
+        // Shown before the drafts are read at launch: their read is let go.
+        self.launching = None;
         self.start = None;
         self.reader
             .update(cx, |reader, cx| reader.open_new(path, window, cx));
@@ -238,6 +289,61 @@ impl Workspace {
             }
             StartEvent::New => self.new_note(window, cx),
             StartEvent::Discard(path) => self.ask_discard(path.clone(), cx),
+            StartEvent::Settings => self.open_settings(window, cx),
+        }
+    }
+
+    /// `Ctrl-,`: the settings page, or back from it.
+    fn settings_action(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings.as_ref().map(|(settings, _)| settings.clone()) {
+            // Left once what was typed is written, as `Esc` leaves it.
+            Some(settings) => {
+                if settings.update(cx, |settings, cx| settings.commit_all(cx)) {
+                    self.leave_settings(window, cx);
+                }
+            }
+            None => self.open_settings(window, cx),
+        }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            let settings = cx.new(|cx| Settings::new(window, cx));
+            let subscription = cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &SettingsEvent, window, cx| match event {
+                    SettingsEvent::Closed => this.leave_settings(window, cx),
+                },
+            );
+            self.settings = Some((settings, subscription));
+        }
+        if let Some((settings, _)) = &self.settings {
+            let focus = settings.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The settings page goes, if it is open, what was typed in it and not refused written; the
+    /// keys go back to the page it covered.
+    fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((settings, _)) = self.settings.take() else {
+            return;
+        };
+        settings.update(cx, |settings, cx| settings.commit_all(cx));
+        let focus = self.page_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// What holds the keys when nothing over the window does: the settings page, the start page,
+    /// or the reader.
+    fn page_focus(&self, cx: &App) -> FocusHandle {
+        match (&self.settings, &self.start) {
+            (Some((settings, _)), _) => settings.read(cx).focus_handle().clone(),
+            (None, Some((start, _))) => start.read(cx).focus_handle().clone(),
+            (None, None) => self.reader.read(cx).focus_handle().clone(),
         }
     }
 
@@ -303,6 +409,9 @@ impl Workspace {
     /// among the recent ones (what is gone to inside the folder shown goes through `open_file`).
     /// Nothing: the start page.
     pub fn open(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Shown before the drafts are read at launch: their read is let go.
+        self.launching = None;
+        self.leave_settings(window, cx);
         self.start = None;
         match path {
             None => {
@@ -369,6 +478,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_settings(window, cx);
         self.reader.update(cx, |reader, cx| {
             reader.open(path, jump, opening, window, cx)
         });
@@ -436,10 +546,7 @@ impl Workspace {
                     .ok();
                 })
                 .detach();
-                let focus = match &this.start {
-                    Some((start, _)) => start.read(cx).focus_handle().clone(),
-                    None => this.reader.read(cx).focus_handle().clone(),
-                };
+                let focus = this.page_focus(cx);
                 window.focus(&focus, cx);
                 match target {
                     // `f` and `s` go inside the folder; `O` opens at the top.
@@ -450,9 +557,12 @@ impl Workspace {
                     Some(Target::Line(path, line)) => {
                         this.open_file(path, Jump::Line(line), Opening::Inside, window, cx)
                     }
-                    Some(Target::Block(block)) => this.reader.update(cx, |reader, cx| {
-                        reader.jump(Jump::Block(block, 0.), window, cx)
-                    }),
+                    Some(Target::Block(block)) => {
+                        this.leave_settings(window, cx);
+                        this.reader.update(cx, |reader, cx| {
+                            reader.jump(Jump::Block(block, 0.), window, cx)
+                        })
+                    }
                     None => {}
                 }
                 cx.notify();
@@ -503,6 +613,7 @@ impl Workspace {
     }
 
     fn toggle_tree(&mut self, _: &ToggleTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         if self.tree.is_none() {
             let Some(root) = self.root(cx) else { return };
             self.set_root(root, window, cx);
@@ -522,6 +633,7 @@ impl Workspace {
     }
 
     fn focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         if let (Some(tree), true) = (&self.tree, self.tree_shown) {
             let focus = tree.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
@@ -529,6 +641,7 @@ impl Workspace {
     }
 
     fn focus_reader(&mut self, _: &FocusReader, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         let focus = self.reader.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
     }
@@ -864,16 +977,21 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_note_action))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::discard_draft))
+            .on_action(cx.listener(Self::settings_action))
             .size_full()
             .relative()
             .flex()
             .bg(t.bg)
             .text_color(t.text)
             .font_family(config.font.clone())
-            .map(|d| match (&self.start, config.tree) {
-                (Some((start, _)), _) => d.child(start.clone()),
-                (None, Side::Left) => d.children(panel).child(reader),
-                (None, Side::Right) => d.child(reader).children(panel),
+            .map(|d| match (&self.settings, &self.start, config.tree) {
+                (Some((settings, _)), _, _) => d.child(settings.clone()),
+                // Neither the reader nor the start page before the launch knows which: either
+                // then shows at once, as it did when the drafts were read on the main thread.
+                _ if self.launching.is_some() => d,
+                (None, Some((start, _)), _) => d.child(start.clone()),
+                (None, None, Side::Left) => d.children(panel).child(reader),
+                (None, None, Side::Right) => d.child(reader).children(panel),
             })
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.asked.as_ref().map(|path| {
@@ -909,5 +1027,88 @@ impl Render for Workspace {
                     .size_0(),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
+    use super::{OpenSettings, settings_key};
+    use crate::reader::settings_button;
+    use gpui_kit::Keystroke;
+
+    /// This file's code, its tests left out.
+    fn code() -> &'static str {
+        include_str!("workspace.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module")
+            .0
+    }
+
+    /// The code from `from` up to `to`, both met once.
+    fn between(from: &str, to: &str) -> &'static str {
+        let code = code();
+        assert_eq!(code.matches(from).count(), 1, "{from}");
+        let after = &code[code.find(from).unwrap()..];
+        &after[..after.find(to).expect(to)]
+    }
+
+    #[test]
+    fn the_launch_reads_the_drafts_off_the_main_thread_and_shows_nothing_meanwhile() {
+        // Without a window, a guard on the source: the drafts are read only on the background
+        // executor, nothing is opened before they are, and anything shown first lets them go.
+        let code = code();
+        let lines = |word: &str| -> Vec<&str> {
+            code.lines()
+                .filter(|line| line.contains(word) && !line.trim_start().starts_with("//"))
+                .map(str::trim)
+                .collect()
+        };
+        assert_eq!(lines("drafts::list("), Vec::<&str>::new());
+        assert_eq!(
+            lines("drafts::latest("),
+            ["let latest = cx.background_executor().spawn(async { drafts::latest() });"]
+        );
+        let waiting = between("Ask::Window if first =>", "let latest = latest.await;");
+        for shown in ["self.open(", "self.new_note(", "self.start = ", ".read(cx)"] {
+            assert!(
+                !waiting.contains(shown),
+                "{shown} before the drafts are read"
+            );
+        }
+        assert!(waiting.contains("self.launching = Some("));
+        // The read lands where the window chose before: the draft written last, else the page.
+        let landed = between("let latest = latest.await;", "pub fn launching(");
+        assert!(landed.contains("this.open(latest, window, cx)"));
+        for shows in ["pub fn open(&mut self", "pub fn new_note(&mut self"] {
+            let body = between(shows, "\n    }\n");
+            let shown = body.find("self.start = None;").expect(shows);
+            let let_go = body.find("self.launching = None;").expect(shows);
+            assert!(
+                let_go < shown,
+                "{shows}: the read let go before anything is shown"
+            );
+        }
+        assert_eq!(
+            lines("self.launching.is_some()"),
+            [
+                "self.launching.is_some()",
+                "_ if self.launching.is_some() => d,"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bars_settings_button_sends_what_ctrl_comma_does() {
+        let key = settings_key();
+        let (tip, sent) = settings_button();
+        assert!(sent.partial_eq(key.action()));
+        assert!(sent.partial_eq(&OpenSettings));
+        assert_eq!(
+            key.match_keystrokes(&[Keystroke::parse("ctrl-,").unwrap()]),
+            Some(false),
+            "Ctrl-, is the whole binding"
+        );
+        assert_eq!(tip, "Settings  Ctrl-,");
     }
 }

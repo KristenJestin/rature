@@ -120,6 +120,16 @@ fn list_in(folder: &Path) -> Vec<(PathBuf, SystemTime)> {
     drafts
 }
 
+/// The draft written last, which the window opens on when nothing is asked. It reads the drafts'
+/// folder: never on the main thread.
+pub fn latest() -> Option<PathBuf> {
+    latest_in(&folder())
+}
+
+fn latest_in(folder: &Path) -> Option<PathBuf> {
+    list_in(folder).into_iter().next().map(|(path, _)| path)
+}
+
 /// The drafts left empty are dropped: at launch, before any is open.
 pub fn prune() {
     prune_in(&folder());
@@ -272,6 +282,41 @@ mod tests {
         assert!(drop_if_empty(&new));
         assert!(!new.exists());
         assert!(drop_if_empty(&new), "a draft not there is gone");
+    }
+
+    #[test]
+    fn the_draft_opened_at_launch_is_still_the_latest_written_and_none_without_one() {
+        let folder = Folder::new("latest");
+        let drafts = folder.0.join("drafts");
+        // As the window chose it on the main thread before.
+        let before = |folder: &Path| list_in(folder).into_iter().next().map(|(path, _)| path);
+        assert_eq!(latest_in(&drafts), None, "no folder yet");
+        let blank = create_in(&drafts).unwrap();
+        assert_eq!(latest_in(&drafts), None, "an empty one is no draft to open");
+        let (old, new) = (create_in(&drafts).unwrap(), create_in(&drafts).unwrap());
+        fsio::update(&old, |_| Some("old\n".into())).unwrap();
+        fsio::update(&new, |_| Some("new\n".into())).unwrap();
+        let earlier = SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        // Not a draft, whatever its date: a write's temporary file, another kind of file.
+        fs::write(drafts.join(".Untitled 9.md"), "temporary\n").unwrap();
+        fs::write(drafts.join("notes.txt"), "text\n").unwrap();
+        assert_eq!(latest_in(&drafts), Some(new.clone()));
+        assert_eq!(latest_in(&drafts), before(&drafts));
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(latest_in(&drafts), Some(old));
+        assert_eq!(latest_in(&drafts), before(&drafts));
+        assert!(blank.exists(), "read, never pruned");
     }
 
     #[test]

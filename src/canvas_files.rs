@@ -86,7 +86,7 @@ pub fn read(path: &Path, ink: &str) -> Preview {
     if !formats::is_markdown(path) {
         return Preview::Other;
     }
-    match formats::load(path, ink) {
+    match formats::load(path, ink, formats::View::Drawn) {
         Ok(Loaded {
             content: Content::Markdown(doc),
             ..

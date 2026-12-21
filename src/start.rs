@@ -42,6 +42,8 @@ pub enum StartEvent {
     New,
     /// The draft asked to be thrown away, once confirmed.
     Discard(PathBuf),
+    /// The settings page, which the bar's menu opens.
+    Settings,
 }
 
 impl EventEmitter<StartEvent> for Start {}
