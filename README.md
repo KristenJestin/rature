@@ -28,8 +28,8 @@ you read it. Keyboard first, no webview.
 
 **Reading**
 
-- Tables, task lists, footnotes, YAML front matter, GitHub alerts, highlighted code with a copy
-  button, Mermaid diagrams, and math, inline and display.
+- Tables, task lists, footnotes, YAML and TOML front matter, GitHub alerts, highlighted code with
+  a copy button, Mermaid diagrams, and math, inline and display.
 - Parsing, formulas, diagrams, highlighting, link checks and diffs are worked out in the
   background; only the blocks in sight are built.
 - Your reading position is kept for each file.
@@ -91,7 +91,10 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
 - The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
   zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
   does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
-  box with its title, then a rectangle. Each file keeps its camera.
+  box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
+  board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
+  100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
+  hidden. A nested group's label never lies over its parent's. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
   Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
@@ -138,7 +141,8 @@ Images:
   a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
   keeps and does not show. Only a file card that shows an image takes one: its file named as a
   png, jpeg, gif, webp or svg, and an image the window draws, by its content. `rature canvas
-  edit` reads the file's header as the window does, and refuses to give a caption to any other
+  edit` reads the file's header as the window does, counts an animation's frames without
+  decoding them, refuses one past the window's bounds, and refuses to give a caption to any other
   card; it removes the caption of a card it gives a file that is not such an image. It removes
   it with `""` or `null` from a file card, whatever its file, and refuses to name it on a text,
   link or group card. A caption left on a card that shows no image, written by another program,
@@ -631,8 +635,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - On the board, cards are selected by clicks only, not by a box drawn around them (a drag on
   empty space pans), and they are duplicated (`Ctrl-d`) but not copied or pasted. `Ctrl-z`
   undoes the window's own changes, not those written from outside.
-- A canvas embedded in a page is a picture of it: it is not moved, zoomed nor edited there, and
-  its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
+- A canvas embedded in a page is a picture of it, its cards drawn as the board draws them at the
+  same zoom: it is not moved, zoomed nor edited there, and its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
   cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block
   references (`#^id`) show the whole note. A wikilink's name not yet found is not looked for
   again until the page is read again; the folder listed for names holds 50,000 files at most.
@@ -642,6 +646,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- Code is coloured up to 4 KB of each line, in a raw view, a code file or a code block: the rest
+  of a longer line is drawn plain.
 
 ## Development
 

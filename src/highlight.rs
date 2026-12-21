@@ -17,6 +17,33 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet};
 
+/// The most of a line that is coloured, in bytes: syntect takes time in proportion to a line, and
+/// a raw view colours on the main thread, so a line of megabytes would hold the window. What
+/// follows is drawn plain.
+pub const LONGEST_COLOURED: usize = 4 * 1024;
+
+/// A line cut into what is coloured, at most [`LONGEST_COLOURED`] bytes ending on a character's
+/// boundary, and the rest, drawn plain.
+pub fn coloured_part(line: &str) -> (&str, &str) {
+    if line.len() <= LONGEST_COLOURED {
+        return (line, "");
+    }
+    let mut cut = LONGEST_COLOURED;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.split_at(cut)
+}
+
+/// What syntect is given of `line`: the line itself, or its coloured part ending in a line break,
+/// as the languages expect, once it is cut.
+fn to_colour(line: &str) -> std::borrow::Cow<'_, str> {
+    match coloured_part(line) {
+        (head, "") => head.into(),
+        (head, _) => format!("{head}\n").into(),
+    }
+}
+
 pub struct Span {
     pub range: Range<usize>,
     pub color: Rgba,
@@ -103,7 +130,8 @@ pub fn highlight(lang: &str, text: &str, dark: bool) -> Option<Lines> {
     for line in syntect::util::LinesWithEndings::from(text) {
         let mut spans = Vec::new();
         let mut at = 0;
-        for (style, piece) in lines.highlight_line(line, &kit.syntaxes).ok()? {
+        let line = to_colour(line);
+        for (style, piece) in lines.highlight_line(&line, &kit.syntaxes).ok()? {
             let end = at + piece.trim_end_matches('\n').len();
             if end > at {
                 spans.push(span(style, at..end));
@@ -165,7 +193,10 @@ impl Highlighter {
                 ),
             };
             // With its line break: the languages read lines that end in one.
-            let text = format!("{}\n", self.text.slice_line(ix));
+            let mut text = to_colour(&self.text.slice_line(ix).to_string()).into_owned();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
             let ops = parse.parse_line(&text, &kit().syntaxes).unwrap_or_default();
             let mut spans = Vec::new();
             let mut at = 0;
@@ -305,6 +336,33 @@ mod tests {
             let lines = highlight(lang, text, true).unwrap_or_else(|| panic!("{lang}"));
             assert!(lines.iter().any(|spans| spans.len() > 1), "{lang}");
         }
+    }
+
+    #[test]
+    fn a_long_line_is_coloured_only_up_to_the_bound() {
+        // A two-byte letter across the bound, then three-byte ones up to 5 MB.
+        let mut line = "a".repeat(LONGEST_COLOURED - 1);
+        line.push('é');
+        while line.len() < 5 * 1024 * 1024 {
+            line.push('日');
+        }
+        let (head, rest) = coloured_part(&line);
+        assert!(head.len() <= LONGEST_COLOURED);
+        assert_eq!(head.len(), LONGEST_COLOURED - 1);
+        assert!(rest.starts_with('é'));
+        assert_eq!(format!("{head}{rest}"), line);
+        let short = "{\"a\": 1}";
+        assert_eq!(coloured_part(short), (short, ""));
+
+        let json = format!("[\"{}\"]\n1\n", "x".repeat(5 * 1024 * 1024));
+        let lines = highlight("json", &json, true).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].iter().all(|s| s.range.end <= LONGEST_COLOURED));
+        let mut editor = Highlighter::new("json", true);
+        editor.text = Rope::from(json.as_str());
+        let runs = editor.styles(&(0..json.len()), &NoStyles);
+        assert_eq!(runs.last().unwrap().0.end, json.len());
+        assert!(runs.windows(2).all(|w| w[0].0.end == w[1].0.start));
     }
 
     struct NoStyles;
