@@ -292,7 +292,8 @@ read again at once, and the window shows where the change went:
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
-| `w` | the outline of the cards or the edge selected: the other style than the canvas's, then the canvas's, then back to the canvas's setting (see Config) |
+| `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
+| `W` | give their outline back to the canvas's setting |
 | `]c` `[c` | next, previous change, or card just written from outside |
 
 **Folder tree**
@@ -342,11 +343,11 @@ arrows wobbling likewise; so are the green and yellow outlines and the ghosts of
 (the light of cards an outside write just touched stays ruled). Each keeps its own outline, the
 same at every frame. A card or an edge may choose for itself with a field of its own in the canvas,
 `"rature-style": "draw"` or `"clean"`, which Obsidian keeps as it is. `w` on a canvas sets it on
-the cards (groups too) or the edge selected, in turn: the other style than the canvas's, the
-canvas's own, then neither (the field removed, the setting again); each press is one change,
-undone by `Ctrl-z`. `rature canvas edit` sets or removes it with `set_style`, and
-`rature canvas read` shows it. Another value of the field is left as it is, and drawn as the
-setting says.
+the cards (groups too) or the edge selected, drawn and clean in turn, the first press giving
+the other style than the one seen; `W` removes it, giving them back to the setting. Each press
+is one change, undone by `Ctrl-z`. `rature canvas edit` sets or removes it with `set_style`,
+and `rature canvas read` shows it. Another value of the field is left as it is, and drawn as
+the setting says.
 
 ## Where it keeps things
 

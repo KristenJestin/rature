@@ -53,18 +53,20 @@ impl Style {
         }
     }
 
-    /// The style the board's key gives what has `own` on a canvas drawn `configured`: the
-    /// other style, then the canvas's own written in, then none (the field removed), so that
-    /// the first press always changes what is seen.
-    pub fn after(own: Option<Self>, configured: Self) -> Option<Self> {
-        match own {
-            None => Some(match configured {
-                Self::Clean => Self::Draw,
-                Self::Draw => Self::Clean,
-            }),
-            Some(own) if own != configured => Some(configured),
-            Some(_) => None,
+    /// The other style.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Clean => Self::Draw,
+            Self::Draw => Self::Clean,
         }
+    }
+
+    /// The style the board's `w` gives what has `own` (none: no field of its own, or one Rature
+    /// does not know) on a canvas drawn `configured`: the other style than the one seen, so
+    /// that each press changes what is seen. Drawn and clean in turn, never back to none: that
+    /// is `Shift-w`'s, which removes the field.
+    pub fn toggled(own: Option<Self>, configured: Self) -> Self {
+        own.unwrap_or(configured).other()
     }
 }
 
@@ -623,14 +625,16 @@ mod tests {
     }
 
     #[test]
-    fn the_style_key_goes_to_the_other_style_then_the_canvass_then_back_to_it() {
+    fn the_style_key_gives_the_other_style_than_the_one_seen() {
         use Style::{Clean, Draw};
-        // The first press changes what is seen, whatever the canvas's style.
+        assert_eq!(Clean.other(), Draw);
+        assert_eq!(Draw.other(), Clean);
         for configured in [Clean, Draw] {
-            let other = if configured == Clean { Draw } else { Clean };
-            assert_eq!(Style::after(None, configured), Some(other));
-            assert_eq!(Style::after(Some(other), configured), Some(configured));
-            assert_eq!(Style::after(Some(configured), configured), None);
+            // No style of its own: the other than the canvas's, so that the first press shows.
+            assert_eq!(Style::toggled(None, configured), configured.other());
+            // Its own: drawn and clean in turn, whatever the canvas's, never back to none.
+            assert_eq!(Style::toggled(Some(Draw), configured), Clean);
+            assert_eq!(Style::toggled(Some(Clean), configured), Draw);
         }
         assert_eq!(Draw.name(), "draw");
         assert_eq!(Clean.name(), "clean");
