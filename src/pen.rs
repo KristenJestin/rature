@@ -20,6 +20,10 @@ const PRECISION: f64 = 10.;
 /// the outline stays a polygon the window fills in a frame. `rature canvas` refuses a stroke of
 /// more, so the window never writes one.
 pub const MOST: usize = 4096;
+/// The most points an outline has: a hand that zigzags gives a dozen or more for each point it
+/// goes through, and a path filled is cut into triangles counted in 16 bits, 65,535 at most.
+/// Past them, the outline is drawn around fewer points, taken evenly, until it fits.
+pub const MOST_OUTLINE: usize = 16_384;
 
 /// A point of a stroke as it is kept: rounded to [`PRECISION`], so that the stroke drawn while
 /// the pen moves is the one the file gives back.
@@ -29,15 +33,32 @@ pub fn kept(x: f64, y: f64) -> [f64; 2] {
 }
 
 /// The outline of the stroke through `points`, in the canvas's pixels, `size` thick at an even
-/// speed: a closed polygon, empty for no point. `done`: the stroke is finished and its end
-/// capped; while it is drawn, its end follows the pointer.
+/// speed: a closed polygon of [`MOST_OUTLINE`] points at most, empty for no point. `done`: the
+/// stroke is finished and its end capped; while it is drawn, its end follows the pointer.
 pub fn outline(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
     if !size.is_finite() || size <= 0. || points.iter().flatten().any(|v| !v.is_finite()) {
         return Vec::new();
     }
-    let input: Vec<InputPoint> = thinned(points)
-        .into_iter()
-        .map(|point| InputPoint::Array(point, None))
+    // Fewer points each time, as many fewer as the outline is too long: the same points always
+    // end on the same count, so on the same outline.
+    let mut count = points.len().min(MOST);
+    loop {
+        let drawn = outline_of(&taken(points, count), size, done);
+        if drawn.len() <= MOST_OUTLINE {
+            return drawn;
+        }
+        if count <= 2 {
+            return Vec::new();
+        }
+        count = (count * MOST_OUTLINE / drawn.len()).clamp(2, count - 1);
+    }
+}
+
+/// The outline `perfect_freehand` draws around `points`, all of them.
+fn outline_of(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
+    let input: Vec<InputPoint> = points
+        .iter()
+        .map(|&point| InputPoint::Array(point, None))
         .collect();
     let options = StrokeOptions {
         size: Some(size),
@@ -54,11 +75,18 @@ pub fn outline(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
 /// `points`, or [`MOST`] of them taken evenly when there are more: the first and the last
 /// always among them, so that the stroke still starts and ends where the hand did.
 pub fn thinned(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    if points.len() <= MOST {
+    taken(points, MOST)
+}
+
+/// `points`, or `most` of them (two at least) taken evenly when there are more, the first and
+/// the last among them.
+fn taken(points: &[[f64; 2]], most: usize) -> Vec<[f64; 2]> {
+    let most = most.max(2);
+    if points.len() <= most {
         return points.to_vec();
     }
     let last = points.len() - 1;
-    (0..MOST).map(|i| points[i * last / (MOST - 1)]).collect()
+    (0..most).map(|i| points[i * last / (most - 1)]).collect()
 }
 
 /// The box around `points`, as `(x, y, width, height)`, widened by `size` all round so that it
@@ -172,10 +200,26 @@ mod tests {
         let points: Vec<[f64; 2]> = (0..100_000)
             .map(|i| [f64::from(i % 2) * 100., f64::from(i) / 1000.])
             .collect();
-        let most = outline(&points[..MOST], SIZE, true).len();
         let all = outline(&points, SIZE, true);
         assert!(!all.is_empty());
-        assert!(all.len() <= most * 2, "{} points for {most}", all.len());
+        assert!(all.len() <= MOST_OUTLINE, "{} points", all.len());
+        assert_eq!(all, outline(&points, SIZE, true));
+    }
+
+    #[test]
+    fn a_zigzag_of_the_most_points_has_an_outline_a_path_can_fill() {
+        // Its outline around all of them would hold some 50,000 points, past what a path's
+        // triangles are counted in.
+        let points: Vec<[f64; 2]> = (0..MOST)
+            .map(|i| [(i % 2) as f64 * 100., i as f64 / 1000.])
+            .collect();
+        let drawn = outline(&points, SIZE, true);
+        assert!(!drawn.is_empty());
+        assert!(drawn.len() <= MOST_OUTLINE, "{} points", drawn.len());
+        assert_eq!(drawn, outline(&points, SIZE, true));
+        // A stroke drawn by hand is outlined around all its points.
+        let line: Vec<[f64; 2]> = (0..MOST).map(|i| [i as f64, 0.]).collect();
+        assert_eq!(outline(&line, SIZE, true), outline_of(&line, SIZE, true));
     }
 
     #[test]

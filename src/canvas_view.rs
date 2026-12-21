@@ -6163,6 +6163,8 @@ impl Render for CanvasView {
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
+        let paths = self.pen.paths();
+        board = board.children(marks.and_then(|m| m.stroke_ghosts(camera, &seen, &p, &paths)));
         board = match detail {
             Detail::Full => {
                 let zoom = camera.text_zoom(config.font_size);

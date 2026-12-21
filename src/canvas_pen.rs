@@ -163,9 +163,13 @@ pub struct Pen {
     pub on: bool,
     /// The preset it draws in, `1` red to `6` purple; none: the text's colour.
     pub color: Option<u8>,
-    /// By outline ([`key`]): a stroke without an id, or two of one id, keep their own.
-    paths: Rc<RefCell<HashMap<usize, Built>>>,
+    paths: Paths,
 }
+
+/// The paths of the outlines drawn, kept from one frame to the next by outline ([`key`]): a
+/// stroke without an id, or two of one id, keep their own; so does a deleted stroke's ghost.
+#[derive(Clone, Default)]
+pub struct Paths(Rc<RefCell<HashMap<usize, Built>>>);
 
 /// What an outline's path is kept by: where it is, which no other outline has while the path
 /// holds it.
@@ -179,7 +183,7 @@ impl Default for Pen {
         Self {
             on: false,
             color: Some(1),
-            paths: Rc::default(),
+            paths: Paths::default(),
         }
     }
 }
@@ -191,10 +195,49 @@ struct Built {
     path: Option<Path<Pixels>>,
 }
 
+impl Paths {
+    /// Paints `outline`, its points from the canvas's point `place`, seen through `camera` on
+    /// the board at `origin`, in `color`: its path built once for a zoom, moved as the camera
+    /// moves.
+    pub fn paint(
+        &self,
+        outline: &Points,
+        place: (f64, f64),
+        camera: Camera,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let zoom = camera.zoom;
+        let built = || Built {
+            zoom,
+            outline: Arc::clone(outline),
+            path: fill(outline, |[x, y]| {
+                point(px(x as f32 * zoom), px(y as f32 * zoom))
+            }),
+        };
+        let mut paths = self.0.borrow_mut();
+        let kept = paths.entry(key(outline)).or_insert_with(built);
+        if kept.zoom != zoom {
+            *kept = built();
+        }
+        if let Some(path) = &kept.path {
+            let (x, y) = camera.to_screen(place.0 as f32, place.1 as f32);
+            window.paint_path(shifted(path, origin + point(px(x), px(y))), color);
+        }
+    }
+}
+
 impl Pen {
-    /// The canvas was read again: paths of strokes no more there let go.
+    /// The paths it keeps, for a deleted stroke's ghost to keep its own among them.
+    pub fn paths(&self) -> Paths {
+        self.paths.clone()
+    }
+
+    /// The canvas was read again: paths of strokes no more there let go, a ghost's with them,
+    /// built again once if it is still drawn.
     pub fn forget(&self, inks: &[Ink]) {
-        self.paths.borrow_mut().retain(|_, built| {
+        self.paths.0.borrow_mut().retain(|_, built| {
             inks.iter()
                 .any(|ink| Arc::ptr_eq(&ink.outline, &built.outline))
         });
@@ -211,29 +254,13 @@ impl Pen {
         if shown.is_empty() && drawn.is_none() {
             return None;
         }
-        let paths = Rc::clone(&self.paths);
+        let paths = self.paths.clone();
         let element = canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                let zoom = camera.zoom;
-                let mut paths = paths.borrow_mut();
                 for (ink, color) in &shown {
-                    let built = |ink: &Ink| Built {
-                        zoom,
-                        outline: Arc::clone(&ink.outline),
-                        path: fill(&ink.outline, |[x, y]| {
-                            point(px(x as f32 * zoom), px(y as f32 * zoom))
-                        }),
-                    };
-                    let kept = paths.entry(key(&ink.outline)).or_insert_with(|| built(ink));
-                    if kept.zoom != zoom {
-                        *kept = built(ink);
-                    }
-                    if let Some(path) = &kept.path {
-                        let (x, y) = camera.to_screen(ink.x as f32, ink.y as f32);
-                        window
-                            .paint_path(shifted(path, bounds.origin + point(px(x), px(y))), *color);
-                    }
+                    let place = (ink.x, ink.y);
+                    paths.paint(&ink.outline, place, camera, bounds.origin, *color, window);
                 }
                 if let Some((points, color)) = &drawn {
                     let outline = pen::outline(points, pen::SIZE, false);

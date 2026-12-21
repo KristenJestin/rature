@@ -31,6 +31,7 @@ use crate::canvas::{
 };
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
+use crate::canvas_pen::Paths;
 use crate::canvas_sketch::Style;
 use crate::canvas_view::{
     self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
@@ -61,8 +62,8 @@ pub struct BoardChanges {
     gone_edges: Vec<GoneEdge>,
     /// The strokes new or changed, by id.
     strokes: HashMap<String, NodeChange>,
-    /// The outlines of the strokes deleted, on the canvas.
-    gone_strokes: Vec<Vec<[f64; 2]>>,
+    /// The strokes deleted, where they were.
+    gone_strokes: Vec<GoneStroke>,
     /// Where each change is, top to bottom then left to right: what `]c` and `[c` frame.
     stops: Vec<Area>,
 }
@@ -96,6 +97,12 @@ struct Gone {
     area: Area,
     title: String,
     doc: Option<Arc<Document>>,
+}
+
+/// A stroke deleted: its outline on the canvas, and the box around it.
+struct GoneStroke {
+    outline: Arc<[[f64; 2]]>,
+    area: Area,
 }
 
 /// An edge deleted: its line where the board drew it, its id and its own style.
@@ -231,7 +238,10 @@ impl BoardChanges {
             };
             out.stops.push(place);
             let size = stroke.size().unwrap_or(pen::SIZE);
-            out.gone_strokes.push(pen::outline(&points, size, true));
+            out.gone_strokes.push(GoneStroke {
+                outline: pen::outline(&points, size, true).into(),
+                area: place,
+            });
         }
         out.stops
             .sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
@@ -363,14 +373,8 @@ impl BoardChanges {
                 (gone.line.clone(), sketch)
             })
             .collect();
-        let strokes: Vec<Vec<[f64; 2]>> = self
-            .gone_strokes
-            .iter()
-            .filter(|outline| outline_area(outline).is_some_and(|area| area.meets(seen)))
-            .cloned()
-            .collect();
         let mut out = Vec::new();
-        if !places.is_empty() || !lines.is_empty() || !strokes.is_empty() {
+        if !places.is_empty() || !lines.is_empty() {
             let (wait, fail, clear) = (p.wait, p.fail, hsla(0., 0., 0., 0.));
             let sketches = sketches.clone();
             let layer = canvas(
@@ -398,18 +402,6 @@ impl BoardChanges {
                             if let Ok(path) = fill.build() {
                                 window.paint_path(path, fail);
                             }
-                        }
-                    }
-                    for outline in &strokes {
-                        let points: Vec<Point<Pixels>> = outline
-                            .iter()
-                            .map(|&[x, y]| at(edges::Point::new(x as f32, y as f32)))
-                            .collect();
-                        let mut fill = PathBuilder::fill()
-                            .with_style(PathStyle::Fill(FillOptions::non_zero()));
-                        fill.add_polygon(&points, true);
-                        if let Ok(path) = fill.build() {
-                            window.paint_path(path, fail.opacity(0.6));
                         }
                     }
                     for (place, sketch) in places {
@@ -498,6 +490,40 @@ impl BoardChanges {
         }
         out
     }
+
+    /// The ghosts of the strokes deleted, in the canvas's area `seen`, in red, to go below the
+    /// cards with the other ghosts: their paths kept among the strokes' (`paths`), so that a
+    /// frame builds none.
+    pub fn stroke_ghosts(
+        &self,
+        camera: Camera,
+        seen: &Area,
+        p: &Palette,
+        paths: &Paths,
+    ) -> Option<AnyElement> {
+        let strokes: Vec<Arc<[[f64; 2]]>> = self
+            .gone_strokes
+            .iter()
+            .filter(|gone| gone.area.meets(seen))
+            .map(|gone| Arc::clone(&gone.outline))
+            .collect();
+        if strokes.is_empty() {
+            return None;
+        }
+        let (paths, color) = (paths.clone(), p.fail.opacity(0.6));
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                // Its outline is on the canvas: from its origin.
+                for outline in &strokes {
+                    paths.paint(outline, (0., 0.), camera, bounds.origin, color, window);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        Some(layer.into_any_element())
+    }
 }
 
 /// A node's place and size as an area of the canvas; none past what the board draws.
@@ -514,17 +540,6 @@ fn stroke_area(stroke: &Stroke) -> Option<Area> {
     area(model::Rect {
         x: x + bx,
         y: y + by,
-        width,
-        height,
-    })
-}
-
-/// The box around a stroke's outline.
-fn outline_area(outline: &[[f64; 2]]) -> Option<Area> {
-    let (x, y, width, height) = pen::bounds(outline, 0.)?;
-    area(model::Rect {
-        x,
-        y,
         width,
         height,
     })
@@ -982,7 +997,7 @@ mod tests {
             ("m", -4.)
         );
         assert_eq!(changes.gone_strokes.len(), 1);
-        assert!(!changes.gone_strokes[0].is_empty());
+        assert!(!changes.gone_strokes[0].outline.is_empty());
         let tops: Vec<f32> = changes.stops().iter().map(|s| s.y).collect();
         assert_eq!(tops, [196., 396., 596.]);
         assert_eq!(board(INKED, INKED).count(), 0);
