@@ -2278,11 +2278,9 @@ impl CanvasView {
             cx.notify();
             return false;
         }
+        let hit = hit(&self.file.cards, camera, label, self.edits.alone(), x, y);
         // Drawn above the cards: a press near a stroke's line takes it, as one on a card would.
-        let (on_x, on_y) = camera.to_canvas(x, y);
-        let stroke = canvas_pen::ink_at(&self.file.strokes, on_x, on_y, HOVER / camera.zoom)
-            .map(|ink| ink.id.clone());
-        if let Some(id) = stroke {
+        if let Some(id) = self.stroke_at(camera, &hit, x, y) {
             let edits = &mut self.edits;
             edits.edge = None;
             if shift {
@@ -2315,7 +2313,6 @@ impl CanvasView {
             return false;
         }
         let edits = &mut self.edits;
-        let hit = hit(&self.file.cards, camera, label, edits.alone(), x, y);
         if matches!(hit, Hit::Card(_) | Hit::Handle(..)) {
             edits.edge = None;
         }
@@ -2379,6 +2376,17 @@ impl CanvasView {
                 true
             }
         }
+    }
+
+    /// The stroke a press at the board's point (`x`, `y`) takes, near its line: none on a handle
+    /// of the card selected (`hit`), drawn above the strokes.
+    fn stroke_at(&self, camera: Camera, hit: &Hit, x: f32, y: f32) -> Option<String> {
+        if matches!(hit, Hit::Handle(..)) {
+            return None;
+        }
+        let (on_x, on_y) = camera.to_canvas(x, y);
+        canvas_pen::ink_at(&self.file.strokes, on_x, on_y, HOVER / camera.zoom)
+            .map(|ink| ink.id.clone())
     }
 
     /// The selection held by the card `pressed`, with what its groups hold, from where they are
