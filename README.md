@@ -104,6 +104,13 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   drawn from the handle at the middle of a card's side onto another card; selected, its tools
   give it a colour and its arrows, and a double click or `Enter` types its label. `Ctrl-z`
   undoes each change.
+- Cards and groups selected have a bar of tools above them: a colour of the six presets or none;
+  their outline clean, hand-drawn, or as the canvas's setting has it; **Front** and **Back**,
+  above or below all the other cards (groups stay below cards on the board); for a group
+  selected alone, **Title**, typed where it is drawn (`Enter` or `Esc` ends it, a blank one is
+  removed); duplicate and delete. Each press is one change, undone by one `Ctrl-z`. With a
+  stroke among the selection, only what a stroke has too is shown: colour, duplicate, delete.
+  The bar hides while something is dragged or typed.
 - A toolbar stands at the foot of the board, centred, always there: what a press on the board
   does, one tool at a time, the one chosen filled, its name and its key in its tooltip.
   **Select** (`Esc`), the default, selects, moves and resizes, and draws an edge from a side's
@@ -630,9 +637,9 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - Obsidian does not show the pen's strokes, the hand-drawn style or the captions.
 - On the board, a double click or the toolbar makes a text card, a group or an image's file
   card, and a drop a file card: a link card is made with `rature canvas` (or Obsidian). The
-  board gives a colour to an edge but not to a card, does not move an edge's end to another
-  card or side, nor a card above or below the others; `rature canvas edit` does all of these
-  (`update_node`, `update_edge`, `to_front`, `to_back`).
+  board gives a card or an edge a colour of the presets, not another (`#RRGGBB`), does not move
+  an edge's end to another card or side, nor change a card's file, heading or address; `rature
+  canvas edit` does all of these (`update_node`, `update_edge`).
 - On the board, cards are selected by clicks only, not by a box drawn around them (a drag on
   empty space pans), and they are duplicated (`Ctrl-d`) but not copied or pasted. `Ctrl-z`
   undoes the window's own changes, not those written from outside.
