@@ -271,8 +271,9 @@ folders folding, fades and slides. Left on, the desktop's wish for reduced motio
 
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
 `$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, recent files
-and folders, the files shown last, a snapshot of each file as you last read it, which "what changed" compares to, and
-the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
+and folders, the files shown last, a snapshot of each file as you last read it, which "what
+changed" compares to, and the drafts of the blank notes not saved yet (`drafts/`, one Markdown
+file each).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
@@ -281,7 +282,7 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   empty one goes.
 - The files shown last are the last 200 files shown and folders opened, however you reached
   them: `f` lists them first, and a blank note's save dialog opens in the folder of the latest.
-  A file or folder renamed or deleted from the tree is followed there, or forgotten.
+  A file or folder renamed in the tree is followed; one deleted there is forgotten.
 
 ## Limits
 
