@@ -71,7 +71,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `state.rs` | What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, written by a thread of its own |
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |
 | `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files; its `+` button and right-click menu, a name typed in place, `F2` and `Delete` |
-| `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open |
+| `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open, its recent ones checked off the main thread and shown meanwhile as last checked |
 | `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser; its lists and the open menu's read off the main thread, the last ones read shown meanwhile |
 | `open_menu.rs` | The bar's "Open" menu, with a file open: the start page's drafts, recent files and chooser, and a new note |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional |
