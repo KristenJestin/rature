@@ -520,19 +520,57 @@ pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle>
     (over_link && modifiers.secondary()).then_some(CursorStyle::PointingHand)
 }
 
-/// A layer the size of what holds it, laid over links, that shows `link_cursor` where `over`
-/// says a point of the window falls on one. It reads the modifiers as it is painted, and the
-/// pointer only while Ctrl is held: GPUI paints a view again when what it read changes, so
-/// pressing or releasing Ctrl alone changes the cursor, and a move without Ctrl costs nothing.
+/// Whether the hand shows at a point of a link layer: Ctrl held, the point inside the layer,
+/// and over a link there. `over` is asked only with Ctrl held, so a move without it costs
+/// nothing.
+fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
+    modifiers.secondary() && inside && over()
+}
+
+thread_local! {
+    /// Whether Ctrl was held when a layer that shows the hand was last painted.
+    static PAINTED_CTRL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The window's root hears every change of the modifiers, wherever the focus is: GPUI draws
+/// no frame for one, and the cursor is chosen as a frame is painted. When Ctrl is pressed or
+/// released since the layers were painted, the window is drawn again, and the hand comes or
+/// goes with the pointer still. Shift or Alt alone draw nothing.
+pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
+    if PAINTED_CTRL.get() != event.modifiers.secondary() {
+        window.refresh();
+    }
+}
+
+/// A layer the size of what holds it, laid over links, that shows the hand where `over` says
+/// a point of the window falls on one, only while Ctrl is held (`link_cursor`). The cursor is
+/// chosen as the layer is painted, and GPUI paints nothing for a modifier pressed nor for a
+/// move inside the same hitbox: `modifiers_changed` draws the window again when Ctrl changes,
+/// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
+/// draws nothing.
 pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             let modifiers = window.modifiers();
-            let over = modifiers.secondary() && over(window.mouse_position());
-            if let Some(cursor) = link_cursor(over, modifiers) {
+            let at = window.mouse_position();
+            let shown = hand_at(modifiers, hitbox.bounds.contains(&at), || over(at));
+            PAINTED_CTRL.set(modifiers.secondary());
+            if let Some(cursor) = link_cursor(shown, modifiers) {
                 window.set_cursor_style(cursor, &hitbox);
             }
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                // Capture: nothing in front stops it.
+                if phase == DispatchPhase::Capture
+                    && hand_at(
+                        event.modifiers,
+                        hitbox.bounds.contains(&event.position),
+                        || over(event.position),
+                    ) != shown
+                {
+                    window.refresh();
+                }
+            });
         },
     )
     .absolute()
@@ -549,6 +587,8 @@ fn image_layer(edits: bool) -> impl IntoElement {
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             let modifiers = window.modifiers();
+            // Over the whole image, so only Ctrl changes it (`modifiers_changed`).
+            PAINTED_CTRL.set(modifiers.secondary());
             if edits || modifiers.secondary() {
                 window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
             }
@@ -1377,7 +1417,7 @@ pub fn image_file(path: &Path) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Click, EDITABLE, IMAGE, LINE, REM, block_cursor, click, data_lines, formula_drop,
+        Click, EDITABLE, IMAGE, LINE, REM, block_cursor, click, data_lines, formula_drop, hand_at,
         image_cursor, laid_out, line_height, link_cursor, link_under, node_at, one_line,
     };
     use crate::config::Config;
@@ -1426,6 +1466,35 @@ mod tests {
                 CursorStyle::IBeam
             ]
         );
+    }
+
+    #[test]
+    fn a_move_asks_where_the_links_are_only_while_ctrl_is_held() {
+        // Without Ctrl, nothing is asked: a move costs nothing, and draws nothing.
+        let asked = std::cell::Cell::new(0);
+        let over = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        assert!(!hand_at(Modifiers::default(), true, || over(true)));
+        assert_eq!(asked.get(), 0);
+        // Outside the layer, nothing is asked either.
+        assert!(!hand_at(ctrl(), false, || over(true)));
+        assert_eq!(asked.get(), 0);
+        // Ctrl held inside it: the hand over a link, none beside.
+        assert!(hand_at(ctrl(), true, || over(true)));
+        assert!(!hand_at(ctrl(), true, || over(false)));
+        assert_eq!(asked.get(), 2);
+        // A frame painted with the hand on a link: a move off the link, out of the layer, or the
+        // same move with Ctrl released draws again; a move along the link does not.
+        let shown = hand_at(ctrl(), true, || true);
+        assert_ne!(hand_at(ctrl(), true, || false), shown);
+        assert_ne!(hand_at(ctrl(), false, || true), shown);
+        assert_ne!(hand_at(Modifiers::default(), true, || true), shown);
+        assert_eq!(hand_at(ctrl(), true, || true), shown);
+        // Painted without Ctrl, a move with it onto a link draws again.
+        let shown = hand_at(Modifiers::default(), true, || true);
+        assert_ne!(hand_at(ctrl(), true, || true), shown);
     }
 
     #[test]

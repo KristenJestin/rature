@@ -16,7 +16,7 @@ use crate::start::{Start, StartEvent};
 use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
-use crate::{drafts, state, trash};
+use crate::{drafts, render, state, trash};
 use gpui_design_system::motion::PANEL;
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
@@ -748,6 +748,8 @@ impl Render for Workspace {
         let reader = div().flex_1().h_full().min_w_0().child(self.reader.clone());
         div()
             .key_context("Workspace")
+            // The root, on the way of every focus: Ctrl shows the hand over links.
+            .on_modifiers_changed(|event, window, _| render::modifiers_changed(event, window))
             .on_action(cx.listener(Self::find_file))
             .on_action(cx.listener(Self::open_path))
             .on_action(cx.listener(Self::search_folder))
