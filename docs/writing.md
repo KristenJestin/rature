@@ -20,12 +20,11 @@ The canvases of the examples are in `garden/boards/`.
 ## In short
 
 - Rature reads CommonMark with GitHub's additions: tables, task lists, strikethrough, footnotes
-  and bare web addresses. Also math between `$` and `$$`, YAML front matter, GitHub's five
-  alerts, Mermaid diagrams, and Obsidian's wikilinks and embeds.
+  and bare web addresses. Also math between `$` and `$$`, YAML and TOML front matter, GitHub's
+  five alerts, Mermaid diagrams, and Obsidian's wikilinks and embeds.
 - Write links as paths relative to the note's folder (`[plan](plan.md)`), or as wikilinks
   (`[[plan]]`).
-- Raw HTML is shown as its source. A `chart` code block is shown as code. TOML front matter
-  (`+++`) is not shown at all.
+- Raw HTML is shown as its source. A `chart` code block is shown as code.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
 - `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
@@ -199,15 +198,17 @@ Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
 
 YAML at the very top of the file shows as a small table of keys and values; a list of plain
 values is joined by commas, a deeper value shows as `…`. YAML that is not a mapping shows whole.
-TOML front matter is not shown at all:
+TOML front matter, between `+++` lines, shows as YAML's does; TOML that does not parse shows
+whole:
 
 ```markdown example
 +++
 title = "Garden"
+tags = ["beans", "peas"]
 +++
 ```
 
-Shows: nothing
+Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
 
 ### HTML
 
@@ -394,8 +395,7 @@ an SVG to its raw view: its text exactly as it is in the file, in the code font,
 select and copy; `r` again goes back. Each file opens in the view it was left in.
 
 The rest, said above: raw HTML shows as its source; a `chart` block, or any language Rature does
-not draw, as code; TOML front matter not at all; an embed of anything but a note, a canvas or an
-image, its name in red. A table's alignment is not followed.
+not draw, as code; an embed of anything but a note, a canvas or an image, its name in red. A table's alignment is not followed.
 
 ## Canvases
 
@@ -534,8 +534,7 @@ Shows: text card `idea`; in `idea`: heading 1 `Peas`; `idea` drawn by hand; edge
 
 - Write links Rature can check: a relative Markdown link or a wikilink that leads nowhere shows
   in red; an anchor in another file is not checked.
-- Prefer Markdown to HTML, `mermaid` to any other diagram language, and YAML front matter to
-  TOML.
+- Prefer Markdown to HTML, and `mermaid` to any other diagram language.
 - To show a file in a note, put `![[file]]` alone in its paragraph.
 - To change a canvas someone has open, use `rature canvas edit` rather than writing the file: it
   merges with their changes, under the same lock as the window.

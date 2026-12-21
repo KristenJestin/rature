@@ -28,8 +28,8 @@ you read it. Keyboard first, no webview.
 
 **Reading**
 
-- Tables, task lists, footnotes, YAML front matter, GitHub alerts, highlighted code with a copy
-  button, Mermaid diagrams, and math, inline and display.
+- Tables, task lists, footnotes, YAML and TOML front matter, GitHub alerts, highlighted code with
+  a copy button, Mermaid diagrams, and math, inline and display.
 - Parsing, formulas, diagrams, highlighting, link checks and diffs are worked out in the
   background; only the blocks in sight are built.
 - Your reading position is kept for each file.

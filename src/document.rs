@@ -208,6 +208,7 @@ fn makes_block(node: &Node) -> bool {
             | Node::Blockquote(_)
             | Node::Table(_)
             | Node::Yaml(_)
+            | Node::Toml(_)
             | Node::FootnoteDefinition(_)
             | Node::Html(_)
             | Node::ThematicBreak(_)
@@ -420,6 +421,7 @@ impl Reader<'_> {
                     .collect(),
             ),
             Node::Yaml(y) => Block::FrontMatter(front_matter(&y.value)),
+            Node::Toml(t) => Block::FrontMatter(toml_front_matter(&t.value)),
             Node::FootnoteDefinition(f) => Block::Footnote {
                 label: f.label.clone().unwrap_or_else(|| f.identifier.clone()),
                 blocks: self.blocks(&f.children),
@@ -677,6 +679,43 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
             })
             .collect(),
         _ => vec![(String::new(), yaml.to_string())],
+    }
+}
+
+/// `+++` front matter, read as [`front_matter`] reads YAML's: its keys in their order, a list of
+/// plain values joined, a deeper value `…`, and the whole text when it does not parse.
+fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
+    use toml_edit::{DocumentMut, Item, Value};
+    fn scalar(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.value().clone()),
+            Value::Integer(i) => Some(i.value().to_string()),
+            Value::Float(f) => Some(f.value().to_string()),
+            Value::Boolean(b) => Some(b.value().to_string()),
+            Value::Datetime(d) => Some(d.value().to_string()),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Array(_) | Value::InlineTable(_) => None,
+                    item => scalar(item),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join(", ")),
+            Value::InlineTable(_) => None,
+        }
+    }
+    match toml.parse::<DocumentMut>() {
+        Ok(doc) => doc
+            .iter()
+            .map(|(key, item)| {
+                let value = match item {
+                    Item::Value(value) => scalar(value),
+                    Item::None | Item::Table(_) | Item::ArrayOfTables(_) => None,
+                };
+                (key.to_string(), value.unwrap_or_else(|| "…".into()))
+            })
+            .collect(),
+        Err(_) => vec![(String::new(), toml.to_string())],
     }
 }
 
@@ -1515,6 +1554,39 @@ mod tests {
         };
         assert_eq!(pairs[0], ("title".into(), "Gardening".into()));
         assert_eq!(pairs[1], ("tags".into(), "seeds, soil".into()));
+    }
+
+    #[test]
+    fn toml_front_matter_reads_as_yaml_s_does() {
+        let doc = parse("+++\ntitle = \"x\"\n+++\n\n# Heading\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[("title".to_string(), "x".to_string())]);
+        assert!(matches!(&doc.blocks[1], Block::Heading(1, _)));
+        assert_eq!(doc.blocks.len(), 2);
+        // Its source is a block of its own, as YAML's is: the heading keeps its line.
+        assert_eq!(doc.lines, [1, 5]);
+        assert_eq!(block_spans(&doc.source), doc.spans);
+        let doc = parse(
+            "+++\ntags = [\"seeds\", \"soil\"]\nn = 3\n[deep]\na = 1\n+++\n",
+            INK,
+            None,
+        );
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(pairs, [("tags", "seeds, soil"), ("n", "3"), ("deep", "…")]);
+        // TOML that does not parse shows whole, as YAML that does not.
+        let doc = parse("+++\nnot toml\n+++\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[(String::new(), "not toml".to_string())]);
     }
 
     #[test]
