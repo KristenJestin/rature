@@ -6140,6 +6140,7 @@ dependencies = [
  "similar 3.2.1",
  "syntect",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "two-face",
  "usvg 0.46.0",
  "yaml-rust2",

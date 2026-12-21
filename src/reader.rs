@@ -34,7 +34,7 @@ use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
-use crate::workspace::{DiscardDraft, ToggleTree};
+use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
 use crate::{drafts, files, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
@@ -261,6 +261,12 @@ struct Editing {
 /// What a button of the bar does to the reader.
 type Run = fn(&mut Reader, &mut Window, &mut Context<Reader>);
 
+/// The bar's ⚙ button: its tip, and what it asks the window, `Ctrl-,`'s own action, so that it
+/// does what the key does.
+pub(crate) fn settings_button() -> (&'static str, Box<dyn Action>) {
+    ("Settings  Ctrl-,", Box::new(OpenSettings))
+}
+
 pub struct Reader {
     path: Option<PathBuf>,
     /// The file shown is a draft (`drafts`): a blank note not saved yet, which no list of the
@@ -355,6 +361,9 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
+    /// The config the page was last shown with: a change from the settings page, or the file
+    /// edited by hand, lays it out again or compares it again.
+    configured: Config,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -397,11 +406,14 @@ impl Reader {
                 },
             ),
             // Each frame of a theme's cross-fade touches it: drawn again only for a new ink.
-            cx.observe_global::<gpui_design_system::theme::Theme>(|this, cx| {
+            // The kit's palette in use (`Colours`), its global: `theme::Theme`, a look the
+            // application gives, never is one, and would never be heard.
+            cx.observe_global::<gpui_design_system::theme::Colours>(|this, cx| {
                 if this.ink != render::ink(cx) {
                     this.restyle(cx)
                 }
             }),
+            cx.observe_global::<Config>(Self::configured),
         ];
         let now = cx.background_executor().now();
         Self {
@@ -457,8 +469,28 @@ impl Reader {
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
+            configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The config changed: what it changes of the page is done again. The text's font draws the
+    /// diagrams' labels too, so they are drawn again with it; the change marks on or off compare
+    /// the file again.
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        let now = cx.global::<Config>().clone();
+        let was = std::mem::replace(&mut self.configured, now.clone());
+        if was.changes != now.changes {
+            self.compare(cx);
+        }
+        if was.font != now.font {
+            self.restyle(cx);
+        } else if (was.font_size, &was.code_font, was.column)
+            != (now.font_size, &now.code_font, now.column)
+        {
+            self.list.remeasure();
+        }
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -2759,6 +2791,14 @@ impl Reader {
                     |this, window, cx| this.search(&Search, window, cx),
                 ))
             })
+            // While the page is open it covers the bar, which comes back as it closes: the
+            // button has no state of its own to show.
+            .child(act(
+                "settings",
+                Icon::Settings,
+                settings_button().0,
+                |_, window, cx| window.dispatch_action(settings_button().1, cx),
+            ))
             .children(right)
     }
 
