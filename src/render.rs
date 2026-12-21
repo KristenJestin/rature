@@ -1334,6 +1334,7 @@ mod tests {
     use crate::formats::{Kind, Node, Value};
     use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, px, rems};
     use std::collections::HashSet;
+    use std::ops::Range;
 
     fn ctrl() -> Modifiers {
         Modifiers {
@@ -1395,7 +1396,7 @@ mod tests {
             .filter(|(_, marks)| marks.link.is_some())
             .map(|(range, _)| range)
             .collect();
-        assert_eq!(links, [4..12]);
+        assert_eq!(links.as_slice(), [Range { start: 4, end: 12 }]);
         assert_eq!(link_under(&links, 6), Some(0));
         assert_eq!(link_under(&links, 1), None);
         assert_eq!(link_under(&links, 12), None);
@@ -1422,7 +1423,7 @@ mod tests {
             .filter(|(_, marks)| marks.link.is_some())
             .map(|(range, _)| range)
             .collect();
-        assert_eq!(links, [4..12]);
+        assert_eq!(links.as_slice(), [Range { start: 4, end: 12 }]);
         let over = link_under(&links, 5).is_some();
         assert!(over);
         assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
