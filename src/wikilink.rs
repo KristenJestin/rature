@@ -4,7 +4,8 @@
 //! ([`pieces`]), and the file they name is found as Obsidian finds it ([`Finder`]): a path from
 //! the note's folder, then from the vault's root, `.md` added when it is left out; else the
 //! nearest file of that name in the folder shown. One whose real file, symbolic links followed,
-//! is out of the vault is refused ([`Missing::Outside`]).
+//! is out of the vault is refused ([`Missing::Outside`]). What a canvas's cards show is held by the
+//! same bounds ([`Bounds`]).
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -198,13 +199,96 @@ pub enum Missing {
 }
 
 /// What holds a note, which no wikilink nor embed of it leads out of.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bound {
     Vault,
     /// Outside a vault, the folder shown, when it holds the note.
     Shown,
     /// With neither, the note's folder.
     Folder,
+}
+
+/// What holds a note or a canvas, and tells the files out of it: a page's wikilinks and embeds
+/// ([`Finder`]), a canvas's file cards and groups' backgrounds are refused by it alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// What a path may not lead out of, and which folder it is.
+    top: PathBuf,
+    bound: Bound,
+    /// `top` as the disk names it, symbolic links followed.
+    real: PathBuf,
+    /// The folder shown, when it holds the note.
+    shown: Option<PathBuf>,
+}
+
+impl Bounds {
+    /// For a note or a canvas in `folder`, the folder `shown` beside the reader. Looks for the
+    /// vault on disk: call it off the main thread.
+    pub fn new(folder: &Path, shown: Option<&Path>) -> Self {
+        let folder = clean(folder);
+        let root = canvas::vault_root(&folder, Path::new("/")).map(|root| clean(&root));
+        Self::of(&folder, root.as_deref(), shown)
+    }
+
+    /// For a note in `folder`, in the vault whose root is `root`, both [`clean`].
+    fn of(folder: &Path, root: Option<&Path>, shown: Option<&Path>) -> Self {
+        let shown = shown.map(clean).filter(|shown| folder.starts_with(shown));
+        let (top, bound) = match (root, &shown) {
+            (Some(root), _) => (root.to_path_buf(), Bound::Vault),
+            (None, Some(shown)) => (shown.clone(), Bound::Shown),
+            (None, None) => (folder.to_path_buf(), Bound::Folder),
+        };
+        let real = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        Self {
+            top,
+            bound,
+            real,
+            shown,
+        }
+    }
+
+    /// The folder shown, when it holds the note or the canvas.
+    pub fn shown(&self) -> Option<&Path> {
+        self.shown.as_deref()
+    }
+
+    /// Whether the real file at `path`, symbolic links followed, is in what holds the note.
+    fn holds(&self, path: &Path) -> bool {
+        std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&self.real))
+    }
+
+    /// Whether the file at `path`, there, may be shown from an address: see [`Finder::shows`].
+    fn shows(&self, path: &Path) -> bool {
+        self.bound == Bound::Folder || self.holds(path)
+    }
+
+    /// Why the file at `path`, a canvas's card's, is refused; none when it may be shown, as an
+    /// image's address may ([`Finder::shows`]). One not there is judged by the nearest folder
+    /// above it that is: its folder would be watched for it. Looks on disk, and never opens the
+    /// file: call it off the main thread.
+    pub fn refuses(&self, path: &Path) -> Option<String> {
+        if self.bound == Bound::Folder {
+            return None;
+        }
+        let path = clean(path);
+        let there = path.ancestors().find(|at| at.exists()).unwrap_or(&path);
+        (!self.shows(there)).then(|| self.why_outside())
+    }
+
+    /// Where a file out of what holds the note is, said within a sentence.
+    pub fn outside(&self) -> String {
+        let bound = match self.bound {
+            Bound::Vault => "the vault",
+            Bound::Shown => "the folder shown",
+            Bound::Folder => "the note's folder",
+        };
+        format!("it is outside {bound}")
+    }
+
+    /// Why a file out of what holds the note is not shown.
+    fn why_outside(&self) -> String {
+        format!("Not shown: {}.", self.outside())
+    }
 }
 
 /// Finds the file a wikilink names, from a note's folder, as Obsidian does: a path from the
@@ -220,11 +304,8 @@ pub struct Finder {
     /// Where a name is looked for: the folder shown when it holds the note and is in its vault,
     /// else the vault's root, else the note's folder.
     scope: PathBuf,
-    /// What a path may not lead out of, and which folder it is.
-    top: PathBuf,
-    bound: Bound,
-    /// `top` as the disk names it, symbolic links followed.
-    real: PathBuf,
+    /// What a path may not lead out of.
+    bounds: Bounds,
     /// The files of `scope`, listed once ([`crate::picker::list_files`]), by their name in lower
     /// case.
     names: OnceCell<HashMap<String, Vec<PathBuf>>>,
@@ -240,23 +321,17 @@ impl Finder {
     pub fn within(folder: &Path, shown: Option<&Path>, top: &Path) -> Self {
         let folder = clean(folder);
         let root = canvas::vault_root(&folder, top).map(|root| clean(&root));
-        let shown = shown.map(clean).filter(|shown| folder.starts_with(shown));
-        let (top, bound) = match (&root, &shown) {
-            (Some(root), _) => (root.clone(), Bound::Vault),
-            (None, Some(shown)) => (shown.clone(), Bound::Shown),
-            (None, None) => (folder.clone(), Bound::Folder),
-        };
-        let scope = shown
-            .filter(|shown| shown.starts_with(&top))
-            .unwrap_or_else(|| top.clone());
-        let real = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        let bounds = Bounds::of(&folder, root.as_deref(), shown);
+        let scope = bounds
+            .shown()
+            .filter(|shown| shown.starts_with(&bounds.top))
+            .unwrap_or(&bounds.top)
+            .to_path_buf();
         Self {
             folder,
             root,
             scope,
-            top,
-            bound,
-            real,
+            bounds,
             names: OnceCell::new(),
         }
     }
@@ -295,7 +370,7 @@ impl Finder {
             let md = plain.then(|| with_md(&path));
             for path in std::iter::once(path).chain(md) {
                 // Out by its text: not even looked for.
-                if !path.starts_with(&self.top) {
+                if !path.starts_with(&self.bounds.top) {
                     continue;
                 }
                 if is_file(&path) {
@@ -309,32 +384,22 @@ impl Finder {
 
     /// `path`, unless its real file is out of what holds the note.
     fn held(&self, path: PathBuf) -> Result<PathBuf, Missing> {
-        match self.holds(&path) {
+        match self.bounds.holds(&path) {
             true => Ok(path),
             false => Err(Missing::Outside),
         }
-    }
-
-    /// Whether the real file at `path`, symbolic links followed, is in what holds the note.
-    fn holds(&self, path: &Path) -> bool {
-        std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&self.real))
     }
 
     /// Whether the file at `path`, there, may be shown from an image's address (`![](path)`):
     /// not out of the vault, or of the folder shown. With neither, nothing says what holds the
     /// note, and an address may lead beside its folder (`../images/sky.png`).
     pub fn shows(&self, path: &Path) -> bool {
-        self.bound == Bound::Folder || self.holds(path)
+        self.bounds.shows(path)
     }
 
     /// Why a file out of what holds the note is not shown.
     pub fn why_outside(&self) -> String {
-        let bound = match self.bound {
-            Bound::Vault => "the vault",
-            Bound::Shown => "the folder shown",
-            Bound::Folder => "the note's folder",
-        };
-        format!("Not shown: it is outside {bound}.")
+        self.bounds.why_outside()
     }
 
     /// The file of the folder searched whose path ends with `relative`, `.md` optional, in any
@@ -597,6 +662,48 @@ mod tests {
         let finder = Finder::within(&opened, None, &top);
         assert_eq!(finder.find("alias"), Ok(opened.join("alias.md")));
         assert_eq!(finder.find("leak"), Err(Missing::Outside));
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_s_file_is_refused_out_of_its_vault_even_when_it_is_not_there() {
+        use std::os::unix::fs::symlink;
+        let top = scratch("bounds");
+        let vault = top.join("v");
+        write(&vault.join("plans/root.md"));
+        write(&top.join("private/secret.md"));
+        symlink(top.join("private"), vault.join("away")).unwrap();
+        symlink(vault.join("plans"), vault.join("near")).unwrap();
+        let out = [
+            "away/secret.md",
+            "away/gone.md",
+            "../private/secret.md",
+            "../gone.md",
+        ];
+        let within = [
+            "near/root.md",
+            "near/gone.md",
+            "gone/gone.md",
+            "plans/root.md",
+        ];
+        let refused = |bounds: &Bounds, file: &str| bounds.refuses(&vault.join(file));
+        // Without a vault nor a folder shown, nothing says what holds the canvas.
+        let alone = Bounds::new(&vault, None);
+        for file in out.iter().chain(&within) {
+            assert_eq!(refused(&alone, file), None, "{file}");
+        }
+        let shown = Bounds::new(&vault, Some(&vault));
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        let held = Bounds::new(&vault, Some(&top));
+        for (bounds, why) in [(&shown, "the folder shown"), (&held, "the vault")] {
+            let why = format!("Not shown: it is outside {why}.");
+            for file in out {
+                assert_eq!(refused(bounds, file).as_ref(), Some(&why), "{file}");
+            }
+            for file in within {
+                assert_eq!(refused(bounds, file), None, "{file}");
+            }
+        }
         std::fs::remove_dir_all(top).unwrap();
     }
 

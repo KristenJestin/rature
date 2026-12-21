@@ -26,7 +26,8 @@
 //! (`rature FILE --show IDS`) are framed, the camera moving there.
 //!
 //! A file card shows its file as [`crate::canvas_files`] reads it, off the main thread: a
-//! Markdown file's heading, or its icon and name; in red when it is not there. The folders of
+//! Markdown file's heading, or its icon and name; in red when it is not there, or refused, its
+//! real place out of the vault ([`wikilink::Bounds`]): neither read nor watched then. The folders of
 //! those files are watched, and a file read again when it changes. A link card shows its
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
 //! back returning to the board; the address by the desktop, as a link of a page is. A Ctrl-click
@@ -98,7 +99,7 @@ use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::tree::TreeFile;
-use crate::{formats, icons, timing, watch};
+use crate::{formats, icons, timing, watch, wikilink};
 
 /// The closest and the furthest the camera goes.
 pub const MIN_ZOOM: f32 = 0.1;
@@ -633,6 +634,16 @@ pub struct Card {
     pub caption: Option<String>,
 }
 
+impl Card {
+    /// The file it shows: a file card's, or a group's background.
+    fn shows(&self) -> Option<&PathBuf> {
+        match &self.kind {
+            CardKind::File(file) => file.path.as_ref(),
+            _ => self.background.as_ref(),
+        }
+    }
+}
+
 /// A canvas file, read off the main thread and ready to draw.
 #[derive(Clone)]
 pub struct CanvasFile {
@@ -648,6 +659,11 @@ pub struct CanvasFile {
     /// What its file cards' paths start from: the vault's root, else the canvas's folder; none
     /// without a folder.
     pub root: Option<model::CardRoot>,
+    /// What the files its cards show may not lead out of; none without a folder.
+    pub bounds: Option<wikilink::Bounds>,
+    /// The files its file cards and its groups' backgrounds show, and why each is refused, when
+    /// it is: its real place is out of `bounds`.
+    pub refusals: HashMap<PathBuf, Option<String>>,
     /// The pen's strokes, in the order they were drawn, their outlines worked out.
     pub strokes: Vec<Ink>,
 }
@@ -672,7 +688,19 @@ impl CanvasFile {
     /// root is looked for on disk. `None` when it is not JSON:
     /// it is shown as code then. A canvas otherwise wrong (a duplicate id, an edge to nowhere)
     /// is shown as far as it could be read. Slow on a large canvas: call it off the main thread.
+    #[cfg(test)]
     pub fn read(text: &str, ink: &str, folder: Option<&Path>) -> Option<Self> {
+        Self::read_beside(text, ink, folder, None)
+    }
+
+    /// As a canvas is read beside the folder `shown`: outside a vault, what its cards show may
+    /// not lead out of it, as what a page embeds may not.
+    pub fn read_beside(
+        text: &str,
+        ink: &str,
+        folder: Option<&Path>,
+        shown: Option<&Path>,
+    ) -> Option<Self> {
         let canvas = Canvas::read(text);
         if canvas
             .problems()
@@ -696,12 +724,21 @@ impl CanvasFile {
             .enumerate()
             .filter_map(|(index, node)| {
                 card(index, node, root.as_ref(), |text| {
-                    document::parse(text, ink, folder)
+                    document::parse_card(text, ink, folder, shown)
                 })
             })
             .collect();
         // Stable: each kind keeps the canvas's order.
         cards.sort_by_key(|card| !matches!(card.kind, CardKind::Group));
+        let bounds = folder.map(|folder| wikilink::Bounds::new(folder, shown));
+        let mut refusals = HashMap::new();
+        if let Some(bounds) = &bounds {
+            for path in cards.iter().filter_map(Card::shows) {
+                refusals
+                    .entry(path.clone())
+                    .or_insert_with(|| bounds.refuses(path));
+            }
+        }
         let edges = lines(&canvas, &node_rects(&canvas));
         let strokes = canvas_pen::inks(&canvas, &[]);
         // The curves too: one may bulge out of its cards.
@@ -717,8 +754,15 @@ impl CanvasFile {
             all,
             edges,
             root,
+            bounds,
+            refusals,
             strokes,
         })
+    }
+
+    /// The folder shown beside the reader, when it holds the canvas.
+    pub fn shown(&self) -> Option<&Path> {
+        self.bounds.as_ref()?.shown()
     }
 
     /// The edges of `canvas`, the canvas being edited, laid on the cards where they are now:
@@ -1143,6 +1187,8 @@ impl Glide {
 #[derive(Default)]
 struct Files {
     previews: HashMap<PathBuf, Shown>,
+    /// Why each file refused is, out of what holds the canvas: neither read nor watched.
+    refused: HashMap<PathBuf, String>,
     /// The SVGs shown, drawn off the main thread at the size they are seen at once the board
     /// rests, by path.
     sharp: HashMap<PathBuf, Sharp>,
@@ -1226,6 +1272,56 @@ impl Files {
         drawn(shown.preview.as_ref()).map(|(_, image)| image)
     }
 
+    /// Why a group's background image is refused, when it is.
+    fn background_refused(&self, card: &Card) -> Option<&str> {
+        self.refused
+            .get(card.background.as_deref()?)
+            .map(String::as_str)
+    }
+
+    /// What the canvas read again says of the files its cards show: those refused, and those no
+    /// longer, to be read then.
+    fn judge(&mut self, refusals: &HashMap<PathBuf, Option<String>>) {
+        for (path, why) in refusals {
+            match why {
+                Some(why) => {
+                    self.refused.insert(path.clone(), why.clone());
+                }
+                None if self.refused.remove(path).is_some() => {
+                    self.previews.remove(path);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Shows the file at `path` as refused, without reading it; what was read of it before, or is
+    /// being read, is let go of.
+    fn refuse(&mut self, path: &Path) {
+        let Some(why) = self.refused.get(path) else {
+            return;
+        };
+        let shown = Shown {
+            preview: Some(Preview::Refused(why.clone())),
+            // No read has this number: one under way is not put in place.
+            asked: 0,
+        };
+        self.previews.insert(path.to_path_buf(), shown);
+        self.forget(path);
+    }
+
+    /// The folders watched for the files `cards` show: none for a file refused.
+    fn folders(&self, cards: &[Card]) -> HashSet<PathBuf> {
+        cards
+            .iter()
+            .filter_map(Card::shows)
+            .filter(|path| !self.refused.contains_key(*path))
+            .filter_map(|path| path.parent())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     /// Marks `paths` as asked for by a new read, whose number it returns: what a read asked for
     /// before brings is then not put in place.
     fn ask(&mut self, paths: &[PathBuf]) -> u64 {
@@ -1264,6 +1360,10 @@ impl Files {
                 preview = Preview::Unread(why);
             }
             let new = drawn(Some(&preview)).map(|(_, image)| image.id());
+            match &preview {
+                Preview::Refused(why) => self.refused.insert(path.clone(), why.clone()),
+                _ => self.refused.remove(&path),
+            };
             if let Some(shown) = self.previews.get_mut(&path) {
                 shown.preview = Some(preview);
             }
@@ -1610,6 +1710,7 @@ impl CanvasView {
         // its path all the same.
         self.pen.forget(&was.strokes, &self.file.strokes);
         self.find.refresh(&self.file.cards);
+        self.files.judge(&self.file.refusals);
         let (before, after) = self.read_again(read, cx);
         if self.embedded {
             self.camera = self.bounds.map(|bounds| self.framed(bounds));
@@ -2134,6 +2235,7 @@ impl CanvasView {
                 (ctx.size(1.), label),
                 zoom,
                 self.files.background(card),
+                self.files.background_refused(card),
                 sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
                 self.line,
                 p,
@@ -2282,7 +2384,7 @@ impl CanvasView {
             })),
             (None, _) if file.path.is_none() => out.push(said("This card names no file.".into())),
             (Some(Preview::Folder), _) => out.push(said("A folder, not a file.".into())),
-            (Some(Preview::Unread(why)), _) => out.push(said(why.clone())),
+            (Some(Preview::Refused(why) | Preview::Unread(why)), _) => out.push(said(why.clone())),
             (Some(Preview::Other | Preview::Markdown(_) | Preview::Image(..)), _) | (None, _) => {}
         }
         out
@@ -2306,7 +2408,9 @@ impl CanvasView {
         };
         let kind = file.path.as_deref().map_or(Icon::File, formats::file_icon);
         let ink = if broken { p.fail } else { p.mute };
+        let refused = matches!(self.preview(file), Some(Preview::Refused(_)));
         let name = match (broken, missing_heading) {
+            (true, _) if refused => format!("{}: not shown", card.title),
             (true, _) => format!("{}: not found", card.title),
             (false, true) => format!("{}: no such heading, all of it shown", card.title),
             _ => card.title.clone(),
@@ -2362,6 +2466,7 @@ impl CanvasView {
                 label,
                 camera.zoom,
                 None,
+                self.files.background_refused(card),
                 sketch,
                 self.line,
                 p,
@@ -4223,14 +4328,16 @@ impl CanvasView {
         if read.is_empty() {
             return;
         }
-        let (ink, folder) = (
+        let (ink, folder, shown) = (
             render::ink(cx),
             self.edits.path.parent().map(Path::to_path_buf),
+            self.file.shown().map(Path::to_path_buf),
         );
         let work = cx.background_executor().spawn(async move {
             read.into_iter()
                 .map(|(id, text)| {
-                    let doc = document::parse(&text, &ink, folder.as_deref());
+                    let doc =
+                        document::parse_card(&text, &ink, folder.as_deref(), shown.as_deref());
                     let summary = canvas_text::summary(&doc);
                     (id, Arc::new(doc), summary)
                 })
@@ -5166,7 +5273,8 @@ fn dressed<E: Styled + ParentElement>(
 /// it when it is drawn, from the bytes read and checked; its label in `label`'s text size, at
 /// the place its line has from the group's top in the canvas's pixels
 /// ([`canvas_text::label_rows`]), cut by "…" at the group's width, drawn only where it has a
-/// place and is legible; outlined in its colour, or `outline` without one, by hand when `sketch`
+/// place and is legible; why its background is `refused`, when it is, in red at its foot, where
+/// legible; outlined in its colour, or `outline` without one, by hand when `sketch`
 /// draws it, from the shapes kept with it.
 #[allow(clippy::too_many_arguments)]
 fn group(
@@ -5176,6 +5284,7 @@ fn group(
     (label, row): (Pixels, Option<f32>),
     zoom: f32,
     background: Option<&Arc<Image>>,
+    refused: Option<&str>,
     sketch: Option<(&CardSketch, &Sketches)>,
     outline: Hsla,
     p: &Palette,
@@ -5200,7 +5309,23 @@ fn group(
         .size_full()
         .overflow_hidden();
     let (inside, outline) = dressed(inside, look, sketch);
-    let row = row.filter(|_| f32::from(label) >= canvas_text::LEGIBLE);
+    let legible = f32::from(label) >= canvas_text::LEGIBLE;
+    let refused = refused.filter(|_| legible).map(|why| {
+        div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w_full()
+            .h(line)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(label)
+            .line_height(line)
+            .text_color(p.fail)
+            .child(format!("Background image. {why}"))
+    });
+    let row = row.filter(|_| legible);
     let title = row.map(|top| {
         div()
             .absolute()
@@ -5217,7 +5342,12 @@ fn group(
             .child(card.title.clone())
     });
     placed(div().id(("card", card.index)), area)
-        .child(inside.children(background).children(outline))
+        .child(
+            inside
+                .children(background)
+                .children(refused)
+                .children(outline),
+        )
         .children(title)
         .into_any_element()
 }
@@ -6716,7 +6846,8 @@ impl CanvasView {
         self.files.preview(file)
     }
 
-    /// Whether `card` is a file card that leads nowhere: no file named, or none there.
+    /// Whether `card` is a file card that leads nowhere: no file named, none there, or one
+    /// refused.
     fn broken(&self, card: &Card) -> bool {
         match &card.kind {
             CardKind::File(file) if file.path.is_none() => true,
@@ -6893,7 +7024,7 @@ impl CanvasView {
     }
 
     /// The files the file cards show now: those not read yet are read, those no card shows any
-    /// more let go, and their folders watched.
+    /// more let go, and their folders watched; those refused neither read nor watched.
     fn want_files(&mut self, cx: &mut Context<Self>) {
         // In the canvas's order: the images read first are those the room is kept for.
         let mut wanted: HashSet<PathBuf> = HashSet::new();
@@ -6901,11 +7032,9 @@ impl CanvasView {
             .file
             .cards
             .iter()
-            .filter_map(|card| match &card.kind {
-                CardKind::File(file) => file.path.clone(),
-                _ => card.background.clone(),
-            })
-            .filter(|path| wanted.insert(path.clone()))
+            .filter_map(Card::shows)
+            .filter(|path| wanted.insert((*path).clone()))
+            .cloned()
             .collect();
         let files = &mut self.files;
         files.previews.retain(|path, _| wanted.contains(path));
@@ -6920,23 +7049,26 @@ impl CanvasView {
         for path in &gone {
             files.forget(path);
         }
+        for path in &ordered {
+            files.refuse(path);
+        }
         let new: Vec<PathBuf> = ordered
             .into_iter()
             .filter(|path| !files.previews.contains_key(path))
             .collect();
-        if files.watch.is_none() && !wanted.is_empty() {
-            files.watch = watch_files(cx);
-        }
-        if let Some((folders, ..)) = &mut files.watch {
-            let parents = wanted
-                .iter()
-                .filter_map(|path| path.parent())
-                .filter(|folder| !folder.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .collect();
-            folders.set(parents);
-        }
+        self.watch_folders(cx);
         self.read_files(new, cx);
+    }
+
+    /// Watches the folders of the files the cards show, and no other.
+    fn watch_folders(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.files.folders(&self.file.cards);
+        if self.files.watch.is_none() && !wanted.is_empty() {
+            self.files.watch = watch_files(cx);
+        }
+        if let Some((folders, ..)) = &mut self.files.watch {
+            folders.set(wanted);
+        }
     }
 
     /// Reads `paths` off the main thread, one after the other, each put in place as soon as it
@@ -6947,10 +7079,10 @@ impl CanvasView {
             return;
         }
         let asked = self.files.ask(&paths);
-        let ink = render::ink(cx);
+        let (ink, bounds) = (render::ink(cx), self.file.bounds.clone());
         let (send, mut read) = futures::channel::mpsc::channel(READ_AHEAD);
         cx.background_executor()
-            .spawn(read_each(paths, ink, send))
+            .spawn(read_each(paths, ink, bounds, send))
             .detach();
         cx.spawn(async move |this, cx| {
             while let Some(first) = read.next().await {
@@ -6976,7 +7108,14 @@ impl CanvasView {
             true => EMBEDDED_ROOM,
             false => document::IMAGES_MOST,
         };
+        // A link on the way to one leads elsewhere since: refused now, or no longer.
+        let judged = read.iter().any(|(path, preview)| {
+            matches!(preview, Preview::Refused(_)) != self.files.refused.contains_key(path)
+        });
         if self.files.put(asked, read, room) {
+            if judged {
+                self.watch_folders(cx);
+            }
             self.fill_drawn(cx);
             cx.notify();
         }
@@ -7020,6 +7159,11 @@ impl CanvasView {
                     toast(Toast::failure("This card names no file"), cx);
                     return true;
                 };
+                // As a wikilink refused opens nothing.
+                if let Some(Preview::Refused(why)) = self.preview(file) {
+                    toast(Toast::failure(format!("{}: {why}", card.title)), cx);
+                    return true;
+                }
                 let anchor = match self.preview(file) {
                     Some(Preview::Markdown(doc)) => {
                         canvas_files::section(doc, file.subpath.as_deref()).anchor
@@ -7079,7 +7223,7 @@ impl CanvasView {
 
     /// `paths` dropped at the canvas's point `at`: the images' sizes read off the main thread,
     /// then each a file card there; with `any`, each other file a file card too, else said left
-    /// out.
+    /// out. One its card would refuse, out of the vault, makes none.
     fn drop_files(
         &mut self,
         paths: &[PathBuf],
@@ -7105,32 +7249,42 @@ impl CanvasView {
         if images.is_empty() && files.is_empty() {
             return;
         }
-        let ink = render::ink(cx);
+        let (ink, bounds) = (render::ink(cx), self.file.bounds.clone());
         let work = cx.background_executor().spawn(async move {
-            images
+            let bounds = bounds.as_ref();
+            let read: Vec<(PathBuf, Preview)> = images
                 .into_iter()
                 .map(|path| {
-                    let preview = canvas_files::read(&path, &ink);
+                    let preview = canvas_files::read_within(&path, &ink, bounds);
                     (path, preview)
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            let files: Vec<(PathBuf, Option<String>)> = files
+                .into_iter()
+                .map(|path| {
+                    let why = bounds.and_then(|bounds| bounds.refuses(&path));
+                    (path, why)
+                })
+                .collect();
+            (read, files)
         });
         cx.spawn(async move |this, cx| {
-            let read = work.await;
+            let (read, files) = work.await;
             this.update(cx, |this, cx| this.drop_images(at, read, files, cx))
                 .ok();
         })
         .detach();
     }
 
-    /// Images dropped at the canvas's point `at`, read, and other `files`: a file card for each,
+    /// Images dropped at the canvas's point `at`, read, and other `files`, each with why it is
+    /// refused when it is, which is said: a file card for each other,
     /// written at once and selected, its path named by [`card_name`] from the canvas's
     /// [`model::CardRoot`]; an image it cannot show said.
     fn drop_images(
         &mut self,
         at: (f32, f32),
         read: Vec<(PathBuf, Preview)>,
-        files: Vec<PathBuf>,
+        files: Vec<(PathBuf, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
         // From the root the canvas was read with, as Obsidian names it.
@@ -7161,11 +7315,17 @@ impl CanvasView {
                 }
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
                 (Preview::Image(..), None) => unnamed.push(path),
-                (Preview::Unread(why), _) => refused.push((path, Some(why))),
+                (Preview::Refused(why) | Preview::Unread(why), _) => {
+                    refused.push((path, Some(why)))
+                }
                 _ => refused.push((path, None)),
             }
         }
-        for path in files {
+        for (path, why) in files {
+            if let Some(why) = why {
+                toast(Toast::failure(format!("{}: {why}", name(&path))), cx);
+                continue;
+            }
             match card_name(root.as_deref(), &path) {
                 Some(named) => images.push((named, None)),
                 None => unnamed.push(path),
@@ -7224,16 +7384,17 @@ fn card_name(root: Option<&Path>, path: &Path) -> Option<String> {
 /// How many files a card shows are read ahead of the board putting them in place.
 const READ_AHEAD: usize = 2;
 
-/// Reads `paths` as their cards show them, one after the other, each sent as soon as it is read:
-/// the first are drawn while the others are read. `send` holds a few at most, waiting for the
+/// Reads `paths` as their cards show them, those out of `bounds` refused, one after the other,
+/// each sent as soon as it is read: the first are drawn while the others are read. `send` holds a few at most, waiting for the
 /// board to take them: an image is held whole until then. Ends when the board lets go.
 async fn read_each(
     paths: Vec<PathBuf>,
     ink: String,
+    bounds: Option<wikilink::Bounds>,
     mut send: futures::channel::mpsc::Sender<(PathBuf, Preview)>,
 ) {
     for path in paths {
-        let preview = canvas_files::read(&path, &ink);
+        let preview = canvas_files::read_within(&path, &ink, bounds.as_ref());
         if send.send((path, preview)).await.is_err() {
             break;
         }
@@ -9048,7 +9209,8 @@ mod tests {
             })
             .collect();
         let (send, mut read) = futures::channel::mpsc::channel(super::READ_AHEAD);
-        let mut work = std::pin::pin!(super::read_each(paths.clone(), "#000000".into(), send));
+        let ink = "#000000".to_string();
+        let mut work = std::pin::pin!(super::read_each(paths.clone(), ink, None, send));
         let mut cx = Context::from_waker(Waker::noop());
         // Not taken yet: it waits, a few files read ahead, before reading them all.
         assert!(work.as_mut().poll(&mut cx).is_pending());
@@ -11658,6 +11820,290 @@ mod link_tests {
             body("    fn click_markdown(&mut self,")
                 .contains("followed(self.clicked_link.take(), event.modifiers())")
         );
+    }
+}
+
+/// What a canvas's cards show of files out of its vault, or without one of the folder shown, on
+/// GPUI's test platform: refused, neither read nor watched.
+#[cfg(test)]
+mod bounds_tests {
+    use super::{CanvasFile, CanvasView, CardKind};
+    use crate::canvas_files::Preview;
+    use crate::config::Config;
+    use crate::document::{self, Block, Document, Draw};
+    use crate::embed::Embedded;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, WeakEntity};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    const INK: &str = "#000000";
+
+    /// An image, whatever its name: it is drawn by its content.
+    const PICTURE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+
+    /// Cards and backgrounds that lead out of the garden, by a link to a file, through a link to
+    /// a folder and by their path, there or not; and those that stay in it, by a link too.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g-leak","type":"group","background":"back.png","x":0,"y":0,"width":90,"height":90},
+        {"id":"g-near","type":"group","background":"front.png","x":100,"y":0,"width":90,"height":90},
+        {"id":"f-leak","type":"file","file":"leak.png","x":0,"y":100,"width":90,"height":90},
+        {"id":"f-away","type":"file","file":"away/a.md","x":100,"y":100,"width":90,"height":90},
+        {"id":"f-up","type":"file","file":"../private/a.md","x":200,"y":100,"width":90,"height":90},
+        {"id":"f-gone","type":"file","file":"away/gone.md","x":300,"y":100,"width":90,"height":90},
+        {"id":"f-near","type":"file","file":"near.png","x":400,"y":100,"width":90,"height":90},
+        {"id":"f-in","type":"file","file":"plans/a.md","x":500,"y":100,"width":90,"height":90},
+        {"id":"t-out","type":"text","text":"![](../outside.png)","x":0,"y":200,"width":90,"height":90},
+        {"id":"t-leak","type":"text","text":"![](leak.png)","x":100,"y":200,"width":90,"height":90},
+        {"id":"t-near","type":"text","text":"![](near.png)","x":200,"y":200,"width":90,"height":90}
+    ],"edges":[]}"##;
+
+    /// A folder of its own, removed after the test: `garden/`, a vault or not, with `BOARD` as
+    /// `board.canvas`, embedded by `page.md`; beside it, `private/` and `outside.png`.
+    struct Place(PathBuf);
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Place {
+        fn new(name: &str, vault: bool) -> Self {
+            let folder = format!("rature-bounds-{name}-{vault}-{}", std::process::id());
+            let top = std::env::temp_dir().join(folder);
+            let _ = fs::remove_dir_all(&top);
+            let (garden, private) = (top.join("garden"), top.join("private"));
+            for folder in [&garden.join("plans"), &private] {
+                fs::create_dir_all(folder).unwrap();
+                fs::write(folder.join("a.md"), "# A\n").unwrap();
+                fs::write(folder.join("a.png"), PICTURE).unwrap();
+            }
+            if vault {
+                fs::create_dir_all(garden.join(".obsidian")).unwrap();
+            }
+            fs::write(top.join("outside.png"), PICTURE).unwrap();
+            for (file, link) in [
+                (private.join("a.png"), "leak.png"),
+                (private.join("a.png"), "back.png"),
+                (private.clone(), "away"),
+                (garden.join("plans/a.png"), "near.png"),
+                (garden.join("plans/a.png"), "front.png"),
+            ] {
+                symlink(file, garden.join(link)).unwrap();
+            }
+            fs::write(garden.join("board.canvas"), BOARD).unwrap();
+            fs::write(garden.join("page.md"), "![[board.canvas]]\n").unwrap();
+            Self(top)
+        }
+
+        fn garden(&self) -> PathBuf {
+            self.0.join("garden")
+        }
+
+        /// The canvas, as the reader reads it with `garden` shown.
+        fn canvas(&self) -> Arc<CanvasFile> {
+            let garden = self.garden();
+            let file = CanvasFile::read_beside(BOARD, INK, Some(&garden), Some(&garden));
+            Arc::new(file.expect("a canvas"))
+        }
+
+        /// The canvas, as `page.md` embeds it.
+        fn embedded(&self) -> Arc<CanvasFile> {
+            let garden = self.garden();
+            let page = garden.join("page.md");
+            let doc = document::parse_page("![[board.canvas]]\n", INK, &page, Some(&garden));
+            let Block::Embed(embed) = &doc.blocks[0] else {
+                panic!("not an embed")
+            };
+            let Embedded::Canvas { file, .. } = &embed.shown else {
+                panic!("not a canvas")
+            };
+            file.clone()
+        }
+    }
+
+    /// Why what leads out is refused, in a vault and without one.
+    fn why(vault: bool) -> &'static str {
+        match vault {
+            true => "Not shown: it is outside the vault.",
+            false => "Not shown: it is outside the folder shown.",
+        }
+    }
+
+    /// The board of `file`, its cards' files read.
+    fn board(
+        place: &Place,
+        file: Arc<CanvasFile>,
+        embedded: bool,
+        cx: &mut TestAppContext,
+    ) -> Entity<CanvasView> {
+        // The folders are watched on a thread of the system's.
+        cx.executor().allow_parking();
+        let path = place.garden().join("board.canvas");
+        let view = cx.update(|cx| {
+            if !cx.has_global::<Config>() {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+            }
+            let reader = WeakEntity::new_invalid();
+            cx.new(|cx| match embedded {
+                true => CanvasView::embedded(file, path, reader, cx),
+                false => CanvasView::new(file, None, path, reader, cx),
+            })
+        });
+        cx.run_until_parked();
+        view
+    }
+
+    /// What the board has of the file `name` of the garden: why it is refused, or none once it is
+    /// read and shown. A file refused was never asked to be read.
+    fn refused(view: &CanvasView, place: &Place, name: &str) -> Option<String> {
+        let path = crate::canvas::resolve(&place.garden(), name);
+        let shown = &view.files.previews[&path];
+        match shown.preview.as_ref().expect("not read") {
+            Preview::Refused(why) => {
+                assert_eq!(shown.asked, 0, "{name} was read");
+                Some(why.clone())
+            }
+            Preview::Image(..) | Preview::Markdown(_) => None,
+            _ => panic!("{name} is not shown"),
+        }
+    }
+
+    /// The folders the board watches are the garden's own.
+    fn watches_the_garden_alone(view: &CanvasView, place: &Place) {
+        let garden = place.garden();
+        let (folders, ..) = view.files.watch.as_ref().expect("no watch");
+        let own = HashSet::from([garden.join("plans"), garden]);
+        assert_eq!(*folders.watched(), own);
+    }
+
+    fn file_cards_are_held(view: &CanvasView, place: &Place, vault: bool) {
+        for name in ["leak.png", "away/a.md", "../private/a.md", "away/gone.md"] {
+            assert_eq!(refused(view, place, name).as_deref(), Some(why(vault)));
+        }
+        for name in ["near.png", "plans/a.md"] {
+            assert_eq!(refused(view, place, name), None);
+        }
+        // Drawn in red, or as any card is.
+        for card in &view.file.cards {
+            if let CardKind::File(_) = card.kind {
+                let held = ["f-near", "f-in"].contains(&card.id.as_str());
+                assert_eq!(view.broken(card), !held, "{}", card.id);
+            }
+        }
+        watches_the_garden_alone(view, place);
+    }
+
+    fn backgrounds_are_held(view: &CanvasView, place: &Place, vault: bool) {
+        assert_eq!(
+            refused(view, place, "back.png").as_deref(),
+            Some(why(vault))
+        );
+        assert_eq!(refused(view, place, "front.png"), None);
+        let card = |id: &str| {
+            let mut cards = view.file.cards.iter();
+            cards.find(|card| card.id == id).expect("no such card")
+        };
+        let (leak, near) = (card("g-leak"), card("g-near"));
+        assert!(view.files.background(leak).is_none());
+        assert_eq!(view.files.background_refused(leak), Some(why(vault)));
+        assert!(view.files.background(near).is_some());
+        assert_eq!(view.files.background_refused(near), None);
+        watches_the_garden_alone(view, place);
+    }
+
+    #[gpui_kit::test]
+    fn a_file_card_out_of_the_vault_is_refused_and_one_inside_shown(cx: &mut TestAppContext) {
+        for vault in [true, false] {
+            let place = Place::new("file", vault);
+            let view = board(&place, place.canvas(), false, cx);
+            view.read_with(cx, |view, _| file_cards_are_held(view, &place, vault));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_group_background_out_of_the_vault_is_refused_and_one_inside_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        for vault in [true, false] {
+            let place = Place::new("background", vault);
+            let view = board(&place, place.canvas(), false, cx);
+            view.read_with(cx, |view, _| backgrounds_are_held(view, &place, vault));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_embedded_in_a_note_refuses_the_same_files(cx: &mut TestAppContext) {
+        for vault in [true, false] {
+            let place = Place::new("embedded", vault);
+            let file = place.embedded();
+            text_cards_are_held(&file, vault);
+            let view = board(&place, file, true, cx);
+            view.read_with(cx, |view, _| {
+                file_cards_are_held(view, &place, vault);
+                backgrounds_are_held(view, &place, vault);
+            });
+        }
+    }
+
+    /// Why the image the text card `doc` is, alone, is refused; none when it is drawn.
+    fn image_refused(doc: &Document) -> Option<&str> {
+        let images = document::block_images(&doc.blocks[0]);
+        match &images[0].file.expect("no file").draw {
+            Draw::Refused(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    fn text_cards_are_held(file: &CanvasFile, vault: bool) {
+        let mut seen = 0;
+        for card in &file.cards {
+            if let CardKind::Text(doc) = &card.kind {
+                let expected = (card.id != "t-near").then(|| why(vault));
+                assert_eq!(image_refused(doc), expected, "{}", card.id);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3);
+    }
+
+    #[test]
+    fn a_text_card_s_image_out_of_the_vault_is_refused_as_a_note_s_is() {
+        for vault in [true, false] {
+            let place = Place::new("text", vault);
+            text_cards_are_held(&place.canvas(), vault);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_link_led_out_of_the_vault_later_is_refused_when_read_again(cx: &mut TestAppContext) {
+        let place = Place::new("later", true);
+        let view = board(&place, place.canvas(), false, cx);
+        let near = place.garden().join("near.png");
+        let lead = |to: PathBuf| {
+            fs::remove_file(&near).unwrap();
+            symlink(to, &near).unwrap();
+        };
+        let preview = |view: &CanvasView, path: &Path| view.files.previews[path].preview.clone();
+        lead(place.0.join("private/a.png"));
+        view.update(cx, |view, cx| view.files_touched(vec![near.clone()], cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(matches!(preview(view, &near), Some(Preview::Refused(_))));
+        });
+        // Led back inside, and the canvas read again: shown again.
+        lead(place.garden().join("plans/a.png"));
+        let again = place.canvas();
+        view.update(cx, |view, cx| view.set_file(again, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(matches!(preview(view, &near), Some(Preview::Image(..))));
+        });
     }
 }
 

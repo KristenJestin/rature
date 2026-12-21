@@ -2815,3 +2815,90 @@ fn a_canvas_reached_through_a_link_from_a_vault_is_in_that_vault() {
     // From the vault the path names, as the window opened there finds it: sized as an image.
     assert_eq!(rect(&card), [0, 600, 400, 200]);
 }
+
+/// A file card and a group's background through a link to a file outside `work`, and the same
+/// through a link to one inside it.
+const LINKED: &str = r#"{"nodes":[{"id":"g1","type":"group","background":"leak.svg","x":0,"y":0,"width":100,"height":100},{"id":"g2","type":"group","background":"near.svg","x":200,"y":0,"width":100,"height":100},{"id":"f1","type":"file","file":"leak.svg","x":0,"y":200,"width":100,"height":100},{"id":"f2","type":"file","file":"near.svg","x":200,"y":200,"width":100,"height":100}],"edges":[]}"#;
+
+/// `LINKED` in `work`, a vault or not.
+fn linked(name: &str, vault: bool) -> Place {
+    let place = Place::new(name);
+    if vault {
+        place.write("work/.obsidian/app.json", "{}");
+    }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+    for (file, link) in [
+        ("elsewhere/a.svg", "leak.svg"),
+        ("work/photos/a.svg", "near.svg"),
+    ] {
+        let file = place.write(file, svg);
+        std::os::unix::fs::symlink(file, place.work().join(link)).unwrap();
+    }
+    place.write("work/a.canvas", LINKED);
+    place
+}
+
+/// The `problems` of what a command printed.
+fn problems(output: &Value) -> Vec<&str> {
+    let list = output.get("problems").and_then(Value::as_array);
+    list.into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn read_names_the_cards_whose_file_is_outside_the_vault() {
+    let place = linked("outside-read", true);
+    let output = place.read("a.canvas", &[]);
+    assert_eq!(ids(&output["nodes"]), ["g1", "g2", "f1", "f2"]);
+    let said = problems(&output);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("group g1 "), "{said:?}");
+    assert!(said[1].contains("file card f1 "), "{said:?}");
+    for said in said {
+        assert!(said.contains("it is outside the vault"), "{said}");
+    }
+    // Of the cards asked for only.
+    let output = place.read("a.canvas", &["--ids", "f2,g2"]);
+    assert!(output.get("problems").is_none(), "{output}");
+    // Without a vault, no folder shown says what holds the canvas.
+    let output = linked("outside-none", false).read("a.canvas", &[]);
+    assert!(output.get("problems").is_none(), "{output}");
+}
+
+#[test]
+fn edit_names_the_cards_it_changes_whose_file_is_outside_the_vault_and_never_reads_it() {
+    let place = linked("outside-edit", true);
+    // Named like a canvas that has flaws, it is changed all the same.
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "ref": "out", "type": "file", "file": "leak.svg", "x": 0, "y": 600},
+            {"op": "add_node", "ref": "in", "type": "file", "file": "near.svg", "x": 600, "y": 600},
+            {"op": "update_node", "id": "g1", "y": 10}
+        ]),
+    );
+    let (out, within) = (created(&output, "out"), created(&output, "in"));
+    let said = problems(&output);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("group g1 "), "{said:?}");
+    assert!(said[1].contains(&format!("file card {out} ")), "{said:?}");
+    let nodes = place.canvas("a.canvas")["nodes"].clone();
+    // Its size is not read from the file: a file card's own.
+    assert_eq!(rect(by_id(&nodes, out)), [0, 600, 400, 400]);
+    assert_eq!(rect(by_id(&nodes, within)), [600, 600, 400, 200]);
+    // Nor does it take the caption of an image, which the window would not draw.
+    let refused = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f1", "rature-caption": "Out"}]),
+        "invalid",
+    );
+    assert!(refused.contains("it is outside the vault"), "{refused}");
+    // A change that names none of them says nothing of them.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f2", "x": 300}]),
+    );
+    assert!(output.get("problems").is_none(), "{output}");
+}

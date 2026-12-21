@@ -233,7 +233,18 @@ pub fn block_spans(source: &str) -> Vec<Range<usize>> {
 /// embedded (a canvas's card). It is slow on a long file (formulas, disk): call it off the main
 /// thread.
 pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
-    read(source, ink, folder, None)
+    read(source, ink, folder, None, None)
+}
+
+/// Reads the text of a canvas's card as [`parse`] does, beside the folder `shown`: outside a
+/// vault, its images may not lead out of it, as a page's may not.
+pub fn parse_card(
+    source: &str,
+    ink: &str,
+    folder: Option<&Path>,
+    shown: Option<&Path>,
+) -> Document {
+    read(source, ink, folder, shown, None)
 }
 
 /// Reads the page at `path`, whose text is `source`, as [`parse`] does, beside the folder `shown`
@@ -242,7 +253,7 @@ pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
 /// embeds: call it off the main thread.
 pub fn parse_page(source: &str, ink: &str, path: &Path, shown: Option<&Path>) -> Document {
     let page = Page::new(path, shown);
-    let mut doc = read(source, ink, path.parent(), Some(&page));
+    let mut doc = read(source, ink, path.parent(), shown, Some(&page));
     doc.embedded = page.watched();
     doc
 }
@@ -250,10 +261,17 @@ pub fn parse_page(source: &str, ink: &str, path: &Path, shown: Option<&Path>) ->
 /// A note at `path` embedded in a page, within what `page` has read of it so far: its embeds
 /// read in turn, and its links lead where they lead from its own folder.
 pub(crate) fn parse_embedded(source: &str, ink: &str, path: &Path, page: &Page) -> Document {
-    read(source, ink, path.parent(), Some(page))
+    let shown = page.shown.as_deref();
+    read(source, ink, path.parent(), shown, Some(page))
 }
 
-fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> Document {
+fn read(
+    source: &str,
+    ink: &str,
+    folder: Option<&Path>,
+    shown: Option<&Path>,
+    page: Option<&Page>,
+) -> Document {
     let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
     let nodes = root.children().map(Vec::as_slice).unwrap_or_default();
     let mut definitions = HashMap::new();
@@ -296,6 +314,7 @@ fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> 
     }
     if let Some(folder) = folder {
         let mut links = Links::new(folder.to_path_buf(), doc.anchors.keys().cloned().collect());
+        links.shown = shown.map(Path::to_path_buf);
         if let Some(page) = page {
             links = links.within(page, ink);
         }
@@ -827,6 +846,8 @@ pub struct Links {
     shared: Rc<embed::Shared>,
     /// What finds a wikilink's file, made when one is first looked for.
     finder: OnceCell<Finder>,
+    /// The folder shown beside the reader, which nothing leads out of outside a vault.
+    shown: Option<PathBuf>,
     /// A page's ([`parse_page`]): what it embeds is read, and a wikilink's name looked for in
     /// the folder shown.
     page: Option<Page>,
@@ -846,6 +867,7 @@ impl Links {
             found: RefCell::default(),
             shared: Rc::new(embed::Shared::new()),
             finder: OnceCell::new(),
+            shown: None,
             page: None,
             ink: String::new(),
         }
@@ -864,7 +886,7 @@ impl Links {
 
     fn finder(&self) -> &Finder {
         self.finder.get_or_init(|| {
-            let shown = self.page.as_ref().and_then(|page| page.shown.as_deref());
+            let shown = self.shown.as_deref();
             Finder::new(&self.folder, shown)
         })
     }

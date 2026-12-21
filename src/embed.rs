@@ -5,7 +5,8 @@
 //! (#57), the canvas's own images bounded once it is drawn (#65). A page's embeds are bounded all
 //! together ([`MOST_FILES`], [`MOST_BYTES`], [`MOST_BOARDS`]); one embedded inside another no
 //! deeper than [`MOST_DEPTH`], and never one that holds it. One whose real file, symbolic links
-//! followed, is out of the vault is refused before it comes here ([`crate::wikilink::Finder`]).
+//! followed, is out of the vault is refused before it comes here ([`crate::wikilink::Finder`]);
+//! so is what the cards of a canvas embedded show ([`crate::wikilink::Bounds`]).
 //! What is not shown says why.
 
 use std::cell::{Cell, RefCell};
@@ -212,7 +213,8 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
     // Shown, never written back: a bad byte is shown replaced.
     let text = String::from_utf8_lossy(&bytes);
     if canvas {
-        return match CanvasFile::read(&text, ink, path.parent()) {
+        let shown = page.shown.as_deref();
+        return match CanvasFile::read_beside(&text, ink, path.parent(), shown) {
             Some(file) => {
                 let board = shared.boards.get();
                 shared.boards.set(board + 1);
