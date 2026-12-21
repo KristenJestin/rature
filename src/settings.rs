@@ -1,56 +1,219 @@
-//! The settings page: each key of `config.toml` with what it does, its default and a way back to
-//! it, changed where it is shown. A change is in use as soon as the file holds it: it is written
-//! off the main thread, as an edit of the file that keeps everything else (`config::write`). A
-//! value refused says why under its field and is not written. The bar's "Open" menu and `Ctrl-,`
-//! open it; `Esc` or "Back" leave it.
+//! The settings: a modal over the window, a bar of sections on its left, and on its right the
+//! section's settings as compact cards: each key of `config.toml` with what it does, its default
+//! and a way back to it. A change is in use as soon as the file holds it: it is written off the
+//! main thread, as an edit of the file that keeps everything else (`config::write`). A value
+//! refused says why in its card and is not written.
+//!
+//! ⚙ and `Ctrl-,` open it on its first section; `Esc`, the cross and a click outside close it.
+//! The bar has the keys first: up and down go from section to section, `Tab` into the settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::base::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::config::{self, Config, Key, Problem, Side, Theme, Value};
-use crate::kit::focus_frame;
+use crate::config::{self, Config, Key, Problem, Theme, Value};
+use crate::fonts::{self, Row};
+use crate::icons;
+use crate::kit::{focus_frame, focus_ring, settings_modal};
 use gpui_design_system::appearance;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::{
-    Button, Field, PageHeader, RadioChoices, Section, Switch, Type, enter, identity, palette, space,
+    Align, Button, Dropdown, Icon, Segmented, Switch, Type, enter, hoverable, icon, identity,
+    palette, presence_of, selectable, space,
 };
 
-actions!(settings, [Close]);
+actions!(
+    settings,
+    [
+        Close,
+        NextSection,
+        PreviousSection,
+        NextStop,
+        PreviousStop,
+        NextChoice,
+        PreviousChoice,
+        Activate,
+        NextFont,
+        PreviousFont,
+        CloseFonts
+    ]
+);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Close, Some("Settings"))]);
+    let (at, control, list) = (Some("Settings"), Some("SettingsControl"), Some("FontList"));
+    cx.bind_keys([
+        KeyBinding::new("escape", Close, at),
+        KeyBinding::new("down", NextSection, at),
+        KeyBinding::new("up", PreviousSection, at),
+        KeyBinding::new("tab", NextStop, at),
+        KeyBinding::new("shift-tab", PreviousStop, at),
+        // Over a field's own tab, which indents.
+        KeyBinding::new("tab", NextStop, Some("Settings > Input")),
+        KeyBinding::new("shift-tab", PreviousStop, Some("Settings > Input")),
+        KeyBinding::new("right", NextChoice, control),
+        KeyBinding::new("left", PreviousChoice, control),
+        KeyBinding::new("enter", Activate, control),
+        KeyBinding::new("space", Activate, control),
+        KeyBinding::new("down", NextFont, list),
+        KeyBinding::new("ctrl-n", NextFont, list),
+        KeyBinding::new("up", PreviousFont, list),
+        KeyBinding::new("ctrl-p", PreviousFont, list),
+        KeyBinding::new("escape", CloseFonts, list),
+        KeyBinding::new("tab", CloseFonts, Some("FontList > Input")),
+        KeyBinding::new("shift-tab", CloseFonts, Some("FontList > Input")),
+    ]);
 }
 
 pub enum SettingsEvent {
-    /// What was typed is written, or was there already: the page can go.
+    /// What was typed is written, or was there already: the modal can go.
     Closed,
 }
 
-/// The keys typed in a field, and the field's width.
-const TYPED: [(Key, f32); 5] = [
-    (Key::Font, 280.),
-    (Key::CodeFont, 280.),
-    (Key::FontSize, 96.),
-    (Key::TreeWidth, 96.),
-    (Key::Column, 96.),
-];
+/// A section of the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Look,
+    Layout,
+    Reading,
+    Canvas,
+}
+
+impl Group {
+    const ALL: [Group; 4] = [Group::Look, Group::Layout, Group::Reading, Group::Canvas];
+
+    fn name(self) -> &'static str {
+        match self {
+            Group::Look => "Look",
+            Group::Layout => "Layout",
+            Group::Reading => "Reading",
+            Group::Canvas => "Canvas",
+        }
+    }
+
+    fn sentence(self) -> &'static str {
+        match self {
+            Group::Look => "The window's colours and the text's fonts.",
+            Group::Layout => "Where things stand in the window.",
+            Group::Reading => "What a file read again shows, and how the window moves.",
+            Group::Canvas => "How a canvas is drawn.",
+        }
+    }
+
+    fn glyph(self) -> Icon {
+        match self {
+            Group::Look => icons::LOOK,
+            Group::Layout => icons::LAYOUT,
+            Group::Reading => icons::READING,
+            Group::Canvas => icons::CANVAS,
+        }
+    }
+
+    fn keys(self) -> &'static [Key] {
+        match self {
+            Group::Look => &[Key::Theme, Key::Font, Key::CodeFont, Key::FontSize],
+            Group::Layout => &[Key::Tree, Key::TreeWidth, Key::Column],
+            Group::Reading => &[Key::Changes, Key::Motion],
+            Group::Canvas => &[Key::CanvasGrid, Key::CanvasStyle],
+        }
+    }
+
+    /// The section holding `key`.
+    fn of(key: Key) -> Group {
+        Group::ALL
+            .into_iter()
+            .find(|group| group.keys().contains(&key))
+            .unwrap_or(Group::Look)
+    }
+
+    fn id(self, part: &str) -> ElementId {
+        let name = self.name().to_lowercase();
+        ElementId::Name(format!("settings-{part}-{name}").into())
+    }
+}
+
+/// How a key is changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Control {
+    /// One of a few words: each as the file holds it, and as it is shown.
+    Choice(&'static [(&'static str, &'static str)]),
+    Switch,
+    /// A number of pixels, typed.
+    Number,
+    /// A font installed, chosen in a list with a search.
+    Font,
+}
+
+fn control(key: Key) -> Control {
+    match key {
+        Key::Theme => {
+            Control::Choice(&[("desktop", "Desktop"), ("dark", "Dark"), ("light", "Light")])
+        }
+        Key::Tree => Control::Choice(&[("left", "Left"), ("right", "Right")]),
+        Key::CanvasGrid => {
+            Control::Choice(&[("dots", "Dots"), ("lines", "Lines"), ("none", "None")])
+        }
+        Key::CanvasStyle => Control::Choice(&[("clean", "Clean"), ("draw", "By hand")]),
+        Key::Changes | Key::Motion => Control::Switch,
+        Key::TreeWidth | Key::Column | Key::FontSize => Control::Number,
+        Key::Font | Key::CodeFont => Control::Font,
+    }
+}
+
+/// The keys typed in a field.
+const TYPED: [Key; 3] = [Key::FontSize, Key::TreeWidth, Key::Column];
+
+/// What `Tab` goes to, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// The bar of sections, and the modal itself.
+    Bar,
+    Control(Key),
+    /// The way back to the default, there only while the key is not at it.
+    Reset(Key),
+}
+
+/// The list of fonts opened last; kept as it closes, the time it fades out.
+struct FontList {
+    key: Key,
+    open: bool,
+    rows: Vec<Row>,
+    /// The row the keys are on, a font's.
+    at: usize,
+}
+
+/// The fixed-width fonts, once measured: those installed when Rature started, for all its windows.
+struct FixedWidth(Arc<HashSet<SharedString>>);
+
+impl Global for FixedWidth {}
 
 pub struct Settings {
+    /// The modal's, which the bar of sections shows as its own.
     focus: FocusHandle,
+    /// False once it is left: it fades out, then the window drops it.
+    open: bool,
+    group: Group,
     fields: Vec<(Key, Entity<InputState>)>,
+    controls: HashMap<Key, FocusHandle>,
+    resets: HashMap<Key, FocusHandle>,
     /// The config the fields last showed: a field is set again when its key changes elsewhere
     /// (the file edited by hand, a reset).
     shown: Config,
     /// Why the value asked for a key was not written, until another is.
     refused: HashMap<Key, SharedString>,
     /// The font families installed, once listed off the main thread.
-    fonts: Option<Arc<Vec<String>>>,
+    fonts: Option<Arc<Vec<SharedString>>>,
+    list: Option<FontList>,
+    search: Entity<InputState>,
+    scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
     _listing: Task<()>,
+    /// The fixed-width fonts being told, asked by the first list of the code's fonts.
+    measuring: Option<Task<()>>,
 }
 
 impl EventEmitter<SettingsEvent> for Settings {}
@@ -60,7 +223,7 @@ impl Settings {
         let config = cx.global::<Config>().clone();
         let mut fields = Vec::new();
         let mut subscriptions = Vec::new();
-        for (key, _) in TYPED {
+        for key in TYPED {
             let text = config.shown(key);
             let field = cx.new(|cx| {
                 let mut field = InputState::new(window, cx);
@@ -86,26 +249,57 @@ impl Settings {
             ));
             fields.push((key, field));
         }
+        let search = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Search the fonts installed");
+            follow_theme(&mut field, cx);
+            field
+        });
+        subscriptions.push(cx.subscribe_in(
+            &search,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.list_rows(cx),
+                InputEvent::PressEnter { .. } => this.pick_marked(window, cx),
+                // The keys went elsewhere (a click, a shortcut): the list goes, they stay there.
+                InputEvent::Blur => this.shut_list(cx),
+                InputEvent::Focus => {}
+            },
+        ));
         let text_system = cx.text_system().clone();
         let listing = cx.spawn(async move |this, cx| {
             let fonts = cx
                 .background_executor()
-                .spawn(async move { text_system.all_font_names() })
+                .spawn(async move { fonts::installed(&text_system) })
                 .await;
             this.update(cx, |this, cx| {
                 this.fonts = Some(Arc::new(fonts));
-                cx.notify();
+                // A list opened meanwhile was empty.
+                if let Some(FontList {
+                    key, open: true, ..
+                }) = this.list
+                {
+                    this.measure(key, cx);
+                    this.list_rows(cx);
+                }
             })
             .ok();
         });
         Self {
             focus: cx.focus_handle(),
+            open: true,
+            group: Group::Look,
             fields,
+            controls: Key::ALL.map(|key| (key, cx.focus_handle())).into(),
+            resets: Key::ALL.map(|key| (key, cx.focus_handle())).into(),
             shown: config,
             refused: HashMap::new(),
             fonts: None,
+            list: None,
+            search,
+            scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
             _listing: listing,
+            measuring: None,
         }
     }
 
@@ -121,7 +315,7 @@ impl Settings {
     }
 
     /// Writes `value` for `key`, unless the config holds it already: in use once the file holds
-    /// it, or refused with the reason under its field.
+    /// it, or refused with the reason in its card.
     fn ask(&mut self, key: Key, value: Value, cx: &mut Context<Self>) {
         if self.refused.remove(&key).is_some() {
             cx.notify();
@@ -161,8 +355,7 @@ impl Settings {
         if typed.trim() == cx.global::<Config>().shown(key) {
             return true;
         }
-        let fonts = self.fonts.clone();
-        match config::check(key, &typed, fonts.as_deref().map(Vec::as_slice)) {
+        match config::check(key, &typed) {
             Ok(value) => {
                 self.ask(key, value, cx);
                 true
@@ -175,21 +368,143 @@ impl Settings {
         }
     }
 
-    /// Every value typed and not yet asked for, asked for: `false` when one is refused.
-    pub fn commit_all(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut all = true;
-        for (key, _) in TYPED {
-            all &= self.commit(key, cx);
+    /// Every value typed and not yet asked for, asked for: the first one refused, if one is.
+    fn commit_all(&mut self, cx: &mut Context<Self>) -> Option<Key> {
+        let mut refused = None;
+        for key in TYPED {
+            if !self.commit(key, cx) {
+                refused = refused.or(Some(key));
+            }
         }
-        all
+        refused
     }
 
-    /// Leaves the page, once what was typed is written; a value refused keeps it open, its reason
-    /// under it.
-    fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_all(cx) {
+    /// Whether the modal can go, what was typed in it written: a value refused is shown with its
+    /// reason, whatever the section it is in, and keeps the modal open.
+    pub fn can_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.commit_all(cx) else {
+            return true;
+        };
+        self.group = Group::of(key);
+        self.go_to(Stop::Control(key), window, cx);
+        false
+    }
+
+    /// Left: what was typed and not refused is written, and the modal fades out.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.commit_all(cx);
+        self.shut_list(cx);
+        self.open = false;
+        cx.notify();
+    }
+
+    fn close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && self.can_leave(window, cx) {
             cx.emit(SettingsEvent::Closed);
         }
+    }
+
+    /// Shows the section `group`, the keys on the bar.
+    fn show(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        self.group = group;
+        self.go_to(Stop::Bar, window, cx);
+    }
+
+    fn move_section(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // From a setting, the keys are the setting's.
+        if self.stop(window, cx) != Stop::Bar {
+            return cx.propagate();
+        }
+        let at = Group::ALL.iter().position(|group| *group == self.group);
+        let at = crate::open_menu::moved(at.unwrap_or(0), Group::ALL.len(), forward);
+        self.show(Group::ALL[at], window, cx);
+    }
+
+    /// The stops of the section shown, in the order `Tab` goes to them.
+    fn stops(&self, cx: &App) -> Vec<Stop> {
+        let config = cx.global::<Config>();
+        let settings = self.group.keys().iter().flat_map(|key| {
+            let reset = (!config.is_default(*key)).then_some(Stop::Reset(*key));
+            std::iter::once(Stop::Control(*key)).chain(reset)
+        });
+        std::iter::once(Stop::Bar).chain(settings).collect()
+    }
+
+    fn handle(&self, stop: Stop, cx: &App) -> FocusHandle {
+        match stop {
+            Stop::Bar => self.focus.clone(),
+            Stop::Control(key) => match self.field(key) {
+                Some(field) => field.read(cx).focus_handle(cx),
+                None => self.controls[&key].clone(),
+            },
+            Stop::Reset(key) => self.resets[&key].clone(),
+        }
+    }
+
+    /// The stop that has the keys; the bar when none of the settings does.
+    fn stop(&self, window: &Window, cx: &App) -> Stop {
+        self.stops(cx)
+            .into_iter()
+            .find(|stop| self.handle(*stop, cx).is_focused(window))
+            .unwrap_or(Stop::Bar)
+    }
+
+    fn go_to(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.handle(stop, cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn move_stop(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (stops, now) = (self.stops(cx), self.stop(window, cx));
+        let at = stops.iter().position(|stop| *stop == now).unwrap_or(0);
+        let step = if forward { 1 } else { stops.len() - 1 };
+        self.go_to(stops[(at + step) % stops.len()], window, cx);
+    }
+
+    /// The choice beside the one chosen, asked for; a switch is on to the right, off to the left.
+    fn move_choice(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Stop::Control(key) = self.stop(window, cx) else {
+            return;
+        };
+        match control(key) {
+            Control::Choice(choices) => {
+                let at = chosen(key, choices, cx);
+                let at = crate::open_menu::moved(at, choices.len(), forward);
+                self.ask(key, Value::Text(choices[at].0.into()), cx);
+            }
+            Control::Switch => self.ask(key, Value::Switch(forward), cx),
+            Control::Number | Control::Font => {}
+        }
+    }
+
+    fn activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
+        match self.stop(window, cx) {
+            Stop::Reset(key) => self.reset(key, window, cx),
+            Stop::Control(key) => match control(key) {
+                Control::Switch => self.toggle(key, cx),
+                Control::Font => self.open_list(key, window, cx),
+                Control::Choice(_) | Control::Number => {}
+            },
+            Stop::Bar => {}
+        }
+    }
+
+    fn toggle(&mut self, key: Key, cx: &mut Context<Self>) {
+        let on = cx.global::<Config>().value(key) == Value::Switch(true);
+        self.ask(key, Value::Switch(!on), cx);
+    }
+
+    /// `key` back to its default, the keys on its control: the button goes.
+    fn reset(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Config::default();
+        if let Some(field) = self.field(key).cloned() {
+            field.update(cx, |field, cx| {
+                field.set_value(defaults.shown(key), window, cx)
+            });
+        }
+        self.ask(key, defaults.value(key), cx);
+        self.go_to(Stop::Control(key), window, cx);
     }
 
     /// The fields of the keys changed elsewhere since they were last shown, set again; a field
@@ -223,103 +538,431 @@ impl Settings {
         self.shown = config;
     }
 
-    /// The field of `key`: its control, the way back to its default, what it does and its default
-    /// under it, then why a value was refused.
-    fn row(
-        &self,
-        key: Key,
-        control: impl IntoElement,
-        warning: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Field {
-        let defaults = Config::default();
-        let this = cx.entity().downgrade();
-        let field = self.field(key).cloned();
-        let reset = Button::quiet(id(key, "reset"), "Reset")
-            .tooltip(format!("Back to {}", defaults.shown(key)))
-            .disabled(cx.global::<Config>().is_default(key))
-            .on_click(move |_, window, cx| {
-                let defaults = Config::default();
-                if let Some(field) = &field {
-                    field.update(cx, |field, cx| {
-                        field.set_value(defaults.shown(key), window, cx)
-                    });
-                }
-                this.update(cx, |this, cx| this.ask(key, defaults.value(key), cx))
-                    .ok();
-            });
-        let (label, line) = words(key);
-        Field::new(
-            id(key, ""),
-            label,
-            div()
-                .flex()
-                .items_start()
-                .gap(space::MD)
-                .child(control)
-                .child(reset),
-        )
-        .hint(format!("{line} Default: {}.", defaults.shown(key)))
-        .error(self.refused.get(&key).cloned())
-        .warning(warning)
+    fn list_open(&self, key: Key) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.open && list.key == key)
     }
 
-    fn typed(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Opens the list of the fonts for `key`, on the one in use, its search empty and typed in.
+    fn open_list(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.list = Some(FontList {
+            key,
+            open: true,
+            rows: Vec::new(),
+            at: 0,
+        });
+        self.measure(key, cx);
+        self.list_rows(cx);
+        let focus = self.search.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// The list goes, the keys left where they are.
+    fn shut_list(&mut self, cx: &mut Context<Self>) {
+        if let Some(list) = self.list.as_mut().filter(|list| list.open) {
+            list.open = false;
+            cx.notify();
+        }
+    }
+
+    /// The list goes, the keys back on the setting it was opened from.
+    fn close_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.list.as_ref().filter(|l| l.open).map(|l| l.key) {
+            self.shut_list(cx);
+            self.go_to(Stop::Control(key), window, cx);
+        }
+    }
+
+    /// Tells the fixed-width fonts for the code's list, off the main thread, once for the process:
+    /// the list shows meanwhile without them apart.
+    fn measure(&mut self, key: Key, cx: &mut Context<Self>) {
+        if key != Key::CodeFont || self.measuring.is_some() || cx.has_global::<FixedWidth>() {
+            return;
+        }
+        let Some(fonts) = self.fonts.clone() else {
+            return;
+        };
+        let text_system = cx.text_system().clone();
+        self.measuring = Some(cx.spawn(async move |this, cx| {
+            let fixed = cx
+                .background_executor()
+                .spawn(async move { fonts::fixed_width(&fonts, &text_system) })
+                .await;
+            this.update(cx, |this, cx| {
+                cx.set_global(FixedWidth(Arc::new(fixed)));
+                this.list_rows(cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// The rows of the list open worked out again, from what is searched: the first font found is
+    /// marked, or the one in use while nothing is searched.
+    fn list_rows(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().to_string();
+        let Some(list) = self.list.as_mut().filter(|list| list.open) else {
+            return;
+        };
+        let fixed = cx.try_global::<FixedWidth>().map(|fixed| &*fixed.0);
+        let families = self.fonts.as_deref().map_or(&[][..], Vec::as_slice);
+        list.rows = fonts::rows(families, fixed, list.key == Key::CodeFont, &query);
+        let used = cx.global::<Config>().shown(list.key);
+        let used = query.trim().is_empty().then_some(used.as_str());
+        list.at = fonts::row_of(&list.rows, used);
+        // From the top, its heading in sight, unless the font is further down.
+        let row = if list.at <= 1 { 0 } else { list.at };
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn move_font(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(list) = &mut self.list {
+            list.at = fonts::moved(&list.rows, list.at, forward);
+            let row = if list.at <= 1 { 0 } else { list.at };
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn pick_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let marked =
+            self.list
+                .as_ref()
+                .filter(|list| list.open)
+                .and_then(|l| match l.rows.get(l.at)? {
+                    Row::Font(name) => Some(name.clone()),
+                    Row::Heading(_) => None,
+                });
+        if let Some(name) = marked {
+            self.pick(name, window, cx);
+        }
+    }
+
+    fn pick(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.list.as_ref().map(|list| list.key) {
+            self.ask(key, Value::Text(name.to_string()), cx);
+            self.close_list(window, cx);
+        }
+    }
+
+    /// The rows of the list in sight, each font in its own face.
+    fn font_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx);
-        let (Some(field), Some((_, width))) =
-            (self.field(key), TYPED.iter().find(|(at, _)| *at == key))
-        else {
+        let Some(list) = &self.list else {
+            return Vec::new();
+        };
+        let used = cx.global::<Config>().shown(list.key);
+        let this = cx.entity().downgrade();
+        range
+            .filter_map(|ix| Some((ix, list.rows.get(ix)?.clone())))
+            .map(|(ix, row)| {
+                let line = div()
+                    .w_full()
+                    .h(px(ROW))
+                    .px(space::SM)
+                    .flex()
+                    .items_center();
+                let name = match row {
+                    Row::Heading(heading) => {
+                        return line
+                            .mono(11.)
+                            .medium()
+                            .text_color(p.faint)
+                            .child(heading)
+                            .into_any_element();
+                    }
+                    Row::Font(name) => name,
+                };
+                let (marked, this) = (ix == list.at, this.clone());
+                let line = line
+                    .id(ElementId::Name(format!("settings-font-row-{name}").into()))
+                    .gap(space::SM)
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_family(name.clone())
+                            .child(name.clone()),
+                    )
+                    .when(used == name.as_str(), |d| {
+                        d.child(icon(Icon::Check).text_color(p.text))
+                    })
+                    .on_click(move |_, window, cx| {
+                        this.update(cx, |this, cx| this.pick(name.clone(), window, cx))
+                            .ok();
+                    });
+                hoverable(line, move |d, hover| {
+                    d.bg(if marked {
+                        p.sel
+                    } else {
+                        p.hover.opacity(hover)
+                    })
+                })
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The font in use for `key`, in its own face, and the list it opens: a search, then the
+    /// fonts it keeps.
+    fn font_control(&self, key: Key, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let used = cx.global::<Config>().shown(key);
+        let this = cx.entity().downgrade();
+        let mut dropdown = Dropdown::new(id(key, "list"), cut(&used))
+            .align(Align::End)
+            .width(px(280.))
+            .open(self.list_open(key))
+            // The button's click, and a click outside the open list.
+            .on_toggle(move |window, cx| {
+                this.update(cx, |this, cx| match this.list_open(key) {
+                    true => this.close_list(window, cx),
+                    false => this.open_list(key, window, cx),
+                })
+                .ok();
+            });
+        if let Some(list) = self.list.as_ref().filter(|list| list.key == key) {
+            let search = div()
+                .id("settings-font-search")
+                .h(px(32.))
+                .px(space::SM)
+                .flex()
+                .items_center()
+                .gap(space::SM)
+                .text_size(px(13.))
+                .child(icon(Icon::Search).text_color(p.faint))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
+                .test_support();
+            let line = div().h(px(1.)).my(px(4.)).bg(p.line);
+            let count = list.rows.len();
+            let view = cx
+                .processor(|this: &mut Self, range: Range<usize>, _, cx| this.font_rows(range, cx));
+            let rows = match count {
+                0 => div()
+                    .id("settings-font-none")
+                    .px(space::SM)
+                    .py(space::MD)
+                    .text_size(px(12.5))
+                    .text_color(p.faint)
+                    .child(match self.fonts {
+                        Some(_) => "No font installed has that name.",
+                        None => "Listing the fonts installed…",
+                    })
+                    .test_support()
+                    .into_any_element(),
+                _ => uniform_list("settings-font-rows", count, view)
+                    .w_full()
+                    .h(px(ROW * count.min(ROWS) as f32))
+                    .track_scroll(&self.scroll)
+                    .into_any_element(),
+            };
+            let sorting = key == Key::CodeFont && !cx.has_global::<FixedWidth>();
+            let foot = div()
+                .px(space::SM)
+                .py(px(4.))
+                .text_size(px(11.5))
+                .text_color(p.faint)
+                .child(match sorting {
+                    true => "Finding the fixed-width ones…",
+                    false => "↑↓ move · Enter choose · Esc close",
+                });
+            let after = div().h(px(1.)).my(px(4.)).bg(p.line);
+            dropdown = dropdown
+                .item(search)
+                .item(line)
+                .item(rows)
+                .item(after)
+                .item(foot);
+        }
+        div()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.field_line)
+            .bg(p.field)
+            .font_family(SharedString::from(used))
+            .child(dropdown)
+            .into_any_element()
+    }
+
+    fn number_control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let Some(field) = self.field(key) else {
             return div().into_any_element();
         };
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
         let frame = div()
-            .h(px(32.))
-            .w(px(*width))
+            .id(id(key, "field"))
+            .h(px(28.))
+            .w(px(64.))
             .px(space::SM)
             .rounded(px(7.))
             .bg(p.field);
-        focus_frame(id(key, "frame"), frame, focused, window, cx)
+        let frame = focus_frame(id(key, "frame"), frame, focused, window, cx)
             .flex()
             .items_center()
-            .text_size(px(13.))
+            .mono(13.)
             .text_color(p.text)
             .child(div().flex_1().min_w_0().child(Input::new(field)))
+            .test_support();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(frame)
+            .child(div().mono(12.).text_color(p.faint).child("px"))
             .into_any_element()
     }
 
-    /// A key chosen among a few: its choices, each with a line.
-    fn chosen(
-        &self,
-        key: Key,
-        choices: &[(&'static str, &'static str, SharedString)],
-        cx: &mut Context<Self>,
-    ) -> RadioChoices {
-        let now = cx.global::<Config>().value(key);
-        let keys: Vec<&'static str> = choices.iter().map(|(at, _, _)| *at).collect();
-        let chosen = keys
-            .iter()
-            .position(|at| now == Value::Text((*at).into()))
-            .unwrap_or(0);
+    /// The control of `key`, with the ring of the keys on it; a field has its own.
+    fn control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
-        let radio = choices.iter().fold(
-            RadioChoices::new(id(key, "choices"), words(key).0),
-            |radio, (at, title, line)| radio.choice(*at, *title, line.clone()),
-        );
-        radio.chosen(chosen).on_choose(move |index, _, cx| {
-            if let Some(at) = keys.get(index) {
-                let value = Value::Text((*at).into());
+        let element = match control(key) {
+            Control::Number => return self.number_control(key, window, cx),
+            Control::Font => self.font_control(key, cx),
+            Control::Choice(choices) => Segmented::new(
+                id(key, "choices"),
+                words(key).0,
+                choices.iter().copied(),
+                chosen(key, choices, cx),
+            )
+            .on_choose(move |index, _, cx| {
+                let value = Value::Text(choices[index].0.into());
                 this.update(cx, |this, cx| this.ask(key, value, cx)).ok();
+            })
+            .into_any_element(),
+            Control::Switch => {
+                let on = cx.global::<Config>().value(key) == Value::Switch(true);
+                Switch::new(id(key, "switch"), on, if on { "On" } else { "Off" })
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |this, cx| this.toggle(key, cx)).ok();
+                    })
+                    .into_any_element()
             }
-        })
+        };
+        self.held(id(key, "held"), &self.controls[&key], window, cx)
+            // While its list is open, the keys are the list's.
+            .key_context(match self.list_open(key) {
+                true => "FontList",
+                false => "SettingsControl",
+            })
+            .child(element)
+            .into_any_element()
     }
 
-    fn switch(&self, key: Key, label: &'static str, cx: &mut Context<Self>) -> Switch {
-        let on = cx.global::<Config>().value(key) == Value::Switch(true);
-        let this = cx.entity().downgrade();
-        Switch::new(id(key, "switch"), on, label).on_click(move |_, _, cx| {
-            this.update(cx, |this, cx| this.ask(key, Value::Switch(!on), cx))
-                .ok();
-        })
+    /// What holds a control that has no focus of its own: the keys, and their ring around it.
+    fn held(
+        &self,
+        id: ElementId,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let held = div().flex_none().rounded(px(8.));
+        focus_ring(id, held, focus.is_focused(window), window, cx).track_focus(focus)
+    }
+
+    /// The card of `key`: its label, what it does and its default always in sight, then its
+    /// control and the way back to the default; why a value was refused under the words.
+    fn card(
+        &self,
+        key: Key,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let (label, line) = words(key);
+        let note = |part: &str, color: Hsla| {
+            let line_id = id(key, part);
+            move |text: SharedString| {
+                div()
+                    .id(line_id)
+                    .aria_label(text.clone())
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(color)
+                    .child(text)
+                    .test_support()
+                    .into_any_element()
+            }
+        };
+        let warning = (key == Key::Theme)
+            .then(|| self.theme_warning(cx))
+            .flatten();
+        let said = SharedString::from(format!("{line} Default: {}.", default_shown(key)));
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .medium()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(id(key, "line"))
+                    .aria_label(said.clone())
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(p.mute)
+                    .child(said)
+                    .test_support(),
+            )
+            .child(presence_of(
+                id(key, "error-fold"),
+                self.refused.get(&key).cloned(),
+                note("error", p.fail),
+            ))
+            .child(presence_of(
+                id(key, "warning-fold"),
+                warning,
+                note("warning", p.wait),
+            ));
+        let control = self.control(key, window, cx);
+        // Its place is kept: the controls stay in line whether it is there or not.
+        let mut reset = div().flex_none().size(px(28.));
+        if !cx.global::<Config>().is_default(key) {
+            let this = cx.entity().downgrade();
+            let button = Button::icon(
+                id(key, "reset"),
+                icons::RESET,
+                format!("Back to {}", default_shown(key)),
+            )
+            .on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| this.reset(key, window, cx)).ok();
+            });
+            reset = reset.child(
+                self.held(id(key, "reset-held"), &self.resets[&key], window, cx)
+                    .key_context("SettingsControl")
+                    .child(button),
+            );
+        }
+        div()
+            .id(id(key, ""))
+            .min_h(px(42.))
+            .py(px(7.))
+            .pl(space::MD)
+            .pr(space::SM)
+            .flex()
+            .items_center()
+            .gap(space::MD)
+            .when(!first, |d| d.border_t_1().border_color(p.line))
+            .child(text)
+            .child(control)
+            .child(reset)
+            .test_support()
+            .into_any_element()
     }
 
     /// Why the desktop's theme is not the one shown, when it is the one chosen.
@@ -332,29 +975,115 @@ impl Settings {
             None => Some("No desktop theme is read here: the window uses Rature's colours.".into()),
         }
     }
+
+    /// The bar of sections, the one shown lit; the ring is on it while the bar has the keys.
+    fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let on_bar = self.focus.is_focused(window);
+        let sections = Group::ALL.map(|group| {
+            let shown = group == self.group;
+            let this = cx.entity().downgrade();
+            let item = div()
+                .id(group.id("section"))
+                .aria_label(group.name())
+                .aria_selected(shown)
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .gap(space::SM)
+                .text_size(px(13.))
+                .cursor_pointer()
+                .when(shown, |d| d.medium())
+                .child(icon(group.glyph()).text_color(if shown { p.text } else { p.mute }))
+                .child(group.name())
+                .on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.show(group, window, cx))
+                        .ok();
+                });
+            let item = focus_ring(group.id("ring"), item, shown && on_bar, window, cx);
+            selectable(item, shown, move |d, hover, chosen| {
+                let ground = match shown {
+                    true => p.sel.opacity(chosen),
+                    false => p.hover.opacity(hover.max(chosen)),
+                };
+                let ink = if shown { p.text } else { p.mute };
+                d.bg(ground).text_color(ink)
+            })
+        });
+        div()
+            .flex_none()
+            .w(px(168.))
+            .h_full()
+            .px(space::SM)
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .bg(p.side)
+            .border_r_1()
+            .border_color(p.line)
+            .children(sections)
+    }
+}
+
+/// The height of a row of a font's list, and how many are in sight.
+const ROW: f32 = 30.;
+const ROWS: usize = 10;
+
+/// The place among `choices` of what `key` is now.
+fn chosen(key: Key, choices: &[(&'static str, &'static str)], cx: &App) -> usize {
+    let now = cx.global::<Config>().value(key);
+    choices
+        .iter()
+        .position(|(at, _)| now == Value::Text((*at).into()))
+        .unwrap_or(0)
+}
+
+/// The default of `key` as its control shows it.
+fn default_shown(key: Key) -> String {
+    let default = Config::default().shown(key);
+    match control(key) {
+        Control::Choice(choices) => choices
+            .iter()
+            .find(|(at, _)| *at == default)
+            .map_or(default, |(_, shown)| (*shown).to_string()),
+        Control::Number => format!("{default} px"),
+        Control::Switch | Control::Font => default,
+    }
+}
+
+/// A font's name on its button: a long one cut, the card's words keep their room.
+fn cut(name: &str) -> String {
+    const MOST: usize = 24;
+    match name.chars().count() > MOST {
+        true => name.chars().take(MOST - 1).chain(['…']).collect(),
+        false => name.to_string(),
+    }
 }
 
 /// A key's label, and the line that says what it does.
 fn words(key: Key) -> (&'static str, String) {
     let bounds = |what: &str| match key.bounds() {
-        Some((low, high)) => format!("{what}, in pixels, from {low} to {high}."),
+        Some((low, high)) => format!("{what}, from {low} to {high}."),
         None => format!("{what}."),
     };
     match key {
-        Key::Theme => ("Theme", "Where the window's colours come from.".into()),
+        Key::Theme => (
+            "Theme",
+            "Where the window's colours come from: Desktop follows the desktop's theme.".into(),
+        ),
         Key::Tree => (
             "Tree side",
             "Where a folder's tree stands beside the page.".into(),
         ),
         Key::TreeWidth => ("Tree width", bounds("How wide a folder's tree is")),
         Key::Column => ("Reading column", bounds("The widest the text read runs")),
-        Key::Font => (
-            "Font",
-            "The text read: a font installed. Geist comes with Rature.".into(),
-        ),
+        Key::Font => ("Font", "The text read. Geist comes with Rature.".into()),
         Key::CodeFont => (
             "Code font",
-            "Code, raw text and data: a font installed. Geist Mono comes with Rature.".into(),
+            "Code, raw text and data. Geist Mono comes with Rature.".into(),
         ),
         Key::FontSize => ("Text size", bounds("The size of the text read")),
         Key::Changes => (
@@ -364,13 +1093,21 @@ fn words(key: Key) -> (&'static str, String) {
         Key::Motion => (
             "Motion",
             "Pages, the tree's highlight, blocks and cards move into place. Off, everything shows \
-             in its final state at once."
+             at once."
                 .into(),
+        ),
+        Key::CanvasGrid => (
+            "Grid",
+            "The grid drawn on a canvas, which cards snap to. None: nothing snaps.".into(),
+        ),
+        Key::CanvasStyle => (
+            "Outlines",
+            "How cards, groups and edges are drawn; each may choose for itself.".into(),
         ),
     }
 }
 
-/// The element `settings-<key>-<part>`, the field itself without a part.
+/// The element `settings-<key>-<part>`, the card itself without a part.
 fn id(key: Key, part: &str) -> ElementId {
     let name = key.name().replace('_', "-");
     match part {
@@ -391,153 +1128,220 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(window, cx);
         let p = palette(cx);
-        let config = cx.global::<Config>().clone();
-        let problem = cx.try_global::<Problem>().and_then(|p| p.0.clone());
-        let back = cx.entity().downgrade();
-        let header = PageHeader::new("settings-header", "Settings")
-            .path(shown_path(&config::path()))
-            .action("settings-back", "Back", None, move |window, cx| {
-                back.update(cx, |this, cx| this.close(&Close, window, cx))
-                    .ok();
-            });
-        let problem = problem.map(|why| {
-            div()
-                .id("settings-problem")
-                .text_size(px(13.))
-                .text_color(p.fail)
-                .child(format!("{why} The settings in use are shown."))
-        });
-
-        let desktop = identity(cx)
-            .desktops
-            .first()
-            .map(|desktop| desktop.name())
-            .map_or_else(
-                || SharedString::from("The desktop's theme, where Rature reads one."),
-                |name| format!("{name}'s theme, followed as it changes.").into(),
-            );
-        let theme = self.chosen(
-            Key::Theme,
-            &[
-                ("desktop", "Desktop", desktop),
-                ("dark", "Dark", "Rature's own colours, dark.".into()),
-                ("light", "Light", "Rature's own colours, light.".into()),
-            ],
-            cx,
-        );
-        let warning = self.theme_warning(cx);
-        let look = Section::new("settings-look", "Look")
-            .sentence("The window's colours and the text's fonts.")
-            .child(self.row(Key::Theme, theme, warning, cx))
-            .child({
-                let control = self.typed(Key::Font, window, cx);
-                self.row(Key::Font, control, None, cx)
-            })
-            .child({
-                let control = self.typed(Key::CodeFont, window, cx);
-                self.row(Key::CodeFont, control, None, cx)
-            })
-            .child({
-                let control = self.typed(Key::FontSize, window, cx);
-                self.row(Key::FontSize, control, None, cx)
-            });
-
-        let side = match config.tree {
-            Side::Left => "left",
-            Side::Right => "right",
+        let this = cx.entity().downgrade();
+        let close = move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| this.close(&Close, window, cx))
+                .ok();
         };
-        let tree = self.chosen(
-            Key::Tree,
-            &[
-                ("left", "Left", "The tree, then the page.".into()),
-                ("right", "Right", "The page, then the tree.".into()),
-            ],
+        let cross = close.clone();
+        let header = div()
+            .flex_none()
+            .h(px(52.))
+            .pl(space::XL)
+            .pr(space::LG)
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(15.))
+                    .semibold()
+                    .child("Settings"),
+            )
+            .child(
+                Button::icon("settings-close", Icon::Close, "Close  Esc")
+                    .on_click(move |_, window, cx| cross(window, cx)),
+            );
+        let problem = cx
+            .try_global::<Problem>()
+            .and_then(|problem| problem.0.clone())
+            .map(|why| {
+                div()
+                    .id("settings-problem")
+                    .flex_none()
+                    .px(space::XL)
+                    .pb(space::MD)
+                    .text_size(px(12.5))
+                    .text_color(p.fail)
+                    .child(format!("{why} The settings in use are shown."))
+            });
+        let group = self.group;
+        let mut cards = Vec::new();
+        for (ix, key) in group.keys().iter().enumerate() {
+            cards.push(self.card(*key, ix == 0, window, cx));
+        }
+        let section = div()
+            .flex()
+            .flex_col()
+            .child(div().text_size(px(14.)).semibold().child(group.name()))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.mute)
+                    .child(group.sentence()),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.bg)
+                    .flex()
+                    .flex_col()
+                    .children(cards),
+            );
+        let pane = div()
+            .id(group.id("pane"))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(space::LG)
+            .child(enter(group.id("enter"), 0, section))
+            .test_support();
+        let footer = div()
+            .flex_none()
+            .h(px(36.))
+            .px(space::XL)
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(p.line)
+            .text_size(px(12.))
+            .text_color(p.faint)
+            .child(div().flex_none().child("Saved as you change it, in"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .mono(11.5)
+                    .text_color(p.mute)
+                    .child(shown_path(&config::path())),
+            )
+            .child(div().flex_none().child("Esc closes"));
+        let content = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(problem)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(self.bar(window, cx))
+                    .child(pane),
+            )
+            .child(footer)
+            .into_any_element();
+        let modal = settings_modal(
+            "settings-modal",
+            self.open,
+            &self.focus,
+            content,
+            close,
+            window,
             cx,
         );
-        let layout = Section::new("settings-layout", "Layout")
-            .sentence(format!(
-                "Where things stand in the window: the tree is on the {side} now."
-            ))
-            .child(self.row(Key::Tree, tree, None, cx))
-            .child({
-                let control = self.typed(Key::TreeWidth, window, cx);
-                self.row(Key::TreeWidth, control, None, cx)
-            })
-            .child({
-                let control = self.typed(Key::Column, window, cx);
-                self.row(Key::Column, control, None, cx)
-            });
-
-        let changes = self.switch(Key::Changes, "Mark what changed", cx);
-        let motion = self.switch(Key::Motion, "Animate", cx);
-        let reading = Section::new("settings-reading", "Reading")
-            .sentence("What a file read again shows, and how the window moves.")
-            .child(self.row(Key::Changes, changes, None, cx))
-            .child(self.row(Key::Motion, motion, None, cx));
-
         div()
-            .id("settings")
+            .absolute()
             .key_context("Settings")
-            .track_focus(&self.focus)
             .on_action(cx.listener(Self::close))
-            .size_full()
-            .overflow_y_scroll()
-            .bg(p.bg)
-            .text_color(p.text)
-            .ui_text()
-            .child(
-                div().w_full().flex().justify_center().child(
-                    div()
-                        .w_full()
-                        .max_w(space::COLUMN)
-                        .p(space::XXL)
-                        .flex()
-                        .flex_col()
-                        .gap(space::XXL)
-                        .child(header)
-                        .children(problem)
-                        .child(enter("settings-look-enter", 0, look))
-                        .child(enter("settings-layout-enter", 1, layout))
-                        .child(enter("settings-reading-enter", 2, reading)),
-                ),
+            .on_action(
+                cx.listener(|this, _: &NextSection, window, cx| {
+                    this.move_section(true, window, cx)
+                }),
             )
+            .on_action(cx.listener(|this, _: &PreviousSection, window, cx| {
+                this.move_section(false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextStop, window, cx| this.move_stop(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousStop, window, cx| this.move_stop(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextChoice, window, cx| this.move_choice(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PreviousChoice, window, cx| {
+                this.move_choice(false, window, cx)
+            }))
+            .on_action(cx.listener(Self::activate))
+            .on_action(cx.listener(|this, _: &NextFont, _, cx| this.move_font(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFont, _, cx| this.move_font(false, cx)))
+            .on_action(cx.listener(|this, _: &CloseFonts, window, cx| this.close_list(window, cx)))
+            .child(modal)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
-    use super::{ElementId, Key, Path, TYPED, config, id, shown_path, words};
+    use gpui_kit::{AnyWindowHandle, TestAppContext, VisualTestContext};
+
+    use super::{
+        Arc, Config, Context, Control, ElementId, Entity, Group, Key, Path, Row, Settings,
+        SharedString, Stop, TYPED, Value, Window, config, control, cut, default_shown, id,
+        shown_path, words,
+    };
+    use crate::canvas_sketch::Style;
+    use crate::config::{Grid, Side, Theme};
+    use crate::instance::Ask;
+    use crate::state::State;
+    use crate::windows;
+    use crate::workspace::Workspace;
 
     #[test]
-    fn every_key_of_the_config_is_on_the_page_with_its_words() {
-        // Typed in a field, or chosen: each key once.
-        let code = include_str!("settings.rs")
-            .split_once("#[cfg(test)]")
-            .expect("the tests' module")
-            .0;
+    fn every_key_of_the_config_is_in_one_section_with_its_words() {
+        let shown: Vec<Key> = Group::ALL
+            .iter()
+            .flat_map(|group| group.keys().iter().copied())
+            .collect();
+        assert_eq!(shown.len(), Key::ALL.len());
         for key in Key::ALL {
-            let typed = TYPED.iter().any(|(at, _)| *at == key);
-            let variant = format!("{key:?}");
-            let shown = code.matches(&format!("self.row(Key::{variant},")).count();
-            assert_eq!(shown, 1, "{variant} shown once");
-            assert_eq!(
-                code.contains(&format!("self.typed(Key::{variant},")),
-                typed,
-                "{variant}"
-            );
+            assert_eq!(shown.iter().filter(|at| **at == key).count(), 1, "{key:?}");
+            assert_eq!(TYPED.contains(&key), control(key) == Control::Number);
             let (label, line) = words(key);
-            assert!(!label.is_empty() && line.ends_with('.'), "{variant}");
+            assert!(!label.is_empty() && line.ends_with('.'), "{key:?}");
+            // Every choice shown is a value the file reads as itself.
+            if let Control::Choice(choices) = control(key) {
+                for (at, _) in choices {
+                    let text = format!("{} = \"{at}\"\n", key.name());
+                    let read = Config::parse(&text).unwrap();
+                    assert_eq!(read.value(key), Value::Text((*at).into()), "{text}");
+                }
+            }
         }
         assert_eq!(
-            words(Key::TreeWidth).1,
-            "How wide a folder's tree is, in pixels, from 120 to 800."
+            Group::ALL.map(Group::name),
+            ["Look", "Layout", "Reading", "Canvas"]
         );
+        assert_eq!(
+            words(Key::TreeWidth).1,
+            "How wide a folder's tree is, from 120 to 800."
+        );
+        assert_eq!(default_shown(Key::CanvasStyle), "Clean");
+        assert_eq!(default_shown(Key::FontSize), "16 px");
+        assert_eq!(default_shown(Key::Motion), "on");
         assert_eq!(
             id(Key::CodeFont, "reset"),
             ElementId::Name("settings-code-font-reset".into())
         );
         assert_eq!(id(Key::Font, ""), ElementId::Name("settings-font".into()));
+        assert_eq!(cut("Geist"), "Geist");
+        assert_eq!(cut(&"é".repeat(40)).chars().count(), 24);
     }
 
     #[test]
@@ -548,5 +1352,409 @@ mod tests {
             "~/.config/rature/config.toml"
         );
         assert_eq!(shown_path(Path::new("/etc/x.toml")), "/etc/x.toml");
+    }
+
+    /// A user's config: a comment, a key Rature does not know, and no motion, so that everything
+    /// shows in its final state at once.
+    const WRITTEN: &str = "# My reader.\nunknown = \"kept\"\nmotion = false\n";
+
+    const CANVAS: &str = r#"{"nodes":[{"id":"a","type":"text","text":"One","x":0,"y":0,"width":200,"height":100}],"edges":[]}"#;
+
+    /// A folder with a config and a canvas, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Folder {
+        fn config(&self) -> String {
+            std::fs::read_to_string(self.0.join("config.toml")).unwrap()
+        }
+    }
+
+    /// A window of Rature as it runs, on GPUI's test platform, showing a canvas.
+    fn window(
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (Folder, Entity<Workspace>, VisualTestContext) {
+        // The files are written and watched on threads of their own.
+        cx.executor().allow_parking();
+        let folder =
+            std::env::temp_dir().join(format!("rature-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder(folder.canonicalize().unwrap());
+        std::fs::write(folder.0.join("config.toml"), WRITTEN).unwrap();
+        let board = folder.0.join("board.canvas");
+        std::fs::write(&board, CANVAS).unwrap();
+        config::use_folder(&folder.0);
+        let (handle, workspace): (AnyWindowHandle, Entity<Workspace>) = cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            config::start(config::load(), cx);
+            cx.set_global(State::default());
+            crate::reader::bind_keys(cx);
+            crate::canvas_view::bind_keys(cx);
+            crate::live::bind_keys(cx);
+            crate::tree::bind_keys(cx);
+            crate::picker::bind_keys(cx);
+            crate::start::bind_keys(cx);
+            super::bind_keys(cx);
+            crate::workspace::bind_keys(cx);
+            windows::init(cx);
+            windows::open(Ask::Open(board), true, cx, |_| {}).expect("a window")
+        });
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let reader = workspace.read_with(&cx, |workspace, _| workspace.reader().clone());
+        until(&mut cx, "the canvas is shown", |_, cx| {
+            reader.read(cx).board().is_some()
+        });
+        (folder, workspace, cx)
+    }
+
+    /// Lets the window and its threads run until `done`.
+    fn until(
+        cx: &mut VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut Window, &mut gpui_kit::App) -> bool,
+    ) {
+        for _ in 0..500 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            let done = cx.update(|window, cx| {
+                window.render_frame(cx);
+                done(window, cx)
+            });
+            if done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("in time: {what}");
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|window, cx| window.press(key, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn click(cx: &mut VisualTestContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update(|window, cx| window.click(id, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn there(cx: &mut VisualTestContext, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
+        cx.update(|window, _| window.try_find(id).is_some())
+    }
+
+    fn open(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) -> Entity<Settings> {
+        press(cx, "ctrl-,");
+        workspace
+            .read_with(cx, |workspace, _| workspace.settings().cloned())
+            .expect("the settings open")
+    }
+
+    fn update<R>(
+        cx: &mut VisualTestContext,
+        settings: &Entity<Settings>,
+        f: impl FnOnce(&mut Settings, &mut Window, &mut Context<Settings>) -> R,
+    ) -> R {
+        cx.update(|window, cx| settings.update(cx, |settings, cx| f(settings, window, cx)))
+    }
+
+    fn at(cx: &mut VisualTestContext, settings: &Entity<Settings>) -> (Group, Stop) {
+        update(cx, settings, |settings, window, cx| {
+            (settings.group, settings.stop(window, cx))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_comma_and_the_button_open_the_modal_on_its_first_section(cx: &mut TestAppContext) {
+        let (_folder, workspace, mut cx) = window("open", cx);
+        let cx = &mut cx;
+        assert!(!there(cx, "settings-modal"));
+        let settings = open(cx, &workspace);
+        assert_eq!(at(cx, &settings), (Group::Look, Stop::Bar));
+        let modal = cx.update(|window, _| window.find("settings-modal").bounds());
+        assert_eq!(modal.size.width, crate::kit::SETTINGS_WIDTH);
+        // Over the window, which stays behind it, and each setting's line in sight unhovered.
+        for id in ["settings-theme-line", "settings-font-size-line"] {
+            assert!(cx.update(|window, _| window.find(id).visible()), "{id}");
+        }
+        assert!(there(cx, "settings"), "the bar behind it");
+        assert!(!there(cx, "settings-tree"), "another section's");
+        // Again closes it; the button opens it on the first section, whatever the last one shown.
+        press(cx, "down");
+        press(cx, "ctrl-,");
+        assert!(!there(cx, "settings-modal"));
+        click(cx, "settings");
+        let settings = workspace
+            .read_with(cx, |workspace, _| workspace.settings().cloned())
+            .expect("the settings open");
+        assert_eq!(at(cx, &settings), (Group::Look, Stop::Bar));
+        assert!(there(cx, "settings-modal"));
+        // A click outside closes it too.
+        cx.update(|window, cx| {
+            let corner = gpui_kit::point(gpui_kit::px(5.), gpui_kit::px(5.));
+            window.click_at("settings-modal-scrim", corner, cx);
+        });
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_keys_go_through_the_sections_and_the_settings_and_esc_closes(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("keys", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        for group in [Group::Layout, Group::Reading, Group::Canvas, Group::Canvas] {
+            press(cx, "down");
+            assert_eq!(at(cx, &settings), (group, Stop::Bar));
+        }
+        assert!(there(cx, "settings-canvas-grid"));
+        press(cx, "up");
+        assert_eq!(at(cx, &settings).0, Group::Reading);
+        // Into the settings, then round to the bar; Motion, changed, has its way back too.
+        for stop in [
+            Stop::Control(Key::Changes),
+            Stop::Control(Key::Motion),
+            Stop::Reset(Key::Motion),
+            Stop::Bar,
+        ] {
+            press(cx, "tab");
+            assert_eq!(at(cx, &settings), (Group::Reading, stop));
+        }
+        press(cx, "shift-tab");
+        assert_eq!(at(cx, &settings).1, Stop::Reset(Key::Motion));
+        // Through a field too, whose own Tab indents.
+        press(cx, "shift-tab");
+        update(cx, &settings, |settings, window, cx| {
+            settings.show(Group::Layout, window, cx)
+        });
+        for stop in [Key::Tree, Key::TreeWidth, Key::Column].map(Stop::Control) {
+            press(cx, "tab");
+            assert_eq!(at(cx, &settings), (Group::Layout, stop));
+        }
+        // A value refused keeps the modal open, wherever it is, with why.
+        press(cx, "ctrl-a");
+        cx.update(|window, cx| window.input("9", cx));
+        update(cx, &settings, |settings, window, cx| {
+            settings.show(Group::Look, window, cx)
+        });
+        press(cx, "escape");
+        assert_eq!(
+            at(cx, &settings),
+            (Group::Layout, Stop::Control(Key::Column))
+        );
+        assert!(there(cx, "settings-column-error"));
+        assert_eq!(folder.config(), WRITTEN);
+        update(cx, &settings, |settings, window, cx| {
+            settings.reset(Key::Column, window, cx)
+        });
+        press(cx, "escape");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_none()));
+        until(cx, "the modal gone", |window, _| {
+            window.try_find("settings-modal").is_none()
+        });
+        // The keys are the page's again.
+        let reader = workspace.read_with(cx, |workspace, _| workspace.reader().clone());
+        assert!(cx.update(|window, cx| reader.read(cx).focus_handle().is_focused(window)));
+    }
+
+    /// Waits for `key` to be `value` in use, then checks the file holds it, and all it held.
+    fn written(cx: &mut VisualTestContext, folder: &Folder, key: Key, value: Value) {
+        until(cx, key.name(), |_, cx| {
+            cx.global::<Config>().holds(key, &value)
+        });
+        let file = folder.config();
+        assert!(Config::parse(&file).unwrap().holds(key, &value), "{file}");
+        assert!(
+            file.starts_with("# My reader.\nunknown = \"kept\"\n"),
+            "{file}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn each_setting_is_written_and_in_use_at_once(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("each", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        let text = |text: &str| Value::Text(text.into());
+
+        click(cx, "settings-theme-choices-light");
+        written(cx, &folder, Key::Theme, text("light"));
+        // The fonts installed, as the system would list them.
+        update(cx, &settings, |settings, _, _| {
+            settings.fonts = Some(Arc::new(vec!["Geist".into(), "Noto Sans".into()]));
+        });
+        click(cx, "settings-font-list");
+        click(cx, "settings-font-row-Noto Sans");
+        written(cx, &folder, Key::Font, text("Noto Sans"));
+        update(cx, &settings, |settings, window, cx| {
+            settings.open_list(Key::CodeFont, window, cx);
+            settings.pick("Noto Sans Mono".into(), window, cx);
+        });
+        written(cx, &folder, Key::CodeFont, text("Noto Sans Mono"));
+        assert_eq!(
+            at(cx, &settings).1,
+            Stop::Control(Key::CodeFont),
+            "the keys back on the setting"
+        );
+        type_number(cx, Key::FontSize, "18.5");
+        written(cx, &folder, Key::FontSize, Value::Number(18.5));
+
+        click(cx, "settings-section-layout");
+        click(cx, "settings-tree-choices-right");
+        written(cx, &folder, Key::Tree, text("right"));
+        type_number(cx, Key::TreeWidth, "300");
+        written(cx, &folder, Key::TreeWidth, Value::Number(300.));
+        type_number(cx, Key::Column, "900");
+        written(cx, &folder, Key::Column, Value::Number(900.));
+
+        click(cx, "settings-section-reading");
+        click(cx, "settings-changes-switch");
+        written(cx, &folder, Key::Changes, Value::Switch(true));
+        // With the keys.
+        press(cx, "tab");
+        press(cx, "tab");
+        press(cx, "space");
+        written(cx, &folder, Key::Motion, Value::Switch(true));
+        cx.update(|_, cx| assert!(!cx.reduce_motion()));
+
+        let config = Config::parse(&folder.config()).unwrap();
+        assert_eq!((config.theme, config.tree), (Theme::Light, Side::Right));
+    }
+
+    fn type_number(cx: &mut VisualTestContext, key: Key, number: &str) {
+        click(cx, id(key, "field"));
+        press(cx, "ctrl-a");
+        cx.update(|window, cx| window.input(number, cx));
+        press(cx, "enter");
+    }
+
+    #[gpui_kit::test]
+    fn the_canvas_settings_change_the_canvas_open_behind(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("canvas", cx);
+        let cx = &mut cx;
+        let board = workspace
+            .read_with(cx, |workspace, cx| workspace.reader().read(cx).board())
+            .expect("a canvas");
+        let drawn = |cx: &mut VisualTestContext| board.read_with(cx, |board, _| board.drawn_as());
+        assert_eq!(drawn(cx), (Grid::Dots, Style::Clean));
+        open(cx, &workspace);
+        for _ in 0..3 {
+            press(cx, "down");
+        }
+        press(cx, "tab");
+        press(cx, "right");
+        written(cx, &folder, Key::CanvasGrid, Value::Text("lines".into()));
+        assert_eq!(drawn(cx), (Grid::Lines, Style::Clean));
+        click(cx, "settings-canvas-grid-choices-none");
+        written(cx, &folder, Key::CanvasGrid, Value::Text("none".into()));
+        assert_eq!(drawn(cx), (Grid::None, Style::Clean));
+        click(cx, "settings-canvas-style-choices-draw");
+        written(cx, &folder, Key::CanvasStyle, Value::Text("draw".into()));
+        assert_eq!(drawn(cx), (Grid::None, Style::Draw), "with the modal open");
+        assert!(there(cx, "settings-modal"));
+    }
+
+    #[gpui_kit::test]
+    fn reset_brings_the_default_back(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("reset", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        let default = Config::default();
+        assert!(!there(cx, "settings-font-size-reset"), "at its default");
+        type_number(cx, Key::FontSize, "20");
+        written(cx, &folder, Key::FontSize, Value::Number(20.));
+        click(cx, "settings-font-size-reset");
+        written(cx, &folder, Key::FontSize, default.value(Key::FontSize));
+        let field = update(cx, &settings, |settings, _, cx| {
+            settings.field(Key::FontSize).unwrap().read(cx).value()
+        });
+        assert_eq!(field.as_ref(), "16", "the field too");
+        assert!(!there(cx, "settings-font-size-reset"));
+        // With the keys, for a canvas's.
+        click(cx, "settings-section-canvas");
+        click(cx, "settings-canvas-style-choices-draw");
+        written(cx, &folder, Key::CanvasStyle, Value::Text("draw".into()));
+        update(cx, &settings, |settings, window, cx| {
+            settings.go_to(Stop::Reset(Key::CanvasStyle), window, cx)
+        });
+        press(cx, "enter");
+        written(
+            cx,
+            &folder,
+            Key::CanvasStyle,
+            default.value(Key::CanvasStyle),
+        );
+        assert_eq!(at(cx, &settings).1, Stop::Control(Key::CanvasStyle));
+    }
+
+    #[gpui_kit::test]
+    fn the_font_list_is_searched_and_chosen_from_with_the_keys(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("fonts", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        update(cx, &settings, |settings, _, _| {
+            settings.fonts = Some(Arc::new(
+                [
+                    "Cantarell",
+                    "Geist",
+                    "Geist Mono",
+                    "Noto Sans",
+                    "Noto Serif",
+                ]
+                .map(SharedString::from)
+                .to_vec(),
+            ));
+        });
+        press(cx, "tab");
+        press(cx, "tab");
+        assert_eq!(at(cx, &settings).1, Stop::Control(Key::Font));
+        press(cx, "enter");
+        let fonts = |cx: &mut VisualTestContext| {
+            update(cx, &settings, |settings, _, _| {
+                let list = settings.list.as_ref().expect("a list");
+                let names: Vec<String> = list
+                    .rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        Row::Font(name) => Some(name.to_string()),
+                        Row::Heading(_) => None,
+                    })
+                    .collect();
+                (list.open, names)
+            })
+        };
+        assert_eq!(fonts(cx).1.len(), 5);
+        assert!(there(cx, "settings-font-row-Cantarell"));
+        // A space is typed, not the control's.
+        cx.update(|window, cx| window.input("noto s", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            fonts(cx),
+            (true, vec!["Noto Sans".into(), "Noto Serif".into()])
+        );
+        assert!(!there(cx, "settings-font-row-Cantarell"));
+        assert!(there(cx, "settings-font-row-Noto Serif"));
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(!fonts(cx).0, "chosen, the list closed");
+        written(cx, &folder, Key::Font, Value::Text("Noto Serif".into()));
+        // Esc closes the list alone, then the modal.
+        press(cx, "enter");
+        assert!(fonts(cx).0);
+        press(cx, "escape");
+        assert!(!fonts(cx).0);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_some()));
+        assert_eq!(at(cx, &settings).1, Stop::Control(Key::Font));
     }
 }

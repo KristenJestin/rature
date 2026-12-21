@@ -45,6 +45,10 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
 
+[dev-dependencies]
+# GPUI's test platform: a window without a screen, for the tests of the settings.
+gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast", "test-support"] }
+
 [profile.release]
 # The symbol tables (22 MB of the 96) are never loaded: start-up is the same without them. A
 # panic's backtrace then names no functions. Never `panic = "abort"`: diagram::guard catches

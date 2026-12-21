@@ -1,5 +1,4 @@
-//! The window: the reader, a folder's tree beside it, and the picker over them; the settings page
-//! in their place while it is open.
+//! The window: the reader, a folder's tree beside it, and the picker and the settings over them.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +19,7 @@ use crate::timing;
 use crate::tree::{Tree, TreeEvent};
 use crate::windows::{self, Shown};
 use crate::{drafts, render, state, trash};
-use gpui_design_system::motion::PANEL;
+use gpui_design_system::motion::{MODAL, PANEL};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
 use gpui_design_system::{fade, palette, toast};
@@ -83,7 +82,7 @@ pub fn keys() -> Vec<KeyBinding> {
     keys
 }
 
-/// `Ctrl-,`, from anywhere too; again, it leaves the page. The ⚙ button, in the tree's header or
+/// `Ctrl-,`, from anywhere too; again, it leaves the settings. The ⚙ button, in the tree's header or
 /// the content's bar, sends the same action (`reader::settings_button`).
 fn settings_key() -> KeyBinding {
     KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
@@ -97,8 +96,10 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
-    /// The settings page, shown in place of the rest while it is open.
+    /// The settings, over the rest while they are open; then those left, drawn the time they fade
+    /// out.
     settings: Option<(Entity<Settings>, Subscription)>,
+    settings_left: Option<Entity<Settings>>,
     /// The draft asked to be thrown away, while the dialog that confirms it is open; the last one
     /// asked, so that the dialog fades out with its name.
     discarding: Option<PathBuf>,
@@ -156,7 +157,7 @@ impl Workspace {
         reader.update(cx, |reader, _| {
             reader.set_open_menu(open_menu.clone().into())
         });
-        // The tree's side, from the settings page or the file edited by hand.
+        // The tree's side, from the settings or the file edited by hand.
         let configured = cx.observe_global::<Config>(|this, cx| {
             this.tree_changed(cx);
             cx.notify();
@@ -169,6 +170,7 @@ impl Workspace {
             picker: None,
             start: None,
             settings: None,
+            settings_left: None,
             discarding: None,
             asked: None,
             delete_asked: None,
@@ -213,8 +215,8 @@ impl Workspace {
                             if latest.is_none() {
                                 timing::end();
                             }
-                            // The settings page opened meanwhile stays: what the launch lands
-                            // on goes behind it, shown once it is left.
+                            // The settings opened meanwhile stay: what the launch lands on goes
+                            // behind them.
                             let kept = this.settings.take();
                             this.open(latest, window, cx);
                             if let Some((settings, subscription)) = kept {
@@ -302,12 +304,12 @@ impl Workspace {
         }
     }
 
-    /// `Ctrl-,`: the settings page, or back from it.
+    /// `Ctrl-,`: the settings, or back from them.
     fn settings_action(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.as_ref().map(|(settings, _)| settings.clone()) {
             // Left once what was typed is written, as `Esc` leaves it.
             Some(settings) => {
-                if settings.update(cx, |settings, cx| settings.commit_all(cx)) {
+                if settings.update(cx, |settings, cx| settings.can_leave(window, cx)) {
                     self.leave_settings(window, cx);
                 }
             }
@@ -316,7 +318,11 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A block being edited takes the page's focus back as it ends: it ends first.
+        self.reader
+            .update(cx, |reader, cx| reader.finish_editing(window, cx));
         if self.settings.is_none() {
+            self.settings_left = None;
             let settings = cx.new(|cx| Settings::new(window, cx));
             let subscription = cx.subscribe_in(
                 &settings,
@@ -334,29 +340,45 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The settings page goes, if it is open, what was typed in it and not refused written; the
-    /// keys go back to the page it covered.
+    /// The settings go, if they are open, what was typed in them and not refused written; the keys
+    /// go back to the page behind, and the modal is drawn the time it fades out.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((settings, _)) = self.settings.take() else {
             return;
         };
-        settings.update(cx, |settings, cx| settings.commit_all(cx));
+        settings.update(cx, |settings, cx| settings.leave(cx));
         let focus = self.page_focus(cx);
         window.focus(&focus, cx);
         cx.notify();
+        if cx.reduce_motion() {
+            return;
+        }
+        let left = settings.entity_id();
+        self.settings_left = Some(settings);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MODAL).await;
+            this.update(cx, |this, cx| {
+                // Not those left since, after a new opening.
+                if this.settings_left.as_ref().map(Entity::entity_id) == Some(left) {
+                    this.settings_left = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// What the window holds, as far as the page in front goes.
     fn pages(&self) -> Pages {
         Pages {
-            settings: self.settings.is_some(),
             launching: self.launching.is_some(),
             start: self.start.is_some(),
         }
     }
 
-    /// What holds the keys when nothing over the window does: the settings page, the start page,
-    /// or the reader.
+    /// What holds the keys when no picker nor dialog does: the settings, the start page, or the
+    /// reader.
     fn page_focus(&self, cx: &App) -> FocusHandle {
         match (&self.settings, &self.start) {
             (Some((settings, _)), _) => settings.read(cx).focus_handle().clone(),
@@ -1013,9 +1035,6 @@ impl Render for Workspace {
             .text_color(t.text)
             .font_family(config.font.clone())
             .map(|d| match (self.pages().front(), config.tree) {
-                (Front::Settings, _) => {
-                    d.children(self.settings.as_ref().map(|(settings, _)| settings.clone()))
-                }
                 (Front::Nothing, _) => d,
                 (Front::Start, _) => {
                     d.children(self.start.as_ref().map(|(start, _)| start.clone()))
@@ -1023,6 +1042,12 @@ impl Render for Workspace {
                 (Front::Reader, Side::Left) => d.children(panel).child(reader),
                 (Front::Reader, Side::Right) => d.child(reader).children(panel),
             })
+            .children(
+                self.settings
+                    .as_ref()
+                    .map(|(settings, _)| settings.clone())
+                    .or_else(|| self.settings_left.clone()),
+            )
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.asked.as_ref().map(|path| {
                 let (confirmed, cancelled) = (cx.entity().downgrade(), cx.entity().downgrade());
@@ -1060,11 +1085,10 @@ impl Render for Workspace {
     }
 }
 
-/// Which of the window's pages it holds: the settings page, the drafts being read at launch, the
-/// start page; else the reader.
+/// Which of the window's pages it holds: the drafts being read at launch, the start page; else the
+/// reader.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pages {
-    settings: bool,
     launching: bool,
     start: bool,
 }
@@ -1072,7 +1096,6 @@ struct Pages {
 /// The page drawn in front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Front {
-    Settings,
     /// Neither the reader nor the start page before the launch knows which: either then shows at
     /// once, as it did when the drafts were read on the main thread.
     Nothing,
@@ -1083,13 +1106,20 @@ enum Front {
 impl Pages {
     fn front(self) -> Front {
         match self {
-            Pages { settings: true, .. } => Front::Settings,
             Pages {
                 launching: true, ..
             } => Front::Nothing,
             Pages { start: true, .. } => Front::Start,
             _ => Front::Reader,
         }
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    /// The settings, while they are open.
+    pub fn settings(&self) -> Option<&Entity<Settings>> {
+        self.settings.as_ref().map(|(settings, _)| settings)
     }
 }
 
@@ -1163,48 +1193,37 @@ mod tests {
 
     #[test]
     fn the_settings_opened_during_the_launch_stay_open_when_it_lands() {
-        // No test builds a window here: the page in front, as `render` decides it, through the
-        // states the window goes by, and a guard on the source for the launch's landing.
+        // The page behind them, as `render` decides it, through the states the window goes by, and
+        // a guard on the source for the launch's landing.
         let launching = Pages {
             launching: true,
             ..Pages::default()
         };
         assert_eq!(launching.front(), Front::Nothing);
-        let settings = Pages {
-            settings: true,
-            ..launching
-        };
-        assert_eq!(settings.front(), Front::Settings);
-        // The draft written last lands behind the settings page, which stays in front.
+        // The draft written last; with no draft, the start page.
         let landed = Pages {
             launching: false,
-            ..settings
+            ..launching
         };
-        assert_eq!(landed.front(), Front::Settings);
-        // Left, the draft shows; with no draft, the start page.
-        let left = Pages {
-            settings: false,
-            ..landed
-        };
-        assert_eq!(left.front(), Front::Reader);
+        assert_eq!(landed.front(), Front::Reader);
         let no_draft = Pages {
             start: true,
-            ..left
+            ..landed
         };
         assert_eq!(no_draft.front(), Front::Start);
 
-        // `open` leaves the settings page: the launch takes it out first and puts it back after,
+        // `open` leaves the settings: the launch takes them out first and puts them back after,
         // with the keys.
         let landing = between("let latest = latest.await;", "pub fn launching(");
         let taken = landing
             .find("let kept = this.settings.take();")
-            .expect("the settings page taken out");
+            .expect("the settings taken out");
         let opened = landing
             .find("this.open(latest, window, cx);")
             .expect("the launch lands");
         let put_back = landing
             .find("this.settings = Some((settings, subscription));")
-            .expect("the settings page put back");
+            .expect("the settings put back");
         assert!(taken < opened && opened < put_back);
         assert!(landing[put_back..].contains("window.focus(&focus, cx);"));
     }

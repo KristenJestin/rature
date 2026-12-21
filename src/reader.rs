@@ -379,7 +379,7 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
-    /// The config the page was last shown with: a change from the settings page, or the file
+    /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
     _subscriptions: Vec<Subscription>,
@@ -2909,8 +2909,8 @@ impl Reader {
                     |this, window, cx| this.search(&Search, window, cx),
                 ))
             })
-            // While the page is open it covers the bar, which comes back as it closes: the
-            // button has no state of its own to show.
+            // While they are open the settings' scrim is over the bar: the button has no state of
+            // its own to show.
             .when(window_buttons, |d| {
                 d.child(act(
                     "settings",
@@ -3602,5 +3602,13 @@ impl Render for Reader {
                         (None, None) => d.child(page),
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+impl Reader {
+    /// The board of the canvas shown.
+    pub fn board(&self) -> Option<Entity<CanvasView>> {
+        self.board.clone()
     }
 }

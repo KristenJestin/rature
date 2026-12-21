@@ -992,6 +992,9 @@ pub struct CanvasView {
     /// How what chooses no style of its own is outlined, as the configuration had it at the last
     /// frame.
     style: Style,
+    /// The grid it drew at the last frame, for the tests.
+    #[cfg(test)]
+    grid: Grid,
     /// The outline of a card with no colour of its own ([`card_line`]), worked out once a frame
     /// rather than for each card.
     line: Hsla,
@@ -1482,6 +1485,8 @@ impl CanvasView {
             hovered_card: None,
             paths: Rc::default(),
             style: Style::Clean,
+            #[cfg(test)]
+            grid: Grid::None,
             line: card_line(&palette(cx)),
             sketches: Rc::default(),
             labels: Rc::default(),
@@ -2431,6 +2436,12 @@ impl CanvasView {
                 color.unwrap_or(self.line),
             ),
         }
+    }
+
+    /// The grid and the outlines of the last frame.
+    #[cfg(test)]
+    pub fn drawn_as(&self) -> (Grid, Style) {
+        (self.grid, self.style)
     }
 
     /// Whether what chooses `own` style, or none, is drawn by hand.
@@ -7501,6 +7512,10 @@ impl Render for CanvasView {
         let p = palette(cx);
         let config = cx.global::<Config>().clone();
         self.style = config.canvas_style;
+        #[cfg(test)]
+        {
+            self.grid = config.canvas_grid;
+        }
         // Here, where the palette is read: it follows the theme as it fades to another.
         self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.

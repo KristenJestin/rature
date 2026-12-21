@@ -27,6 +27,7 @@ mod document;
 mod drafts;
 mod embed;
 mod files;
+mod fonts;
 mod format;
 mod formats;
 mod fsio;
