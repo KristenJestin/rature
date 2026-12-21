@@ -170,6 +170,8 @@ pub struct LiveBlock {
     shown: Motion,
     /// A table's cell or a list's line: Enter and Backspace at its start go to its owner.
     single_line: bool,
+    /// The most bytes its text holds: what is typed or pasted past them is left out.
+    most: Option<usize>,
     /// A block of a note: Ctrl-a selects the whole note, through its owner, not this block.
     in_note: bool,
     /// The whole note is selected: the keys go to the owner (`LiveEvent::Note`).
@@ -213,6 +215,7 @@ impl LiveBlock {
             last_edit: None,
             shown,
             single_line: false,
+            most: None,
             in_note: false,
             whole: false,
             links,
@@ -234,6 +237,13 @@ impl LiveBlock {
 
     pub fn single_line(mut self) -> Self {
         self.single_line = true;
+        self
+    }
+
+    /// Its text holds no more than `most` bytes: a long paste is cut to fit ([`fitting`]). One
+    /// longer already is never made longer.
+    pub fn at_most(mut self, most: usize) -> Self {
+        self.most = Some(most);
         self
     }
 
@@ -800,6 +810,12 @@ impl EntityInputHandler for LiveBlock {
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
             .unwrap_or(self.selected.clone());
+        // Nothing of it fits, nothing replaced: no change, nothing to undo.
+        let fitted = fitting(&self.text, &range, text, self.most);
+        if fitted.is_empty() && !text.is_empty() && range.is_empty() {
+            return;
+        }
+        let text = fitted;
         let now = Instant::now();
         if self.last_edit.is_none_or(|last| now - last > TYPING) {
             self.undo.push((self.text.clone(), self.selected.clone()));
@@ -829,6 +845,7 @@ impl EntityInputHandler for LiveBlock {
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
             .unwrap_or(self.selected.clone());
+        let text = fitting(&self.text, &range, text, self.most);
         self.text.replace_range(range.clone(), text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         self.selected = selected
@@ -865,6 +882,17 @@ impl EntityInputHandler for LiveBlock {
     ) -> Option<usize> {
         Some(self.utf16(self.index_at(point)))
     }
+}
+
+/// What of `typed` goes in place of `range` of `text`, which holds no more than `most` bytes:
+/// its start, cut at the start of the character the room left ends in. Nothing when there is no
+/// room left, `text` being as long already.
+fn fitting<'a>(text: &str, range: &Range<usize>, typed: &'a str, most: Option<usize>) -> &'a str {
+    let Some(most) = most else {
+        return typed;
+    };
+    let room = most.saturating_sub(text.len().saturating_sub(range.len()));
+    &typed[..floor_char(typed, room)]
 }
 
 /// The offset `at`, within `text` and at the start of the character it falls in: an offset kept
@@ -1442,8 +1470,8 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Ink, Inks, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks,
-        over_link, source_at, text_run, to_shown,
+        Ink, Inks, Modifiers, TextRun, TextStyle, fitting, floor_char, from_shown, hsla, link_at,
+        looks, over_link, source_at, text_run, to_shown,
     };
     use crate::render::{EDITABLE, link_cursor};
     use gpui_kit::CursorStyle;
@@ -1667,6 +1695,34 @@ mod tests {
         assert_eq!(floor_char(text, 4), 3);
         assert_eq!(floor_char(text, 6), 5);
         assert_eq!(floor_char(text, 99), text.len());
+    }
+
+    #[test]
+    fn a_paste_past_the_most_bytes_of_a_field_is_cut_to_fit() {
+        let most = Some(10);
+        // Unbounded, or with room: all of it.
+        let pasted = "x".repeat(1 << 20);
+        assert_eq!(fitting("abc", &(3..3), &pasted, None).len(), 1 << 20);
+        assert_eq!(fitting("abc", &(3..3), "defg", most), "defg");
+        // A long paste: the room left, no more.
+        assert_eq!(fitting("abc", &(3..3), &pasted, most), "x".repeat(7));
+        // In place of a selection: its bytes are room too.
+        assert_eq!(fitting("abcdefgh", &(2..6), &pasted, most), "x".repeat(6));
+        // Never inside a character: the one the room ends in is left out.
+        assert_eq!(fitting("abcdefgh", &(8..8), "éé", most), "é");
+        assert_eq!(fitting("abcdefghi", &(9..9), "é", most), "");
+        // Full, or longer already: nothing more, whatever is typed.
+        assert_eq!(fitting("abcdefghij", &(10..10), "k", most), "");
+        assert_eq!(fitting(&"a".repeat(20), &(0..1), "k", most), "");
+        // Each paste fits: the text never grows past the bound.
+        let mut text = String::new();
+        for _ in 0..3 {
+            let at = text.len();
+            let typed = fitting(&text, &(at..at), "éééé", most).to_string();
+            text.push_str(&typed);
+            assert!(text.len() <= 10, "{text}");
+        }
+        assert_eq!(text, "é".repeat(5));
     }
 
     #[test]

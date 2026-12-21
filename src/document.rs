@@ -1,12 +1,17 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::{Image, RenderImage};
 use markdown::mdast::Node;
 
-use crate::math;
+use crate::embed::{self, Embed, Embedded, Page};
+use crate::wikilink::{self, Finder, Missing, Piece, Wiki};
+use crate::{animation, canvas_files, formats, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -53,10 +58,52 @@ pub enum Block {
     Image {
         url: String,
         alt: String,
-        /// The file it shows, found when the document was read: drawing it looks at no disk.
-        path: Option<PathBuf>,
+        /// The file it shows, found and checked when the document was read: drawing it looks
+        /// at no disk.
+        file: Option<ImageFile>,
     },
     Rule,
+    /// A file shown in the page: `![[note]]`, `![[board.canvas]]`, `![[image.png]]`, or a lone
+    /// `![](board.canvas)`; read with the page ([`embed`]).
+    Embed(Box<Embed>),
+}
+
+/// A file of this disk that an image of a page shows, and how it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    pub draw: Draw,
+}
+
+/// How an image's file is drawn, decided from its content when the document was read. GPUI is
+/// never given its path: it would read the file when it first draws it, whatever it has become
+/// by then, draw as an SVG whatever it does not know as another kind of image, whatever its
+/// name, and its SVG parser reads every file an SVG names, whatever it is (`/dev/zero`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Draw {
+    /// Its bytes, read once and checked ([`canvas_files::checked`]): a png, a jpeg... of at most
+    /// [`canvas_files::MOST_PIXELS`] a side, or an SVG that names no file. GPUI decodes these,
+    /// and never reads the file.
+    Image(Arc<Image>),
+    /// The frames of an animated gif or webp, decoded from its bytes as they were checked, and
+    /// bounded ([`animation::frames`]): GPUI plays them. Given those bytes, it would draw a
+    /// webp's first frame only.
+    Frames(Arc<RenderImage>),
+    /// Not drawn, and why.
+    Refused(String),
+}
+
+impl ImageFile {
+    /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
+    /// device; reads a file whole, and parses an SVG: call it off the main thread.
+    pub fn check(path: PathBuf) -> Self {
+        let draw = match canvas_files::checked(&path) {
+            Ok((_, _, Some(frames))) => Draw::Frames(frames),
+            Ok((image, _, None)) => Draw::Image(Arc::new(image)),
+            Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
+        };
+        Self { path, draw }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,14 +128,14 @@ pub enum Inline {
     Image {
         url: String,
         alt: String,
-        /// The file it shows, found when the document was read, as `Block::Image`'s.
-        path: Option<PathBuf>,
+        /// The file it shows, found and checked when the document was read, as `Block::Image`'s.
+        file: Option<ImageFile>,
         /// The marks of the text around it: its `link` is the link it sits in, if any.
         marks: Marks,
     },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Marks {
     pub strong: bool,
     pub emphasis: bool,
@@ -99,6 +146,9 @@ pub struct Marks {
     pub link: Option<Arc<str>>,
     /// A relative link to a file or an anchor that is not there.
     pub broken: bool,
+    /// The wikilink the text is, or the image an embed shows among text: its file is found when
+    /// the links are checked, and `link`, or the image's address, leads there from then on.
+    pub wiki: Option<Arc<Wiki>>,
 }
 
 pub struct Heading {
@@ -120,6 +170,9 @@ pub struct Document {
     pub headings: Vec<Heading>,
     /// Heading slugs and footnote anchors (`fn-<label>`), to the top-level block they are in.
     pub anchors: HashMap<String, usize>,
+    /// The files a page embeds, at every depth, and those their links lead to: watched while it
+    /// is shown. None but for a page ([`parse_page`]).
+    pub embedded: Vec<PathBuf>,
 }
 
 impl Document {
@@ -155,6 +208,7 @@ fn makes_block(node: &Node) -> bool {
             | Node::Blockquote(_)
             | Node::Table(_)
             | Node::Yaml(_)
+            | Node::Toml(_)
             | Node::FootnoteDefinition(_)
             | Node::Html(_)
             | Node::ThematicBreak(_)
@@ -175,11 +229,36 @@ pub fn block_spans(source: &str) -> Vec<Range<usize>> {
 }
 
 /// Reads `source`; formulas are drawn in `ink`. Relative links are checked against `folder`, and
-/// images found there. It is slow on a long file (formulas, disk): call it off the main thread.
+/// images found there; a wikilink's file is looked for by its path only, and only an image is
+/// embedded (a canvas's card). It is slow on a long file (formulas, disk): call it off the main
+/// thread.
 pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
+    read(source, ink, folder, None)
+}
+
+/// Reads the page at `path`, whose text is `source`, as [`parse`] does, beside the folder `shown`
+/// (the tree's), where a wikilink's name is looked for; with the notes, canvases and images it
+/// embeds read too ([`embed`]), and listed in [`Document::embedded`]. Reads every file it
+/// embeds: call it off the main thread.
+pub fn parse_page(source: &str, ink: &str, path: &Path, shown: Option<&Path>) -> Document {
+    let page = Page::new(path, shown);
+    let mut doc = read(source, ink, path.parent(), Some(&page));
+    doc.embedded = page.watched();
+    doc
+}
+
+/// A note at `path` embedded in a page, within what `page` has read of it so far: its embeds
+/// read in turn, and its links lead where they lead from its own folder.
+pub(crate) fn parse_embedded(source: &str, ink: &str, path: &Path, page: &Page) -> Document {
+    read(source, ink, path.parent(), Some(page))
+}
+
+fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> Document {
     let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
     let nodes = root.children().map(Vec::as_slice).unwrap_or_default();
-    let reader = Reader { ink };
+    let mut definitions = HashMap::new();
+    collect_definitions(&root, &mut definitions);
+    let reader = Reader { ink, definitions };
     let mut doc = Document {
         source: source.to_string(),
         blocks: Vec::new(),
@@ -188,6 +267,7 @@ pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
         texts: Vec::new(),
         headings: Vec::new(),
         anchors: HashMap::new(),
+        embedded: Vec::new(),
     };
     let mut slugs = Slugs::default();
     for node in nodes {
@@ -215,7 +295,10 @@ pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
         doc.blocks.push(block);
     }
     if let Some(folder) = folder {
-        let links = Links::new(folder.to_path_buf(), doc.anchors.keys().cloned().collect());
+        let mut links = Links::new(folder.to_path_buf(), doc.anchors.keys().cloned().collect());
+        if let Some(page) = page {
+            links = links.within(page, ink);
+        }
         for block in &mut doc.blocks {
             check_links(block, &links);
         }
@@ -225,9 +308,32 @@ pub fn parse(source: &str, ink: &str, folder: Option<&Path>) -> Document {
 
 struct Reader<'a> {
     ink: &'a str,
+    /// Where each reference's definition leads, by its identifier.
+    definitions: HashMap<String, String>,
+}
+
+/// The address of each definition under `node`, by its identifier, into `out`: a definition may
+/// sit in a quote or a list, and the first of an identifier wins, as in CommonMark.
+fn collect_definitions(node: &Node, out: &mut HashMap<String, String>) {
+    if let Node::Definition(definition) = node {
+        out.entry(definition.identifier.clone())
+            .or_insert_with(|| definition.url.clone());
+    }
+    for child in node.children().map(Vec::as_slice).unwrap_or_default() {
+        collect_definitions(child, out);
+    }
 }
 
 impl Reader<'_> {
+    /// Where the reference `identifier` leads. markdown-rs makes a reference only of a label
+    /// that is defined, leaving any other as its text, so it is always found.
+    fn defined(&self, identifier: &str) -> String {
+        self.definitions
+            .get(identifier)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn blocks(&self, nodes: &[Node]) -> Vec<Block> {
         nodes.iter().filter_map(|node| self.block(node)).collect()
     }
@@ -236,15 +342,33 @@ impl Reader<'_> {
         Some(match node {
             Node::Heading(h) => Block::Heading(
                 h.depth,
-                images_as_text(self.inlines(&h.children, &Marks::default())),
+                images_as_text(wikis(self.inlines(&h.children, &Marks::default()))),
             ),
             Node::Paragraph(p) => match p.children.as_slice() {
                 [Node::Image(image)] => Block::Image {
                     url: image.url.clone(),
                     alt: image.alt.clone(),
-                    path: None,
+                    file: None,
                 },
-                children => Block::Paragraph(self.inlines(children, &Marks::default())),
+                [Node::ImageReference(image)] => Block::Image {
+                    url: self.defined(&image.identifier),
+                    alt: image.alt.clone(),
+                    file: None,
+                },
+                children => {
+                    let inlines = self.inlines(children, &Marks::default());
+                    match lone_embed(&inlines) {
+                        Some(wiki) => Block::Embed(Box::new(Embed {
+                            alt: wiki.alt(),
+                            target: wiki.file,
+                            subpath: wiki.subpath,
+                            wiki: true,
+                            path: None,
+                            shown: Embedded::Unread,
+                        })),
+                        None => Block::Paragraph(wikis(inlines)),
+                    }
+                }
             },
             Node::Code(c) if c.lang.as_deref() == Some("mermaid") => {
                 Block::Diagram(c.value.clone())
@@ -287,16 +411,17 @@ impl Reader<'_> {
                             .into_iter()
                             .flatten()
                             .map(|cell| {
-                                images_as_text(self.inlines(
+                                images_as_text(wikis(self.inlines(
                                     cell.children().map(Vec::as_slice).unwrap_or_default(),
                                     &Marks::default(),
-                                ))
+                                )))
                             })
                             .collect()
                     })
                     .collect(),
             ),
             Node::Yaml(y) => Block::FrontMatter(front_matter(&y.value)),
+            Node::Toml(t) => Block::FrontMatter(toml_front_matter(&t.value)),
             Node::FootnoteDefinition(f) => Block::Footnote {
                 label: f.label.clone().unwrap_or_else(|| f.identifier.clone()),
                 blocks: self.blocks(&f.children),
@@ -337,10 +462,21 @@ impl Reader<'_> {
                     linked.link = Some(l.url.as_str().into());
                     out.extend(self.inlines(&l.children, &linked));
                 }
+                Node::LinkReference(l) => {
+                    let mut linked = marks.clone();
+                    linked.link = Some(self.defined(&l.identifier).into());
+                    out.extend(self.inlines(&l.children, &linked));
+                }
                 Node::Image(i) => out.push(Inline::Image {
                     url: i.url.clone(),
                     alt: i.alt.clone(),
-                    path: None,
+                    file: None,
+                    marks: marks.clone(),
+                }),
+                Node::ImageReference(i) => out.push(Inline::Image {
+                    url: self.defined(&i.identifier),
+                    alt: i.alt.clone(),
+                    file: None,
                     marks: marks.clone(),
                 }),
                 Node::FootnoteReference(f) => {
@@ -360,6 +496,97 @@ impl Reader<'_> {
             }
         }
         out
+    }
+}
+
+/// The embed a paragraph is, when its text is one `![[...]]` and nothing else.
+fn lone_embed(inlines: &[Inline]) -> Option<Wiki> {
+    let mut text = String::new();
+    for inline in inlines {
+        match inline {
+            Inline::Text(piece, marks) if *marks == Marks::default() => text.push_str(piece),
+            _ => return None,
+        }
+    }
+    match wikilink::pieces(text.trim()).as_slice() {
+        [Piece::Wiki(wiki)] if wiki.embed && !wiki.file.is_empty() => Some(wiki.clone()),
+        _ => None,
+    }
+}
+
+/// The wikilinks and embeds of the text of `inlines` ([`wikilink::pieces`]): a wikilink a link,
+/// found when the links are checked; an image embedded among text an image; a note or a canvas
+/// embedded among text a link to it, since only a paragraph of its own shows it. Text of the same
+/// marks is read as one, Markdown having cut it at its brackets; code and a link's text are left
+/// as they are.
+fn wikis(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    let mut run: Vec<(String, Marks)> = Vec::new();
+    for inline in inlines {
+        match inline {
+            Inline::Text(text, marks) if marks.link.is_none() && !marks.code => {
+                if run.last().is_some_and(|(_, last)| *last != marks) {
+                    wiki_run(&mut run, &mut out);
+                }
+                run.push((text, marks));
+            }
+            other => {
+                wiki_run(&mut run, &mut out);
+                out.push(other);
+            }
+        }
+    }
+    wiki_run(&mut run, &mut out);
+    out
+}
+
+/// Texts of the same marks, `run`, read for their wikilinks into `out`; left as they were when
+/// they hold none.
+fn wiki_run(run: &mut Vec<(String, Marks)>, out: &mut Vec<Inline>) {
+    let Some((_, marks)) = run.first() else {
+        return;
+    };
+    let marks = marks.clone();
+    let joined: String = run.iter().map(|(text, _)| text.as_str()).collect();
+    if !joined.contains("[[") {
+        out.extend(run.drain(..).map(|(text, marks)| Inline::Text(text, marks)));
+        return;
+    }
+    run.clear();
+    for piece in wikilink::pieces(&joined) {
+        let wiki = match piece {
+            Piece::Text(text) => {
+                out.push(Inline::Text(text.to_string(), marks.clone()));
+                continue;
+            }
+            Piece::Wiki(wiki) => wiki,
+        };
+        if wiki.embed && formats::is_image(Path::new(&wiki.file)) {
+            out.push(Inline::Image {
+                url: wiki.file.clone(),
+                alt: wiki.alt(),
+                file: None,
+                marks: Marks {
+                    wiki: Some(Arc::new(wiki)),
+                    ..marks.clone()
+                },
+            });
+            continue;
+        }
+        // Until it is found: where it is written to lead, as the reader would follow it.
+        let anchor = wiki.heading().map(wikilink::anchor);
+        let link = match wiki.file.is_empty() {
+            true => format!("#{}", anchor.unwrap_or_default()),
+            false => wikilink::link_to(Path::new(&wiki.file), anchor.as_deref()),
+        };
+        out.push(Inline::Text(
+            wiki.text(),
+            Marks {
+                link: Some(link.into()),
+                wiki: Some(Arc::new(wiki)),
+                ..marks.clone()
+            },
+        ));
     }
 }
 
@@ -455,18 +682,102 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
     }
 }
 
+/// `+++` front matter, read as [`front_matter`] reads YAML's: its keys in their order, a list of
+/// plain values joined, a deeper value `…`, and the whole text when it does not parse.
+fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
+    use toml_edit::{DocumentMut, Item, Value};
+    fn scalar(value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => Some(s.value().clone()),
+            Value::Integer(i) => Some(i.value().to_string()),
+            Value::Float(f) => Some(f.value().to_string()),
+            Value::Boolean(b) => Some(b.value().to_string()),
+            Value::Datetime(d) => Some(d.value().to_string()),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Array(_) | Value::InlineTable(_) => None,
+                    item => scalar(item),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join(", ")),
+            Value::InlineTable(_) => None,
+        }
+    }
+    match toml.parse::<DocumentMut>() {
+        Ok(doc) => doc
+            .iter()
+            .map(|(key, item)| {
+                let value = match item {
+                    Item::Value(value) => scalar(value),
+                    Item::None | Item::Table(_) | Item::ArrayOfTables(_) => None,
+                };
+                (key.to_string(), value.unwrap_or_else(|| "…".into()))
+            })
+            .collect(),
+        Err(_) => vec![(String::new(), toml.to_string())],
+    }
+}
+
 /// Marks the relative links that lead nowhere: a file that is not there, or an anchor of this
-/// file that no heading or footnote has. Finds the file each image shows.
+/// file that no heading or footnote has. Finds the file each wikilink leads to, and each image
+/// shows; reads what the page embeds, when it is a page's.
 fn check_links(block: &mut Block, links: &Links) {
+    if let Block::Image { url, alt, .. } = block
+        && shows_canvas(url)
+    {
+        *block = Block::Embed(Box::new(Embed {
+            target: url.clone(),
+            subpath: None,
+            alt: alt.clone(),
+            wiki: false,
+            path: None,
+            shown: Embedded::Unread,
+        }));
+    }
     let check = |inlines: &mut Vec<Inline>| {
         for inline in inlines {
             match inline {
-                Inline::Text(_, marks) => {
-                    if let Some(link) = &marks.link {
-                        marks.broken = links.broken(link);
+                Inline::Text(_, marks) => match marks.wiki.clone() {
+                    Some(wiki) => {
+                        let (link, broken) = links.wiki(&wiki);
+                        marks.link = Some(link.into());
+                        marks.broken = broken;
                     }
-                }
-                Inline::Image { url, path, .. } => *path = links.image(url),
+                    None => {
+                        if let Some(link) = &marks.link {
+                            marks.broken = links.broken(link);
+                            if let Some(rebased) = links.rebased(link) {
+                                marks.link = Some(rebased.into());
+                            }
+                        }
+                    }
+                },
+                Inline::Image {
+                    url, file, marks, ..
+                } => match marks.wiki.clone() {
+                    Some(wiki) => match links.find(&wiki.file) {
+                        Ok(path) => {
+                            *url = wikilink::link_to(&path, None);
+                            *file = Some(links.image_at(path));
+                        }
+                        Err(Missing::Outside) => {
+                            *url = wikilink::refused(&wiki.file);
+                            *file = Some(links.image_outside(PathBuf::from(&wiki.file)));
+                        }
+                        Err(Missing::Nowhere) => {}
+                    },
+                    None => {
+                        *file = links.image(url);
+                        if let Some(rebased) = links.rebased(url) {
+                            *url = rebased;
+                        }
+                        if let Some(rebased) = marks.link.as_deref().and_then(|l| links.rebased(l))
+                        {
+                            marks.link = Some(rebased.into());
+                        }
+                    }
+                },
                 Inline::Math(_) => {}
             }
         }
@@ -481,18 +792,51 @@ fn check_links(block: &mut Block, links: &Links) {
             .iter_mut()
             .flat_map(|item| item.blocks.iter_mut())
             .for_each(|b| check_links(b, links)),
-        Block::Image { url, path, .. } => *path = links.image(url),
+        Block::Image { url, file, .. } => {
+            *file = links.image(url);
+            if let Some(rebased) = links.rebased(url) {
+                *url = rebased;
+            }
+        }
+        Block::Embed(embed) => links.embed(embed),
         _ => {}
     }
 }
 
-/// What a document's links are checked against. Each file is looked for once: a document that
-/// links the same file a hundred times, or a block edited and drawn again, asks the disk once.
+/// Whether an image's `url` names a canvas of this disk: a lone `![](board.canvas)` embeds it.
+fn shows_canvas(url: &str) -> bool {
+    if target(url) != Target::Local {
+        return false;
+    }
+    let file = url.split(['#', '?']).next().unwrap_or_default();
+    Path::new(&decode(file))
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("canvas"))
+}
+
+/// What a document's links are checked against. Each file is looked for once, and each image
+/// read once, however its address is written: a document that links or shows the same file a
+/// hundred times, or a block edited and drawn again with these links, asks the disk once.
 pub struct Links {
     pub folder: PathBuf,
     pub anchors: Vec<String>,
     found: RefCell<HashMap<PathBuf, bool>>,
+    /// How the images read are drawn, by their file's device and inode: they share their bytes;
+    /// and the bytes the images still drawable may take, all together: [`IMAGES_MOST`] at first.
+    /// A page shares them with the notes it embeds.
+    shared: Rc<embed::Shared>,
+    /// What finds a wikilink's file, made when one is first looked for.
+    finder: OnceCell<Finder>,
+    /// A page's ([`parse_page`]): what it embeds is read, and a wikilink's name looked for in
+    /// the folder shown.
+    page: Option<Page>,
+    /// The ink of the page's formulas, which the notes it embeds are drawn in.
+    ink: String,
 }
+
+/// The most bytes a document's images take, all together, or a canvas's: each is held whole,
+/// up to [`crate::formats::LARGEST`], and an animation of a document as its frames, decoded.
+pub const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
     pub fn new(folder: PathBuf, anchors: Vec<String>) -> Self {
@@ -500,7 +844,130 @@ impl Links {
             folder,
             anchors,
             found: RefCell::default(),
+            shared: Rc::new(embed::Shared::new()),
+            finder: OnceCell::new(),
+            page: None,
+            ink: String::new(),
         }
+    }
+
+    /// The links of the page, or of a note it embeds, that `page` is read within, its formulas
+    /// in `ink`.
+    fn within(self, page: &Page, ink: &str) -> Self {
+        Self {
+            shared: page.shared.clone(),
+            page: Some(page.clone()),
+            ink: ink.to_string(),
+            ..self
+        }
+    }
+
+    fn finder(&self) -> &Finder {
+        self.finder.get_or_init(|| {
+            let shown = self.page.as_ref().and_then(|page| page.shown.as_deref());
+            Finder::new(&self.folder, shown)
+        })
+    }
+
+    /// The file a wikilink's `file` names: by its path, then, in a page, by its name.
+    fn find(&self, file: &str) -> Result<PathBuf, Missing> {
+        match self.page {
+            Some(_) => self.finder().find(file),
+            None => self.finder().find_path(file),
+        }
+    }
+
+    /// Where the wikilink `wiki` leads, as the reader follows a link, and whether it is broken:
+    /// its file not found, or refused, out of the vault; or a heading of this note it does not
+    /// have.
+    fn wiki(&self, wiki: &Wiki) -> (String, bool) {
+        let anchor = wiki.heading().map(wikilink::anchor);
+        if wiki.file.is_empty() {
+            let anchor = anchor.unwrap_or_default();
+            let broken = !anchor.is_empty() && !self.anchors.contains(&anchor);
+            return match self.note() {
+                Some(note) => (wikilink::link_to(note, Some(&anchor)), broken),
+                None => (format!("#{anchor}"), broken),
+            };
+        }
+        match self.find(&wiki.file) {
+            Ok(path) => (wikilink::link_to(&path, anchor.as_deref()), false),
+            Err(Missing::Outside) => (wikilink::refused(&wiki.file), true),
+            Err(Missing::Nowhere) => {
+                let written = wiki.file.trim().trim_start_matches('/');
+                (wikilink::link_to(&self.folder.join(written), None), true)
+            }
+        }
+    }
+
+    /// The note embedded these links are of: none for the page itself, whose links lead from its
+    /// own folder, and from where the reader shows it.
+    fn note(&self) -> Option<&Path> {
+        let page = self.page.as_ref()?;
+        (page.chain.len() > 1).then(|| page.chain.last().map(PathBuf::as_path))?
+    }
+
+    /// A relative link of a note embedded in a page, written to lead where it leads from the
+    /// note: the reader follows a link from the page's folder. None for the page's own.
+    fn rebased(&self, link: &str) -> Option<String> {
+        let note = self.note()?;
+        if target(link) != Target::Local || link.starts_with('/') {
+            return None;
+        }
+        let (file, anchor) = match link.split_once('#') {
+            Some((file, anchor)) => (file, Some(anchor)),
+            None => (link, None),
+        };
+        let path = match file.is_empty() {
+            true => note.to_path_buf(),
+            false => self.folder.join(decode(file)),
+        };
+        Some(wikilink::link_to(&path, anchor))
+    }
+
+    /// Finds and reads what `embed` shows: an image as an image of the page is; a note or a
+    /// canvas in a page only ([`embed::read`]). One out of the vault is refused, not read.
+    fn embed(&self, embed: &mut Embed) {
+        let found = match embed.wiki {
+            true => self.find(&embed.target),
+            false => {
+                let file = embed.target.split(['#', '?']).next().unwrap_or_default();
+                let path = self.folder.join(decode(file));
+                match self.outside(&path) {
+                    true => Err(Missing::Outside),
+                    false => Ok(path),
+                }
+            }
+        };
+        let path = match found {
+            Ok(path) => path,
+            Err(missing) => {
+                embed.shown = Embedded::Broken(match missing {
+                    Missing::Outside => self.finder().why_outside(),
+                    Missing::Nowhere if embed.target.trim().is_empty() => {
+                        "Not shown: it is the page itself.".into()
+                    }
+                    Missing::Nowhere => format!("Not shown: {} is not found.", embed.target),
+                });
+                return;
+            }
+        };
+        embed.path = Some(path.clone());
+        if formats::is_image(&path) {
+            if !self.exists(&path) {
+                embed.shown = Embedded::Broken(format!("{} is not there.", path.display()));
+                return;
+            }
+            if let Some(page) = &self.page {
+                page.watch(&path);
+            }
+            embed.shown = Embedded::Image(self.image_at(path));
+            return;
+        }
+        embed.shown = match &self.page {
+            Some(page) => embed::read(&path, embed.subpath.as_deref(), &self.ink, page),
+            None => Embedded::Unread,
+        };
     }
 
     pub fn broken(&self, link: &str) -> bool {
@@ -514,13 +981,74 @@ impl Links {
         !self.exists(&self.folder.join(decode(file)))
     }
 
-    /// The file an image shows, when it is on this disk; never one on the web.
-    fn image(&self, url: &str) -> Option<PathBuf> {
+    /// Whether an image's address leads to a file there, out of the vault, or outside one of the
+    /// folder shown, symbolic links followed.
+    fn outside(&self, path: &Path) -> bool {
+        self.exists(path) && !self.finder().shows(path)
+    }
+
+    /// An image whose file is refused, out of the vault: not read.
+    fn image_outside(&self, path: PathBuf) -> ImageFile {
+        ImageFile {
+            path,
+            draw: Draw::Refused(self.finder().why_outside()),
+        }
+    }
+
+    /// The file an image shows, when it is on this disk, checked; never one on the web.
+    fn image(&self, url: &str) -> Option<ImageFile> {
         if url.contains("://") {
             return None;
         }
         let file = self.folder.join(decode(url));
-        self.exists(&file).then_some(file)
+        if !self.exists(&file) {
+            return None;
+        }
+        if self.outside(&file) {
+            return Some(self.image_outside(file));
+        }
+        Some(self.image_at(file))
+    }
+
+    /// The image at `file`, found there: read and checked once, within the room of the images.
+    fn image_at(&self, file: PathBuf) -> ImageFile {
+        let key = std::fs::metadata(&file)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        if let Some(key) = key
+            && let Some(draw) = self.shared.images.borrow().get(&key)
+        {
+            return ImageFile {
+                path: file,
+                draw: draw.clone(),
+            };
+        }
+        let mut checked = ImageFile::check(file);
+        let taken = match &checked.draw {
+            Draw::Image(image) => Some(image.bytes.len() as u64),
+            // Held decoded: they take far more than the file they come from.
+            Draw::Frames(frames) => Some(animation::size(frames)),
+            Draw::Refused(_) => None,
+        };
+        if let Some(taken) = taken {
+            let room = &self.shared.room;
+            match room.get().checked_sub(taken) {
+                Some(left) => room.set(left),
+                None => {
+                    checked.draw = Draw::Refused(format!(
+                        "It is not drawn: the images of this document take more than {} MiB.",
+                        IMAGES_MOST / (1024 * 1024)
+                    ))
+                }
+            }
+        }
+        if let Some(key) = key {
+            self.shared
+                .images
+                .borrow_mut()
+                .insert(key, checked.draw.clone());
+        }
+        checked
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -664,17 +1192,29 @@ pub fn plain(block: &Block) -> String {
         ),
         Block::FrontMatter(pairs) => join(pairs.iter().map(|(k, v)| format!("{k} {v}")).collect()),
         Block::Image { alt, .. } => alt.clone(),
+        Block::Embed(embed) => embed.name(),
         Block::Picture(_) | Block::Rule => String::new(),
     }
 }
 
-/// An image a block shows, as it is drawn: from `url`, its file `path` when found, inside the
-/// link `link` when it sits in one.
-#[derive(Debug, PartialEq, Eq)]
+/// The blocks a note embedded in `block` shows: none when it is not one.
+fn embedded(block: &Block) -> &[Block] {
+    match block {
+        Block::Embed(embed) => match &embed.shown {
+            Embedded::Note { doc, blocks, .. } => &doc.blocks[blocks.clone()],
+            _ => &[],
+        },
+        _ => &[],
+    }
+}
+
+/// An image a block shows, as it is drawn: from `url`, its `file` when found, inside the link
+/// `link` when it sits in one.
+#[derive(Debug, PartialEq)]
 pub struct Shown<'a> {
     pub url: &'a str,
     pub alt: &'a str,
-    pub path: Option<&'a Path>,
+    pub file: Option<&'a ImageFile>,
     pub link: Option<&'a str>,
 }
 
@@ -682,24 +1222,33 @@ pub struct Shown<'a> {
 /// source while it is edited. None for any other block, whose editor shows it otherwise.
 pub fn block_images(block: &Block) -> Vec<Shown<'_>> {
     match block {
-        Block::Image { url, alt, path } => vec![Shown {
+        Block::Image { url, alt, file } => vec![Shown {
             url,
             alt,
-            path: path.as_deref(),
+            file: file.as_ref(),
             link: None,
         }],
+        Block::Embed(embed) => match &embed.shown {
+            Embedded::Image(file) => vec![Shown {
+                url: &embed.target,
+                alt: &embed.alt,
+                file: Some(file),
+                link: None,
+            }],
+            _ => Vec::new(),
+        },
         Block::Paragraph(inlines) => inlines
             .iter()
             .filter_map(|inline| match inline {
                 Inline::Image {
                     url,
                     alt,
-                    path,
+                    file,
                     marks,
                 } => Some(Shown {
                     url,
                     alt,
-                    path: path.as_deref(),
+                    file: file.as_ref(),
                     link: marks.link.as_deref(),
                 }),
                 _ => None,
@@ -718,6 +1267,54 @@ pub fn diagrams(blocks: &[Block], out: &mut Vec<String>) {
             | Block::Alert(_, inner)
             | Block::Footnote { blocks: inner, .. } => diagrams(inner, out),
             Block::List { items, .. } => items.iter().for_each(|item| diagrams(&item.blocks, out)),
+            Block::Embed(_) => diagrams(embedded(block), out),
+            _ => {}
+        }
+    }
+}
+
+/// The animations the images of `blocks` play, at any depth: what GPUI holds of each frame it
+/// drew is let go of once a page no longer shows them.
+pub fn animations(blocks: &[Block], out: &mut Vec<Arc<RenderImage>>) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner)
+            | Block::Alert(_, inner)
+            | Block::Footnote { blocks: inner, .. } => animations(inner, out),
+            Block::List { items, .. } => {
+                items.iter().for_each(|item| animations(&item.blocks, out))
+            }
+            Block::Embed(embed) if !matches!(embed.shown, Embedded::Image(_)) => {
+                animations(embedded(block), out)
+            }
+            _ => out.extend(block_images(block).into_iter().filter_map(|shown| {
+                match shown.file.map(|file| &file.draw) {
+                    Some(Draw::Frames(frames)) => Some(frames.clone()),
+                    _ => None,
+                }
+            })),
+        }
+    }
+}
+
+/// The canvases embedded in `blocks`, at any depth and in the notes they embed: the place of each
+/// among the page's canvases, its file and the canvas read.
+pub fn canvases(
+    blocks: &[Block],
+    out: &mut Vec<(usize, PathBuf, Arc<crate::canvas_view::CanvasFile>)>,
+) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner)
+            | Block::Alert(_, inner)
+            | Block::Footnote { blocks: inner, .. } => canvases(inner, out),
+            Block::List { items, .. } => items.iter().for_each(|item| canvases(&item.blocks, out)),
+            Block::Embed(embed) => match (&embed.shown, &embed.path) {
+                (Embedded::Canvas { file, board }, Some(path)) => {
+                    out.push((*board, path.clone(), file.clone()))
+                }
+                _ => canvases(embedded(block), out),
+            },
             _ => {}
         }
     }
@@ -736,6 +1333,7 @@ pub fn code_blocks(blocks: &[Block], out: &mut Vec<(String, String)>) {
             Block::List { items, .. } => {
                 items.iter().for_each(|item| code_blocks(&item.blocks, out))
             }
+            Block::Embed(_) => code_blocks(embedded(block), out),
             _ => {}
         }
     }
@@ -744,6 +1342,8 @@ pub fn code_blocks(blocks: &[Block], out: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats;
+    use gpui_kit::ImageFormat;
 
     const SAMPLE: &str = include_str!("../examples/sample.md");
     const INK: &str = "#c0caf5";
@@ -792,6 +1392,303 @@ mod tests {
         );
     }
 
+    /// Each link of the first paragraph of `doc`: its text, where it leads, whether it is broken.
+    fn links_of(doc: &Document) -> Vec<(String, String, bool)> {
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Text(text, marks) => marks
+                    .link
+                    .as_ref()
+                    .map(|link| (text.clone(), link.to_string(), marks.broken)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wiki_folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("rature-doc-wiki-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn each_form_of_wikilink_finds_its_file_and_heading_and_one_not_found_is_broken() {
+        let folder = wiki_folder("forms");
+        std::fs::write(folder.join("plan.md"), "# Plan\n\n## Raised beds\n").unwrap();
+        std::fs::create_dir_all(folder.join("far/away")).unwrap();
+        std::fs::write(folder.join("far/away/seeds.md"), "# Seeds\n").unwrap();
+        let page = folder.join("page.md");
+        let source = "[[plan]], [[plan|Our plan]], [[plan#Raised beds]], \
+            [[plan#Raised beds|beds]], [[#Top]], [[#Nowhere]], [[seeds]], [[nowhere]], \
+            `[[code]]`.\n\n# Top\n";
+        let doc = parse_page(source, INK, &page, Some(&folder));
+        let plan = wikilink::link_to(&folder.join("plan.md"), None);
+        let beds = wikilink::link_to(&folder.join("plan.md"), Some("raised-beds"));
+        let seeds = wikilink::link_to(&folder.join("far/away/seeds.md"), None);
+        let missing = wikilink::link_to(&folder.join("nowhere"), None);
+        let found = |text: &str, link: &str| (text.to_string(), link.to_string(), false);
+        assert_eq!(
+            links_of(&doc),
+            [
+                found("plan", &plan),
+                found("Our plan", &plan),
+                found("plan > Raised beds", &beds),
+                found("beds", &beds),
+                found("Top", "#top"),
+                ("Nowhere".into(), "#nowhere".into(), true),
+                found("seeds", &seeds),
+                ("nowhere".into(), missing, true),
+            ]
+        );
+        // Code keeps its brackets.
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        assert!(inlines.iter().any(
+            |inline| matches!(inline, Inline::Text(text, marks) if marks.code && text == "[[code]]")
+        ));
+        // Followed as the reader follows a link: the file, then its heading.
+        let (file, anchor) = beds.split_once('#').unwrap();
+        assert_eq!(decode(file), folder.join("plan.md").to_string_lossy());
+        assert_eq!(anchor, "raised-beds");
+        let read = parse("# Plan\n\n## Raised beds\n", INK, None);
+        assert!(read.anchors.contains_key(anchor));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_wikilink_in_a_canvas_card_is_found_by_its_path_only() {
+        let folder = wiki_folder("card");
+        std::fs::write(folder.join("plan.md"), "# Plan\n").unwrap();
+        std::fs::create_dir_all(folder.join("far")).unwrap();
+        std::fs::write(folder.join("far/seeds.md"), "# Seeds\n").unwrap();
+        let doc = parse("[[plan]] [[seeds]]\n", INK, Some(&folder));
+        let links = links_of(&doc);
+        assert!(!links[0].2, "by its path");
+        assert!(links[1].2, "no folder is listed for a name");
+        // And a note or a canvas embedded in a card is not read.
+        let doc = parse("![[plan]]\n", INK, Some(&folder));
+        let Block::Embed(embed) = &doc.blocks[0] else {
+            panic!("not an embed")
+        };
+        assert!(matches!(embed.shown, Embedded::Unread));
+        assert!(doc.embedded.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// In a folder of its own, `private/` and beside it `garden/`, a vault or not, whose
+    /// `notes/` holds symbolic links to both: `leak.*` and `away` lead out to `private/`, `near.*`
+    /// to the files of `garden/`.
+    fn linked_garden(name: &str, vault: bool) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let top = wiki_folder(name);
+        let (garden, private) = (top.join("garden"), top.join("private"));
+        let notes = garden.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        if vault {
+            std::fs::create_dir_all(garden.join(".obsidian")).unwrap();
+        }
+        for (folder, link) in [(&private, "leak"), (&garden, "near")] {
+            std::fs::write(folder.join("a.md"), "# A\n").unwrap();
+            std::fs::write(folder.join("a.png"), png(4, 2)).unwrap();
+            std::fs::write(folder.join("a.canvas"), r#"{"nodes":[],"edges":[]}"#).unwrap();
+            for ext in ["md", "png", "canvas"] {
+                let file = folder.join(format!("a.{ext}"));
+                symlink(file, notes.join(format!("{link}.{ext}"))).unwrap();
+            }
+        }
+        symlink(&private, notes.join("away")).unwrap();
+        top
+    }
+
+    /// Why the embed or the image `block` shows is refused; none when it is shown.
+    fn why_not(block: &Block) -> Option<String> {
+        if let Block::Embed(embed) = block
+            && let Embedded::Broken(why) = &embed.shown
+        {
+            return Some(why.clone());
+        }
+        for shown in block_images(block) {
+            if let Some(Draw::Refused(why)) = shown.file.map(|file| &file.draw) {
+                return Some(why.clone());
+            }
+        }
+        None
+    }
+
+    /// The page of `linked_garden` refuses what leads out of it, for the reason `why`, and shows
+    /// what stays in it.
+    fn refuses_what_leads_out(top: &Path, why: &str) {
+        let garden = top.join("garden");
+        let notes = garden.join("notes");
+        let page = notes.join("page.md");
+        let every = |name: &str| {
+            format!(
+                "[[{name}]]\n\n![[{name}]]\n\n![[{name}.canvas]]\n\n![]({name}.canvas)\n\n\
+                 ![[{name}.png]]\n\n![]({name}.png)\n\nA ![[{name}.png]].\n\nA ![]({name}.png).\n"
+            )
+        };
+        let read = |source: &str| parse_page(source, INK, &page, Some(&garden));
+        let doc = read(&every("leak"));
+        assert_eq!(
+            links_of(&doc),
+            [("leak".into(), wikilink::refused("leak"), true)]
+        );
+        // Followed, it opens no file.
+        assert_eq!(target(&wikilink::refused("leak")), Target::Foreign);
+        assert_eq!(doc.blocks.len(), 8);
+        for block in &doc.blocks[1..] {
+            assert_eq!(why_not(block).as_deref(), Some(why));
+            if let Block::Embed(embed) = block {
+                assert_eq!(embed.link(), None);
+            }
+        }
+        // Not read: nothing outside is watched.
+        assert!(doc.embedded.is_empty(), "{:?}", doc.embedded);
+        // Through a folder that leads out, and by an address that goes up.
+        let source = "![[away/a]]\n\n![](away/a.png)\n\n![](../../private/a.png)\n";
+        let doc = read(source);
+        assert_eq!(doc.blocks.len(), 3);
+        for block in &doc.blocks {
+            assert_eq!(why_not(block).as_deref(), Some(why));
+        }
+
+        let doc = read(&every("near"));
+        let near = wikilink::link_to(&notes.join("near.md"), None);
+        assert_eq!(links_of(&doc), [("near".into(), near, false)]);
+        assert_eq!(doc.blocks.len(), 8);
+        for block in &doc.blocks[1..] {
+            assert_eq!(why_not(block), None);
+        }
+        for (ix, block) in doc.blocks[1..4].iter().enumerate() {
+            let Block::Embed(embed) = block else {
+                panic!("not an embed")
+            };
+            match &embed.shown {
+                Embedded::Note { .. } => assert_eq!(ix, 0),
+                Embedded::Canvas { .. } => assert!(ix > 0),
+                _ => panic!("{} is not shown", embed.target),
+            }
+        }
+        for image in &doc.blocks[4..] {
+            assert!(matches!(draws(image).as_slice(), [Some(Draw::Image(_))]));
+        }
+    }
+
+    #[test]
+    fn what_leads_out_of_the_vault_through_a_symbolic_link_is_refused() {
+        let top = linked_garden("vault", true);
+        refuses_what_leads_out(&top, "Not shown: it is outside the vault.");
+        // In a canvas's card too.
+        let notes = top.join("garden/notes");
+        let doc = parse("[[leak]] [[near]]\n\n![[leak.png]]\n", INK, Some(&notes));
+        let broken: Vec<bool> = links_of(&doc).into_iter().map(|link| link.2).collect();
+        assert_eq!(broken, [true, false]);
+        let why = why_not(&doc.blocks[1]).unwrap();
+        assert!(why.contains("outside the vault"), "{why}");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn without_a_vault_what_leads_out_of_the_folder_shown_is_refused() {
+        let top = linked_garden("no-vault", false);
+        refuses_what_leads_out(&top, "Not shown: it is outside the folder shown.");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn an_image_beside_the_folder_of_a_note_opened_alone_is_drawn() {
+        let top = linked_garden("alone", false);
+        let page = top.join("garden/notes/page.md");
+        let doc = parse_page("![](../a.png)\n\n![[leak.png]]\n", INK, &page, None);
+        assert_eq!(why_not(&doc.blocks[0]), None);
+        let why = why_not(&doc.blocks[1]).unwrap();
+        assert!(why.contains("outside the note's folder"), "{why}");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn an_image_embedded_is_drawn_as_a_markdown_image_is() {
+        let folder = wiki_folder("image");
+        std::fs::write(folder.join("sky.png"), png(4, 2)).unwrap();
+        let page = folder.join("page.md");
+        let doc = parse_page(
+            "![[sky.png]]\n\nA ![[sky.png|300]] among text.\n\n![](sky.png)\n",
+            INK,
+            &page,
+            None,
+        );
+        let Block::Embed(embed) = &doc.blocks[0] else {
+            panic!("not an embed")
+        };
+        let Embedded::Image(file) = &embed.shown else {
+            panic!("not an image")
+        };
+        assert!(matches!(file.draw, Draw::Image(_)));
+        assert_eq!(file.path, folder.join("sky.png"));
+        let shown = block_images(&doc.blocks[1]);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].alt, "sky.png");
+        assert!(matches!(
+            shown[0].file.map(|f| &f.draw),
+            Some(Draw::Image(_))
+        ));
+        let Block::Image {
+            file: Some(own), ..
+        } = &doc.blocks[2]
+        else {
+            panic!("not an image")
+        };
+        assert_eq!(own.draw, file.draw);
+        // Its file is watched with the page.
+        assert_eq!(doc.embedded, [folder.join("sky.png")]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_link_of_a_note_embedded_leads_where_it_leads_from_the_note() {
+        let folder = wiki_folder("rebased");
+        std::fs::create_dir_all(folder.join("notes")).unwrap();
+        std::fs::write(
+            folder.join("notes/beds.md"),
+            "See [tools](tools.md) and [below](#below).\n\n# Below\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("notes/tools.md"), "# Tools\n").unwrap();
+        let page = folder.join("page.md");
+        let doc = parse_page("![[notes/beds]]\n", INK, &page, None);
+        let Block::Embed(embed) = &doc.blocks[0] else {
+            panic!("not an embed")
+        };
+        let Embedded::Note { doc: note, .. } = &embed.shown else {
+            panic!("not a note")
+        };
+        let beds = folder.join("notes/beds.md");
+        assert_eq!(
+            links_of(note),
+            [
+                (
+                    "tools".into(),
+                    wikilink::link_to(&folder.join("notes/tools.md"), None),
+                    false
+                ),
+                (
+                    "below".into(),
+                    wikilink::link_to(&beds, Some("below")),
+                    false
+                ),
+            ]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn headings_get_github_anchors_and_each_block_its_source() {
         let doc = parse("# One two!\n\ntext\n\n# One two!\n", INK, None);
@@ -823,6 +1720,58 @@ mod tests {
         };
         assert_eq!(pairs[0], ("title".into(), "Gardening".into()));
         assert_eq!(pairs[1], ("tags".into(), "seeds, soil".into()));
+    }
+
+    #[test]
+    fn toml_front_matter_reads_as_yaml_s_does() {
+        let doc = parse("+++\ntitle = \"x\"\n+++\n\n# Heading\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[("title".to_string(), "x".to_string())]);
+        assert!(matches!(&doc.blocks[1], Block::Heading(1, _)));
+        assert_eq!(doc.blocks.len(), 2);
+        // Its source is a block of its own, as YAML's is: the heading keeps its line.
+        assert_eq!(doc.lines, [1, 5]);
+        assert_eq!(block_spans(&doc.source), doc.spans);
+        let doc = parse(
+            "+++\ntags = [\"seeds\", \"soil\"]\nn = 3\n[deep]\na = 1\n+++\n",
+            INK,
+            None,
+        );
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(pairs, [("tags", "seeds, soil"), ("n", "3"), ("deep", "…")]);
+        // TOML that does not parse shows whole, as YAML that does not.
+        let doc = parse("+++\nnot toml\n+++\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        assert_eq!(pairs, &[(String::new(), "not toml".to_string())]);
+    }
+
+    #[test]
+    fn a_reference_link_leads_to_its_definition_and_an_undefined_one_stays_text() {
+        let doc = parse(
+            "[text][ref], [Ref][], [ref] and [none][missing].\n\n[ref]: https://example.com\n",
+            INK,
+            None,
+        );
+        assert_eq!(doc.blocks.len(), 1, "a definition shows nothing");
+        let site = |text: &str| (text.to_string(), "https://example.com".to_string(), false);
+        assert_eq!(links_of(&doc), [site("text"), site("Ref"), site("ref")]);
+        assert_eq!(plain(&doc.blocks[0]), "text, Ref, ref and [none][missing].");
+        // An image by reference is an image.
+        let doc = parse("![sky][s]\n\n[s]: sky.png\n", INK, None);
+        let Block::Image { url, alt, .. } = &doc.blocks[0] else {
+            panic!("not an image")
+        };
+        assert_eq!((url.as_str(), alt.as_str()), ("sky.png", "sky"));
     }
 
     #[test]
@@ -926,7 +1875,7 @@ mod tests {
             .blocks
             .iter()
             .map(|b| match b {
-                Block::Image { path, .. } => path.clone(),
+                Block::Image { file, .. } => file.as_ref().map(|file| file.path.clone()),
                 _ => panic!("not an image"),
             })
             .collect();
@@ -934,11 +1883,23 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// A grey png `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut encoded = Vec::new();
+        let pixels = vec![0u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
+
     /// A folder of its own with `a.png` in it, for a test named `name`.
     fn images_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("a.png"), b"png").unwrap();
+        std::fs::write(folder.join("a.png"), png(2, 1)).unwrap();
         folder
     }
 
@@ -951,10 +1912,10 @@ mod tests {
             .iter()
             .filter_map(|inline| match inline {
                 Inline::Image {
-                    alt, path, marks, ..
+                    alt, file, marks, ..
                 } => Some((
                     alt.clone(),
-                    path.clone(),
+                    file.as_ref().map(|file| file.path.clone()),
                     marks.link.as_deref().map(str::to_string),
                 )),
                 _ => None,
@@ -993,20 +1954,23 @@ mod tests {
             INK,
             Some(&folder),
         );
-        let a = folder.join("a.png");
+        let a = ImageFile {
+            path: folder.join("a.png"),
+            draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
+        };
         assert_eq!(
             block_images(&doc.blocks[0]),
             [
                 Shown {
                     url: "a.png",
                     alt: "Valve",
-                    path: Some(&a),
+                    file: Some(&a),
                     link: None,
                 },
                 Shown {
                     url: "b.png",
                     alt: "Gauge",
-                    path: None,
+                    file: None,
                     link: Some("notes.md"),
                 },
             ]
@@ -1016,12 +1980,20 @@ mod tests {
             [Shown {
                 url: "a.png",
                 alt: "Tank",
-                path: Some(&a),
+                file: Some(&a),
                 link: None,
             }]
         );
         assert!(block_images(&doc.blocks[2]).is_empty());
         assert!(block_images(&doc.blocks[3]).is_empty());
+        // Read once: the two images of `a.png` share its bytes.
+        let (first, second) = (draws(&doc.blocks[0]), draws(&doc.blocks[1]));
+        let ([Some(Draw::Image(valve)), None], [Some(Draw::Image(tank))]) =
+            (first.as_slice(), second.as_slice())
+        else {
+            panic!("a.png not drawn")
+        };
+        assert!(Arc::ptr_eq(valve, tank));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1082,6 +2054,302 @@ mod tests {
                 Some("other.md".into())
             )]
         );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// An SVG that names `/dev/zero`: GPUI's parser, given its path, would read that until
+    /// Rature is killed.
+    const ZERO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/><image xlink:href="/dev/zero" width="10" height="10"/></svg>"#;
+
+    /// An SVG with an image of its own, in a `data:` address: no file.
+    const OWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/png;base64,AAAA" width="10" height="10"/></svg>"#;
+
+    /// How the file each image of `block` shows is drawn, in order; none when it is not found.
+    fn draws(block: &Block) -> Vec<Option<Draw>> {
+        block_images(block)
+            .into_iter()
+            .map(|shown| shown.file.map(|file| file.draw.clone()))
+            .collect()
+    }
+
+    /// Why the file of the one image of `block` is not drawn.
+    fn refused(block: &Block) -> String {
+        match draws(block).as_slice() {
+            [Some(Draw::Refused(why))] => why.clone(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_svg_in_a_page_that_names_a_file_is_refused_without_reading_it() {
+        let folder = images_folder("svg-href");
+        std::fs::write(folder.join("zero.svg"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.svg"), OWN_SVG).unwrap();
+        // Parsed at once: `/dev/zero` is never read.
+        let doc = parse(
+            "![Zero](zero.svg)\n\nSee ![Zero](zero.svg) here.\n\n![Own](own.svg)\n",
+            INK,
+            Some(&folder),
+        );
+        for block in &doc.blocks[..2] {
+            let why = refused(block);
+            assert!(why.contains("names an image outside itself"), "{why}");
+        }
+        // A `data:` image is drawn, from the bytes read and checked, never from the file again.
+        let own = draws(&doc.blocks[2]);
+        let [Some(Draw::Image(image))] = own.as_slice() else {
+            panic!("own.svg not drawn from its bytes")
+        };
+        assert_eq!(image.format, ImageFormat::Svg);
+        assert_eq!(image.bytes(), OWN_SVG.as_bytes());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_as_its_content_says_not_as_its_name_says() {
+        let folder = images_folder("content");
+        // GPUI draws as an SVG whatever it does not know as another image, whatever its name.
+        std::fs::write(folder.join("zero.png"), ZERO_SVG).unwrap();
+        std::fs::write(folder.join("own.png"), OWN_SVG).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![Zero](zero.png)\n\n![Own](own.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("names an image outside itself"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[2]).as_slice(),
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Svg
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_is_drawn_from_the_bytes_read_never_from_its_file_again() {
+        let folder = images_folder("page-bytes");
+        let doc = parse("![A](a.png)\n", INK, Some(&folder));
+        // Changed after the page was read: what is drawn is what was checked.
+        std::fs::write(folder.join("a.png"), ZERO_SVG).unwrap();
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Image(a))] = first.as_slice() else {
+            panic!("a.png not drawn")
+        };
+        assert_eq!(a.format, ImageFormat::Png);
+        assert_eq!(a.bytes(), png(2, 1).as_slice());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_png_larger_than_8192_a_side_is_refused_from_its_header() {
+        let folder = images_folder("page-large");
+        std::fs::write(
+            folder.join("wide.png"),
+            png(canvas_files::MOST_PIXELS + 1, 1),
+        )
+        .unwrap();
+        std::fs::write(folder.join("most.png"), png(canvas_files::MOST_PIXELS, 1)).unwrap();
+        let doc = parse("![W](wide.png)\n\n![M](most.png)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("8193 by 1 pixels"), "{why}");
+        assert!(matches!(
+            draws(&doc.blocks[1]).as_slice(),
+            [Some(Draw::Image(_))]
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_written_in_several_ways_is_read_once() {
+        let folder = images_folder("page-spellings");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let doc = parse(
+            "![A](a.png)\n\n![B](./a.png)\n\n![C](sub/../a.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let drawn: Vec<Arc<Image>> = doc
+            .blocks
+            .iter()
+            .map(|block| match draws(block).as_slice() {
+                [Some(Draw::Image(image))] => image.clone(),
+                other => panic!("not drawn: {other:?}"),
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[1]));
+        assert!(Arc::ptr_eq(&drawn[0], &drawn[2]));
+        // Each keeps its own address, which a click opens.
+        let Block::Image {
+            file: Some(file), ..
+        } = &doc.blocks[2]
+        else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, folder.join("sub/../a.png"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_images_of_a_document_past_their_room_are_refused() {
+        let folder = images_folder("page-room");
+        std::fs::write(folder.join("b.png"), png(1, 2)).unwrap();
+        let links = Links::new(folder.clone(), Vec::new());
+        links.shared.room.set(png(2, 1).len() as u64);
+        let a = links.image("a.png").unwrap();
+        assert!(matches!(a.draw, Draw::Image(_)), "{:?}", a.draw);
+        let b = links.image("b.png").unwrap();
+        assert!(
+            matches!(&b.draw, Draw::Refused(why) if why.contains("256 MiB")),
+            "{:?}",
+            b.draw
+        );
+        // Already read, `a.png` takes no more room.
+        assert_eq!(links.image("./a.png").unwrap().draw, a.draw);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animated_image_in_a_page_plays_and_one_past_the_bound_is_refused_with_why() {
+        use crate::animation::{MOST_FRAMES, samples::*};
+        let folder = images_folder("page-animated");
+        let webp = webp(3, 2, &[(RED, 100), (GREEN, 200), (BLUE, 300)]);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let many = gif(1, 1, &vec![(RED, 100); MOST_FRAMES + 1]);
+        std::fs::write(folder.join("many.gif"), many).unwrap();
+        std::fs::write(folder.join("still.gif"), gif(2, 2, &[(RED, 100)])).unwrap();
+        let doc = parse(
+            "![Pump](pump.webp)\n\n![Many](many.gif)\n\nSee ![Still](still.gif).\n",
+            INK,
+            Some(&folder),
+        );
+        // Changed after the page was read: what plays is what was checked.
+        std::fs::write(folder.join("pump.webp"), ZERO_SVG).unwrap();
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Frames(frames))] = first.as_slice() else {
+            panic!("pump.webp not played: {first:?}")
+        };
+        assert_eq!(frames.frame_count(), 3);
+        let delays: Vec<_> = (0..3)
+            .map(|frame| std::time::Duration::from(frames.delay(frame)))
+            .collect();
+        assert_eq!(
+            delays,
+            [100, 200, 300].map(std::time::Duration::from_millis)
+        );
+        let why = refused(&doc.blocks[1]);
+        assert!(why.starts_with("It cannot be drawn: "), "{why}");
+        assert!(why.contains("more than 1000 frames"), "{why}");
+        // One frame: drawn by GPUI from its bytes, as before.
+        assert!(matches!(
+            draws(&doc.blocks[2]).as_slice(),
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Gif
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animation_takes_its_decoded_frames_from_the_room_of_its_document() {
+        use crate::animation::samples::*;
+        let folder = images_folder("page-animated-room");
+        // Three frames of 64 by 64, four bytes a pixel: far more than their file.
+        let decoded = 3 * 64 * 64 * 4;
+        let webp = webp(64, 64, &[(RED, 100), (GREEN, 100), (BLUE, 100)]);
+        assert!((webp.len() as u64) < decoded / 2);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let links = Links::new(folder.clone(), Vec::new());
+        links.shared.room.set(decoded - 1);
+        let pump = links.image("pump.webp").unwrap();
+        assert!(
+            matches!(&pump.draw, Draw::Refused(why) if why.contains("256 MiB")),
+            "{:?}",
+            pump.draw
+        );
+        let links = Links::new(folder.clone(), Vec::new());
+        links.shared.room.set(decoded + 1);
+        let pump = links.image("pump.webp").unwrap();
+        assert!(matches!(pump.draw, Draw::Frames(_)), "{:?}", pump.draw);
+        assert_eq!(links.shared.room.get(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_animations_of_a_page_are_found_at_any_depth() {
+        use crate::animation::samples::*;
+        let folder = images_folder("page-animations");
+        let webp = webp(2, 2, &[(RED, 100), (BLUE, 100)]);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let doc = parse(
+            "> ![A](pump.webp)\n\n- See ![B](./pump.webp)\n\n![C](a.png)\n\n# ![D](pump.webp)\n",
+            INK,
+            Some(&folder),
+        );
+        let mut found = Vec::new();
+        animations(&doc.blocks, &mut found);
+        // A heading shows its image's alt text, and a png does not play.
+        assert_eq!(found.len(), 2);
+        // Read once: both play the same frames.
+        assert!(Arc::ptr_eq(&found[0], &found[1]));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_holding_a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-nested-svgz");
+        // `H4sI...`: a gzip header, in a `data:` SVG that usvg would inflate without bound.
+        let nested = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="data:image/svg+xml;base64,H4sIAAAAAAAA" width="10" height="10"/></svg>"#;
+        std::fs::write(folder.join("nested.svg"), nested).unwrap();
+        let doc = parse("![Nested](nested.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("holds a compressed image"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_svg_is_refused_without_inflating_it() {
+        let folder = images_folder("page-svgz");
+        // A gzip header: usvg would inflate whatever follows, without bound.
+        std::fs::write(folder.join("big.svg"), b"\x1f\x8b\x08\x00\x00\x00\x00\x00").unwrap();
+        let doc = parse("![Big](big.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("compressed"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_larger_than_10_mib_is_refused() {
+        let folder = images_folder("page-huge-svg");
+        let mut huge = OWN_SVG.as_bytes().to_vec();
+        huge.resize(formats::LARGEST as usize + 1, b' ');
+        std::fs::write(folder.join("huge.svg"), huge).unwrap();
+        let doc = parse("![Huge](huge.svg)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("too large"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_is_a_device_or_a_pipe_is_refused_without_reading_it() {
+        let folder = images_folder("device");
+        let made = std::process::Command::new("mkfifo")
+            .arg(folder.join("pipe.png"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Read, the one would never end and the other would wait for a writer forever.
+        let doc = parse(
+            "![Zero](/dev/zero)\n\n![Pipe](pipe.png)\n",
+            INK,
+            Some(&folder),
+        );
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("device"), "{why}");
+        let why = refused(&doc.blocks[1]);
+        assert!(why.contains("named pipe"), "{why}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
