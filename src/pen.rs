@@ -15,9 +15,10 @@ pub const SIZE: f64 = 4.;
 const THINNING: f64 = 0.6;
 /// What a point is kept to, in the canvas's pixels: a tenth of one.
 const PRECISION: f64 = 10.;
-/// The most points an outline is drawn around: past them (a minute of drawing, or a file made
-/// to freeze the window), they are taken evenly, so that the outline stays a polygon the
-/// window fills in a frame.
+/// The most points a stroke keeps, and an outline is drawn around: past them (a minute of
+/// drawing, or a file made to freeze the window), they are taken evenly ([`thinned`]), so that
+/// the outline stays a polygon the window fills in a frame. `rature canvas` refuses a stroke of
+/// more, so the window never writes one.
 pub const MOST: usize = 4096;
 
 /// A point of a stroke as it is kept: rounded to [`PRECISION`], so that the stroke drawn while
@@ -34,13 +35,9 @@ pub fn outline(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
     if !size.is_finite() || size <= 0. || points.iter().flatten().any(|v| !v.is_finite()) {
         return Vec::new();
     }
-    let step = points.len().div_ceil(MOST).max(1);
-    let last = points.len().saturating_sub(1);
-    let input: Vec<InputPoint> = points
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i % step == 0 || *i == last)
-        .map(|(_, &point)| InputPoint::Array(point, None))
+    let input: Vec<InputPoint> = thinned(points)
+        .into_iter()
+        .map(|point| InputPoint::Array(point, None))
         .collect();
     let options = StrokeOptions {
         size: Some(size),
@@ -52,6 +49,16 @@ pub fn outline(points: &[[f64; 2]], size: f64, done: bool) -> Vec<[f64; 2]> {
         ..StrokeOptions::default()
     };
     get_stroke(&input, &options)
+}
+
+/// `points`, or [`MOST`] of them taken evenly when there are more: the first and the last
+/// always among them, so that the stroke still starts and ends where the hand did.
+pub fn thinned(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if points.len() <= MOST {
+        return points.to_vec();
+    }
+    let last = points.len() - 1;
+    (0..MOST).map(|i| points[i * last / (MOST - 1)]).collect()
 }
 
 /// The box around `points`, as `(x, y, width, height)`, widened by `size` all round so that it
@@ -169,6 +176,23 @@ mod tests {
         let all = outline(&points, SIZE, true);
         assert!(!all.is_empty());
         assert!(all.len() <= most * 2, "{} points for {most}", all.len());
+    }
+
+    #[test]
+    fn too_many_points_are_thinned_evenly_to_the_most_ends_kept() {
+        let few: Vec<[f64; 2]> = (0..MOST).map(|i| [i as f64, 0.]).collect();
+        assert_eq!(thinned(&few), few);
+        let many: Vec<[f64; 2]> = (0..MOST * 3 + 7).map(|i| [i as f64, 0.]).collect();
+        let kept = thinned(&many);
+        assert_eq!(kept.len(), MOST);
+        assert_eq!(kept.first(), many.first());
+        assert_eq!(kept.last(), many.last());
+        // Evenly: no gap more than one step wider than another, in order.
+        let gaps: Vec<f64> = kept.windows(2).map(|w| w[1][0] - w[0][0]).collect();
+        let (least, most) = gaps
+            .iter()
+            .fold((f64::INFINITY, 0_f64), |(l, m), &g| (l.min(g), m.max(g)));
+        assert!(least >= 1. && most - least <= 1., "gaps {least} to {most}");
     }
 
     #[test]

@@ -142,7 +142,8 @@ impl Drawing {
     }
 
     /// The stroke it makes, with a new id of `canvas`, in `color` (a preset); none without a
-    /// point.
+    /// point. Of a long drag, [`pen::MOST`] points taken evenly, its ends kept: the stroke the
+    /// file holds is one `rature canvas` takes, drawn as it was while the pen moved.
     pub fn stroke(&self, canvas: &Canvas, color: Option<u8>) -> Option<Stroke> {
         if self.points.is_empty() {
             return None;
@@ -150,7 +151,7 @@ impl Drawing {
         let color = color.map(|n| n.to_string());
         Some(Stroke::new(
             &canvas.new_id(),
-            &self.points,
+            &pen::thinned(&self.points),
             pen::SIZE,
             color.as_deref(),
         ))
@@ -410,5 +411,20 @@ mod tests {
         assert_eq!(stroke.place(), Some((10., 20.)));
         assert_eq!(stroke.offsets(), [[0., 0.], [5.5, 2.3]]);
         assert_eq!(drawing.stroke(&canvas, None).unwrap().color(), None);
+    }
+
+    #[test]
+    fn a_long_drag_makes_a_stroke_of_the_most_points_its_ends_kept() {
+        let canvas = Canvas::read(DRAWN);
+        let mut drawing = Drawing::default();
+        for i in 0..10_000u16 {
+            drawing.to(f32::from(i), f32::from(i % 7));
+        }
+        assert_eq!(drawing.points.len(), 10_000);
+        let stroke = drawing.stroke(&canvas, Some(1)).unwrap();
+        let offsets = stroke.offsets();
+        assert_eq!(offsets.len(), pen::MOST);
+        assert_eq!(stroke.place(), Some((0., 0.)));
+        assert_eq!(offsets.last(), Some(&[9999., f64::from(9999 % 7)]));
     }
 }
