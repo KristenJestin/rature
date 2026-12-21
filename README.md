@@ -638,6 +638,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- Code is coloured up to 4 KB of each line, in a raw view, a code file or a code block: the rest
+  of a longer line is drawn plain.
 
 ## Development
 
