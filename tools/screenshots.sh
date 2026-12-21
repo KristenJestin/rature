@@ -2,7 +2,8 @@
 # Makes the README's images again from examples/weather-station, through tools/capture.sh:
 #   docs/images/start.png    started with nothing open, a few recent files and folders listed;
 #   docs/images/folder.png   the folder, its tree and its README;
-#   docs/images/changed.png  sensors.md read, then changed: words changed, a block added, one removed.
+#   docs/images/changed.png  sensors.md read, then changed: words changed, a block added, one removed;
+#   docs/images/canvas.png   station.canvas, framed whole as it first opens.
 # usage: tools/screenshots.sh (from anywhere). Needs a release build (cargo build --release) and
 # what tools/capture.sh needs. OMARCHY=1 is passed on to it. The examples are never changed: the
 # change is made to a copy.
@@ -50,6 +51,9 @@ W=640 H=550 STATE="$tmp/state" "$capture" "" "$images/start.png"
 
 # folder.png
 W=800 H=700 "$capture" "$example" "$images/folder.png"
+
+# canvas.png: every kind of card, edges, a caption, the hand-drawn style and a stroke of the pen.
+W=1100 H=700 "$capture" "$example/station.canvas" "$images/canvas.png"
 
 # changed.png: the first opening takes the snapshot, then the file is replaced by a rename, as an
 # agent writes it, and the reader shows what changed since.

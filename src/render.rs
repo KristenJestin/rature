@@ -1,10 +1,10 @@
 //! What the reader shows, built from a file's content: GPUI elements, nothing kept.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -24,11 +24,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cache::{Cache, Slot};
+use crate::canvas_view::{self, CanvasView};
 use crate::config::Config;
 use crate::delimited::{self, Sheet};
 use crate::diagram;
 use crate::diff::{Change, Word};
-use crate::document::{self, Alert, Block, Inline, Item, Marks, Picture};
+use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture};
+use crate::embed::{Embed, Embedded};
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
@@ -51,9 +53,23 @@ pub trait Host: Sized + 'static {
     }
     /// Follows a link, Ctrl-clicked.
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
+    /// A file embedded in the page was clicked, `link` what leads to it: a click on it opens it
+    /// (`opens`, a canvas drawn), or a Ctrl-click does, unless a link inside it was clicked.
+    fn embed_clicked(&mut self, link: String, opens: bool) {
+        let _ = opens;
+        self.link_clicked(link)
+    }
     /// Puts `text` in the clipboard, and says so with `what`.
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>);
+    /// Whether an animated image plays here by itself, or shows its first frame unless
+    /// [`Ctx::animations`] gives what plays it: each frame GPUI plays has the whole view drawn
+    /// again.
+    const PLAYS: bool = true;
 }
+
+/// What a view gives for the frames of an animation it plays itself, in its place; none shows
+/// its first frame.
+pub type Animations<'a> = &'a dyn Fn(&Arc<RenderImage>) -> Option<AnyElement>;
 
 pub struct Ctx<'a, 'b, H: Host> {
     pub theme: &'a Palette,
@@ -66,6 +82,11 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub cx: &'a Context<'b, H>,
     /// The colour of links in this theme.
     pub link: Hsla,
+    /// The boards the canvases the page embeds are drawn on, by their place among them, with
+    /// their file: none where no canvas is drawn (a canvas's cards).
+    pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
+    /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
+    pub animations: Option<Animations<'a>>,
     ids: Cell<u64>,
 }
 
@@ -86,6 +107,8 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             query,
             cx,
             link: crate::kit::link(theme),
+            boards: None,
+            animations: None,
             ids: Cell::new(0),
         }
     }
@@ -333,7 +356,7 @@ pub fn line_height(rems_at_1: f32, font_size: f32, zoom: f32) -> Pixels {
 }
 
 /// A heading's size, against the text's.
-fn heading_scale(level: u8) -> f32 {
+pub(crate) fn heading_scale(level: u8) -> f32 {
     match level {
         1 => 1.85,
         2 => 1.5,
@@ -463,9 +486,126 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             )
             .into_any_element(),
         // Found on disk when the file was read, not while it is drawn.
-        Block::Image { url, alt, path } => image(ctx, url, alt, path.as_deref(), None),
+        Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
+        Block::Embed(embed) => embedded(ctx, embed),
     }
+}
+
+/// A file the page embeds, as it was read with the page: a note's blocks in a frame, a canvas
+/// drawn on its board, an image as the page's are; else its name in red, as a broken link is,
+/// and why it is not shown.
+fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
+    let t = ctx.theme;
+    let link = embed.link();
+    match &embed.shown {
+        Embedded::Image(file) => image(ctx, &embed.target, &embed.alt, Some(file), link.as_deref()),
+        Embedded::Broken(why) => broken_image(ctx, embed.name(), why).into_any_element(),
+        // Read where nothing but an image is embedded: its name says what it is.
+        Embedded::Unread => div()
+            .text_color(t.mute)
+            .child(format!("![[{}]]", embed.name()))
+            .into_any_element(),
+        Embedded::Note {
+            doc,
+            blocks,
+            missing,
+            ..
+        } => {
+            let name = match missing {
+                true => format!("{}: no such heading, all of it shown", embed.name()),
+                false => embed.name(),
+            };
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(doc.blocks[blocks.clone()].iter().map(|b| block(ctx, b)));
+            let host = ctx.cx.entity().downgrade();
+            embed_frame(ctx, Icon::Text, name, *missing, body.into_any_element())
+                .id(ctx.id("embed"))
+                .when_some(link, |frame, link| {
+                    frame.on_click(move |_, _, cx| {
+                        host.update(cx, |this, _| this.embed_clicked(link.clone(), false))
+                            .ok();
+                    })
+                })
+                .into_any_element()
+        }
+        Embedded::Canvas { file, board } => {
+            let height = ctx.px(canvas_view::embedded_height(file.all, ctx.config.column));
+            let board = ctx
+                .boards
+                .and_then(|boards| boards.get(board))
+                .filter(|(path, _)| embed.path.as_ref() == Some(path))
+                .map(|(_, board)| board);
+            let drawn = div()
+                .id(ctx.id("embedded-board"))
+                .h(height)
+                .w_full()
+                .rounded_md()
+                .overflow_hidden()
+                .cursor(CursorStyle::PointingHand);
+            let drawn = match board {
+                Some(board) => drawn.child(board.clone()),
+                None => drawn
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.card)
+                    .text_color(t.mute)
+                    .child(embed.name()),
+            };
+            let host = ctx.cx.entity().downgrade();
+            let drawn = drawn.when_some(link, |drawn, link| {
+                drawn.on_click(move |_, _, cx| {
+                    host.update(cx, |this, _| this.embed_clicked(link.clone(), true))
+                        .ok();
+                })
+            });
+            embed_frame(
+                ctx,
+                crate::icons::NEW_CANVAS,
+                embed.name(),
+                false,
+                drawn.into_any_element(),
+            )
+            .into_any_element()
+        }
+    }
+}
+
+/// The frame a note or a canvas embedded in the page is drawn in: its name and kind above what
+/// it shows, `missing` when it names a heading the note does not have.
+fn embed_frame<H: Host>(
+    ctx: &Ctx<H>,
+    glyph: Icon,
+    name: String,
+    missing: bool,
+    body: AnyElement,
+) -> Div {
+    let t = ctx.theme;
+    let ink = if missing { t.wait } else { t.mute };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_1()
+        .border_color(t.line2)
+        .rounded_md()
+        .px_4()
+        .py_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ctx.size(0.85))
+                .text_color(ink)
+                .child(icon(glyph).size(ctx.size(0.9)).text_color(ink))
+                .child(name),
+        )
+        .child(body)
 }
 
 pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
@@ -492,6 +632,21 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
         Some(link) if secondary => Click::Follow(link),
         _ if image => Click::EditImage,
         _ => Click::Edit,
+    }
+}
+
+/// What a click on a block does when it may have fallen on a canvas the page embeds, `open` what
+/// that opens: the canvas opens, Ctrl held or not, since it is never edited there; else as
+/// [`click`].
+pub fn click_in_page(
+    open: Option<String>,
+    link: Option<String>,
+    image: bool,
+    secondary: bool,
+) -> Click {
+    match open {
+        Some(open) => Click::Follow(open),
+        None => click(link, image, secondary),
     }
 }
 
@@ -530,13 +685,16 @@ pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle>
 /// Whether the hand shows at a point of a link layer: Ctrl held, the point inside the layer,
 /// and over a link there. `over` is asked only with Ctrl held, so a move without it costs
 /// nothing.
-fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
+pub(crate) fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
     modifiers.secondary() && inside && over()
 }
 
 thread_local! {
     /// Whether Ctrl was held when a layer that shows the hand was last painted.
     static PAINTED_CTRL: Cell<bool> = const { Cell::new(false) };
+    /// Where the last press with Ctrl held fell on what shows the hand, a link or an image a
+    /// Ctrl-click follows: the click there follows it ([`link_pressed`]).
+    static LINK_PRESS: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
 }
 
 /// The window's root hears every change of the modifiers, wherever the focus is: GPUI draws
@@ -544,8 +702,45 @@ thread_local! {
 /// released since the layers were painted, the window is drawn again, and the hand comes or
 /// goes with the pointer still. Shift or Alt alone draw nothing.
 pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
-    if PAINTED_CTRL.get() != event.modifiers.secondary() {
+    forget_link_press(event.modifiers);
+    if redraws(PAINTED_CTRL.get(), event.modifiers) {
         window.refresh();
+    }
+}
+
+/// Whether the modifiers held now draw the window again, the layers that show the hand painted
+/// with Ctrl held or not (`painted_ctrl`): only when Ctrl changed.
+pub(crate) fn redraws(painted_ctrl: bool, modifiers: Modifiers) -> bool {
+    painted_ctrl != modifiers.secondary()
+}
+
+/// A press of the left button at `at`, in the capture phase, on a layer `hovered` or not: noted
+/// when it shows the hand there (`hand_at`), so that what the press does with Ctrl held where
+/// it falls (a canvas's file card opens its file) leaves the click to follow the link.
+pub(crate) fn note_press(
+    modifiers: Modifiers,
+    hovered: bool,
+    at: Point<Pixels>,
+    over: impl FnOnce() -> bool,
+) {
+    if hand_at(modifiers, hovered, over) {
+        LINK_PRESS.set(Some(at));
+    }
+}
+
+/// Whether the press at `at` fell, Ctrl held, on what shows the hand: a link, or an image a
+/// Ctrl-click follows. Asked once, by what holds the layers, as it handles the press: the
+/// answer is let go, so that a later press, at the same point but on no link, is not taken for
+/// it.
+pub fn link_pressed(at: Point<Pixels>) -> bool {
+    LINK_PRESS.take() == Some(at)
+}
+
+/// Ctrl let go: a press noted on a link that nothing asked about, outside a canvas, is
+/// forgotten.
+fn forget_link_press(modifiers: Modifiers) {
+    if !modifiers.secondary() {
+        LINK_PRESS.set(None);
     }
 }
 
@@ -556,6 +751,7 @@ pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
 /// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
 /// draws nothing.
 pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+    let over = Rc::new(over);
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
@@ -566,6 +762,16 @@ pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoEl
             if let Some(cursor) = link_cursor(shown, modifiers) {
                 window.set_cursor_style(cursor, &hitbox);
             }
+            let (pressed, on) = (hitbox.clone(), over.clone());
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the layer handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = pressed.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || {
+                        on(event.position)
+                    });
+                }
+            });
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 // Capture: nothing in front stops it.
                 if phase == DispatchPhase::Capture
@@ -596,15 +802,30 @@ fn image_layer(edits: bool) -> impl IntoElement {
             let modifiers = window.modifiers();
             // Over the whole image, so only Ctrl changes it (`modifiers_changed`).
             PAINTED_CTRL.set(modifiers.secondary());
-            if edits || modifiers.secondary() {
-                window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
+            if let Some(cursor) = image_layer_cursor(edits, modifiers) {
+                window.set_cursor_style(cursor, &hitbox);
             }
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the image handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = hitbox.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || true);
+                }
+            });
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// The cursor an image layer asks for, a Ctrl-click on the image following something always:
+/// `image_cursor` where the block holding it shows `EDITABLE` (`edits`), else only the hand
+/// while Ctrl is held, the cursor of what holds it showing otherwise (a canvas's card: the
+/// board's).
+pub(crate) fn image_layer_cursor(edits: bool, modifiers: Modifiers) -> Option<CursorStyle> {
+    (edits || modifiers.secondary()).then(|| image_cursor(true, modifiers))
 }
 
 /// Laid out after the text of a link that leaves Rature, the room its icon is drawn in: no-break
@@ -845,34 +1066,41 @@ fn address_layer(
 /// left out, its address no more than its source says. None when none is left.
 pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
     let mut images = document::block_images(block);
-    images.retain(|shown| shown.path.is_some());
+    images.retain(|shown| shown.file.is_some());
     (!images.is_empty()).then(|| {
         div().flex().flex_col().gap_2().children(
             images
                 .into_iter()
-                .map(|shown| image(ctx, shown.url, shown.alt, shown.path, shown.link)),
+                .map(|shown| image(ctx, shown.url, shown.alt, shown.file, shown.link)),
         )
     })
 }
 
-/// An image of the document, as its file was found when the document was read; its address
-/// when it was not, or is on the web. A click on the image leaves its block as it is, and
-/// follows with Ctrl held the link it sits in (`link`), or else the image itself; a click on the
-/// address, as on a link's text, edits the block, which shows what to correct.
+/// An image of the document, as its file was found and checked when the document was read; its
+/// address when it was not, or is on the web, and why it is not drawn when its file was refused.
+/// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
+/// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
+/// block, which shows what to correct.
 fn image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
     alt: &str,
-    path: Option<&Path>,
+    file: Option<&ImageFile>,
     link: Option<&str>,
 ) -> AnyElement {
-    let drawn = path.is_some();
-    let shown = match path {
-        Some(path) => centered(img(path.to_path_buf()).max_w_full().into_any_element()),
-        None => div()
-            .text_color(ctx.theme.mute)
-            .child(format!("[{alt}] {url}"))
-            .into_any_element(),
+    let address = || format!("[{alt}] {url}");
+    let (shown, drawn) = match file {
+        Some(file) => match drawn_file(ctx, file) {
+            Ok(element) => (centered(element), true),
+            Err(why) => (broken_image(ctx, address(), why).into_any_element(), false),
+        },
+        None => (
+            div()
+                .text_color(ctx.theme.mute)
+                .child(address())
+                .into_any_element(),
+            false,
+        ),
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
@@ -899,6 +1127,40 @@ fn image<H: Host>(
             .ok();
         })
         .into_any_element()
+}
+
+/// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
+/// or an animation's frames decoded from them, never its path ([`Draw`]).
+fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
+    match &file.draw {
+        Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
+        // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one
+        // without stays on its first frame. The same frames shown twice play together.
+        Draw::Frames(frames) if H::PLAYS => Ok(img(frames.clone())
+            .id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
+            .max_w_full()
+            .into_any_element()),
+        Draw::Frames(frames) => Ok(ctx
+            .animations
+            .and_then(|play| play(frames))
+            .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
+        Draw::Refused(why) => Err(why),
+    }
+}
+
+/// An image whose file is not drawn: its `label` in red, as a broken link is, and `why` below.
+fn broken_image<H: Host>(ctx: &Ctx<H>, label: String, why: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(ctx.theme.fail).child(label))
+        .child(
+            div()
+                .text_color(ctx.theme.mute)
+                .text_size(ctx.size(0.8))
+                .child(why.to_string()),
+        )
 }
 
 fn centered(element: AnyElement) -> AnyElement {
@@ -1029,7 +1291,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         let Inline::Image {
             url,
             alt,
-            path,
+            file,
             marks,
         } = inline
         else {
@@ -1037,7 +1299,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             continue;
         };
         column = column.children(text_between(ctx, std::mem::take(&mut text)));
-        column = column.child(image(ctx, url, alt, path.as_deref(), marks.link.as_deref()));
+        column = column.child(image(ctx, url, alt, file.as_ref(), marks.link.as_deref()));
     }
     column.children(text_between(ctx, text))
 }
@@ -1227,8 +1489,16 @@ fn link_ranges(
     text.chain(rooms).collect()
 }
 
+/// The ranges of a paragraph's text, as `text_flow` lays it out, a click follows a link from.
+#[cfg(test)]
+pub(crate) fn link_ranges_of(inlines: &[Inline]) -> Vec<Range<usize>> {
+    let (_, pieces, rooms) = laid_out(inlines);
+    let links = link_ranges(&pieces, &rooms);
+    links.into_iter().map(|(range, _, _)| range).collect()
+}
+
 /// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
-fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
+pub(crate) fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
     links.iter().position(|range| range.contains(&ix))
 }
 
@@ -1867,17 +2137,25 @@ pub fn marked<H: Host>(
         .into_any_element()
 }
 
-pub fn image_file(path: &Path) -> AnyElement {
-    centered(img(Arc::<Path>::from(path)).max_w_full().into_any_element())
+/// An image file opened on its own: drawn as a page's image is, or why it is not.
+pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
+    match drawn_file(ctx, file) {
+        Ok(element) => centered(element),
+        Err(why) => {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+            broken_image(ctx, name.to_string_lossy().into_owned(), why).into_any_element()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
-        address_under, block_cursor, click, data_lines, formula_drop, hand_at, icon_after,
-        icon_box, image_cursor, laid_out, line_height, lines, link_cursor, link_ranges, link_under,
-        next_word, node_at, one_line, sheet_column, shown_address,
+        address_under, block_cursor, click, click_in_page, data_lines, forget_link_press,
+        formula_drop, hand_at, icon_after, icon_box, image_cursor, image_layer_cursor, laid_out,
+        line_height, lines, link_cursor, link_pressed, link_ranges, link_under, next_word, node_at,
+        note_press, one_line, redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2044,6 +2322,67 @@ mod tests {
         );
         assert_eq!(image_cursor(follows, ctrl()), CursorStyle::Arrow);
         assert_eq!(IMAGE, CursorStyle::Arrow);
+    }
+
+    #[test]
+    fn an_image_layer_leaves_the_cursor_to_what_holds_it_unless_ctrl_or_a_click_edits() {
+        // In a block a click edits: the arrow, the hand with Ctrl held.
+        let plain = Modifiers::default();
+        assert_eq!(image_layer_cursor(true, plain), Some(CursorStyle::Arrow));
+        assert_eq!(
+            image_layer_cursor(true, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+        // Elsewhere (a canvas's card): none of its own, the hand with Ctrl held.
+        assert_eq!(image_layer_cursor(false, plain), None);
+        assert_eq!(
+            image_layer_cursor(false, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+    }
+
+    #[test]
+    fn only_ctrl_pressed_or_let_go_draws_the_window_again() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(redraws(false, ctrl()));
+        assert!(redraws(true, Modifiers::default()));
+        assert!(!redraws(false, shift));
+        assert!(!redraws(true, ctrl()));
+    }
+
+    #[test]
+    fn a_press_with_ctrl_on_a_link_is_noted_and_asked_about_once() {
+        let (at, beside) = (point(px(40.), px(60.)), point(px(41.), px(60.)));
+        assert!(!link_pressed(at));
+        // Without Ctrl, off the layer, or beside its links: nothing noted, nothing asked.
+        let asked = std::cell::Cell::new(0);
+        let over = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        note_press(Modifiers::default(), true, at, || over(true));
+        note_press(ctrl(), false, at, || over(true));
+        assert_eq!(asked.get(), 0);
+        note_press(ctrl(), true, at, || over(false));
+        assert!(!link_pressed(at));
+        // On a link: noted, and asked about once.
+        note_press(ctrl(), true, at, || over(true));
+        assert!(link_pressed(at));
+        assert!(!link_pressed(at));
+        // The next press, elsewhere and on no link, is not taken for it, nor one after it.
+        note_press(ctrl(), true, at, || true);
+        assert!(!link_pressed(beside));
+        assert!(!link_pressed(at));
+        // Ctrl still held, a note nothing asked about is kept; let go, it is forgotten.
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(ctrl());
+        assert!(link_pressed(at));
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(Modifiers::default());
+        assert!(!link_pressed(at));
     }
 
     #[test]
@@ -2367,6 +2706,49 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_canvas_embedded_opens_it_and_a_note_embedded_edits_unless_ctrl_is_held() {
+        let canvas = || Some("/v/board.canvas".to_string());
+        // Opened, Ctrl held or not: it is never edited in the page.
+        for secondary in [false, true] {
+            assert_eq!(
+                click_in_page(canvas(), None, false, secondary),
+                Click::Follow("/v/board.canvas".into())
+            );
+        }
+        // A note's frame leads to it as a link does; a link inside it comes first.
+        let note = || Some("/v/beds.md".to_string());
+        assert_eq!(click_in_page(None, note(), false, false), Click::Edit);
+        assert_eq!(
+            click_in_page(None, note(), false, true),
+            Click::Follow("/v/beds.md".into())
+        );
+        assert_eq!(click_in_page(None, None, false, true), Click::Edit);
+    }
+
+    #[test]
+    fn a_canvas_embedded_is_as_high_as_its_cards_within_bounds() {
+        use crate::canvas_view::{Area, embedded_height};
+        let area = |width: f32, height: f32| {
+            Some(Area {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            })
+        };
+        // As high as its cards for the column's width.
+        assert_eq!(embedded_height(area(1000., 400.), 760.), 304.);
+        // Never lower nor higher than its bounds.
+        assert_eq!(embedded_height(area(1000., 10.), 760.), 160.);
+        assert_eq!(embedded_height(area(100., 4000.), 760.), 420.);
+        // Nothing on it, or of no size, or past what a number holds: the lowest.
+        assert_eq!(embedded_height(None, 760.), 160.);
+        assert_eq!(embedded_height(area(0., 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(f32::INFINITY, 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(1e-30, f32::MAX), 760.), 160.);
+    }
+
+    #[test]
     fn the_line_grows_with_the_zoom_and_stays_put_at_zoom_1() {
         // At zoom 1, the line the page always had: 1.6 rem, 25.6 px.
         assert_eq!(line_height(LINE, 16., 1.), rems(1.6).to_pixels(px(REM)));
@@ -2400,9 +2782,10 @@ mod tests {
             assert!(line > 1.362 * text, "zoom {zoom}");
         }
         assert!((f32::from(line_height(LINE, size, 1.)) - 38.4).abs() < 1e-3);
-        // A text size of nothing reads as 1 px: the line is never empty.
+        // A text size of nothing reads as the smallest the settings take: the line is never
+        // empty.
         let none = Config::parse("font_size = 0\n").unwrap().font_size;
-        assert_eq!(f32::from(line_height(LINE, none, 1.)), 1.6);
+        assert!((f32::from(line_height(LINE, none, 1.)) - 12.8).abs() < 1e-3);
     }
 
     #[test]

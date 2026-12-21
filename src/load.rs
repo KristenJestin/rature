@@ -77,17 +77,19 @@ pub struct Done {
     pub took: Duration,
 }
 
-/// Reads `path` in `view`, its formulas in `ink`, and compares it to `baseline` (none: change
-/// marks are off), reusing `cached` when it is the version compared to.
+/// Reads `path` in `view`, its formulas in `ink`, beside the folder `shown` (the tree's, where a
+/// wikilink's name is looked for), and compares it to `baseline` (none: change marks are off),
+/// reusing `cached` when it is the version compared to.
 pub fn load(
     path: PathBuf,
     ink: String,
     view: View,
+    shown: Option<PathBuf>,
     baseline: Option<Baseline>,
     cached: Option<Old>,
 ) -> Done {
     let started = Instant::now();
-    let loaded = formats::load(&path, &ink, view);
+    let loaded = formats::load_page(&path, &ink, view, shown.as_deref());
     let (against, prints) = match &loaded {
         Ok(Loaded {
             content: Content::Markdown(doc),
@@ -324,6 +326,7 @@ mod tests {
             path,
             "#000000".into(),
             View::Drawn,
+            None,
             Some(Baseline::Head),
             None,
         );
@@ -388,15 +391,23 @@ mod tests {
         let off = crate::config::Config::default()
             .changes
             .then_some(Baseline::Head);
-        let done = load(path.clone(), "#000000".into(), View::Drawn, off, None);
+        let done = load(path.clone(), "#000000".into(), View::Drawn, None, off, None);
         assert!(matches!(done.against, Against::Latest));
-        let done = load(board.clone(), "#000000".into(), View::Drawn, off, None);
+        let done = load(
+            board.clone(),
+            "#000000".into(),
+            View::Drawn,
+            None,
+            off,
+            None,
+        );
         assert!(matches!(done.against, Against::Latest));
         // On: today's marks, a change and an addition in one run; the card changed.
         let done = load(
             path.clone(),
             "#000000".into(),
             View::Drawn,
+            None,
             Some(Baseline::Head),
             None,
         );
@@ -410,6 +421,7 @@ mod tests {
             board.clone(),
             "#000000".into(),
             View::Drawn,
+            None,
             Some(Baseline::Head),
             None,
         );
@@ -423,6 +435,7 @@ mod tests {
                 file,
                 "#000000".into(),
                 View::Raw,
+                None,
                 Some(Baseline::Head),
                 None,
             );
