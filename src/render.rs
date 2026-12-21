@@ -2075,8 +2075,8 @@ mod tests {
 
     #[test]
     fn the_icon_and_the_text_of_a_link_follow_it_and_show_where_it_leads() {
-        let (text, pieces, icons) =
-            laid_out(&paragraph("[web](https://x.org) and [note](note.md)\n"));
+        let inlines = paragraph("[web](https://x.org) and [note](note.md)\n");
+        let (text, pieces, icons) = laid_out(&inlines);
         let links = link_ranges(&pieces, &icons);
         let ranges: Vec<Range<usize>> = links.iter().map(|(range, _, _)| range.clone()).collect();
         let room = icons[0].0.clone();
