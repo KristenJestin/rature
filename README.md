@@ -196,7 +196,8 @@ The recent ones are what you opened this way, or from the command line, `O` or a
 new name: a file you go to from the folder or the file shown (its tree, `f`, `s`, a link, back
 and forward) stays out of them, and leaves the folder where it is. Both lists are read without
 holding the window: on a slow disk, the page and the menu show them as last read, or only what
-opens something else, until they are read again.
+opens something else, until they are read again. So are the drafts at launch, the window empty
+until they are, and the recent ones `O` lists, shown meanwhile as the last `O` found them.
 
 ## Keys
 
