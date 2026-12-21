@@ -1,5 +1,6 @@
 //! What a file is shown as: Markdown, data (JSON, YAML) as a tree that folds, a table (CSV), an
-//! image, a canvas, or code.
+//! image, a canvas, or code; or, beside the one it is drawn in, its raw view: its text exactly as
+//! it is written.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,12 @@ pub enum Content {
     Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
+    /// A file's text as it is written, read only, coloured as `lang`: its raw view. Shared, so
+    /// that the same text read again is known without being compared.
+    Raw {
+        lang: &'static str,
+        text: Arc<str>,
+    },
     /// No file open.
     Empty,
     /// Why the file is not shown.
@@ -57,6 +64,56 @@ const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "i
 /// Whether the file at `path` is shown as an image, by its name: a page shows it as one.
 pub fn is_image(path: &Path) -> bool {
     IMAGES.contains(&extension(path).as_str())
+}
+
+/// How a file is shown: drawn as its kind says, or raw, its text as it is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Drawn,
+    Raw,
+}
+
+impl View {
+    pub fn other(self) -> Self {
+        match self {
+            View::Drawn => View::Raw,
+            View::Raw => View::Drawn,
+        }
+    }
+}
+
+/// The language the raw view of `path` is coloured in, when the file has one: a file drawn as
+/// something else than its text (Markdown, JSON, YAML, CSV, an SVG image, a canvas). None for a
+/// binary image, which has no text, and for a file shown as its text already (code, TOML, plain
+/// text).
+pub fn raw_language(path: &Path) -> Option<&'static str> {
+    match extension(path).as_str() {
+        "md" | "markdown" | "mdx" | "mdown" => Some("md"),
+        "json" | "canvas" => Some("json"),
+        "yaml" | "yml" => Some("yaml"),
+        "csv" => Some("csv"),
+        "tsv" => Some("tsv"),
+        "svg" => Some("svg"),
+        _ => None,
+    }
+}
+
+/// Whether the file at `path`, showing `content`, has two views to switch between. A JSON or a
+/// YAML file that does not parse is shown as its text already, and a file not read (too large,
+/// not text) has nothing to show but why.
+pub fn has_raw_view(path: &Path, content: &Content) -> bool {
+    raw_language(path).is_some()
+        && matches!(
+            content,
+            Content::Markdown(_)
+                | Content::Data(_)
+                | Content::Table(_)
+                | Content::Canvas(_)
+                // An image with a raw language is an SVG.
+                | Content::Image(_)
+                | Content::Raw { .. }
+        )
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -111,28 +168,44 @@ impl Loaded {
     }
 }
 
-/// Reads the file at `path`, as its kind says. Formulas are drawn in `ink`. Only a regular file
-/// is read: a pipe or a device would hold the window waiting. It reads, parses and draws: call it
-/// off the main thread. A Markdown file is read as a canvas's card shows it: [`load_page`] reads
-/// the page the reader shows.
-pub fn load(path: &Path, ink: &str) -> std::io::Result<Loaded> {
-    load_in(path, ink, None)
+/// Reads the file at `path`, as its kind says, or as its text in its raw view (`view`), within
+/// the same bounds. Formulas are drawn in `ink`. Only a regular file is read: a pipe or a device
+/// would hold the window waiting. It reads, parses and draws: call it off the main thread. A
+/// Markdown file is read as a canvas's card shows it: [`load_page`] reads the page the reader
+/// shows.
+pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, None)
 }
 
 /// As [`load`], a Markdown file read as the page the reader shows, beside the folder `shown`:
 /// what it embeds read too, its wikilinks' names looked for in `shown`
 /// ([`document::parse_page`]).
-pub fn load_page(path: &Path, ink: &str, shown: Option<&Path>) -> std::io::Result<Loaded> {
-    load_in(path, ink, Some(shown))
+pub fn load_page(
+    path: &Path,
+    ink: &str,
+    view: View,
+    shown: Option<&Path>,
+) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, Some(shown))
 }
 
-fn load_in(path: &Path, ink: &str, page: Option<Option<&Path>>) -> std::io::Result<Loaded> {
+fn load_in(
+    path: &Path,
+    ink: &str,
+    view: View,
+    page: Option<Option<&Path>>,
+) -> std::io::Result<Loaded> {
     use std::io::Read as _;
     if let Some(what) = fsio::not_a_file(&std::fs::metadata(path)?) {
         return Ok(Loaded::shown(not_read(what)));
     }
     let ext = extension(path);
-    if IMAGES.contains(&ext.as_str()) {
+    let raw = match view {
+        View::Raw => raw_language(path),
+        View::Drawn => None,
+    };
+    // A binary image is never read as text, whatever the view asked for.
+    if raw.is_none() && IMAGES.contains(&ext.as_str()) {
         return Ok(Loaded::shown(Content::Image(ImageFile::check(
             path.to_path_buf(),
         ))));
@@ -168,11 +241,15 @@ fn load_in(path: &Path, ink: &str, page: Option<Option<&Path>>) -> std::io::Resu
             false,
         ),
     };
-    let content = match page {
-        Some(shown) if is_markdown(path) => {
+    let content = match (raw, page) {
+        (Some(lang), _) => Content::Raw {
+            lang,
+            text: text.into(),
+        },
+        (None, Some(shown)) if is_markdown(path) => {
             Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
         }
-        _ => read(path, &ext, text, ink),
+        (None, _) => read(path, &ext, text, ink),
     };
     Ok(Loaded { content, editable })
 }
@@ -315,7 +392,7 @@ mod tests {
         let folder = folder("utf8");
         let bad = folder.join("a.rs");
         std::fs::write(&bad, b"// caf\xe9\nfn main() {}\n").unwrap();
-        let loaded = load(&bad, "#ffffff").unwrap();
+        let loaded = load(&bad, "#ffffff", View::Drawn).unwrap();
         assert!(!loaded.editable);
         let Content::Code { text, .. } = loaded.content else {
             panic!("not code")
@@ -323,7 +400,7 @@ mod tests {
         assert!(text.contains("caf\u{fffd}"));
         let good = folder.join("b.md");
         std::fs::write(&good, "# Café ü 🎉\n").unwrap();
-        assert!(load(&good, "#ffffff").unwrap().editable);
+        assert!(load(&good, "#ffffff", View::Drawn).unwrap().editable);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -337,9 +414,12 @@ mod tests {
             .unwrap();
         assert!(made.success());
         // Read, it would wait for a writer forever: this returns at once.
-        let loaded = load(&pipe, "#ffffff").unwrap();
-        assert!(matches!(loaded.content, Content::Message(m) if m.contains("named pipe")));
-        let loaded = load(Path::new("/dev/zero"), "#ffffff").unwrap();
+        // Nor in its raw view.
+        for view in [View::Drawn, View::Raw] {
+            let loaded = load(&pipe, "#ffffff", view).unwrap();
+            assert!(matches!(loaded.content, Content::Message(m) if m.contains("named pipe")));
+        }
+        let loaded = load(Path::new("/dev/zero"), "#ffffff", View::Drawn).unwrap();
         assert!(matches!(loaded.content, Content::Message(m) if m.contains("device")));
         assert!(!loaded.editable);
         std::fs::remove_dir_all(folder).unwrap();
@@ -355,7 +435,7 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#,
         )
         .unwrap();
-        let Content::Image(file) = load(&zero, "#ffffff").unwrap().content else {
+        let Content::Image(file) = load(&zero, "#ffffff", View::Drawn).unwrap().content else {
             panic!("not an image")
         };
         assert_eq!(file.path, zero);
@@ -370,7 +450,7 @@ mod tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
         )
         .unwrap();
-        let Content::Image(file) = load(&plain, "#ffffff").unwrap().content else {
+        let Content::Image(file) = load(&plain, "#ffffff", View::Drawn).unwrap().content else {
             panic!("not an image")
         };
         assert!(
@@ -391,5 +471,155 @@ mod tests {
         };
         let keys: Vec<&str> = entries.iter().filter_map(|n| n.key.as_deref()).collect();
         assert_eq!(keys, ["z", "a"]);
+    }
+
+    /// The file at `path`, read in `view`.
+    fn shown(path: &Path, view: View) -> Content {
+        load(path, "#ffffff", view).unwrap().content
+    }
+
+    #[test]
+    fn each_kind_drawn_has_a_raw_view_that_is_its_bytes_line_for_line() {
+        let folder = folder("raw");
+        // A value holding line breaks, which the tree shows on one line; Windows line ends, a
+        // tab, a line with nothing but spaces, no line break at the end.
+        let files: [(&str, &str, &str); 9] = [
+            ("a.md", "# Notes\r\n\r\nSome *text*.\r\n   \r\n", "md"),
+            ("b.markdown", "- one\n- two", "md"),
+            (
+                "c.json",
+                "{\n  \"note\": \"first\\nsecond\",\n\t\"n\": 1\n}\n",
+                "json",
+            ),
+            ("d.yaml", "note: |\n  first\n  second\nn: 1\n", "yaml"),
+            ("e.yml", "- a\n- b\n", "yaml"),
+            ("f.csv", "herb;grams\r\n\"basil\nfresh\";120\r\n", "csv"),
+            ("g.tsv", "herb\tgrams\nbasil\t120\n", "tsv"),
+            (
+                "h.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">\n  <rect width=\"4\" height=\"4\"/>\n</svg>\n",
+                "svg",
+            ),
+            (
+                "i.canvas",
+                "{\"nodes\":[{\"id\":\"a\",\"type\":\"text\",\"text\":\"one\\ntwo\",\"x\":0,\"y\":0,\"width\":100,\"height\":50}],\n\"edges\":[]}\n",
+                "json",
+            ),
+        ];
+        for (name, text, language) in files {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            let drawn = shown(&path, View::Drawn);
+            let kind_drawn = matches!(
+                (&drawn, name.rsplit('.').next().unwrap()),
+                (Content::Markdown(_), "md" | "markdown")
+                    | (Content::Data(_), "json" | "yaml" | "yml")
+                    | (Content::Table(_), "csv" | "tsv")
+                    | (Content::Image(_), "svg")
+                    | (Content::Canvas(_), "canvas")
+            );
+            assert!(kind_drawn, "{name} is not drawn as its kind");
+            assert!(has_raw_view(&path, &drawn), "{name}");
+            let Content::Raw { lang, text: raw } = shown(&path, View::Raw) else {
+                panic!("{name} has no raw view")
+            };
+            assert_eq!(lang, language, "{name}");
+            // The file's bytes, as they are: its line ends, its spaces, its last line.
+            assert_eq!(raw.as_bytes(), std::fs::read(&path).unwrap(), "{name}");
+            assert!(raw.split('\n').eq(text.split('\n')), "{name}");
+            // And back: the view it is drawn in again.
+            let again = shown(&path, View::Drawn);
+            assert_eq!(
+                std::mem::discriminant(&again),
+                std::mem::discriminant(&drawn),
+                "{name}"
+            );
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_raw_view_keeps_what_is_not_utf8_shown_and_never_edited() {
+        let folder = folder("raw-utf8");
+        let path = folder.join("a.md");
+        std::fs::write(&path, b"caf\xe9\n").unwrap();
+        let loaded = load(&path, "#ffffff", View::Raw).unwrap();
+        assert!(!loaded.editable);
+        let Content::Raw { text, .. } = loaded.content else {
+            panic!("no raw view")
+        };
+        assert_eq!(&*text, "caf\u{fffd}\n");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_binary_image_has_no_raw_view() {
+        let folder = folder("raw-image");
+        for name in [
+            "a.png", "b.jpg", "c.jpeg", "d.gif", "e.webp", "f.bmp", "g.ico",
+        ] {
+            let path = folder.join(name);
+            // Bytes that are not an image's: never read, either way.
+            std::fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+            assert_eq!(raw_language(&path), None, "{name}");
+            for view in [View::Drawn, View::Raw] {
+                let content = shown(&path, view);
+                assert!(matches!(content, Content::Image(_)), "{name}");
+                assert!(!has_raw_view(&path, &content), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_shown_as_its_text_already_has_only_that_view() {
+        let folder = folder("raw-text");
+        let files = [
+            ("a.rs", "fn main() {}\n"),
+            ("b.toml", "a = 1\n"),
+            ("c.txt", "plain\n"),
+            ("Makefile", "all:\n"),
+            // Does not parse: shown as its text.
+            ("d.json", "{broken\n"),
+            ("e.canvas", "{broken\n"),
+        ];
+        for (name, text) in files {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            let drawn = shown(&path, View::Drawn);
+            let as_text = matches!(&drawn, Content::Code { text: t, .. } if t == text);
+            assert!(as_text, "{name} is not shown as its text");
+            assert!(!has_raw_view(&path, &drawn), "{name}");
+        }
+        // A raw view asked for a file that has none shows it as it is.
+        for name in ["a.rs", "b.toml"] {
+            let path = folder.join(name);
+            assert!(matches!(shown(&path, View::Raw), Content::Code { .. }));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_past_the_bound_says_so_in_its_raw_view_too() {
+        let folder = folder("raw-large");
+        let path = folder.join("big.json");
+        // Sparse: as large as asked, nothing written.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LARGEST + 1).unwrap();
+        for view in [View::Raw, View::Drawn] {
+            let loaded = load(&path, "#ffffff", view).unwrap();
+            assert!(
+                matches!(&loaded.content, Content::Message(m) if m.contains("too large")),
+                "{view:?}"
+            );
+            assert!(!has_raw_view(&path, &loaded.content));
+        }
+        // At the bound, it is shown.
+        file.set_len(LARGEST).unwrap();
+        assert!(matches!(
+            shown(&path, View::Raw),
+            Content::Message(m) if m.contains("not text")
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

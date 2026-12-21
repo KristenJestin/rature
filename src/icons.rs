@@ -25,6 +25,9 @@ pub const DISCARD: Icon = Icon::Lucide("trash");
 pub const SAVE: Icon = Icon::Lucide("save");
 pub const NEW_CANVAS: Icon = Icon::Lucide("layout-dashboard");
 pub const NEW_FOLDER: Icon = Icon::Lucide("folder-plus");
+/// The bar's switch to a file's raw view, and back to the view it is drawn in.
+pub const RAW: Icon = Icon::Lucide("code-xml");
+pub const DRAWN: Icon = Icon::Lucide("eye");
 /// The canvas's toolbar: its tools, then its actions.
 pub const SELECT: Icon = Icon::Lucide("mouse-pointer-2");
 pub const HAND: Icon = Icon::Lucide("hand");
@@ -60,6 +63,8 @@ gpui_kit::assets::icon_assets!(
         Save,
         LayoutDashboard,
         FolderPlus,
+        CodeXml,
+        Eye,
         MousePointer2,
         Hand,
         Pencil,
@@ -116,6 +121,8 @@ mod tests {
             SAVE,
             NEW_CANVAS,
             NEW_FOLDER,
+            RAW,
+            DRAWN,
             EXTERNAL,
             SELECT,
             HAND,

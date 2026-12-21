@@ -41,6 +41,7 @@ mod pen;
 mod picker;
 mod reader;
 mod render;
+mod settings;
 mod start;
 mod state;
 mod table;
@@ -173,13 +174,15 @@ fn main() {
         return;
     }
 
-    // Read while GPUI starts its platform, which takes far longer: the window needs it only then.
+    // Read while GPUI starts its platform, which takes far longer: the window needs them only
+    // then.
     let state = std::thread::Builder::new()
         .name("rature-state-load".into())
         .spawn(|| {
+            let config = timing::time("config read", config::load);
             // Before any draft is open: a note just made is empty too.
             drafts::prune();
-            state::State::load()
+            (config, state::State::load())
         });
     let application = gpui_kit::application().with_assets(icons::Assets);
     timing::mark("application created (platform up)");
@@ -194,18 +197,15 @@ fn main() {
                 cx,
             )
         });
-        cx.set_global(timing::time("config loaded", config::Config::load));
-        // Every animation, the design system's and Rature's own, asks this flag. Set here, after
-        // the design system's init, it is ours: the desktop's later readings leave it alone.
-        if !cx.global::<config::Config>().motion {
-            cx.set_reduce_motion(true);
-        }
-        cx.set_global(timing::time("state loaded", || match state {
+        let (loaded, state) = timing::time("config and state loaded", || match state {
             Ok(loading) => loading
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(_) => state::State::load(),
-        }));
+            Err(_) => (config::load(), state::State::load()),
+        });
+        // After the design system's init: its theme and its motion are the config's from then on.
+        config::start(loaded, cx);
+        cx.set_global(state);
         cx.background_executor()
             .spawn(async { timing::time("syntect warmed (off the main thread)", highlight::warm) })
             .detach();
@@ -218,6 +218,7 @@ fn main() {
             tree::bind_keys(cx);
             picker::bind_keys(cx);
             start::bind_keys(cx);
+            settings::bind_keys(cx);
             workspace::bind_keys(cx);
         });
         windows::init(cx);
@@ -241,8 +242,10 @@ fn main() {
             cx.quit();
             return;
         };
-        // The file asked for is read off the main thread: the timings wait for it too.
-        let reading = workspace.read(cx).reader().read(cx).path().is_some();
+        // The file asked for is read off the main thread, and so are the drafts with nothing
+        // asked: the timings wait for the file, or for the drafts to show none.
+        let reading =
+            workspace.read(cx).reader().read(cx).path().is_some() || workspace.read(cx).launching();
         timing::expect(1 + usize::from(reading));
         let (tell, mut asked) = futures::channel::mpsc::unbounded();
         if let Err(error) = instance::serve(&socket, move |ask| {

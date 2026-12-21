@@ -86,6 +86,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   or by clicking it: it shows under the table until clicked again or `Esc`. The line under the
   table gives its rows, its columns and its separator.
 - Code opens in an editor, highlighted by its extension.
+- A file drawn as something else than its text (Markdown, JSON, YAML, CSV, an SVG image, a
+  canvas) also has a raw view: its text exactly as it is written, in the code font, with its own
+  line breaks, wrapped at the window's width, highlighted, to select and copy. `r`, or the button
+  in the bar, switches between the two views, and each file opens in the one it was left in. The
+  raw view is read only, and reads the file within the same bounds. A binary image has none; code,
+  TOML and plain text are shown as their text already.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
 
@@ -220,7 +226,9 @@ that window is asked to come to the front. The recent ones are what you opened t
 the command line, `O` or a save under a new name: a file you go to from the folder or the file
 shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leaves the folder
 where it is. Both lists are read without holding the window: on a slow disk, the page and the
-menu show them as last read, or only what opens something else, until they are read again.
+menu show them as last read, or only what opens something else, until they are read again. So
+are the drafts at launch, the window empty until they are, and the recent ones `O` lists, shown
+meanwhile as the last `O` found them.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
 window: everything the window can do to a canvas's cards, edges and pen strokes has an operation,
@@ -314,6 +322,7 @@ the board is too narrow for both side by side.
 | `o` | outline (on a canvas: the minimap) |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
+| `r` | the file's raw text, or back to the view it is drawn in (a canvas too) |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
 
@@ -329,7 +338,8 @@ the board is too narrow for both side by side.
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-Shift-n` | a new window, on the start page |
-| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser; close |
+| `Ctrl-,` | the settings page, from anywhere in the window (or the ⚙ button at the end of the bar); again, or `Esc`, goes back |
+| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser, the settings; close |
 | in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
 **What changed** (with `changes = true`)
@@ -398,6 +408,7 @@ the board is too narrow for both side by side.
 the defaults:
 
 ```toml
+theme = "desktop"        # or "dark", "light": the desktop's theme (Omarchy's), or Rature's own
 tree = "left"            # or "right": where a folder's tree stands
 tree_width = 260
 column = 760             # the reading column's width
@@ -450,19 +461,34 @@ characters are drawn. Typed on the board, it is one line, cut at the card's widt
 it already has are kept, unseen. A caption longer than 4096 bytes is not typed there, and a
 paste is cut so that it holds no more.
 
+`theme = "desktop"` follows Omarchy's current theme as it changes; elsewhere, or with a theme
+Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
+whatever the desktop.
+
+The settings page (`Ctrl-,`, the ⚙ button at the end of the bar, or "Settings" in the bar's
+"Open" menu) shows every key with what it does and its default, and "Reset" brings a key back to
+it. A change is in use at once: it is written into `config.toml` as an edit of that one value, so
+the file's comments, the order of its keys and the keys Rature does not know stay as they are; a
+link to the file is written through.
+A value refused says why under its field and is not written: a font that is not installed, a
+width or a size out of its bounds (tree 120 to 800 pixels, column 320 to 2400, text 8 to 48). The
+file edited by hand while the window is open is read again; one that does not read keeps the
+settings in use, and the page says why. A file over 64 KB, or not UTF-8, is neither read nor
+written.
+
 ## Where it keeps things
 
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
-`$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, recent files
-and folders, the files shown last, a snapshot of each file as you last read it, which "what
-changed" compares to, and the drafts of the blank notes not saved yet (`drafts/`, one Markdown
-file each).
+`$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, the files left
+in their raw view, recent files and folders, the files shown last, a snapshot of each file as you
+last read it, which "what changed" compares to, and the drafts of the blank notes not saved yet
+(`drafts/`, one Markdown file each).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
 - It does not grow for ever: snapshots are kept for the 500 most recent files and 90 days at
-  most, reading positions for 1000 files and 90 days. Drafts stay until saved or discarded; an
-  empty one goes.
+  most, reading positions for 1000 files and 90 days, and so are the files left raw. Drafts stay
+  until saved or discarded; an empty one goes, and one is always drawn when it opens.
 - The files shown last are the last 200 files shown and folders opened, however you reached
   them: `f` lists them first, and a blank note's save dialog opens in the folder of the latest.
   A file or folder renamed in the tree is followed; one deleted there is forgotten.
@@ -508,6 +534,9 @@ file each).
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.
+- A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
+  the folder search does not scroll it, and the drawn view's position stays as it was. It shows
+  no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
 
 ## Development
 
