@@ -25,6 +25,9 @@ pub const DISCARD: Icon = Icon::Lucide("trash");
 pub const SAVE: Icon = Icon::Lucide("save");
 pub const NEW_CANVAS: Icon = Icon::Lucide("layout-dashboard");
 pub const NEW_FOLDER: Icon = Icon::Lucide("folder-plus");
+/// The bar's switch to a file's raw view, and back to the view it is drawn in.
+pub const RAW: Icon = Icon::Lucide("code-xml");
+pub const DRAWN: Icon = Icon::Lucide("eye");
 /// After a link that leaves Rature: the kit's arrow out of a box.
 pub const EXTERNAL: Icon = Icon::OpenInEditor;
 
@@ -49,7 +52,9 @@ gpui_kit::assets::icon_assets!(
         Trash,
         Save,
         LayoutDashboard,
-        FolderPlus
+        FolderPlus,
+        CodeXml,
+        Eye
     ]
 );
 
@@ -97,6 +102,8 @@ mod tests {
             SAVE,
             NEW_CANVAS,
             NEW_FOLDER,
+            RAW,
+            DRAWN,
             EXTERNAL,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");

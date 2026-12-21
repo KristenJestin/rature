@@ -15,7 +15,7 @@ use crate::canvas_changes::BoardChanges;
 use crate::canvas_view::CanvasFile;
 use crate::diff::{self, Changes};
 use crate::document::{self, Document};
-use crate::formats::{self, Content, Loaded};
+use crate::formats::{self, Content, Loaded, View};
 use crate::state;
 
 /// What "what changed" compares the file to.
@@ -53,7 +53,7 @@ pub struct Old {
 
 /// What a file is compared to, and how it differs.
 pub enum Against {
-    /// Not Markdown, or nothing to compare to.
+    /// Not Markdown, nothing to compare to, or a raw view, which shows no change.
     Nothing,
     /// Never read before: it is read now, nothing changed.
     FirstRead,
@@ -77,11 +77,17 @@ pub struct Done {
     pub took: Duration,
 }
 
-/// Reads `path`, its formulas in `ink`, and compares it to `baseline` (none: change marks are
-/// off), reusing `cached` when it is the version compared to.
-pub fn load(path: PathBuf, ink: String, baseline: Option<Baseline>, cached: Option<Old>) -> Done {
+/// Reads `path` in `view`, its formulas in `ink`, and compares it to `baseline` (none: change
+/// marks are off), reusing `cached` when it is the version compared to.
+pub fn load(
+    path: PathBuf,
+    ink: String,
+    view: View,
+    baseline: Option<Baseline>,
+    cached: Option<Old>,
+) -> Done {
     let started = Instant::now();
-    let loaded = formats::load(&path, &ink);
+    let loaded = formats::load(&path, &ink, view);
     let (against, prints) = match &loaded {
         Ok(Loaded {
             content: Content::Markdown(doc),
@@ -314,7 +320,13 @@ mod tests {
         let path = files.join("doc.md");
         std::fs::write(&path, "# A\n\nOne.\n\nTwo.\n").unwrap();
         // Not in git: compared to its last commit, it says so.
-        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(
+            path,
+            "#000000".into(),
+            View::Drawn,
+            Some(Baseline::Head),
+            None,
+        );
         assert!(matches!(
             done.loaded,
             Ok(Loaded {
@@ -376,23 +388,54 @@ mod tests {
         let off = crate::config::Config::default()
             .changes
             .then_some(Baseline::Head);
-        let done = load(path.clone(), "#000000".into(), off, None);
+        let done = load(path.clone(), "#000000".into(), View::Drawn, off, None);
         assert!(matches!(done.against, Against::Latest));
-        let done = load(board.clone(), "#000000".into(), off, None);
+        let done = load(board.clone(), "#000000".into(), View::Drawn, off, None);
         assert!(matches!(done.against, Against::Latest));
         // On: today's marks, a change and an addition in one run; the card changed.
-        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(
+            path.clone(),
+            "#000000".into(),
+            View::Drawn,
+            Some(Baseline::Head),
+            None,
+        );
         let Against::Old(_, changes) = done.against else {
             panic!("not compared");
         };
         assert_eq!(changes.stops(), [1]);
         assert!(matches!(changes.marks[1], diff::Mark::Changed(Some(_))));
         assert!(matches!(changes.marks[2], diff::Mark::Added));
-        let done = load(board, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(
+            board.clone(),
+            "#000000".into(),
+            View::Drawn,
+            Some(Baseline::Head),
+            None,
+        );
         let Against::Canvas(changes) = done.against else {
             panic!("canvas not compared");
         };
         assert_eq!(changes.count(), 1);
+        // Their raw views show their text, marks on or not: nothing compared, nothing marked.
+        for file in [path, board] {
+            let done = load(
+                file,
+                "#000000".into(),
+                View::Raw,
+                Some(Baseline::Head),
+                None,
+            );
+            assert!(matches!(
+                done.loaded,
+                Ok(Loaded {
+                    content: Content::Raw { .. },
+                    ..
+                })
+            ));
+            assert!(matches!(done.against, Against::Nothing));
+            assert!(done.prints.is_empty());
+        }
         std::fs::remove_dir_all(files).unwrap();
     }
 

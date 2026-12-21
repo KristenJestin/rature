@@ -1,8 +1,9 @@
 //! What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, never beside the files read:
-//! where each file was read up to, where each canvas was looked at, the files opened last, and
-//! each file as it was last marked read (`read/`), which "what changed" compares to. It is the user's alone (the folder 0700,
-//! its files 0600: a copy of a private note stays private), and it does not grow for ever: what
-//! was not read for long is let go.
+//! where each file was read up to, where each canvas was looked at, which files were left in
+//! their raw view, the files opened last, and each file as it was last marked read (`read/`),
+//! which "what changed" compares to. It is the user's alone (the folder 0700, its files 0600: a
+//! copy of a private note stays private), and it does not grow for ever: what was not read for
+//! long is let go.
 //!
 //! It is written by a thread of its own, in the order the writes were asked for: each write waits
 //! for the disk to keep it (tens of milliseconds on some disks), which the window does not.
@@ -21,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::home;
+use crate::formats::View;
 use crate::fsio;
 
 /// How many files the recent list keeps.
@@ -56,6 +58,10 @@ pub struct State {
     /// what `f` ranks a folder's files by, and where a draft's save dialog opens.
     #[serde(default)]
     pub shown: Vec<PathBuf>,
+    /// The files left in their raw view, and when they were last shown in it, in seconds since
+    /// the epoch: any other is shown drawn.
+    #[serde(default)]
+    pub raw: HashMap<PathBuf, u64>,
 }
 
 /// How a file comes to be shown, which decides whether it joins the recent ones.
@@ -86,6 +92,7 @@ impl State {
         });
         state.prune_positions(now());
         state.prune_cameras(now());
+        state.prune_raw(now());
         state
     }
 
@@ -154,6 +161,7 @@ impl State {
         known.extend(self.shown.iter().cloned());
         known.extend(self.positions.keys().cloned());
         known.extend(self.cameras.keys().cloned());
+        known.extend(self.raw.keys().cloned());
         known.sort();
         known.dedup();
         let pairs = known
@@ -181,6 +189,7 @@ impl State {
         rekey(&mut self.positions, follow);
         rekey(&mut self.positioned_at, follow);
         rekey(&mut self.cameras, follow);
+        rekey(&mut self.raw, follow);
         pairs
     }
 
@@ -210,6 +219,45 @@ impl State {
 
     pub fn camera(&self, path: &Path) -> Option<[f32; 3]> {
         self.cameras.get(path).map(|(camera, _)| *camera)
+    }
+
+    /// The view the file at `path` was left in: drawn unless it was left raw.
+    pub fn view(&self, path: &Path) -> View {
+        match self.raw.contains_key(path) {
+            true => View::Raw,
+            false => View::Drawn,
+        }
+    }
+
+    /// Keeps the view the file at `path` is shown in; raw, it is dated again.
+    pub fn set_view(&mut self, path: &Path, view: View) {
+        match view {
+            View::Raw => {
+                self.raw.insert(path.to_path_buf(), now());
+                self.prune_raw(now());
+            }
+            View::Drawn => {
+                self.raw.remove(path);
+            }
+        }
+    }
+
+    /// As many files left raw as positions at most, none shown raw longer ago than `KEPT`, the
+    /// oldest going first: one let go is simply drawn again.
+    fn prune_raw(&mut self, now: u64) {
+        let oldest = now.saturating_sub(KEPT.as_secs());
+        self.raw.retain(|_, at| *at >= oldest);
+        if self.raw.len() > POSITIONS {
+            let mut by_age: Vec<(u64, PathBuf)> = self
+                .raw
+                .iter()
+                .map(|(path, at)| (*at, path.clone()))
+                .collect();
+            by_age.sort();
+            for (_, path) in by_age.iter().take(self.raw.len() - POSITIONS) {
+                self.raw.remove(path);
+            }
+        }
     }
 
     /// As many cameras as positions at most, none older than `KEPT`, the oldest going first.
@@ -636,6 +684,44 @@ mod tests {
         // A state written before cameras were kept reads without them.
         let old: State = serde_json::from_str(r#"{"positions":{},"recent":[]}"#).unwrap();
         assert!(old.cameras.is_empty());
+    }
+
+    #[test]
+    fn the_view_chosen_is_kept_per_file_and_found_again_when_it_opens() {
+        let (a, b) = (Path::new("/n/a.json"), Path::new("/n/b.md"));
+        let mut state = State::default();
+        assert_eq!(state.view(a), View::Drawn);
+        state.set_view(a, View::Raw);
+        state.set_position(b, (2, 0.));
+        // Kept as `save` writes it, read again as the next run's `load` reads it.
+        let written = serde_json::to_string(&state).unwrap();
+        let mut again: State = serde_json::from_str(&written).unwrap();
+        assert_eq!(again.view(a), View::Raw);
+        assert_eq!(again.view(b), View::Drawn);
+        // Renamed with its folder, it is still raw there.
+        again.moved(Path::new("/n"), Path::new("/m"));
+        assert_eq!(again.view(Path::new("/m/a.json")), View::Raw);
+        assert_eq!(again.view(a), View::Drawn);
+        // Drawn again, it is no more kept.
+        again.set_view(Path::new("/m/a.json"), View::Drawn);
+        assert!(again.raw.is_empty());
+        // A state written before views were kept reads every file drawn.
+        let old: State = serde_json::from_str(r#"{"positions":{},"recent":[]}"#).unwrap();
+        assert_eq!(old.view(a), View::Drawn);
+        // Bounded as positions are, the oldest going first, none kept longer than they are.
+        let day = 24 * 60 * 60;
+        let now = 1000 * day;
+        let mut state = State::default();
+        for ix in 0..POSITIONS + 5 {
+            state
+                .raw
+                .insert(PathBuf::from(format!("/{ix}.md")), now - ix as u64);
+        }
+        state.raw.insert("/stale.md".into(), now - 100 * day);
+        state.prune_raw(now);
+        assert_eq!(state.raw.len(), POSITIONS);
+        assert_eq!(state.view(Path::new("/0.md")), View::Raw);
+        assert_eq!(state.view(Path::new("/stale.md")), View::Drawn);
     }
 
     #[test]

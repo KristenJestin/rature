@@ -238,8 +238,10 @@ fn main() {
             cx.quit();
             return;
         };
-        // The file asked for is read off the main thread: the timings wait for it too.
-        let reading = workspace.read(cx).reader().read(cx).path().is_some();
+        // The file asked for is read off the main thread, and so are the drafts with nothing
+        // asked: the timings wait for the file, or for the drafts to show none.
+        let reading =
+            workspace.read(cx).reader().read(cx).path().is_some() || workspace.read(cx).launching();
         timing::expect(1 + usize::from(reading));
         let (tell, mut asked) = futures::channel::mpsc::unbounded();
         if let Err(error) = instance::serve(&socket, move |ask| {
