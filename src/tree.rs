@@ -129,6 +129,9 @@ pub struct Tree {
     changed: HashSet<PathBuf>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// The selected row is asked into view: the next frame scrolls to it, which alone knows its
+    /// place among all it draws (the highlight, a new item's row, the rows folding away).
+    aim: bool,
     /// The rows as drawn: a folder's rows unfold as it opens and fold away as it closes, so that
     /// what is below slides both ways.
     list: Listing<(Entry, usize)>,
@@ -193,6 +196,7 @@ impl Tree {
             changed: HashSet::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            aim: false,
             list: Listing::default(),
             drawn: None,
             first: HashSet::new(),
@@ -331,7 +335,7 @@ impl Tree {
         self.follow_open();
         self.current = Some(path.to_path_buf());
         self.selected = Some(path.to_path_buf());
-        self.show_selected();
+        self.aim = true;
         cx.notify();
     }
 
@@ -355,16 +359,10 @@ impl Tree {
         rows.iter().position(|(e, _)| &e.path == selected)
     }
 
-    fn show_selected(&self) {
-        if let Some(row) = self.selected_row(&self.rows()) {
-            self.scroll.scroll_to_item(row);
-        }
-    }
-
     fn select(&mut self, row: usize, cx: &mut Context<Self>) {
         if let Some((entry, _)) = self.rows().get(row) {
             self.selected = Some(entry.path.clone());
-            self.scroll.scroll_to_item(row);
+            self.aim = true;
             cx.notify();
         }
     }
@@ -425,7 +423,7 @@ impl Tree {
         {
             self.open.remove(parent);
             self.selected = Some(parent.to_path_buf());
-            self.show_selected();
+            self.aim = true;
         }
         self.follow_open();
         cx.notify();
@@ -591,7 +589,7 @@ impl Tree {
                     } else {
                         cx.emit(TreeEvent::Created(path, kind));
                     }
-                    self.show_selected();
+                    self.aim = true;
                 }
                 Err(error) => self.refuse(failure(&name, &error), cx),
             },
@@ -668,7 +666,7 @@ impl Tree {
         }
         self.follow_open();
         self.end_naming(window, cx);
-        self.show_selected();
+        self.aim = true;
     }
 
     /// `gone` was deleted: its rows go, and the selection to its folder.
@@ -1166,7 +1164,7 @@ impl Render for Tree {
         // at their full size.
         if let Some(until) = &mut self.revealing {
             let until = *until.get_or_insert(if reduce { now } else { now + PANEL });
-            self.show_selected();
+            self.aim = true;
             if now < until {
                 window.request_animation_frame();
             } else {
@@ -1219,6 +1217,8 @@ impl Render for Tree {
                 .rounded(px(6.))
                 .bg(p.sel.opacity(grown))
         });
+        let aim = std::mem::take(&mut self.aim);
+        let before = usize::from(highlight.is_some());
         let mut items: Vec<AnyElement> = Vec::new();
         if let Some((kind, folder)) = &adding
             && *folder == self.root
@@ -1226,6 +1226,9 @@ impl Render for Tree {
             items.extend(self.new_row(*kind, 0, cx));
         }
         for (key, entry, depth, placement) in shown {
+            if aim && !placement.is_gone() && self.selected.as_ref() == Some(&entry.path) {
+                self.scroll.scroll_to_item(before + items.len());
+            }
             let row = self.row(&entry, depth, focused, window, cx);
             let id = ElementId::Name(format!("tree-{key}").into());
             let item = Item::new(id, placement, row);
@@ -1557,6 +1560,51 @@ mod tests {
         // Its rows there at their full size: the same place.
         assert!((scrolled(cx) - unfolded).abs() <= 1., "{unfolded}");
         assert!(tree.read_with(cx, |tree, _| tree.revealing.is_none()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_row_scrolled_to_comes_into_view_under_the_highlight(cx: &mut TestAppContext) {
+        let root = notes("view", 80);
+        let (tree, cx) = tree(&root, true, cx);
+        // The room left in view above the row of `docs/<n>.txt` and below it: negative, it is out
+        // of view on that side. `docs` is above it, and the highlight, drawn before the rows.
+        let room = |n: usize, cx: &mut VisualTestContext| {
+            tree.read_with(cx, |tree, _| {
+                assert!(tree.highlight.is_shown());
+                let view = tree.scroll.bounds();
+                let row = tree.scroll.bounds_for_item(n + 2).unwrap();
+                let top = row.top() + tree.scroll.offset().y;
+                let above = f32::from(top - view.top());
+                (above, f32::from(view.size.height) - above - ROW)
+            })
+        };
+        let file = |n: usize| root.join(format!("docs/{n:02}.txt"));
+
+        // In a folder still closed.
+        reveal(&tree, &file(40), cx);
+        advance(cx, PANEL);
+        let (_, below) = room(40, cx);
+        assert!(below.abs() <= 1., "{below} below the file revealed");
+
+        // By a file opened or a link followed, then by the keys: each time to a row below what is
+        // in view, then to one above.
+        for keys in [false, true] {
+            for (n, down) in [(75, true), (5, false)] {
+                let (above, below) = room(n, cx);
+                let hidden = if down { below } else { above };
+                assert!(hidden < -ROW, "{n} is in view already: {above}, {below}");
+                if keys {
+                    cx.update(|_, cx| tree.update(cx, |tree, cx| tree.select(n + 1, cx)));
+                } else {
+                    reveal(&tree, &file(n), cx);
+                }
+                advance(cx, PANEL);
+                let (above, below) = room(n, cx);
+                let edge = if down { below } else { above };
+                assert!(edge.abs() <= 1., "{n} at {above}, {below}, keys: {keys}");
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
