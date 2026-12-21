@@ -10,7 +10,7 @@ use gpui_kit::{Image, RenderImage};
 use markdown::mdast::Node;
 
 use crate::embed::{self, Embed, Embedded, Page};
-use crate::wikilink::{self, Finder, Piece, Wiki};
+use crate::wikilink::{self, Finder, Missing, Piece, Wiki};
 use crate::{animation, canvas_files, formats, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
@@ -756,12 +756,17 @@ fn check_links(block: &mut Block, links: &Links) {
                 Inline::Image {
                     url, file, marks, ..
                 } => match marks.wiki.clone() {
-                    Some(wiki) => {
-                        if let Some(path) = links.find(&wiki.file) {
+                    Some(wiki) => match links.find(&wiki.file) {
+                        Ok(path) => {
                             *url = wikilink::link_to(&path, None);
                             *file = Some(links.image_at(path));
                         }
-                    }
+                        Err(Missing::Outside) => {
+                            *url = wikilink::refused(&wiki.file);
+                            *file = Some(links.image_outside(PathBuf::from(&wiki.file)));
+                        }
+                        Err(Missing::Nowhere) => {}
+                    },
                     None => {
                         *file = links.image(url);
                         if let Some(rebased) = links.rebased(url) {
@@ -865,7 +870,7 @@ impl Links {
     }
 
     /// The file a wikilink's `file` names: by its path, then, in a page, by its name.
-    fn find(&self, file: &str) -> Option<PathBuf> {
+    fn find(&self, file: &str) -> Result<PathBuf, Missing> {
         match self.page {
             Some(_) => self.finder().find(file),
             None => self.finder().find_path(file),
@@ -873,7 +878,8 @@ impl Links {
     }
 
     /// Where the wikilink `wiki` leads, as the reader follows a link, and whether it is broken:
-    /// its file not found, or a heading of this note it does not have.
+    /// its file not found, or refused, out of the vault; or a heading of this note it does not
+    /// have.
     fn wiki(&self, wiki: &Wiki) -> (String, bool) {
         let anchor = wiki.heading().map(wikilink::anchor);
         if wiki.file.is_empty() {
@@ -885,8 +891,9 @@ impl Links {
             };
         }
         match self.find(&wiki.file) {
-            Some(path) => (wikilink::link_to(&path, anchor.as_deref()), false),
-            None => {
+            Ok(path) => (wikilink::link_to(&path, anchor.as_deref()), false),
+            Err(Missing::Outside) => (wikilink::refused(&wiki.file), true),
+            Err(Missing::Nowhere) => {
                 let written = wiki.file.trim().trim_start_matches('/');
                 (wikilink::link_to(&self.folder.join(written), None), true)
             }
@@ -919,21 +926,31 @@ impl Links {
     }
 
     /// Finds and reads what `embed` shows: an image as an image of the page is; a note or a
-    /// canvas in a page only ([`embed::read`]).
+    /// canvas in a page only ([`embed::read`]). One out of the vault is refused, not read.
     fn embed(&self, embed: &mut Embed) {
-        let path = match embed.wiki {
+        let found = match embed.wiki {
             true => self.find(&embed.target),
             false => {
                 let file = embed.target.split(['#', '?']).next().unwrap_or_default();
-                Some(self.folder.join(decode(file)))
+                let path = self.folder.join(decode(file));
+                match self.outside(&path) {
+                    true => Err(Missing::Outside),
+                    false => Ok(path),
+                }
             }
         };
-        let Some(path) = path else {
-            embed.shown = Embedded::Broken(match embed.target.trim().is_empty() {
-                true => "Not shown: it is the page itself.".into(),
-                false => format!("Not shown: {} is not found.", embed.target),
-            });
-            return;
+        let path = match found {
+            Ok(path) => path,
+            Err(missing) => {
+                embed.shown = Embedded::Broken(match missing {
+                    Missing::Outside => self.finder().why_outside(),
+                    Missing::Nowhere if embed.target.trim().is_empty() => {
+                        "Not shown: it is the page itself.".into()
+                    }
+                    Missing::Nowhere => format!("Not shown: {} is not found.", embed.target),
+                });
+                return;
+            }
         };
         embed.path = Some(path.clone());
         if formats::is_image(&path) {
@@ -964,6 +981,20 @@ impl Links {
         !self.exists(&self.folder.join(decode(file)))
     }
 
+    /// Whether an image's address leads to a file there, out of the vault, or outside one of the
+    /// folder shown, symbolic links followed.
+    fn outside(&self, path: &Path) -> bool {
+        self.exists(path) && !self.finder().shows(path)
+    }
+
+    /// An image whose file is refused, out of the vault: not read.
+    fn image_outside(&self, path: PathBuf) -> ImageFile {
+        ImageFile {
+            path,
+            draw: Draw::Refused(self.finder().why_outside()),
+        }
+    }
+
     /// The file an image shows, when it is on this disk, checked; never one on the web.
     fn image(&self, url: &str) -> Option<ImageFile> {
         if url.contains("://") {
@@ -972,6 +1003,9 @@ impl Links {
         let file = self.folder.join(decode(url));
         if !self.exists(&file) {
             return None;
+        }
+        if self.outside(&file) {
+            return Some(self.image_outside(file));
         }
         Some(self.image_at(file))
     }
@@ -1446,6 +1480,138 @@ mod tests {
         assert!(matches!(embed.shown, Embedded::Unread));
         assert!(doc.embedded.is_empty());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// In a folder of its own, `private/` and beside it `garden/`, a vault or not, whose
+    /// `notes/` holds symbolic links to both: `leak.*` and `away` lead out to `private/`, `near.*`
+    /// to the files of `garden/`.
+    fn linked_garden(name: &str, vault: bool) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let top = wiki_folder(name);
+        let (garden, private) = (top.join("garden"), top.join("private"));
+        let notes = garden.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        if vault {
+            std::fs::create_dir_all(garden.join(".obsidian")).unwrap();
+        }
+        for (folder, link) in [(&private, "leak"), (&garden, "near")] {
+            std::fs::write(folder.join("a.md"), "# A\n").unwrap();
+            std::fs::write(folder.join("a.png"), png(4, 2)).unwrap();
+            std::fs::write(folder.join("a.canvas"), r#"{"nodes":[],"edges":[]}"#).unwrap();
+            for ext in ["md", "png", "canvas"] {
+                let file = folder.join(format!("a.{ext}"));
+                symlink(file, notes.join(format!("{link}.{ext}"))).unwrap();
+            }
+        }
+        symlink(&private, notes.join("away")).unwrap();
+        top
+    }
+
+    /// Why the embed or the image `block` shows is refused; none when it is shown.
+    fn why_not(block: &Block) -> Option<String> {
+        if let Block::Embed(embed) = block
+            && let Embedded::Broken(why) = &embed.shown
+        {
+            return Some(why.clone());
+        }
+        for shown in block_images(block) {
+            if let Some(Draw::Refused(why)) = shown.file.map(|file| &file.draw) {
+                return Some(why.clone());
+            }
+        }
+        None
+    }
+
+    /// The page of `linked_garden` refuses what leads out of it, for the reason `why`, and shows
+    /// what stays in it.
+    fn refuses_what_leads_out(top: &Path, why: &str) {
+        let garden = top.join("garden");
+        let notes = garden.join("notes");
+        let page = notes.join("page.md");
+        let every = |name: &str| {
+            format!(
+                "[[{name}]]\n\n![[{name}]]\n\n![[{name}.canvas]]\n\n![]({name}.canvas)\n\n\
+                 ![[{name}.png]]\n\n![]({name}.png)\n\nA ![[{name}.png]].\n\nA ![]({name}.png).\n"
+            )
+        };
+        let read = |source: &str| parse_page(source, INK, &page, Some(&garden));
+        let doc = read(&every("leak"));
+        assert_eq!(
+            links_of(&doc),
+            [("leak".into(), wikilink::refused("leak"), true)]
+        );
+        // Followed, it opens no file.
+        assert_eq!(target(&wikilink::refused("leak")), Target::Foreign);
+        assert_eq!(doc.blocks.len(), 8);
+        for block in &doc.blocks[1..] {
+            assert_eq!(why_not(block).as_deref(), Some(why));
+            if let Block::Embed(embed) = block {
+                assert_eq!(embed.link(), None);
+            }
+        }
+        // Not read: nothing outside is watched.
+        assert!(doc.embedded.is_empty(), "{:?}", doc.embedded);
+        // Through a folder that leads out, and by an address that goes up.
+        let source = "![[away/a]]\n\n![](away/a.png)\n\n![](../../private/a.png)\n";
+        let doc = read(source);
+        assert_eq!(doc.blocks.len(), 3);
+        for block in &doc.blocks {
+            assert_eq!(why_not(block).as_deref(), Some(why));
+        }
+
+        let doc = read(&every("near"));
+        let near = wikilink::link_to(&notes.join("near.md"), None);
+        assert_eq!(links_of(&doc), [("near".into(), near, false)]);
+        assert_eq!(doc.blocks.len(), 8);
+        for block in &doc.blocks[1..] {
+            assert_eq!(why_not(block), None);
+        }
+        for (ix, block) in doc.blocks[1..4].iter().enumerate() {
+            let Block::Embed(embed) = block else {
+                panic!("not an embed")
+            };
+            match &embed.shown {
+                Embedded::Note { .. } => assert_eq!(ix, 0),
+                Embedded::Canvas { .. } => assert!(ix > 0),
+                _ => panic!("{} is not shown", embed.target),
+            }
+        }
+        for image in &doc.blocks[4..] {
+            assert!(matches!(draws(image).as_slice(), [Some(Draw::Image(_))]));
+        }
+    }
+
+    #[test]
+    fn what_leads_out_of_the_vault_through_a_symbolic_link_is_refused() {
+        let top = linked_garden("vault", true);
+        refuses_what_leads_out(&top, "Not shown: it is outside the vault.");
+        // In a canvas's card too.
+        let notes = top.join("garden/notes");
+        let doc = parse("[[leak]] [[near]]\n\n![[leak.png]]\n", INK, Some(&notes));
+        let broken: Vec<bool> = links_of(&doc).into_iter().map(|link| link.2).collect();
+        assert_eq!(broken, [true, false]);
+        let why = why_not(&doc.blocks[1]).unwrap();
+        assert!(why.contains("outside the vault"), "{why}");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn without_a_vault_what_leads_out_of_the_folder_shown_is_refused() {
+        let top = linked_garden("no-vault", false);
+        refuses_what_leads_out(&top, "Not shown: it is outside the folder shown.");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn an_image_beside_the_folder_of_a_note_opened_alone_is_drawn() {
+        let top = linked_garden("alone", false);
+        let page = top.join("garden/notes/page.md");
+        let doc = parse_page("![](../a.png)\n\n![[leak.png]]\n", INK, &page, None);
+        assert_eq!(why_not(&doc.blocks[0]), None);
+        let why = why_not(&doc.blocks[1]).unwrap();
+        assert!(why.contains("outside the note's folder"), "{why}");
+        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

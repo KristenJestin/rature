@@ -35,7 +35,7 @@ use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, timing, watch};
+use crate::{drafts, files, format, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -1431,6 +1431,11 @@ impl Reader {
         match document::target(link) {
             document::Target::Web => return cx.open_url(link.trim()),
             document::Target::Foreign => {
+                if let Some(file) = link.strip_prefix(wikilink::OUTSIDE) {
+                    let file = document::decode(file);
+                    let why = "it leads outside the vault or the folder shown";
+                    return self.fail(format!("Not opened: {file}, {why}"), cx);
+                }
                 return self.fail(
                     format!("Not opened: {link}. Only http, https and mailto links open from here"),
                     cx,
