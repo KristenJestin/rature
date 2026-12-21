@@ -1191,11 +1191,15 @@ impl Workspace {
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
     use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
+    use crate::canvas_view::CanvasView;
     use crate::config::Config;
     use crate::reader::settings_button;
     use crate::state::State;
     use crate::tree::TreeEvent;
+    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{App, Entity, Keystroke, TestAppContext, VisualTestContext};
+    use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton};
+    use gpui_kit::{Pixels, Point, point, px};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -1353,6 +1357,228 @@ mod tests {
         });
         let text = std::fs::read_to_string(root.join("README.md")).unwrap();
         assert_eq!(text, "# Title\n\nText.\n", "nothing typed in the note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two text cards, an edge between them.
+    const BOARD: &str = r#"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":500,"y":0,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left"}
+    ]}"#;
+
+    /// The folder `root` of [`notes`] with a canvas and an image in it, its tree shown beside the
+    /// canvas opened.
+    fn canvas<'a>(
+        root: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let picture = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#;
+        std::fs::write(root.join("picture.svg"), picture).unwrap();
+        std::fs::write(root.join("board.canvas"), BOARD).unwrap();
+        let (workspace, cx) = window(root, cx);
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            let open = TreeEvent::Open(root.join("board.canvas"));
+            tree.update(cx, |_, cx| cx.emit(open));
+        });
+        draw(cx);
+        assert_eq!(cards(&workspace, cx), ["a", "b"]);
+        (workspace, cx)
+    }
+
+    /// What was asked is done, and drawn: a board is laid out in one frame, drawn in the next.
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+        }
+        cx.run_until_parked();
+    }
+
+    fn board(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<CanvasView> {
+        let board = workspace.read_with(cx, |workspace, cx| workspace.reader.read(cx).board());
+        board.expect("a board")
+    }
+
+    /// The canvas's nodes, by id, as it is edited.
+    fn cards(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        board(workspace, cx).read_with(cx, |board, _| {
+            let nodes = board.edited().nodes().iter();
+            nodes.map(|node| node.id().unwrap().to_string()).collect()
+        })
+    }
+
+    fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        board(workspace, cx).read_with(cx, |board, _| board.selected().to_vec())
+    }
+
+    /// Where the canvas's point (`x`, `y`) is drawn, in the window.
+    fn at(
+        workspace: &Entity<Workspace>,
+        (x, y): (f32, f32),
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        board(workspace, cx).read_with(cx, |board, _| board.in_window(x, y))
+    }
+
+    /// Whether the page has the keys, and whether the tree has them.
+    fn holds(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (bool, bool) {
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let tree = workspace.tree.as_ref().unwrap().read(cx).focus_handle();
+            let page = workspace.reader.read(cx).focus_handle();
+            (page.is_focused(window), tree.is_focused(window))
+        })
+    }
+
+    const PAGE: (bool, bool) = (true, false);
+    const TREE: (bool, bool) = (false, true);
+
+    /// Drags the row of `file` from the tree to the window's point `to`, and lets it go there.
+    fn drag(
+        workspace: &Entity<Workspace>,
+        file: &Path,
+        to: Point<Pixels>,
+        cx: &mut VisualTestContext,
+    ) {
+        let row = workspace.read_with(cx, |workspace, cx| {
+            let tree = workspace.tree.as_ref().unwrap().read(cx);
+            tree.row_bounds(file).expect("its row")
+        });
+        let (from, still) = (row.center(), Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, still);
+        cx.simulate_mouse_move(from + point(px(20.), px(0.)), MouseButton::Left, still);
+        assert_eq!(holds(workspace, cx), TREE, "the row was pressed");
+        cx.simulate_mouse_move(to, MouseButton::Left, still);
+        cx.simulate_mouse_up(to, MouseButton::Left, still);
+        draw(cx);
+    }
+
+    /// No file is asked to be deleted, and the canvas is still there.
+    fn nothing_asked(workspace: &Entity<Workspace>, root: &Path, cx: &mut VisualTestContext) {
+        let asked = workspace.read_with(cx, |workspace, _| {
+            workspace.deleting || workspace.delete_asked.is_some()
+        });
+        assert!(!asked, "a file asked to be deleted");
+        assert!(root.join("board.canvas").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn a_file_dropped_from_the_tree_leaves_the_keys_to_the_board(cx: &mut TestAppContext) {
+        let root = notes("drop-tree");
+        let (workspace, cx) = canvas(&root, cx);
+        for file in ["README.md", "picture.svg"] {
+            let to = at(&workspace, (300., 250.), cx);
+            // Dropped, then undone.
+            drag(&workspace, &root.join(file), to, cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{file}");
+            let all = cards(&workspace, cx);
+            assert_eq!(all.len(), 3, "{file}");
+            assert_eq!(selected(&workspace, cx), all[2..], "{file}");
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(cards(&workspace, cx), ["a", "b"], "{file}");
+
+            // Dropped, nudged, then deleted.
+            drag(&workspace, &root.join(file), to, cx);
+            let dropped = selected(&workspace, cx);
+            let left = |cx: &mut VisualTestContext| {
+                board(&workspace, cx).read_with(cx, |board, _| {
+                    let card = board.edited().node(&dropped[0]).unwrap();
+                    card.rect().unwrap().x
+                })
+            };
+            let before = left(cx);
+            cx.simulate_keystrokes("right");
+            assert!(left(cx) > before, "{file}");
+            cx.simulate_keystrokes("delete");
+            assert_eq!(cards(&workspace, cx), ["a", "b"], "{file}");
+            nothing_asked(&workspace, &root, cx);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_image_dropped_from_outside_takes_the_keys_from_the_tree(cx: &mut TestAppContext) {
+        let root = notes("drop-outside");
+        let (workspace, cx) = canvas(&root, cx);
+        cx.simulate_keystrokes("ctrl-h");
+        assert_eq!(holds(&workspace, cx), TREE);
+        let position = at(&workspace, (300., 250.), cx);
+        let paths = ExternalPaths([root.join("picture.svg")].into_iter().collect());
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        draw(cx);
+        assert_eq!(holds(&workspace, cx), PAGE);
+        assert_eq!(cards(&workspace, cx).len(), 3);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(cards(&workspace, cx), ["a", "b"]);
+        nothing_asked(&workspace, &root, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_on_any_bar_of_the_board_takes_the_keys_from_the_tree(cx: &mut TestAppContext) {
+        let root = notes("bars");
+        let (workspace, cx) = canvas(&root, cx);
+        // The keys given to the tree, then the bar `name` pressed on its edge, beside its buttons.
+        let press = |name: &'static str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-h");
+            draw(cx);
+            assert_eq!(holds(&workspace, cx), TREE, "{name}");
+            let bar = cx.debug_bounds(name).expect(name);
+            let at = point(bar.left() + px(2.), bar.center().y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{name}");
+        };
+        press("canvas-toolbar", cx);
+        cx.simulate_keystrokes("p");
+        press("pen-tools", cx);
+        cx.simulate_keystrokes("escape");
+
+        let middle = at(&workspace, (350., 50.), cx);
+        cx.simulate_click(middle, Modifiers::default());
+        let edge = board(&workspace, cx).read_with(cx, |board, _| {
+            board.selected_edge().map(str::to_string)
+        });
+        assert_eq!(edge.as_deref(), Some("ab"));
+        press("edge-tools", cx);
+
+        let card = at(&workspace, (100., 50.), cx);
+        cx.simulate_click(card, Modifiers::default());
+        assert_eq!(selected(&workspace, cx), ["a"]);
+        press("selection-tools", cx);
+        cx.simulate_keystrokes("o");
+        press("minimap", cx);
+        assert_eq!(selected(&workspace, cx), ["a"]);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(cards(&workspace, cx), ["b"]);
+        nothing_asked(&workspace, &root, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_in_a_card_typed_in_leaves_it_the_keys(cx: &mut TestAppContext) {
+        let root = notes("typed-in");
+        let (workspace, cx) = canvas(&root, cx);
+        let card = at(&workspace, (100., 50.), cx);
+        cx.simulate_click(card, Modifiers::default());
+        cx.simulate_keystrokes("enter");
+        // Pressed before the field is drawn, then after.
+        for _ in 0..2 {
+            cx.simulate_click(card, Modifiers::default());
+            draw(cx);
+            let typing = board(&workspace, cx).read_with(cx, |board, _| board.typing());
+            assert!(typing);
+            assert_eq!(holds(&workspace, cx), (false, false), "the field has them");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -6595,7 +6595,7 @@ impl CanvasView {
         };
         let gap = || tools_gap(p);
         let typed = id.clone();
-        let tools = tools_box("edge-tools", p)
+        let tools = tools_box("edge-tools", p, cx)
             .children(swatches().map(swatch))
             .child(gap())
             .child(end("edge-plain", "—", Ends::Plain))
@@ -6647,9 +6647,9 @@ fn swatches() -> impl Iterator<Item = Option<u8>> {
 }
 
 /// The box of the tools of what is selected, an edge or cards: the board below sees neither the
-/// pointer nor its press.
-fn tools_box(id: &'static str, p: &Palette) -> Stateful<Div> {
-    div()
+/// pointer nor its press, which gives the board the keys all the same.
+fn tools_box(id: &'static str, p: &Palette, cx: &Context<CanvasView>) -> Stateful<Div> {
+    let tools = div()
         .id(id)
         .occlude()
         .flex()
@@ -6660,7 +6660,8 @@ fn tools_box(id: &'static str, p: &Palette) -> Stateful<Div> {
         .border_1()
         .border_color(p.line2)
         .bg(p.card)
-        .shadow_md()
+        .shadow_md();
+    CanvasView::takes_keys(id, tools, cx)
 }
 
 /// The preset `n` in such a box, or none, ringed when it is the one `chosen`.
@@ -6780,7 +6781,7 @@ impl CanvasView {
                 }),
             )
         };
-        let mut tools = tools_box("selection-tools", p)
+        let mut tools = tools_box("selection-tools", p, cx)
             .children(swatches().map(swatch))
             .child(tools_gap(p));
         if shown.cards {
@@ -7198,11 +7199,73 @@ impl CanvasView {
     }
 }
 
-/// Files dropped onto the board: each image a file card.
+/// The keys: the reader's page holds them for the board, never the board itself.
+impl CanvasView {
+    /// `element`, the board or one of its bars, gives the board the keys as it is pressed: a bar
+    /// hides the page from the press, which would otherwise leave them where they were, in the
+    /// tree, whose `Delete` deletes a file. Named `name` for the tests.
+    pub(crate) fn takes_keys<E: InteractiveElement>(
+        name: &'static str,
+        element: E,
+        cx: &Context<Self>,
+    ) -> E {
+        let pressed = cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
+            this.take_keys(window, cx)
+        });
+        element
+            .debug_selector(|| name.to_string())
+            .capture_any_mouse_down(pressed)
+    }
+
+    /// The page takes the keys, unless it has them or something in it does (a card typed in).
+    fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = self.reader.upgrade() else {
+            return;
+        };
+        let page = reader.read(cx).focus_handle().clone();
+        // A field just opened is not in the page yet, as last drawn.
+        let typing = self.edits.typing.as_ref().is_some_and(|typing| {
+            let field = typing.field.read(cx).focus_handle();
+            field.is_focused(window)
+        });
+        if !typing && !page.contains_focused(window, cx) {
+            window.focus(&page, cx);
+        }
+    }
+}
+
+/// What the window's tests ask of its board.
+#[cfg(test)]
+impl CanvasView {
+    pub fn selected(&self) -> &[String] {
+        &self.edits.selected
+    }
+
+    pub fn selected_edge(&self) -> Option<&str> {
+        self.edits.edge.as_deref()
+    }
+
+    /// The canvas as it is edited, written yet or not.
+    pub fn edited(&self) -> &Canvas {
+        let read = &*self.file.canvas;
+        self.edits.board.as_ref().map_or(read, Board::canvas)
+    }
+
+    /// Where the canvas's point (`x`, `y`) is drawn, in the window.
+    pub fn in_window(&self, x: f32, y: f32) -> Point<Pixels> {
+        let (camera, bounds) = (self.camera.unwrap(), self.bounds.unwrap());
+        let (x, y) = camera.to_screen(x, y);
+        bounds.origin + point(px(x), px(y))
+    }
+}
+
+/// Files dropped onto the board: each image a file card. The board has the keys from the drop on,
+/// before the files are read: a drag from the tree left them there.
 impl CanvasView {
     /// Files dropped from outside the window (the file manager): each image a file card where it
     /// was dropped; what is not one said.
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_keys(window, cx);
         let at = self.pointed(window);
         self.drop_files(paths.paths(), false, at, cx);
     }
@@ -7211,6 +7274,7 @@ impl CanvasView {
     /// other file a file card, as Obsidian makes one.
     fn dropped_from_tree(&mut self, file: &TreeFile, window: &mut Window, cx: &mut Context<Self>) {
         file.take();
+        self.take_keys(window, cx);
         let at = self.pointed(window);
         self.drop_files(std::slice::from_ref(&file.path), true, at, cx);
     }
@@ -7666,7 +7730,7 @@ impl CanvasView {
             )
             .child(painted)
             .children(follow);
-        Some(element.into_any_element())
+        Some(Self::takes_keys("minimap", element, cx).into_any_element())
     }
 
     /// The pointer pressed the minimap, drawn by `map`, at `position` in the window: the camera
@@ -8068,7 +8132,7 @@ impl Render for CanvasView {
             // scrolls the page.
             .when(!embedded, |board| {
                 let tint = mix(p.bg, p.mute, 0.08);
-                board
+                Self::takes_keys("board", board, cx)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                     .on_drop(cx.listener(Self::dropped))
                     .on_drop(cx.listener(Self::dropped_from_tree))

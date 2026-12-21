@@ -361,7 +361,7 @@ pub fn bar(tools: Tools, can: Can, bottom: f32, cx: &mut Context<CanvasView>) ->
         .bottom(px(bottom))
         .flex()
         .justify_center()
-        .child(bar)
+        .child(CanvasView::takes_keys("canvas-toolbar", bar, cx))
         .into_any_element()
 }
 

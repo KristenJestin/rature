@@ -140,7 +140,8 @@ Images:
   group, or with `motion = false`, it shows its first frame.
 - An image dragged from the file manager, or any file dragged from the tree, makes a card where
   it is dropped: an image 400 wide and as high as its aspect, another file of the tree a file
-  card of Obsidian's size. An image that would not be drawn (too large, not a regular file...),
+  card of Obsidian's size. The card is selected and the canvas has the keys: `Ctrl-z` takes it
+  away, `Delete` deletes it. An image that would not be drawn (too large, not a regular file...),
   and any file its card would refuse (see below), make no card, and the window says why; nor does another file from the file manager.
 - A file card or a group's background whose real file, symbolic links followed, is outside the
   vault, or without one outside the folder shown, is refused, as an embed of a note is: neither
