@@ -108,7 +108,8 @@ Besides `src/`:
 - `packaging/linux/`: the desktop entry and the icon, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
-  links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code).
+  links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a
+  canvas, `station.canvas`, which a test reads and writes back byte for byte).
 - `tools/`:
   - `capture.sh`: the window captured into a PNG, in a nested headless Weston;
   - `screenshots.sh`: the README's images made again from the example, through `capture.sh`;

@@ -1,0 +1,29 @@
+{
+	"nodes":[
+		{"id":"3c1e9a07b5d24f68","type":"group","x":-40,"y":-80,"width":1000,"height":640,"label":"On the shed"},
+		{"id":"8f2d4b61c0e97a35","type":"text","text":"# Hillside weather station\n\nWakes every minute, reads its sensors, sends them over LoRa to the house, and sleeps again.","x":0,"y":0,"width":400,"height":180,"color":"4"},
+		{"id":"b5a90e3c7d1f2468","type":"file","file":"sensors.md","subpath":"#Dew point","x":480,"y":0,"width":440,"height":240},
+		{"id":"e7c43f0a92b16d58","type":"file","file":"images/enclosure.svg","x":0,"y":260,"width":400,"height":250,"rature-caption":"The enclosure, seen from the front"},
+		{"id":"4e8a2c6f0b9d1357","type":"link","url":"https://example.org/hillside/receiver","x":480,"y":320,"width":440,"height":120},
+		{"id":"1d6b8e2f4a0c9375","type":"file","file":"roadmap.md","subpath":"#Version 0.4","x":1040,"y":0,"width":420,"height":260},
+		{"id":"9a3f5c1e7b2d0846","type":"text","text":"**Next:** a frost warning, once the dew point is sent.","x":1040,"y":340,"width":420,"height":100,"color":"6","rature-style":"draw"},
+		{"id":"72c5e1b8d04f9a63","type":"file","file":"calibration.md","x":1040,"y":520,"width":420,"height":80}
+	],
+	"edges":[
+		{"id":"c2e6a0f48b3d7159","fromNode":"8f2d4b61c0e97a35","fromSide":"right","toNode":"b5a90e3c7d1f2468","toSide":"left","label":"measures"},
+		{"id":"5f1b9d3e7a0c2864","fromNode":"8f2d4b61c0e97a35","fromSide":"bottom","toNode":"e7c43f0a92b16d58","toSide":"top","label":"lives in"},
+		{"id":"0e4c8a2b6d9f1735","fromNode":"b5a90e3c7d1f2468","fromSide":"bottom","toNode":"4e8a2c6f0b9d1357","toSide":"top","label":"sent to"},
+		{"id":"a8d2f6b04c1e3975","fromNode":"b5a90e3c7d1f2468","fromSide":"right","toNode":"1d6b8e2f4a0c9375","toSide":"left","label":"next","color":"2"},
+		{"id":"6b0f4d8a2e1c5937","fromNode":"1d6b8e2f4a0c9375","fromSide":"bottom","toNode":"9a3f5c1e7b2d0846","toSide":"top","rature-style":"draw"}
+	],
+	"rature":{"strokes":[
+		{
+			"id":"d3b7f1a95e0c2846",
+			"x":980,
+			"y":105,
+			"size":4,
+			"color":"1",
+			"points":[[0,0],[17,2.7],[29.4,10],[34,20],[29.4,30],[17,37.3],[0,40],[-17,37.3],[-29.4,30],[-34,20],[-29.4,10],[-17,2.7],[0,0],[10,1]]
+		}
+	]}
+}
