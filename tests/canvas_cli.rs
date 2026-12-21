@@ -1370,6 +1370,112 @@ fn bad_json_is_refused_with_nothing_written() {
 }
 
 #[test]
+fn a_file_card_given_a_missing_file_is_written_and_named_in_problems() {
+    let place = Place::new("missing-file");
+    place.write("work/a.canvas", THREE);
+    place.write("work/notes.md", "# Notes\n");
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "ref": "gone", "type": "file", "file": "nexiste/pas.md"},
+            {"op": "add_node", "ref": "here", "type": "file", "file": "notes.md"},
+            {"op": "update_node", "id": "f", "file": "other.md"}
+        ]),
+    );
+    let gone = created(&output, "gone");
+    let here = created(&output, "here");
+    let problems: Vec<&str> = output["problems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no problems: {output}"))
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains(gone), "{problems:?}");
+    assert!(problems[0].contains("nexiste/pas.md"), "{problems:?}");
+    assert!(problems[1].contains("other.md"), "{problems:?}");
+    assert!(problems.iter().all(|p| !p.contains(here)), "{problems:?}");
+    assert!(problems.iter().all(|p| p.ends_with('.')), "{problems:?}");
+    // Written all the same.
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(by_id(&canvas["nodes"], gone)["file"], "nexiste/pas.md");
+    assert_eq!(by_id(&canvas["nodes"], "f")["file"], "other.md");
+    // A card whose file the call does not set is not said, whatever its file.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "x": 10}]),
+    );
+    assert!(output.get("problems").is_none(), "{output}");
+    // A file there: nothing said.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "file": "notes.md"}]),
+    );
+    assert!(output.get("problems").is_none(), "{output}");
+    // create says it too.
+    let ops = json!([{"op": "add_node", "type": "file", "file": "nexiste/pas.md"}]);
+    let output = place.create("b.canvas", Some(ops));
+    let gone = created(&output, "ops[0]");
+    let problems = output["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let problem = problems[0].as_str().unwrap();
+    assert!(problem.contains(gone), "{problem}");
+    assert_eq!(ids(&place.canvas("b.canvas")["nodes"]), [gone]);
+}
+
+#[test]
+fn the_help_says_positions_and_sizes_are_rounded_to_whole_pixels() {
+    let place = Place::new("help-rounded");
+    let ran = place.run(&["canvas", "--help"], "");
+    assert_eq!(ran.code, Some(0));
+    let help = ran.out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for says in ["rounded to whole pixels", "(199.3 is written 199)"] {
+        assert!(help.contains(says), "{says}: {help}");
+    }
+    // As it says.
+    place.write("work/a.canvas", THREE);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "n", "type": "text", "text": "N", "x": 199.3, "y": -20.6, "width": 120.5, "height": 80.2}]),
+    );
+    let n = created(&output, "n");
+    assert_eq!(
+        rect(by_id(&place.canvas("a.canvas")["nodes"], n)),
+        [199, -21, 121, 80]
+    );
+}
+
+#[test]
+fn an_empty_edit_with_a_revision_checks_it_and_writes_nothing() {
+    let place = Place::new("empty-revision");
+    let file = place.write("work/a.canvas", THREE);
+    let revision = place.read("a.canvas", &[])["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // THREE is not as Rature writes a canvas: any write would show.
+    let output = place.ok(&["edit", "a.canvas", "[]", "--if-revision", &revision], "");
+    assert_eq!(output["revision"], revision.as_str());
+    assert_eq!(output["created"], json!({}));
+    assert_eq!(output["changed"], json!([]));
+    assert_eq!(output["deleted"], json!([]));
+    assert!(output.get("problems").is_none(), "{output}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), THREE);
+    // Changed since: stale, and still nothing written.
+    place.write("work/a.canvas", ODD);
+    let text = place.failed(
+        &["edit", "a.canvas", "[]", "--if-revision", &revision],
+        "",
+        "stale",
+    );
+    assert!(text.contains("Nothing was applied"), "{text}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), ODD);
+    // Without a revision, an empty list is still refused.
+    let text = place.edit_text_refused("a.canvas", "[]", "invalid");
+    assert!(text.contains("OPS is empty"), "{text}");
+}
+
+#[test]
 fn invalid_operations_say_what_is_allowed_before_the_file_is_read() {
     let place = Place::new("edit-invalid");
     place.write("work/a.canvas", THREE);

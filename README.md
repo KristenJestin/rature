@@ -383,10 +383,12 @@ rature canvas --help                              # every operation, with an exa
   Each touches only the fields it names, replayed by id on the file as it is when it is written,
   under the same lock as the window's own writes: what changed meanwhile, in the window too,
   stays. It prints the new `revision`, and the ids it `created` (by the `ref` each operation
-  gave), `changed` and `deleted`.
+  gave), `changed` and `deleted`. A file card given a file that is not there is written all the
+  same, and named in `problems`, beside them (`create` too). Positions and sizes are rounded to
+  whole pixels (199.3 is written 199), a stroke's points to a tenth of a pixel.
 - `--if-revision REV`: `edit` is refused as `[stale]`, and writes nothing, if the file's
   revision is no longer `REV`, the one `read` gave: a change is made only to the canvas as you
-  read it.
+  read it. With the operations `[]`, it checks the revision and writes nothing.
 - `create` makes a new canvas, empty or with operations applied; never over a file that exists,
   and it makes no folder.
 - The operations: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`,

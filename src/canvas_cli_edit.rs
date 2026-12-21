@@ -218,6 +218,10 @@ struct Applied {
     created_ids: HashSet<String>,
     changed: Vec<String>,
     deleted: Vec<String>,
+    /// The file cards whose `file` an operation set, added or changed, in order.
+    filed: Vec<String>,
+    /// What the answer warns of, the write done all the same: sentences.
+    problems: Vec<String>,
 }
 
 impl Applied {
@@ -225,12 +229,37 @@ impl Applied {
         // A node changed, then deleted, is deleted.
         let deleted: HashSet<&String> = self.deleted.iter().collect();
         self.changed.retain(|id| !deleted.contains(id));
-        json!({
+        let mut output = json!({
             "revision": revision(text),
             "created": self.created,
             "changed": self.changed,
             "deleted": self.deleted,
-        })
+        });
+        if !self.problems.is_empty() {
+            output["problems"] = self.problems.into();
+        }
+        output
+    }
+
+    fn filed(&mut self, id: &str) {
+        if !self.filed.iter().any(|f| f == id) {
+            self.filed.push(id.into());
+        }
+    }
+
+    /// Warns of each file card whose file the operations set and which is not there, found as
+    /// the window finds it (`root`): a path given wrong is written, and said (#105).
+    fn missing_files(&mut self, canvas: &Canvas, root: &mut canvas::CardRoot) {
+        for id in &self.filed {
+            let Some(file) = canvas.node(id).and_then(Node::file) else {
+                continue;
+            };
+            if !root.find(file).exists() {
+                self.problems.push(format!(
+                    "The file card {id} shows {file:?}, which is not there: its path is from the root of the vault the canvas is in, else from the canvas's folder. The card was written all the same."
+                ));
+            }
+        }
     }
 
     fn changed(&mut self, id: &str) {
@@ -392,7 +421,8 @@ fn cards_root(asked: &Path, real: &Path) -> canvas::CardRoot {
 
 /// `rature canvas edit FILE OPS [--if-revision REV]`.
 pub(crate) fn edit(asked: &Path, ops: &str, if_revision: Option<&str>) -> Result<Value, Failure> {
-    let mut steps = parse_ops(ops, false)?;
+    // No operation at all, with a revision: that revision checked, nothing written.
+    let mut steps = parse_ops(ops, if_revision.is_some())?;
     let real = canvas_cli::canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
     let mut images = Images::new(cards_root(asked, &real));
@@ -441,6 +471,9 @@ fn edit_text(
             ));
         }
     }
+    if steps.is_empty() {
+        return Ok((Applied::default(), None));
+    }
     let mut canvas = Canvas::read(now);
     let problems = canvas.problems();
     if !problems.is_empty() {
@@ -452,8 +485,9 @@ fn edit_text(
             ),
         ));
     }
-    let applied = apply(&mut canvas, steps, images)?;
+    let mut applied = apply(&mut canvas, steps, images)?;
     let text = written(&canvas, path)?;
+    applied.missing_files(&canvas, &mut images.root);
     Ok((applied, (text != now).then_some(text)))
 }
 
@@ -470,8 +504,9 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     size_images(&mut steps, &mut images);
     let path = asked.display().to_string();
     let mut canvas = Canvas::default();
-    let applied = apply(&mut canvas, &steps, &mut images)?;
+    let mut applied = apply(&mut canvas, &steps, &mut images)?;
     let text = written(&canvas, &path)?;
+    applied.missing_files(&canvas, &mut images.root);
     match canvas_board::create_in(&folder, name, &canvas_board::runtime_locks(), &text) {
         Ok(Update::Busy) => Err(busy(&path)),
         Ok(_) => Ok(applied.output(&text)),
@@ -1223,6 +1258,9 @@ fn apply(canvas: &mut Canvas, steps: &[Step], images: &mut Images) -> Result<App
                     fields.insert("color".into(), color.clone().into());
                 }
                 run(canvas, step, Op::add_node(Node::from_fields(fields)))?;
+                if new.kind == "file" {
+                    applied.filed(&id);
+                }
                 added(&mut applied, &mut refs, step, &new.name, Target::Node, id);
             }
             Edit::UpdateNode {
@@ -1258,6 +1296,7 @@ fn apply(canvas: &mut Canvas, steps: &[Step], images: &mut Images) -> Result<App
                     .iter()
                     .find(|(key, _)| *key == "file")
                     .and_then(|(_, file)| file.as_ref()?.as_str());
+                let sets_file = set.is_some();
                 if captioned {
                     let file = set.or_else(|| node.file()).unwrap_or_default();
                     if let Err(why) = images.picture(file) {
@@ -1310,6 +1349,10 @@ fn apply(canvas: &mut Canvas, steps: &[Step], images: &mut Images) -> Result<App
                 if let Some(op) = Op::set(canvas, Target::Node, &id, fields) {
                     run(canvas, step, op)?;
                     applied.changed(&id);
+                }
+                // Given again as it was, a file is still one the call names.
+                if sets_file {
+                    applied.filed(&id);
                 }
                 for (inner, x, y) in carried {
                     if let Some(op) = Op::move_node(canvas, &inner, x, y) {
