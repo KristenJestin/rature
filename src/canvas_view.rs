@@ -6612,8 +6612,7 @@ impl CanvasView {
                 }),
             ))
             .child(
-                tool("edge-delete", false)
-                    .child(icon(Icon::Trash).size(px(14.)))
+                icon_tool("edge-delete", Icon::Trash, p)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -6690,6 +6689,12 @@ fn tool(name: &'static str, chosen: bool, p: &Palette) -> Stateful<Div> {
         .text_color(if chosen { p.text } else { p.mute })
         .when(chosen, |d| d.bg(p.sel))
         .cursor_pointer()
+}
+
+/// A button in such a box that shows an icon, in the ink of the others: GPUI paints no icon
+/// without a colour of its own, whatever the button's.
+fn icon_tool(name: &'static str, glyph: Icon, p: &Palette) -> Stateful<Div> {
+    tool(name, false, p).child(icon(glyph).size(px(14.)).text_color(p.mute))
 }
 
 /// What parts the tools in such a box.
@@ -6808,8 +6813,7 @@ impl CanvasView {
                 );
             tools = tools.child(title);
         }
-        let duplicate = tool("selection-duplicate", false, p)
-            .child(icon(icons::DUPLICATE).size(px(14.)))
+        let duplicate = icon_tool("selection-duplicate", icons::DUPLICATE, p)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -6818,8 +6822,7 @@ impl CanvasView {
                 }),
             )
             .test_support();
-        let delete = tool("selection-delete", false, p)
-            .child(icon(Icon::Trash).size(px(14.)))
+        let delete = icon_tool("selection-delete", Icon::Trash, p)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
