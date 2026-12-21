@@ -1116,18 +1116,18 @@ struct Sharp {
     drawn: Option<(u32, Arc<RenderImage>)>,
     /// The width of the drawing under way, if one is.
     asked: Option<u32>,
-    /// The last drawing could not be made: not asked again until the file changes, or comes
-    /// back into sight.
-    failed: bool,
+    /// The width at which the last drawing could not be made: not asked again at it until the
+    /// file changes, or comes back into sight (the entry is made again then).
+    failed: Option<u32>,
 }
 
 impl Sharp {
     /// Whether the SVG is drawn again for a width of `width` device pixels: not while a drawing
-    /// near it is under way or done, nor after a drawing failed. One that is too small, or more
-    /// than twice too large, is drawn again.
+    /// near it is under way or done, nor at the width a drawing failed at. One that is too small,
+    /// or more than twice too large, is drawn again.
     fn wants(&self, width: u32) -> bool {
         let near = |had: u32| width <= had && width.saturating_mul(2) >= had;
-        if self.failed {
+        if self.failed == Some(width) {
             return false;
         }
         match (self.asked, &self.drawn) {
@@ -6305,8 +6305,8 @@ impl CanvasView {
 
     /// An SVG drawn `width` wide off the main thread from the bytes whose id is `drawn_from`, put
     /// in place unless another width was asked for meanwhile, or its file read again since; one
-    /// that could not be drawn stays a tinted box, and is not asked again (each frame would ask
-    /// for it, and fail, again).
+    /// that could not be drawn stays a tinted box, and is not asked again at that width (each
+    /// frame would ask for it, and fail, again).
     fn sharpened(
         &mut self,
         path: PathBuf,
@@ -6342,9 +6342,10 @@ impl CanvasView {
         }
         sharp.asked = None;
         let Some(image) = image else {
-            sharp.failed = true;
+            sharp.failed = Some(width);
             return;
         };
+        sharp.failed = None;
         if let Some((_, old)) = sharp.drawn.replace((width, image)) {
             files.retired.push(old);
         }
@@ -8069,7 +8070,7 @@ mod tests {
     }
 
     #[test]
-    fn an_svg_that_could_not_be_drawn_is_not_asked_again() {
+    fn an_svg_that_could_not_be_drawn_is_asked_again_only_at_another_width() {
         use super::Sharp;
         // Never drawn: drawn.
         assert!(Sharp::default().wants(800));
@@ -8080,16 +8081,48 @@ mod tests {
         };
         assert!(!asked.wants(800) && !asked.wants(400));
         assert!(asked.wants(801) && asked.wants(399));
-        // Failed: not again, whatever the size, until the file changes or comes back into
-        // sight (the entry is made again then). Asking again at each frame, each failing and
-        // asking for a frame, never ended.
+        // Failed: not again at that width until the file changes or comes back into sight (the
+        // entry is made again then): asking again at each frame, each failing and asking for a
+        // frame, never ended. Wanted at another width, it is drawn again.
         let failed = Sharp {
-            failed: true,
+            failed: Some(800),
             ..Sharp::default()
         };
         assert!(!failed.wants(800));
-        assert!(!failed.wants(1));
-        assert!(!failed.wants(u32::MAX));
+        assert!(failed.wants(1));
+        assert!(failed.wants(801));
+        assert!(failed.wants(u32::MAX));
+    }
+
+    #[test]
+    fn an_svg_that_could_not_be_drawn_is_drawn_again_once_its_file_changes() {
+        use super::Sharp;
+        let folder =
+            std::env::temp_dir().join(format!("rature-board-sharp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("plan.svg");
+        let svg = |width: u32| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 10"><rect width="{width}" height="10"/></svg>"#
+            )
+        };
+        std::fs::write(&path, svg(30)).unwrap();
+        let mut files = super::Files::default();
+        read_into(&mut files, std::slice::from_ref(&path));
+        files.sharp.insert(
+            path.clone(),
+            Sharp {
+                failed: Some(800),
+                ..Sharp::default()
+            },
+        );
+        assert!(!files.sharp[&path].wants(800));
+        // Its new bytes read: drawn again, at the same width.
+        std::fs::write(&path, svg(40)).unwrap();
+        read_into(&mut files, std::slice::from_ref(&path));
+        assert!(files.sharp.get(&path).is_none_or(|sharp| sharp.wants(800)));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
