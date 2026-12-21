@@ -34,6 +34,8 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 toml = "0.8"
+# `toml`'s own, already built: config.toml edited in place, its comments and key order kept.
+toml_edit = { version = "0.22.27", default-features = false, features = ["parse", "display"] }
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
 # GPUI's own, already built: an SVG's size, for a canvas's image cards.
 usvg = { version = "0.46", default-features = false }

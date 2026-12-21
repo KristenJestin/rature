@@ -1,6 +1,6 @@
 //! The bar's "Open" menu: with a file open, about what the start page offers, without leaving the
 //! file. The drafts kept, the files and folders read last (the file shown left out), a blank note,
-//! and the desktop's file chooser; each entry with its key where it has one. Its rows and its
+//! the desktop's file chooser, and the settings page; each entry with its key where it has one. Its rows and its
 //! chooser are the start page's, and so is what choosing one asks of the window ([`StartEvent`]).
 
 use std::path::PathBuf;
@@ -50,6 +50,7 @@ pub enum Pick {
     New,
     /// The desktop's file chooser, for a folder when true.
     Choose(bool),
+    Settings,
 }
 
 impl Pick {
@@ -69,6 +70,7 @@ impl Pick {
         match self {
             Pick::Open(row) => Some(row.event()),
             Pick::New => Some(StartEvent::New),
+            Pick::Settings => Some(StartEvent::Settings),
             Pick::Choose(_) => None,
         }
     }
@@ -121,6 +123,7 @@ pub fn entries(drafts: Vec<Row>, recent: Vec<Row>) -> Vec<Entry> {
             action("New note", Some("Ctrl-n"), icons::NEW_NOTE, Pick::New),
             action("Open file…", None, Icon::File, Pick::Choose(false)),
             action("Open folder…", None, Icon::Folder, Pick::Choose(true)),
+            action("Settings", Some("Ctrl-,"), Icon::Settings, Pick::Settings),
         ])
         .collect()
 }
@@ -467,7 +470,7 @@ mod tests {
                 ..row(p, true)
             })
         };
-        assert_eq!(picks.len(), 8);
+        assert_eq!(picks.len(), 9);
         assert_eq!(
             picks[..2].to_vec(),
             vec![
@@ -492,10 +495,12 @@ mod tests {
                 (Section::Actions, &Pick::New),
                 (Section::Actions, &Pick::Choose(false)),
                 (Section::Actions, &Pick::Choose(true)),
+                (Section::Actions, &Pick::Settings),
             ]
         );
         assert_eq!(entries[5].note.as_deref(), Some("Ctrl-n"));
         assert_eq!(entries[6].note, None);
+        assert_eq!(entries[8].note.as_deref(), Some("Ctrl-,"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -541,7 +546,15 @@ mod tests {
             .into_iter()
             .map(|e| e.pick)
             .collect();
-        assert_eq!(picks, [Pick::New, Pick::Choose(false), Pick::Choose(true)]);
+        assert_eq!(
+            picks,
+            [
+                Pick::New,
+                Pick::Choose(false),
+                Pick::Choose(true),
+                Pick::Settings
+            ]
+        );
 
         let (draft, a, b) = (
             row(Path::new("/d/Untitled.md"), true),
@@ -577,7 +590,7 @@ mod tests {
         });
         let n = listed.ask();
         let shown = entries(Vec::new(), listed.meanwhile(None).unwrap().1);
-        assert_eq!(shown.len(), 4);
+        assert_eq!(shown.len(), 5);
         assert_eq!(shown[0].label, "old.md");
         assert!(!reading.is_finished(), "opened while the read is held");
         release.send(()).unwrap();
@@ -667,7 +680,7 @@ mod tests {
     fn the_keys_move_the_selection_and_stop_at_either_end() {
         let menu = entries(Vec::new(), vec![row(Path::new("/notes/a.md"), false)]);
         let len = menu.len();
-        assert_eq!(len, 4);
+        assert_eq!(len, 5);
         assert_eq!(moved(0, len, false), 0);
         let mut selected = 0;
         for _ in 0..2 {
@@ -719,6 +732,7 @@ mod tests {
         let draft = row(&path, true);
         assert_eq!(Pick::Open(draft).event(), Some(StartEvent::Open(path)));
         assert_eq!(Pick::New.event(), Some(StartEvent::New));
+        assert_eq!(Pick::Settings.event(), Some(StartEvent::Settings));
         // The chooser asks once a path is chosen, through the start page's own.
         assert_eq!(Pick::Choose(false).event(), None);
         assert_eq!(Pick::Choose(true).event(), None);
