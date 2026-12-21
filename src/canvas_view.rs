@@ -10436,6 +10436,43 @@ mod animation_tests {
     }
 
     #[test]
+    fn an_animated_card_plays_on_a_canvas_embedded_in_a_page() {
+        use super::{Detail, EMBEDDED_ROOM, embedded_height};
+        let folder = std::env::temp_dir().join(format!(
+            "rature-board-animated-embedded-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let pump = folder.join("pump.gif");
+        std::fs::write(&pump, gif(64, 48, &[(RED, 100), (BLUE, 200)])).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"pump","type":"file","file":"pump.gif","x":0,"y":0,"width":400,"height":300}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&folder)).unwrap();
+        // Its files read as an embedded board reads them, within its share of the room: the
+        // frames kept.
+        let mut files = Files::default();
+        let asked = files.ask(std::slice::from_ref(&pump));
+        let read = vec![(pump.clone(), crate::canvas_files::read(&pump, "#000000"))];
+        assert!(files.put(asked, read, EMBEDDED_ROOM));
+        // Framed whole in a page's column, as the page lays it out.
+        let board = (700., embedded_height(file.all, 700.));
+        let camera = Camera::framing(file.all.unwrap(), board.0, board.1);
+        // Nothing gestures on it: the full detail, which draws images, at this zoom.
+        assert_eq!(Detail::at(camera.zoom, false), Detail::Full);
+        let shown: Vec<_> = file.cards.iter().collect();
+        let all = animations(&shown, &files, camera, board, true);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].plays && all[0].fill);
+        assert_eq!(asks(&all[0]), (0, true));
+        // With motion off, its first frame, as on the board.
+        let still = animations(&shown, &files, camera, board, false);
+        assert!(!still[0].plays);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_visible_animated_card_asks_for_its_frames() {
         let (file, files, folder) = pump_board("visible");
         let all = wanted(&file, &files, true);
