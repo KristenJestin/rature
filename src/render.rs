@@ -492,8 +492,9 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
 /// The cursor over a block a click edits.
 pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
 
-/// The cursor over an image drawn in a block a click edits: a click there places no caret in
-/// any text.
+/// The cursor over an image drawn in a block a click edits, Ctrl not held: a plain click there
+/// does not put the caret where it points, but edits the block with the caret at the end of its
+/// source (`Click::EditImage`). With Ctrl held, the hand (`image_cursor`).
 pub const IMAGE: CursorStyle = CursorStyle::Arrow;
 
 /// The cursor over a block read: `EDITABLE` where a click edits it, the arrow over a file shown
