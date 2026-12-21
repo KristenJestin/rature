@@ -2782,9 +2782,10 @@ mod tests {
             assert!(line > 1.362 * text, "zoom {zoom}");
         }
         assert!((f32::from(line_height(LINE, size, 1.)) - 38.4).abs() < 1e-3);
-        // A text size of nothing reads as 1 px: the line is never empty.
+        // A text size of nothing reads as the smallest the settings take: the line is never
+        // empty.
         let none = Config::parse("font_size = 0\n").unwrap().font_size;
-        assert_eq!(f32::from(line_height(LINE, none, 1.)), 1.6);
+        assert!((f32::from(line_height(LINE, none, 1.)) - 12.8).abs() < 1e-3);
     }
 
     #[test]
