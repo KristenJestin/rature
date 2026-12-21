@@ -7,6 +7,7 @@ mod canvas_caption;
 mod canvas_changes;
 mod canvas_cli;
 mod canvas_cli_edit;
+mod canvas_duplicate;
 mod canvas_edges;
 mod canvas_files;
 mod canvas_find;
