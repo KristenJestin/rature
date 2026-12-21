@@ -82,6 +82,10 @@ pub struct Workspace {
     /// fades out with its name; and whether the dialog is open.
     delete_asked: Option<Deleting>,
     deleting: bool,
+    /// At launch with nothing asked, the drafts being read off the main thread, to open the one
+    /// written last, else the start page; the window shows nothing meanwhile. Anything shown
+    /// before they are read drops it, which lets the read go.
+    launching: Option<Task<()>>,
     toasts: Entity<ToastStack>,
     /// The bar's "Open" menu, which the reader draws.
     _open_menu: Entity<OpenMenu>,
@@ -138,6 +142,7 @@ impl Workspace {
             asked: None,
             delete_asked: None,
             deleting: false,
+            launching: None,
             toasts: cx.new(ToastStack::new),
             _open_menu: open_menu,
             _subscriptions: vec![subscription, picked],
@@ -149,16 +154,41 @@ impl Workspace {
     }
 
     /// What the window shows first: what the command line asked for; with nothing asked, the
-    /// draft written last if there is one, else the start page.
+    /// draft written last if there is one, else the start page, once the drafts are read.
     pub fn launch(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::New => self.new_note(window, cx),
             Ask::Open(path) => self.open(Some(path), window, cx),
             Ask::Window => {
-                let latest = drafts::list().into_iter().next().map(|(path, _)| path);
-                self.open(latest, window, cx)
+                // The drafts' folder can be on a slow disk: the window never waits for it.
+                let latest = cx.background_executor().spawn(async { drafts::latest() });
+                let handle = window.window_handle();
+                self.launching = Some(cx.spawn(async move |this, cx| {
+                    let latest = latest.await;
+                    timing::mark("latest draft read (off the main thread)");
+                    cx.update_window(handle, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            // This very task, let run to its end rather than cancelled within.
+                            if let Some(own) = this.launching.take() {
+                                own.detach();
+                            }
+                            // The start page has no file to read: the timings wait for none.
+                            if latest.is_none() {
+                                timing::end();
+                            }
+                            this.open(latest, window, cx)
+                        })
+                    })
+                    .ok();
+                }));
+                cx.notify();
             }
         }
+    }
+
+    /// Whether the drafts are being read at launch, before anything is shown.
+    pub fn launching(&self) -> bool {
+        self.launching.is_some()
     }
 
     /// A blank note, a new draft, its first line being written. The folder's tree stays.
@@ -172,6 +202,8 @@ impl Workspace {
                 );
             }
         };
+        // Shown before the drafts are read at launch: their read is let go.
+        self.launching = None;
         self.start = None;
         self.reader
             .update(cx, |reader, cx| reader.open_new(path, window, cx));
@@ -249,6 +281,8 @@ impl Workspace {
     /// among the recent ones (what is gone to inside the folder shown goes through `open_file`).
     /// Nothing: the start page.
     pub fn open(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Shown before the drafts are read at launch: their read is let go.
+        self.launching = None;
         self.start = None;
         match path {
             None => {
@@ -768,6 +802,9 @@ impl Render for Workspace {
             .text_color(t.text)
             .font_family(config.font.clone())
             .map(|d| match (&self.start, config.tree) {
+                // Neither the reader nor the start page before the launch knows which: either
+                // then shows at once, as it did when the drafts were read on the main thread.
+                _ if self.launching.is_some() => d,
                 (Some((start, _)), _) => d.child(start.clone()),
                 (None, Side::Left) => d.children(panel).child(reader),
                 (None, Side::Right) => d.child(reader).children(panel),
@@ -806,5 +843,69 @@ impl Render for Workspace {
                     .size_0(),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// This file's code, its tests left out.
+    fn code() -> &'static str {
+        include_str!("workspace.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module")
+            .0
+    }
+
+    /// The code from `from` up to `to`, both met once.
+    fn between(from: &str, to: &str) -> &'static str {
+        let code = code();
+        assert_eq!(code.matches(from).count(), 1, "{from}");
+        let after = &code[code.find(from).unwrap()..];
+        &after[..after.find(to).expect(to)]
+    }
+
+    #[test]
+    fn the_launch_reads_the_drafts_off_the_main_thread_and_shows_nothing_meanwhile() {
+        // Without a window, a guard on the source: the drafts are read only on the background
+        // executor, nothing is opened before they are, and anything shown first lets them go.
+        let code = code();
+        let lines = |word: &str| -> Vec<&str> {
+            code.lines()
+                .filter(|line| line.contains(word) && !line.trim_start().starts_with("//"))
+                .map(str::trim)
+                .collect()
+        };
+        assert_eq!(lines("drafts::list("), Vec::<&str>::new());
+        assert_eq!(
+            lines("drafts::latest("),
+            ["let latest = cx.background_executor().spawn(async { drafts::latest() });"]
+        );
+        let waiting = between("Ask::Window =>", "let latest = latest.await;");
+        for shown in ["self.open(", "self.new_note(", "self.start = ", ".read(cx)"] {
+            assert!(
+                !waiting.contains(shown),
+                "{shown} before the drafts are read"
+            );
+        }
+        assert!(waiting.contains("self.launching = Some("));
+        // The read lands where the window chose before: the draft written last, else the page.
+        let landed = between("let latest = latest.await;", "pub fn launching(");
+        assert!(landed.contains("this.open(latest, window, cx)"));
+        for shows in ["pub fn open(&mut self", "pub fn new_note(&mut self"] {
+            let body = between(shows, "\n    }\n");
+            let shown = body.find("self.start = None;").expect(shows);
+            let let_go = body.find("self.launching = None;").expect(shows);
+            assert!(
+                let_go < shown,
+                "{shows}: the read let go before anything is shown"
+            );
+        }
+        assert_eq!(
+            lines("self.launching.is_some()"),
+            [
+                "self.launching.is_some()",
+                "_ if self.launching.is_some() => d,"
+            ]
+        );
     }
 }
