@@ -400,7 +400,8 @@ whatever its file, and refuses to name it on a text, link or group card. A capti
 that shows no image, written by another program, is not drawn, and `rature canvas read` shows
 it. Spaces and line breaks in it show as one space, and no more than its first 200 characters
 are drawn. Typed on the board, it is one line, cut at the card's width; line breaks it already
-has are kept, unseen, and a caption longer than 4096 bytes is not typed there.
+has are kept, unseen. A caption longer than 4096 bytes is not typed there, and a paste is cut so
+that it holds no more.
 
 ## Where it keeps things
 

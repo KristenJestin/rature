@@ -3619,7 +3619,9 @@ impl CanvasView {
         let field = cx.new(|cx| {
             let field = LiveBlock::new(text, caret, links, window, cx);
             match what {
-                Typed::Caption => field.single_line(),
+                // Bounded as the caption it opens on ([`canvas_caption::typable`]): a long paste
+                // would be laid out whole at every frame.
+                Typed::Caption => field.single_line().at_most(canvas_caption::LOOKED),
                 Typed::Text | Typed::Label => field,
             }
         });

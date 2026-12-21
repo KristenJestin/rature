@@ -48,7 +48,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it (a canvas's cards, through its board), the block being edited |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
-| `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
+| `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys; a field's bytes bounded when asked, a long paste cut to fit |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
 | `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
