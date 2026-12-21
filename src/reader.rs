@@ -350,6 +350,9 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
+    /// The config the page was last shown with: a change from the settings page, or the file
+    /// edited by hand, lays it out again or compares it again.
+    configured: Config,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -393,6 +396,7 @@ impl Reader {
                     this.restyle(cx)
                 }
             }),
+            cx.observe_global::<Config>(Self::configured),
         ];
         let now = cx.background_executor().now();
         Self {
@@ -446,8 +450,28 @@ impl Reader {
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
+            configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The config changed: what it changes of the page is done again. The text's font draws the
+    /// diagrams' labels too, so they are drawn again with it; the change marks on or off compare
+    /// the file again.
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        let now = cx.global::<Config>().clone();
+        let was = std::mem::replace(&mut self.configured, now.clone());
+        if was.changes != now.changes {
+            self.compare(cx);
+        }
+        if was.font != now.font {
+            self.restyle(cx);
+        } else if (was.font_size, &was.code_font, was.column)
+            != (now.font_size, &now.code_font, now.column)
+        {
+            self.list.remeasure();
+        }
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {

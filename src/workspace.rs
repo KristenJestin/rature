@@ -1,4 +1,5 @@
-//! The window: the reader, a folder's tree beside it, and the picker over them.
+//! The window: the reader, a folder's tree beside it, and the picker over them; the settings page
+//! in their place while it is open.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ use crate::instance::Ask;
 use crate::open_menu::OpenMenu;
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
+use crate::settings::{Settings, SettingsEvent};
 use crate::start::{Listed, Start, StartEvent};
 use crate::state::{Opening, State};
 use crate::timing;
@@ -33,7 +35,8 @@ actions!(
         FocusTree,
         FocusReader,
         NewNote,
-        DiscardDraft
+        DiscardDraft,
+        OpenSettings
     ]
 );
 
@@ -60,6 +63,8 @@ pub fn bind_keys(cx: &mut App) {
         // From anywhere in the window, a field being typed in too; a picker and the open menu
         // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
+        // From anywhere too; again, it leaves the page.
+        KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
@@ -74,6 +79,8 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
+    /// The settings page, shown in place of the rest while it is open.
+    settings: Option<(Entity<Settings>, Subscription)>,
     /// The draft asked to be thrown away, while the dialog that confirms it is open; the last one
     /// asked, so that the dialog fades out with its name.
     discarding: Option<PathBuf>,
@@ -131,6 +138,11 @@ impl Workspace {
         reader.update(cx, |reader, _| {
             reader.set_open_menu(open_menu.clone().into())
         });
+        // The tree's side, from the settings page or the file edited by hand.
+        let configured = cx.observe_global::<Config>(|this, cx| {
+            this.tree_changed(cx);
+            cx.notify();
+        });
         Self {
             reader,
             tree: None,
@@ -138,6 +150,7 @@ impl Workspace {
             tree_subscription: None,
             picker: None,
             start: None,
+            settings: None,
             discarding: None,
             asked: None,
             delete_asked: None,
@@ -145,7 +158,7 @@ impl Workspace {
             launching: None,
             toasts: cx.new(ToastStack::new),
             _open_menu: open_menu,
-            _subscriptions: vec![subscription, picked],
+            _subscriptions: vec![subscription, picked, configured],
         }
     }
 
@@ -193,6 +206,7 @@ impl Workspace {
 
     /// A blank note, a new draft, its first line being written. The folder's tree stays.
     pub fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         let path = match drafts::create() {
             Ok(path) => path,
             Err(error) => {
@@ -219,6 +233,61 @@ impl Workspace {
             StartEvent::Open(path) => self.open(Some(path.clone()), window, cx),
             StartEvent::New => self.new_note(window, cx),
             StartEvent::Discard(path) => self.ask_discard(path.clone(), cx),
+            StartEvent::Settings => self.open_settings(window, cx),
+        }
+    }
+
+    /// `Ctrl-,`: the settings page, or back from it.
+    fn settings_action(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings.as_ref().map(|(settings, _)| settings.clone()) {
+            // Left once what was typed is written, as `Esc` leaves it.
+            Some(settings) => {
+                if settings.update(cx, |settings, cx| settings.commit_all(cx)) {
+                    self.leave_settings(window, cx);
+                }
+            }
+            None => self.open_settings(window, cx),
+        }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            let settings = cx.new(|cx| Settings::new(window, cx));
+            let subscription = cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &SettingsEvent, window, cx| match event {
+                    SettingsEvent::Closed => this.leave_settings(window, cx),
+                },
+            );
+            self.settings = Some((settings, subscription));
+        }
+        if let Some((settings, _)) = &self.settings {
+            let focus = settings.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// The settings page goes, if it is open, what was typed in it and not refused written; the
+    /// keys go back to the page it covered.
+    fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((settings, _)) = self.settings.take() else {
+            return;
+        };
+        settings.update(cx, |settings, cx| settings.commit_all(cx));
+        let focus = self.page_focus(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// What holds the keys when nothing over the window does: the settings page, the start page,
+    /// or the reader.
+    fn page_focus(&self, cx: &App) -> FocusHandle {
+        match (&self.settings, &self.start) {
+            (Some((settings, _)), _) => settings.read(cx).focus_handle().clone(),
+            (None, Some((start, _))) => start.read(cx).focus_handle().clone(),
+            (None, None) => self.reader.read(cx).focus_handle().clone(),
         }
     }
 
@@ -283,6 +352,7 @@ impl Workspace {
     pub fn open(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         // Shown before the drafts are read at launch: their read is let go.
         self.launching = None;
+        self.leave_settings(window, cx);
         self.start = None;
         match path {
             None => {
@@ -349,6 +419,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_settings(window, cx);
         self.reader.update(cx, |reader, cx| {
             reader.open(path, jump, opening, window, cx)
         });
@@ -416,10 +487,7 @@ impl Workspace {
                     .ok();
                 })
                 .detach();
-                let focus = match &this.start {
-                    Some((start, _)) => start.read(cx).focus_handle().clone(),
-                    None => this.reader.read(cx).focus_handle().clone(),
-                };
+                let focus = this.page_focus(cx);
                 window.focus(&focus, cx);
                 match target {
                     // `f` and `s` go inside the folder; `O` opens at the top.
@@ -430,9 +498,12 @@ impl Workspace {
                     Some(Target::Line(path, line)) => {
                         this.open_file(path, Jump::Line(line), Opening::Inside, window, cx)
                     }
-                    Some(Target::Block(block)) => this.reader.update(cx, |reader, cx| {
-                        reader.jump(Jump::Block(block, 0.), window, cx)
-                    }),
+                    Some(Target::Block(block)) => {
+                        this.leave_settings(window, cx);
+                        this.reader.update(cx, |reader, cx| {
+                            reader.jump(Jump::Block(block, 0.), window, cx)
+                        })
+                    }
                     None => {}
                 }
                 cx.notify();
@@ -483,6 +554,7 @@ impl Workspace {
     }
 
     fn toggle_tree(&mut self, _: &ToggleTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         if self.tree.is_none() {
             let Some(root) = self.root(cx) else { return };
             self.set_root(root, window, cx);
@@ -502,6 +574,7 @@ impl Workspace {
     }
 
     fn focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         if let (Some(tree), true) = (&self.tree, self.tree_shown) {
             let focus = tree.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
@@ -509,6 +582,7 @@ impl Workspace {
     }
 
     fn focus_reader(&mut self, _: &FocusReader, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_settings(window, cx);
         let focus = self.reader.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
     }
@@ -795,19 +869,21 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_reader))
             .on_action(cx.listener(Self::new_note_action))
             .on_action(cx.listener(Self::discard_draft))
+            .on_action(cx.listener(Self::settings_action))
             .size_full()
             .relative()
             .flex()
             .bg(t.bg)
             .text_color(t.text)
             .font_family(config.font.clone())
-            .map(|d| match (&self.start, config.tree) {
+            .map(|d| match (&self.settings, &self.start, config.tree) {
+                (Some((settings, _)), _, _) => d.child(settings.clone()),
                 // Neither the reader nor the start page before the launch knows which: either
                 // then shows at once, as it did when the drafts were read on the main thread.
                 _ if self.launching.is_some() => d,
-                (Some((start, _)), _) => d.child(start.clone()),
-                (None, Side::Left) => d.children(panel).child(reader),
-                (None, Side::Right) => d.child(reader).children(panel),
+                (None, Some((start, _)), _) => d.child(start.clone()),
+                (None, None, Side::Left) => d.children(panel).child(reader),
+                (None, None, Side::Right) => d.child(reader).children(panel),
             })
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.asked.as_ref().map(|path| {

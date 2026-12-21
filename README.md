@@ -229,7 +229,8 @@ until they are, and the recent ones `O` lists, shown meanwhile as the last `O` f
 | in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
-| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser; close |
+| `Ctrl-,` | the settings page, from anywhere in the window; again, or `Esc`, goes back |
+| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser, the settings; close |
 | in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
 **What changed** (with `changes = true`)
@@ -276,6 +277,7 @@ until they are, and the recent ones `O` lists, shown meanwhile as the last `O` f
 the defaults:
 
 ```toml
+theme = "desktop"        # or "dark", "light": the desktop's theme (Omarchy's), or Rature's own
 tree = "left"            # or "right": where a folder's tree stands
 tree_width = 260
 column = 760             # the reading column's width
@@ -289,6 +291,20 @@ motion = true            # false: nothing animates, everything shows in its fina
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
 to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
 folders folding, fades and slides. Left on, the desktop's wish for reduced motion is followed.
+
+`theme = "desktop"` follows Omarchy's current theme as it changes; elsewhere, or with a theme
+Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
+whatever the desktop.
+
+The settings page (`Ctrl-,`, or "Settings" in the bar's "Open" menu) shows every key with what
+it does and its default, and "Reset" brings a key back to it. A change is in use at once: it is
+written into `config.toml` as an edit of that one value, so the file's comments, the order of its
+keys and the keys Rature does not know stay as they are; a link to the file is written through.
+A value refused says why under its field and is not written: a font that is not installed, a
+width or a size out of its bounds (tree 120 to 800 pixels, column 320 to 2400, text 8 to 48). The
+file edited by hand while the window is open is read again; one that does not read keeps the
+settings in use, and the page says why. A file over 64 KB, or not UTF-8, is neither read nor
+written.
 
 ## Where it keeps things
 
