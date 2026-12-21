@@ -188,8 +188,9 @@ shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leav
 where it is.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
-window: everything the window can do to a canvas's cards and edges has an operation, given by id
-as a JSON array.
+window: everything the window can do to a canvas's cards, edges and pen strokes has an operation,
+given by id as a JSON array. A stroke's points are checked before anything is written: two
+numbers each, 4096 at most, as many as the window draws a stroke through.
 A change is merged with the file as it is on disk, under the same lock as the window's own writes,
 so an open window shows it at once and neither loses the other's changes.
 
@@ -227,7 +228,9 @@ The pen (`p`) draws freehand on a canvas: thinner where the hand goes fast, in t
 in its tools (red at first). A stroke is selected, moved and deleted as a card is, and lies above
 the cards. Strokes are kept in the canvas itself, in one key of their own beside `nodes` and
 `edges`, `"rature": {"strokes": [...]}`, as the points the pen recorded: Obsidian keeps that key
-when it writes the file, but does not draw it.
+when it writes the file, but does not draw it. `rature canvas` reads them, draws, moves and
+deletes them as the window does (`add_stroke`, `move_stroke`, `delete_stroke`), and keeps them
+as they are when it changes anything else.
 
 ## Keys
 
@@ -387,9 +390,7 @@ file each).
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP
   shows its first frame.
-- The pen's strokes are drawn and changed in the window only: `rature canvas` keeps them as they
-  are, and has no operation for them yet
-  ([#82](https://github.com/KristenJestin/rature/issues/82)). Obsidian does not show them.
+- Obsidian does not show the pen's strokes.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.
