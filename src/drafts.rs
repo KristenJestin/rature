@@ -281,8 +281,10 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         // Unread, it may hold something: it is listed, never thrown away.
         let mut listed: Vec<PathBuf> = list_in(&drafts).into_iter().map(|(p, _)| p).collect();
+        let mut both = vec![kept, locked.clone()];
         listed.sort();
-        assert_eq!(listed, [kept.clone(), locked.clone()]);
+        both.sort();
+        assert_eq!(listed, both);
         fs::set_permissions(&drafts, fs::Permissions::from_mode(0o000)).unwrap();
         // As root, the folder is read all the same.
         if fs::read_dir(&drafts).is_err() {
