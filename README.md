@@ -182,7 +182,9 @@ file open, the bar's "Open" menu, beside the path, offers the same: the drafts, 
 and folders (the one shown left out), a new note, and a file or a folder through the chooser.
 The recent ones are what you opened this way, or from the command line, `O` or a save under a
 new name: a file you go to from the folder or the file shown (its tree, `f`, `s`, a link, back
-and forward) stays out of them, and leaves the folder where it is.
+and forward) stays out of them, and leaves the folder where it is. Both lists are read without
+holding the window: on a slow disk, the page and the menu show them as last read, or only what
+opens something else, until they are read again.
 
 ## Keys
 

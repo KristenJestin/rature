@@ -272,6 +272,27 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_that_cannot_be_read_is_still_listed_and_a_folder_that_cannot_be_read_lists_none() {
+        let folder = Folder::new("unreadable");
+        let drafts = folder.0.join("drafts");
+        let (kept, locked) = (create_in(&drafts).unwrap(), create_in(&drafts).unwrap());
+        fsio::update(&kept, |_| Some("kept\n".into())).unwrap();
+        fsio::update(&locked, |_| Some("locked\n".into())).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Unread, it may hold something: it is listed, never thrown away.
+        let mut listed: Vec<PathBuf> = list_in(&drafts).into_iter().map(|(p, _)| p).collect();
+        listed.sort();
+        assert_eq!(listed, [kept.clone(), locked.clone()]);
+        fs::set_permissions(&drafts, fs::Permissions::from_mode(0o000)).unwrap();
+        // As root, the folder is read all the same.
+        if fs::read_dir(&drafts).is_err() {
+            assert!(list_in(&drafts).is_empty());
+        }
+        fs::set_permissions(&drafts, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
     fn a_saved_draft_is_the_file_chosen_and_its_draft_goes() {
         let folder = Folder::new("save");
         let drafts = folder.0.join("drafts");
