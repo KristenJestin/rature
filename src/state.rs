@@ -90,6 +90,7 @@ impl State {
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default()
         });
+        state.prune_recent();
         state.prune_positions(now());
         state.prune_cameras(now());
         state.prune_raw(now());
@@ -240,6 +241,14 @@ impl State {
                 self.raw.remove(path);
             }
         }
+    }
+
+    /// No more than `RECENT` recent ones, the latest kept as [`State::opened`] keeps them: a
+    /// `state.json` written by hand, or by another program, may hold any number.
+    fn prune_recent(&mut self) {
+        self.recent.truncate(RECENT);
+        let recent = &self.recent;
+        self.opened_at.retain(|p, _| recent.contains(p));
     }
 
     /// As many files left raw as positions at most, none shown raw longer ago than `KEPT`, the
@@ -599,6 +608,20 @@ mod tests {
             ]
         );
         assert_eq!(old.recent.len(), 3);
+    }
+
+    #[test]
+    fn the_recent_ones_read_from_the_state_are_bounded_the_latest_kept() {
+        let paths: Vec<String> = (0..RECENT + 10).map(|ix| format!("/{ix}.md")).collect();
+        let text = serde_json::json!({ "positions": {}, "recent": paths }).to_string();
+        let mut state: State = serde_json::from_str(&text).unwrap();
+        state.prune_recent();
+        assert_eq!(state.recent.len(), RECENT);
+        assert_eq!(state.recent[0], PathBuf::from("/0.md"));
+        assert_eq!(
+            state.recent[RECENT - 1],
+            PathBuf::from(format!("/{}.md", RECENT - 1))
+        );
     }
 
     #[test]
