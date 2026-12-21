@@ -213,7 +213,7 @@ impl Paths {
     /// moves.
     pub fn paint(
         &self,
-        outline: &Points,
+        outline: &Arc<[[f64; 2]]>,
         place: (f64, f64),
         camera: Camera,
         origin: Point<Pixels>,
