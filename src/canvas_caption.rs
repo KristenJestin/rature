@@ -225,6 +225,11 @@ mod tests {
         canvas
     }
 
+    /// `text` as a canvas writes it: in Obsidian's layout.
+    fn written(text: &str) -> String {
+        Canvas::read(text).write().unwrap()
+    }
+
     #[test]
     fn a_caption_is_set_changed_and_removed_its_card_left_as_it_was() {
         let canvas = Canvas::read(CARDS);
@@ -232,15 +237,18 @@ mod tests {
         let changed = applied(&canvas, &op);
         assert_eq!(
             changed.write().unwrap(),
-            CARDS.replacen(r#""Old""#, r#""The harbour""#, 1)
+            written(&CARDS.replacen(r#""Old""#, r#""The harbour""#, 1))
         );
         // Undone by its inverse, byte for byte.
-        assert_eq!(applied(&changed, &op.inverse()).write().unwrap(), CARDS);
+        assert_eq!(
+            applied(&changed, &op.inverse()).write().unwrap(),
+            written(CARDS)
+        );
         // Blank, the field goes; the others stay in their order.
         let op = set(&canvas, "p", "  \n").unwrap();
         assert_eq!(
             applied(&canvas, &op).write().unwrap(),
-            CARDS.replacen(r#""rature-caption":"Old","#, "", 1)
+            written(&CARDS.replacen(r#""rature-caption":"Old","#, "", 1))
         );
         // Given to a card that has none.
         let op = set(&canvas, "q", "The quay").unwrap();
