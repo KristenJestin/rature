@@ -44,14 +44,14 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `mcp_edit.rs` | `canvas_edit` and `canvas_create`: a call's operations checked, then applied all or none on the disk's canvas under its lock, written once through `canvas_board` |
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
 | `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
-| `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |
+| `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited; the view it is shown in, drawn or raw (its text as written, read only), switched by `r` or the bar's button |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
 | `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
-| `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, or code |
+| `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, or code; or its raw view, its text as written, for the kinds drawn otherwise, read within the same bounds |
 | `delimited.rs` | A CSV or TSV file read as a table, free of GPUI: its separator found from its first records, quotes kept whole, what is kept bounded (rows, cells, columns, a cell's bytes, a quote's reach), its numeric columns, its columns' widths in characters, the line under it |
 | `canvas.rs` | JSON Canvas 1.0 (Obsidian's `.canvas`), read and written without losing anything: unknown fields, key order and node order kept; a text's revision; where a new card goes, and its default size, or an image's; a file card's path, found from the canvas's folder and written from it; what changed between two canvases, by id and by value, never by text |
 | `canvas_ops.rs` | Operations on a canvas by id, replayed on the disk's canvas with a field-by-field three-way merge (the disk wins a conflict), and their inverses for undo |
