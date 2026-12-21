@@ -78,7 +78,7 @@ const USAGE: &str = "usage: rature [file or folder]
        rature --help-writing
        rature --version
 
-Reads Markdown (and JSON, YAML, CSV, images, code) and follows its changes.
+Reads Markdown (and canvases, JSON, YAML, CSV, images, code) and follows its changes.
 `rt` is the same. While Rature runs, each `rature` opens a new window in it, or brings forward
 the window that shows the file already; `Ctrl-Shift-n` opens one from the window. Keys: see the README, or `f` `s` `o` `t` `Ctrl-f` `]c` `m` `i` `e` `q` in the
 window.
@@ -524,6 +524,34 @@ mod tests {
             "not a file to open"
         );
         assert!(USAGE.contains("rature --help-writing"), "{USAGE}");
+    }
+
+    /// The README's list of commands, in its Usage, gives each form the help gives, as written.
+    #[test]
+    fn the_readme_lists_every_command_the_help_gives() {
+        let readme = include_str!("../README.md");
+        let usage = readme.split_once("\n## Usage\n").expect("a Usage part").1;
+        let (_, block) = usage.split_once("```sh\n").expect("its commands");
+        let (block, _) = block.split_once("```").expect("their end");
+        let forms: Vec<&str> = USAGE
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.trim_start_matches("usage:").trim())
+            .collect();
+        assert_eq!(forms[0], "rature [file or folder]");
+        assert_eq!(forms.len(), 6, "{forms:?}");
+        // Each command on a line of its own.
+        let block = format!("\n{block}");
+        // The first is shown by examples, a file and a folder.
+        assert!(block.contains("\nrature notes.md "), "{block}");
+        assert!(block.contains("\nrature docs/ "), "{block}");
+        for form in &forms[1..] {
+            assert!(
+                block.contains(&format!("\n{form} ")),
+                "{form} is not in the README's Usage:{block}"
+            );
+        }
+        assert!(block.contains("\nrature --help "), "{block}");
     }
 
     #[test]

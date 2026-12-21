@@ -76,6 +76,119 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   `Shift-Delete`, or the bin in the bar, throws a draft away for good, once confirmed. A draft
   picked on the start page while another window shows it brings that window forward instead.
 
+**Canvas**
+
+A `.canvas` file, JSON Canvas as Obsidian writes it, opens as a board you can read and edit. What
+Rature draws of each field, and the fields of its own it adds, are in the writing guide's
+[Canvases](docs/writing.md#canvases).
+
+- Text cards show their Markdown, file cards their note (cut to the heading they name) or their
+  image, link cards their address, groups their label and background image; edges join them
+  with their arrows and labels. A file card whose file is not there is red. A double click or a
+  `Ctrl`-click opens a file card's file in the reader (back returns to the board) or a link
+  card's address; a `Ctrl`-click on a link or an image of a text card, or of a file card's
+  preview, follows that link (or opens the image) instead.
+- The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
+  zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
+  does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
+  box with its title, then a rectangle. Each file keeps its camera.
+- A double click on empty space makes a text card; `Enter` or a double click types a text card's
+  Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
+  takes one from the selection; a drag moves the cards selected (a group carries the cards
+  inside it), a corner of the card selected resizes it, `Delete` deletes them. An edge is drawn
+  from the handle at the middle of a card's side onto another card; selected, its tools give it
+  a colour and its arrows, and a double click or `Enter` types its label. `Ctrl-z` undoes each
+  change.
+- A toolbar stands at the foot of the board, centred, always there: what a press on the board
+  does, one tool at a time, the one chosen filled, its name and its key in its tooltip.
+  **Select** (`Esc`), the default, selects, moves and resizes, and draws an edge from a side's
+  handle; **Hand** pans with a drag wherever it starts, as `Space` held does; **Pen** (`p`)
+  draws; **Edge** adds an edge by a drag from a card onto another, from the side of the first
+  nearest where it was pressed to the side of the other nearest where it is let go; **Text
+  card** puts a text card down where it is clicked and types in it; **Image** opens the
+  desktop's file chooser, the image chosen put down at the middle of the view as one dropped
+  there; **Group** frames a group by a drag, 40 pixels a side at least, under the cards it
+  holds. Once a card, an edge, a group or an image is made, the selection is chosen again; the
+  pen and the hand stay until `Esc`. Beside the tools, undo, redo and delete the selection, each
+  greyed when it would do nothing, and duplicate, always greyed. The bar stays clear of the
+  pen's colours, at the top, and of the minimap, rising above it when the board is too narrow
+  for both side by side.
+- Each change is written as it is made (typing and nudges once they rest 800 ms), merged with the
+  file as it is on disk, under a lock the window and `rature canvas` share: neither loses the
+  other's changes. When both changed the same field, the disk's change wins, and a text you were
+  typing then goes to the clipboard. What Rature does not know in the file is kept: unknown
+  fields, the order of the keys and of the nodes, Obsidian's layout.
+
+Images:
+
+- A file card whose file is a png, jpeg, gif, webp or svg image, by its name, shows the image,
+  contained and centred; an SVG is drawn again at its size once the board rests, so that it
+  stays sharp. An animated GIF or WebP plays, round and round, while it is in sight and at least
+  24 pixels a side on screen, as does one in a Markdown card's text; further out, behind a
+  group, or with `motion = false`, it shows its first frame.
+- An image dragged from the file manager, or any file dragged from the tree, makes a card where
+  it is dropped: an image 400 wide and as high as its aspect, another file of the tree a file
+  card of Obsidian's size. An image that would not be drawn (too large, not a regular file...)
+  makes no card, and the window says why; nor does another file from the file manager.
+- An image card may have a caption: one line under the image, small, centred, in the card's
+  colour, cut by "…" at the card's width, shown close up. `Enter` on the image card, or a double
+  click on its caption, types it (a click on it selects the card); `Enter` or `Esc` ends it, and
+  a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
+  keeps and does not show. Only a file card that shows an image takes one: its file named as a
+  png, jpeg, gif, webp or svg, and an image the window draws, by its content. `rature canvas
+  edit` reads the file's header as the window does, and refuses to give a caption to any other
+  card; it removes the caption of a card it gives a file that is not such an image. It removes
+  it with `""` or `null` from a file card, whatever its file, and refuses to name it on a text,
+  link or group card. A caption left on a card that shows no image, written by another program,
+  is not drawn, and `rature canvas read` shows it. Spaces and line breaks in it show as one
+  space, and no more than its first 200 characters are drawn; line breaks it already has are
+  kept, unseen. A caption longer than 4096 bytes is not typed on the board, and a paste is cut
+  so that it holds no more.
+
+Grid, style and pen:
+
+- Cards moved, resized or nudged snap to the board's grid, of dots by default (`canvas_grid`,
+  see Config); `Alt` held while dragging, or `Ctrl` with the arrows, places them freely.
+- A card, a group or a link with no colour of its own stands out from the board, dark theme or
+  light: its outline at a contrast of at least 3:1 against the board, its fill a step above it,
+  the grid fainter than that outline. A card with a colour of its own keeps it.
+- Outlines are ruled, or drawn by hand with `canvas_style = "draw"`. `w` gives the cards or the
+  edge selected a style of their own, drawn and clean in turn; `W` gives them back to the
+  setting.
+- The pen (`p`) draws freehand over the cards: thinner where the hand goes fast, in the colour
+  chosen in its tools (red at first); `Esc` or `p` puts it down. A stroke is selected, moved,
+  nudged and deleted as a card is. Strokes are kept in the canvas itself, in a key of their own
+  beside `nodes` and `edges`, `"rature": {"strokes": [...]}`, as the points the pen recorded:
+  Obsidian keeps that key when it writes the file, but does not draw it.
+
+What changed, and changes made from outside:
+
+- With `changes = true`, a canvas read again shows what changed since: cards added in green,
+  changed in yellow (inside a text, its changed words marked as in a note), moved with a dashed
+  outline where they were, deleted as a red ghost; edges and strokes likewise. `]c` `[c` go from
+  one to the next, `m` marks the canvas read, `D` compares it with git `HEAD`. A card that
+  arrives while the canvas is open rises into place.
+- A canvas changed from outside the window (by `rature canvas`, another program, or by hand) is
+  read again at once. The cards an outside write added or changed are lit for a moment, fading
+  out, whatever `changes` says; `]c` `[c` go through them when no change is marked.
+- With `f`, the camera follows them: it moves to the cards each outside write adds or changes,
+  unless you moved it in the last few seconds. Off by default; your own edits meanwhile are
+  kept as always.
+- `rature trip.canvas --show ID[,ID...]` frames those cards, in the window that shows the
+  canvas, else in a new window. An id the canvas does not have, or a card with no place on the
+  board, is an error, and nothing moves or opens. It never changes the file.
+
+A large board:
+
+- The minimap, at the board's bottom right corner, shows every card in its colour and the part
+  of the board in sight as a frame. A click in it moves the view there, a drag goes on moving
+  it. It shows by itself while the whole board is not in sight; `o` shows or hides it.
+- `Ctrl-f` finds cards: a text card by its text, a file card by its path, a group by its label,
+  a link card by its address, whatever the case. `Enter` frames the first one found, `n` and `N`
+  the next and the previous, round the end, in the board's order: top to bottom, then left to
+  right. The cards found are outlined, on the board and in the minimap, until `Esc`.
+- The camera moves smoothly to a card found, a change, or the cards of `--show`.
+
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
@@ -154,6 +267,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   followed live: a theme change cross-fades the window, and formulas and diagrams are drawn again
   in the new colours.
 
+**Settings**
+
+- A settings page, the ⚙ button at the end of the bar or `Ctrl-,`, shows every key of the
+  config with what it does and its default, and writes a change into `config.toml` at once,
+  keeping the rest of the file as it is (see Config).
+
 ## Install
 
 Rature is installed from a built release: no Rust, no build, no root.
@@ -202,12 +321,15 @@ downloading anything and leaves it alone: remove it, or use `--no-rt`.
 ## Usage
 
 ```sh
-rature notes.md     # a file
-rature docs/        # a folder: its tree and its README
-rt notes.md         # the same, shorter
-rature --new        # a blank note (or -n)
-rature --version    # the version, its channel and its commit
-rature --help-writing  # the writing guide
+rature notes.md                            # a file
+rature docs/                               # a folder: its tree and its README
+rt notes.md                                # the same, shorter
+rature FILE.canvas --show ID[,ID...]       # a canvas, framed on those cards
+rature --new                               # a blank note (or -n)
+rature canvas read|edit|create FILE ...    # a canvas from the command line, no window
+rature --help-writing                      # the writing guide
+rature --version                           # the version, its channel and its commit
+rature --help                              # these, in short
 ```
 
 Writing a note or a canvas for Rature, by hand or as an agent? The writing guide,
@@ -236,22 +358,44 @@ menu show them as last read, or only what opens something else, until they are r
 are the drafts at launch, the window empty until they are, and the recent ones `O` lists, shown
 meanwhile as the last `O` found them.
 
-`rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
-window: everything the window can do to a canvas's cards, edges and pen strokes has an operation,
-given by id as a JSON array. A stroke's points are checked before anything is written: two
-numbers each, 4096 at most, as many as the window draws a stroke through.
-A change is merged with the file as it is on disk, under the same lock as the window's own writes,
-so an open window shows it at once and neither loses the other's changes.
+**`rature canvas`** reads, changes and makes canvases (`.canvas`) from the command line. It needs
+no window and opens none, and works whether Rature runs or not: a window open on the canvas
+shows each change at once. Everything the window does to a canvas's cards, edges and pen strokes
+has an operation, named by id in a JSON array. It prints JSON; an error goes to stderr, ending
+with its code in brackets (`[stale]`, `[busy]`...), and the exit status is 1 (2 for a wrong
+command line). It reads and writes only regular `.canvas` files, with your rights.
 
 ```sh
-rature canvas read trip.canvas --summary
+rature canvas read trip.canvas --summary          # every node, edge and stroke, texts cut to a line
+rature canvas read trip.canvas --ids ID,ID        # only those
 rature canvas edit trip.canvas '[{"op":"add_node","type":"text","text":"Day two: the harbour"}]'
-rature canvas create ideas.canvas
-rature canvas --help   # every operation, with an example
+rature canvas edit trip.canvas - --if-revision REV < ops.json
+rature canvas create ideas.canvas                 # a new canvas, never over a file
+rature canvas --help                              # every operation, with an example
 ```
 
-It prints JSON; an error goes to stderr with its code (`[stale]`, `[busy]`...) and a non-zero
-exit status.
+- `read` prints the canvas's `revision` (a hash of its text), its `nodes`, `edges` and `strokes`
+  with all their fields, in the file's order, and `problems` when it has flaws (a duplicate id,
+  an edge to a missing node): such a canvas is not changed until it is mended. `--ids` keeps to
+  the nodes, edges and strokes of those ids, `--summary` cuts each card's text to its first
+  line.
+- `edit` applies the operations (`-` reads them from stdin) in order, all or none, in one write.
+  Each touches only the fields it names, replayed by id on the file as it is when it is written,
+  under the same lock as the window's own writes: what changed meanwhile, in the window too,
+  stays. It prints the new `revision`, and the ids it `created` (by the `ref` each operation
+  gave), `changed` and `deleted`.
+- `--if-revision REV`: `edit` is refused as `[stale]`, and writes nothing, if the file's
+  revision is no longer `REV`, the one `read` gave: a change is made only to the canvas as you
+  read it.
+- `create` makes a new canvas, empty or with operations applied; never over a file that exists,
+  and it makes no folder.
+- The operations: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`,
+  `delete_edge`, `to_front`, `to_back`, `set_style` (the hand-drawn style), `add_stroke`,
+  `move_stroke`, `delete_stroke`. A stroke's points are checked before anything is written: two
+  numbers each, 4096 at most, as many as the window draws a stroke through. `rature canvas
+  --help` gives each operation with its fields and an example; the writing guide's
+  [`rature canvas`](docs/writing.md#rature-canvas-a-canvas-without-a-window) shows a list of them
+  applied to a canvas.
 
 A file card's path starts from the root of the Obsidian vault the canvas is in, as Obsidian
 writes it: the nearest folder, up the path the canvas was opened by (links not followed), that
@@ -260,58 +404,6 @@ from the canvas's folder. The window and `rature canvas` read it so, and write a
 so. A file not found from the vault's root is looked for from
 the canvas's folder, where Rature named files before 0.2: such a card keeps showing its file in
 Rature, but Obsidian does not find it.
-
-A canvas changed from outside the window (by `rature canvas`, another program, or by hand) is
-read again at once, and the window shows where the change went:
-
-- the cards an outside write added or changed are lit for a moment, fading out, whatever
-  `changes` says; `]c` `[c` go through them when no change is marked;
-- with `f` on a canvas, the camera follows them: it moves to the cards each outside write adds
-  or changes, unless you moved it in the last few seconds. Off by default; your own edits
-  meanwhile are kept as always;
-- `rature trip.canvas --show ID[,ID...]` frames those cards, the camera moving there, in the
-  window that shows the canvas, else in a new window. An id the canvas does not have, or a card
-  with no place on the board, is an error, and nothing moves or opens. It never changes the file.
-
-A large board is got around with its minimap and its search:
-
-- the minimap, at the board's bottom right corner, shows every card in its colour and the part
-  of the board in sight as a frame. A click in it moves the view there, a drag goes on moving it.
-  It shows by itself while the whole board is not in sight; `o` shows or hides it.
-- `Ctrl-f` finds cards: a text card by its text, a file card by its path, a group by its label, a
-  link card by its address, whatever the case. `Enter` frames the first one found, `n` and `N`
-  the next and the previous, round the end, in the board's order: top to bottom, then left to
-  right. The cards found are outlined, on the board and in the minimap, until `Esc`.
-
-The camera moves to a card found, a change (`]c` `[c`) or the cards of `--show` smoothly.
-
-The pen (`p`) draws freehand on a canvas: thinner where the hand goes fast, in the preset chosen
-in its tools (red at first). A stroke is selected, moved and deleted as a card is, and lies above
-the cards. Strokes are kept in the canvas itself, in one key of their own beside `nodes` and
-`edges`, `"rature": {"strokes": [...]}`, as the points the pen recorded: Obsidian keeps that key
-when it writes the file, but does not draw it. `rature canvas` reads them, draws, moves and
-deletes them as the window does (`add_stroke`, `move_stroke`, `delete_stroke`), and keeps them
-as they are when it changes anything else.
-
-A toolbar stands at the foot of a canvas, centred, always there: what a press on the board
-does, one tool at a time, the one chosen filled, its name and its key in its tooltip.
-
-- **Select** (`Esc`), the default: cards, strokes and edges selected, moved and resized; an edge
-  drawn from a side's handle.
-- **Hand** (Space held does the same for as long as it is): a drag pans, wherever it starts.
-- **Pen** (`p`): a drag draws a stroke.
-- **Edge**: a drag from a card onto another adds an edge, from the side of the first nearest
-  where it was pressed to the side of the other nearest where it is let go.
-- **Text card**: a click puts a text card down there and types in it.
-- **Image**: the desktop's file chooser; a png, jpeg or svg chosen is put down at the middle of
-  the view, as one dropped there.
-- **Group**: a drag frames a group, 40 pixels a side at least, under the cards it holds.
-
-Once a card, an edge, a group or an image is made, the selection is chosen again; the pen and
-the hand stay until `Esc`. Beside the tools, undo, redo and delete the selection, each greyed
-when it would do nothing; duplicate is there too, always greyed: Rature does not duplicate yet.
-The bar stays clear of the pen's colours, at the top, and of the minimap, rising above it when
-the board is too narrow for both side by side.
 
 ## Keys
 
@@ -376,11 +468,17 @@ the board is too narrow for both side by side.
 
 | Keys | Action |
 |---|---|
-| drag, `Alt` drag | move or resize cards on the grid, freely |
-| arrows, `Shift` and an arrow | nudge the cards selected a step of the grid, five steps |
+| click, `Shift`-click | select a card, an edge or a stroke; add it to the selection, or take it out |
+| drag, `Alt` drag | move or resize cards on the grid, freely; on empty space, pan |
+| the wheel, `Shift` and the wheel, `Space` held and a drag | pan, sideways, anywhere |
+| `Ctrl` and the wheel, a pinch, `Ctrl-=` (or `Ctrl-+`) `Ctrl--`, `Ctrl-0` | zoom around the pointer, back to 100 % |
+| arrows, `Shift` and an arrow | nudge the cards and strokes selected a step of the grid, five steps; with nothing selected, pan |
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
-| arrows, with nothing selected | pan |
-| `Enter`, `Esc` | type the card's text, stop |
+| double click | on empty space or a group: a new text card; on a text card: type it; on a file or link card: open it; on an edge: type its label |
+| `Ctrl`-click | open a file or link card; on a link or an image of a card's text or a file card's preview, follow it |
+| a drag from the handle at the middle of a card's side | an edge to the card it is let go on |
+| `Enter` | type the text card selected, or the edge's label |
+| `Esc`, `Ctrl-Enter`, `Ctrl-s` | stop typing; write what was typed now |
 | `Enter` on an image card, a double click on its caption | type its caption (a click on it selects the card); `Enter` or `Esc` stops, a blank caption is removed |
 | `Delete` | delete the cards, the strokes or the edge selected |
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg, gif, webp or svg shows its image, 400 wide; another file from the tree is a file card |
@@ -391,6 +489,7 @@ the board is too narrow for both side by side.
 | `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
 | `W` | give their outline back to the canvas's setting |
 | `]c` `[c` | next, previous change, or card just written from outside |
+| `m`, `D` | mark read; compare with the last read, or with git `HEAD` |
 | `o` | show or hide the minimap; in it, a click or a drag moves the view |
 | `Ctrl-f`, `Enter`, `n` `N`, `Esc` | find a card, frame the first one found, the next and previous, clear |
 
@@ -453,20 +552,6 @@ is one change, undone by `Ctrl-z`. `rature canvas edit` sets or removes it with 
 and `rature canvas read` shows it. Another value of the field is drawn as the setting says, and
 kept by any other change; `w` replaces it, `W` removes it.
 
-An image card may have a caption: one line under the image, small, centred, in the card's
-colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
-`"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
-show. Only a file card that shows an image takes one: its file named as a png, jpeg, gif, webp or
-svg, and an image the window draws, by its content. `rature canvas edit` reads the file's header
-as the window does, and refuses to give a caption to any other card; it removes the caption of a
-card it gives a file that is not such an image. It removes it with `""` or `null` from a file
-card, whatever its file, and refuses to name it on a text, link or group card. A caption left on
-a card that shows no image, written by another program, is not drawn, and `rature canvas read`
-shows it. Spaces and line breaks in it show as one space, and no more than its first 200
-characters are drawn. Typed on the board, it is one line, cut at the card's width; line breaks
-it already has are kept, unseen. A caption longer than 4096 bytes is not typed there, and a
-paste is cut so that it holds no more.
-
 `theme = "desktop"` follows Omarchy's current theme as it changes; elsewhere, or with a theme
 Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
 whatever the desktop.
@@ -505,8 +590,9 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text
   shifts by their width. `Enter` splits a block only once it is saved.
-- "What changed" covers Markdown files only. A paragraph holding math is shown old and new, not
-  word by word. Your own edits count as changes until you mark the file read.
+- "What changed" covers Markdown files and canvases only. A paragraph holding math is shown old
+  and new, not word by word. Your own edits in a note count as changes until you mark it read; a
+  canvas marks its own writes read at once.
 - A JSON or YAML value stays on one line: a long value scrolls sideways. A CSV cell stays on one
   line too, its line breaks shown as `↵`, cut to its column (40 characters at most): hovering or
   selecting it shows it whole. Columns are sized by counting characters, not measuring them.
@@ -531,7 +617,16 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   than 8192 by 8192 pixels in all its frames together, is not drawn, wherever it is. Its frames
   are decoded once read, four bytes a pixel, and count as such against the 256 MiB of a page's
   images, or of a canvas's image cards and groups.
-- Obsidian does not show the pen's strokes.
+- Obsidian does not show the pen's strokes, the hand-drawn style or the captions.
+- On the board, a double click or the toolbar makes a text card, a group or an image's file
+  card, and a drop a file card: a link card is made with `rature canvas` (or Obsidian). The
+  board gives a colour to an edge but not to a card, does not move an edge's end to another
+  card or side, nor a card above or below the others; `rature canvas edit` does all of these
+  (`update_node`, `update_edge`, `to_front`, `to_back`).
+- On the board, cards are selected by clicks only, not by a box drawn around them (a drag on
+  empty space pans), and they are not copied, pasted or duplicated: duplicating comes with
+  [#110](https://github.com/KristenJestin/rature/issues/110), the toolbar's button greyed until
+  then. `Ctrl-z` undoes the window's own changes, not those written from outside.
 - A canvas embedded in a page is a picture of it: it is not moved, zoomed nor edited there, and
   its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
   cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block
@@ -570,7 +665,7 @@ and each `feat/` or `fix/` branch (alpha): see [docs/releases.md](docs/releases.
 
 [`examples/weather-station/`](examples/weather-station/) is a small invented project that
 covers every view: Markdown with links, a broken one, an alert, a table and footnotes, plus CSV,
-JSON, YAML, an image and code.
+JSON, YAML, an image, code, and a canvas (`station.canvas`).
 
 [`tools/capture.sh`](tools/capture.sh) captures the window into a PNG, inside a nested headless
 Weston with its own `HOME` and XDG folders, never your session:

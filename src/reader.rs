@@ -89,8 +89,13 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(keys());
+}
+
+/// The reader's keys, in its `Reader` context and those inside it.
+pub fn keys() -> Vec<KeyBinding> {
     let at = Some("Reader");
-    cx.bind_keys([
+    vec![
         KeyBinding::new("j", LineDown, at),
         // On a canvas, the arrows move the cards selected (`canvas_view::bind_keys`).
         KeyBinding::new("down", LineDown, Some("Reader && !Canvas")),
@@ -138,7 +143,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
         KeyBinding::new("ctrl-shift-s", SaveAs, Some("Editing")),
         KeyBinding::new("escape", ClearSearch, Some("SearchBar")),
-    ]);
+    ]
 }
 
 pub enum ReaderEvent {

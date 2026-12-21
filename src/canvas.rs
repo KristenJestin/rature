@@ -1478,6 +1478,37 @@ mod tests {
         assert!(SAMPLE.ends_with("}\n\t]\n}"));
     }
 
+    /// The example's canvas, which the README's image shows: as Rature and Obsidian write it,
+    /// every kind of card, Rature's own fields, and the files its cards show, but the one it
+    /// shows missing.
+    #[test]
+    fn the_examples_canvas_is_written_back_byte_for_byte() {
+        let text = include_str!("../examples/weather-station/station.canvas");
+        let canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(canvas.write().unwrap(), text);
+        let kinds: Vec<NodeKind> = canvas.nodes().iter().filter_map(Node::kind).collect();
+        for kind in [
+            NodeKind::Text,
+            NodeKind::File,
+            NodeKind::Link,
+            NodeKind::Group,
+        ] {
+            assert!(kinds.contains(&kind), "{kind:?}");
+        }
+        assert!(canvas.nodes().iter().any(|node| node.caption().is_some()));
+        let drawn = |style: Option<&str>| style == Some("draw");
+        assert!(canvas.nodes().iter().any(|node| drawn(node.style())));
+        assert!(canvas.edges().iter().any(|edge| drawn(edge.style())));
+        assert_eq!(canvas.strokes().len(), 1);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let folder = root.join("examples/weather-station");
+        for file in canvas.nodes().iter().filter_map(Node::file) {
+            let there = resolve(&folder, file).is_file();
+            assert_eq!(there, file != "calibration.md", "{file}");
+        }
+    }
+
     #[test]
     fn the_sample_reads_into_the_typed_view() {
         let canvas = Canvas::read(SAMPLE);
