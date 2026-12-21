@@ -1,7 +1,9 @@
-//! The bar's "Open" menu: with a file open, about what the start page offers, without leaving the
-//! file. The drafts kept, the files and folders read last (the file shown left out), a blank note,
-//! the desktop's file chooser, and the settings page; each entry with its key where it has one. Its rows and its
-//! chooser are the start page's, and so is what choosing one asks of the window ([`StartEvent`]).
+//! The window's "Open" menu: with a file open, about what the start page offers, without leaving
+//! the file. Its button stands in the tree's header, or in the content's bar ([`place`]). The
+//! drafts kept, the files and folders read last (the file shown left out), a blank note, the
+//! desktop's file chooser, and the settings page; each entry with its key where it has one. Its
+//! rows and its chooser are the start page's, and so is what choosing one asks of the window
+//! ([`StartEvent`]).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,6 +33,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Choose, at),
         KeyBinding::new("escape", Dismiss, at),
     ]);
+}
+
+/// Where the window's own buttons stand, the open menu's and the settings' ⚙: neither acts on the
+/// file shown, unlike the content's bar's other buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// The tree's header, beside its `+` and `⋯`.
+    Tree,
+    /// The content's bar, beside the path.
+    Bar,
+}
+
+/// Where they stand, `tree` saying whether a folder's tree is there and whether it is shown: in
+/// its header while it is shown, else in the content's bar, so that they are never out of reach.
+/// One place at a time: the menu is one view, drawn once a frame.
+pub fn place(tree: Option<bool>) -> Place {
+    match tree {
+        Some(true) => Place::Tree,
+        Some(false) | None => Place::Bar,
+    }
 }
 
 /// The entry selected after a move down (`forward`) or up from `selected`, among `len`: it stops
@@ -413,7 +435,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Icon, Keys, Pick, Row, Section, StartEvent, entries, moved, start};
+    use super::{Icon, Keys, Pick, Place, Row, Section, StartEvent, entries, moved, place, start};
     use crate::start::Listed;
     use crate::state::State;
 
@@ -431,6 +453,15 @@ mod tests {
             at: None,
             draft,
         }
+    }
+
+    #[test]
+    fn the_buttons_stand_in_the_trees_header_while_it_is_shown_else_in_the_bar() {
+        // A folder shown: in the tree's header, not in the content's bar.
+        assert_eq!(place(Some(true)), Place::Tree);
+        // Its tree hidden, or a file opened alone: in the content's bar.
+        assert_eq!(place(Some(false)), Place::Bar);
+        assert_eq!(place(None), Place::Bar);
     }
 
     #[test]
