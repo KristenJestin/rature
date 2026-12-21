@@ -292,7 +292,8 @@ impl OpenMenu {
         cx.notify();
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the menu if it is open, the keys given back to what held them before it.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.keys.is_open() {
             return;
         }

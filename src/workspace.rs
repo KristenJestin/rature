@@ -56,6 +56,8 @@ pub fn bind_keys(cx: &mut App) {
     }
     cx.bind_keys([
         KeyBinding::new("o", Outline, Some("Reader")),
+        // A picker keeps its own `Ctrl-k` and `Ctrl-p` (previous), being deeper.
+        KeyBinding::new("ctrl-k", FindFile, Some("Workspace")),
         KeyBinding::new("ctrl-p", FindFile, Some("Workspace")),
         KeyBinding::new("ctrl-shift-f", SearchFolder, Some("Workspace")),
         KeyBinding::new("ctrl-h", FocusTree, Some("Workspace")),
@@ -82,6 +84,8 @@ pub struct Workspace {
     tree_shown: bool,
     tree_subscription: Option<Subscription>,
     picker: Option<(Entity<Picker>, Subscription)>,
+    /// What held the keys before the picker, which gets them back when nothing is chosen.
+    picker_back: Option<WeakFocusHandle>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
     /// The settings page, shown in place of the rest while it is open.
@@ -154,6 +158,7 @@ impl Workspace {
             tree_shown: false,
             tree_subscription: None,
             picker: None,
+            picker_back: None,
             start: None,
             settings: None,
             discarding: None,
@@ -472,7 +477,25 @@ impl Workspace {
             })
     }
 
-    fn show_picker(&mut self, picker: Entity<Picker>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_picker(
+        &mut self,
+        make: impl FnOnce(&mut Window, &mut Context<Picker>) -> Picker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Another picker open keeps what held the keys before it.
+        let over = self.picker.as_ref().map(|(picker, _)| picker.read(cx));
+        if !over.is_some_and(Picker::is_open) {
+            let menu = self.open_menu.clone();
+            menu.update(cx, |menu, cx| menu.close(window, cx));
+            // A block being edited takes the page's focus back as it ends, which would take the
+            // keys from the picker the moment it opened: it ends first.
+            self.reader
+                .update(cx, |reader, cx| reader.finish_editing(window, cx));
+            self.picker_back = window.focused(cx).map(|focused| focused.downgrade());
+        }
+        // It takes the keys as it is made.
+        let picker = cx.new(|cx| make(window, cx));
         let subscription = cx.subscribe_in(
             &picker,
             window,
@@ -499,15 +522,21 @@ impl Workspace {
                     .ok();
                 })
                 .detach();
-                let focus = this.page_focus(cx);
+                let back = this.picker_back.take().filter(|_| target.is_none());
+                let focus = back
+                    .and_then(|back| back.upgrade())
+                    .unwrap_or_else(|| this.page_focus(cx));
                 window.focus(&focus, cx);
                 match target {
                     // `f` and `s` go inside the folder; `O` opens at the top.
                     Some(Target::File(path)) => {
+                        // From the start page, shown over a folder still open.
+                        this.start = None;
                         this.open_file(path, Jump::Restore, Opening::Inside, window, cx)
                     }
                     Some(Target::Open(path)) => this.open(Some(path), window, cx),
                     Some(Target::Line(path, line)) => {
+                        this.start = None;
                         this.open_file(path, Jump::Line(line), Opening::Inside, window, cx)
                     }
                     Some(Target::Block(block)) => {
@@ -530,20 +559,21 @@ impl Workspace {
             return self.open_path(&OpenPath, window, cx);
         };
         let read = cx.global::<State>().read_last();
-        let picker = cx.new(|cx| Picker::files(root, read, window, cx));
-        self.show_picker(picker, window, cx);
+        self.show_picker(
+            |window, cx| Picker::files(root, read, window, cx),
+            window,
+            cx,
+        );
     }
 
     fn open_path(&mut self, _: &OpenPath, window: &mut Window, cx: &mut Context<Self>) {
         let recent = cx.global::<State>().recent.clone();
-        let picker = cx.new(|cx| Picker::open(recent, window, cx));
-        self.show_picker(picker, window, cx);
+        self.show_picker(|window, cx| Picker::open(recent, window, cx), window, cx);
     }
 
     fn search_folder(&mut self, _: &SearchFolder, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root(cx) else { return };
-        let picker = cx.new(|cx| Picker::grep(root, window, cx));
-        self.show_picker(picker, window, cx);
+        self.show_picker(|window, cx| Picker::grep(root, window, cx), window, cx);
     }
 
     fn outline(&mut self, _: &Outline, window: &mut Window, cx: &mut Context<Self>) {
@@ -561,8 +591,11 @@ impl Workspace {
                 target: Target::Block(h.block),
             })
             .collect();
-        let picker = cx.new(|cx| Picker::outline(choices, window, cx));
-        self.show_picker(picker, window, cx);
+        self.show_picker(
+            |window, cx| Picker::outline(choices, window, cx),
+            window,
+            cx,
+        );
     }
 
     fn toggle_tree(&mut self, _: &ToggleTree, window: &mut Window, cx: &mut Context<Self>) {
@@ -617,6 +650,11 @@ impl Workspace {
             }
             TreeEvent::Rename { from, name } => self.rename(from.clone(), name, window, cx),
             TreeEvent::Delete(path) => self.ask_delete(path.clone(), cx),
+            TreeEvent::Changed => {
+                if let Some((picker, _)) = &self.picker {
+                    picker.update(cx, |picker, cx| picker.folder_changed(cx));
+                }
+            }
         }
     }
 
@@ -961,9 +999,249 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{OpenSettings, settings_key};
+    use super::{FindFile, OpenSettings, Workspace, settings_key};
+    use crate::config::Config;
     use crate::reader::settings_button;
-    use gpui_kit::Keystroke;
+    use crate::state::State;
+    use crate::tree::TreeEvent;
+    use gpui_kit::{App, Entity, Keystroke, TestAppContext, VisualTestContext};
+    use std::path::{Path, PathBuf};
+
+    /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
+    fn notes(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for file in ["README.md", "docs/plan.md", "docs/tasks.md"] {
+            std::fs::write(root.join(file), "# Title\n\nText.\n").unwrap();
+        }
+        root
+    }
+
+    fn bind_keys(cx: &mut App) {
+        crate::reader::bind_keys(cx);
+        crate::canvas_view::bind_keys(cx);
+        crate::live::bind_keys(cx);
+        crate::list::bind_keys(cx);
+        crate::table::bind_keys(cx);
+        crate::tree::bind_keys(cx);
+        crate::picker::bind_keys(cx);
+        crate::start::bind_keys(cx);
+        crate::settings::bind_keys(cx);
+        super::bind_keys(cx);
+    }
+
+    /// The window on GPUI's test platform, `path` opened in it and read.
+    fn window<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        // The watchers' events come from threads of their own.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config::default());
+            cx.set_global(State::default());
+            bind_keys(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open(Some(path.to_path_buf()), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    /// The finder's rows and the one selected, none when no finder is open.
+    fn finder(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(Vec<String>, usize)> {
+        workspace.read_with(cx, |workspace, cx| {
+            let (picker, _) = workspace.picker.as_ref()?;
+            let picker = picker.read(cx);
+            picker.is_open().then(|| picker.rows())
+        })
+    }
+
+    fn shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.reader.read(cx).path().map(Path::to_path_buf)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn enter_opens_the_file_found_as_a_click_in_the_tree_does(cx: &mut TestAppContext) {
+        let root = notes("find-enter");
+        let (workspace, cx) = window(&root, cx);
+        assert_eq!(shown(&workspace, cx), Some(root.join("README.md")));
+
+        cx.simulate_keystrokes("ctrl-k");
+        let (rows, selected) = finder(&workspace, cx).expect("the finder");
+        assert_eq!(rows, ["README.md", "docs/plan.md", "docs/tasks.md"]);
+        assert_eq!(selected, 0);
+        // Down and up, then a few letters.
+        cx.simulate_keystrokes("down down up");
+        assert_eq!(finder(&workspace, cx).unwrap().1, 1);
+        cx.simulate_keystrokes("d o space t a s");
+        assert_eq!(finder(&workspace, cx).unwrap().0, ["docs/tasks.md"]);
+        cx.simulate_keystrokes("enter");
+
+        assert!(finder(&workspace, cx).is_none(), "closed");
+        assert_eq!(shown(&workspace, cx), Some(root.join("docs/tasks.md")));
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.reader.read(cx).focus_handle().is_focused(window));
+            assert!(workspace.tree.is_some(), "the folder stays");
+            // Gone to inside the folder: not among those opened at the top.
+            assert_eq!(cx.global::<State>().recent, std::slice::from_ref(&root));
+        });
+        // Read last, it comes first.
+        cx.simulate_keystrokes("ctrl-k");
+        let (rows, _) = finder(&workspace, cx).unwrap();
+        assert_eq!(rows, ["docs/tasks.md", "README.md", "docs/plan.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_typed_before_the_rows_follow_opens_what_is_typed(cx: &mut TestAppContext) {
+        let root = notes("find-fast");
+        let (workspace, cx) = window(&root, cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.update(|window, cx| {
+            for key in ["t", "a", "s", "enter"] {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&workspace, cx), Some(root.join("docs/tasks.md")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_finder_and_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("find-escape");
+        let (workspace, cx) = window(&root, cx);
+        for (focus, in_tree) in [("ctrl-l", false), ("ctrl-h", true)] {
+            cx.simulate_keystrokes(focus);
+            let holds = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| {
+                    let workspace = workspace.read(cx);
+                    let tree = workspace.tree.as_ref().unwrap().read(cx).focus_handle();
+                    let page = workspace.reader.read(cx).focus_handle();
+                    (page.is_focused(window), tree.is_focused(window))
+                })
+            };
+            assert_eq!(holds(cx), (!in_tree, in_tree));
+            cx.simulate_keystrokes("ctrl-k");
+            assert!(finder(&workspace, cx).is_some());
+            assert_eq!(holds(cx), (false, false), "the field has them");
+            cx.simulate_keystrokes("escape");
+            assert!(finder(&workspace, cx).is_none(), "closed");
+            assert_eq!(holds(cx), (!in_tree, in_tree), "given back");
+        }
+        assert_eq!(shown(&workspace, cx), Some(root.join("README.md")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_finder_keeps_the_keys_when_opened_over_a_block_being_edited(cx: &mut TestAppContext) {
+        let root = notes("find-editing");
+        let (workspace, cx) = window(&root, cx);
+        cx.simulate_keystrokes("i");
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("p l a n");
+        assert_eq!(finder(&workspace, cx).unwrap().0, ["docs/plan.md"]);
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let page = workspace.read(cx).reader.read(cx).focus_handle();
+            assert!(page.is_focused(window), "the block left, the page has them");
+        });
+        let text = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(text, "# Title\n\nText.\n", "nothing typed in the note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_opened_alone_has_its_folder_listed(cx: &mut TestAppContext) {
+        let root = notes("find-alone");
+        let (workspace, cx) = window(&root.join("docs/plan.md"), cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.tree.is_none()));
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(finder(&workspace, cx).unwrap().0, ["plan.md", "tasks.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_finder_lists_the_files_again_as_the_tree_changes(cx: &mut TestAppContext) {
+        let root = notes("find-again");
+        let (workspace, cx) = window(&root, cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("down down");
+        std::fs::write(root.join("about.md"), "").unwrap();
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            tree.update(cx, |_, cx| cx.emit(TreeEvent::Changed));
+        });
+        cx.run_until_parked();
+        let (rows, selected) = finder(&workspace, cx).unwrap();
+        let all = ["README.md", "about.md", "docs/plan.md", "docs/tasks.md"];
+        assert_eq!(rows, all);
+        assert_eq!(rows[selected], "docs/tasks.md", "the row the keys moved to");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ten_thousand_files_are_not_listed_on_the_main_thread(cx: &mut TestAppContext) {
+        let root = notes("find-many");
+        for folder in 0..100 {
+            let folder = root.join(format!("many/{folder:02}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for file in 0..100 {
+                std::fs::write(folder.join(format!("{file:02}.txt")), "").unwrap();
+            }
+        }
+        let (workspace, cx) = window(&root, cx);
+        let listed = |cx: &App| {
+            let (picker, _) = workspace.read(cx).picker.as_ref().expect("the finder");
+            picker.read(cx).files_listed()
+        };
+        // The main thread done with the key, nothing is listed: the background executor, which
+        // the test runs only when asked, was handed the folder.
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.find_file(&FindFile, window, cx)
+            });
+            assert_eq!(listed(cx), None);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(listed(cx), Some(10_003)));
+        // Matched there too, a letter typed.
+        cx.simulate_keystrokes("p l a n");
+        assert_eq!(finder(&workspace, cx).unwrap().0, ["docs/plan.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_k_was_free_but_in_the_pickers(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            bind_keys(cx);
+            let typed = [Keystroke::parse("ctrl-k").unwrap()];
+            let keymap = cx.key_bindings();
+            let bound: Vec<&str> = keymap
+                .borrow()
+                .bindings()
+                .filter(|binding| binding.match_keystrokes(&typed).is_some())
+                .map(|binding| binding.action().name())
+                .collect();
+            // Every module's keys and the kit's fields': the finder, and a picker's own.
+            assert_eq!(bound, ["picker::Previous", "workspace::FindFile"]);
+        });
+    }
 
     /// This file's code, its tests left out.
     fn code() -> &'static str {
