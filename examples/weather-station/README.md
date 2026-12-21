@@ -18,6 +18,7 @@ sends them over LoRa to a receiver in the house, and goes back to sleep. Parts a
 | File | What |
 |------|------|
 | [`data/readings.csv`](data/readings.csv) | a morning of readings |
+| [`data/daily.csv`](data/daily.csv) | a week of daily figures, separated by semicolons |
 | [`data/station.yaml`](data/station.yaml) | the station's settings |
 | [`data/sensors.json`](data/sensors.json) | the sensors and their buses |
 | [`firmware/dewpoint.rs`](firmware/dewpoint.rs) | the dew point, as the board computes it |
