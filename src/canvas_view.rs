@@ -3253,7 +3253,7 @@ impl CanvasView {
     /// A press while a card is typed in, or a double click; true when it is taken. In the card
     /// typed in, its field takes it; anywhere else the typing ends first. A double click on a
     /// text card types in it, the caret where it was; on empty space or a group's background, it
-    /// makes a text card there.
+    /// makes a text card there. On a stroke, the press is the selection's, as its single click.
     fn press_typing(
         &mut self,
         event: &MouseDownEvent,
@@ -3280,6 +3280,10 @@ impl CanvasView {
                 return true;
             }
             self.stop_typing(cx);
+        }
+        // A stroke lies above the cards: a press on it selects it, whatever card is under it.
+        if self.stroke_at(camera, &hit, x, y).is_some() {
+            return false;
         }
         // A file or link card opens, rather than being typed in or selected.
         let double = event.click_count == 2 && !event.modifiers.modified();
