@@ -31,7 +31,7 @@ use crate::canvas::{
 };
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
-use crate::canvas_pen::Paths;
+use crate::canvas_pen::{self, Paths};
 use crate::canvas_sketch::Style;
 use crate::canvas_view::{
     self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
@@ -238,10 +238,14 @@ impl BoardChanges {
             };
             out.stops.push(place);
             let size = stroke.size().unwrap_or(pen::SIZE);
-            out.gone_strokes.push(GoneStroke {
-                outline: pen::outline(&points, size, true).into(),
-                area: place,
-            });
+            let outline = pen::outline(&points, size, true);
+            // On the canvas: from its origin.
+            if canvas_pen::drawable((0., 0.), &outline) {
+                out.gone_strokes.push(GoneStroke {
+                    outline: outline.into(),
+                    area: place,
+                });
+            }
         }
         out.stops
             .sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));

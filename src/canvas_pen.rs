@@ -16,7 +16,7 @@ use gpui_design_system::Palette;
 use gpui_kit::*;
 
 use crate::canvas::{Canvas, Color, Stroke};
-use crate::canvas_view::{Area, Camera, CanvasView, Tint, tint};
+use crate::canvas_view::{Area, Camera, CanvasView, MAX_ZOOM, Tint, tint};
 use crate::pen;
 
 /// Points in the canvas's pixels, shared.
@@ -60,7 +60,7 @@ impl Ink {
 
 /// The strokes of `canvas` as the board draws them, in their order: the outline of one that
 /// `kept` has with the same points and size is taken from there rather than worked out again.
-/// A stroke without a place, or past what an `f32` holds, is left out.
+/// A stroke without a place, or past what an `f32` holds ([`drawable`]), is left out.
 pub fn inks(canvas: &Canvas, kept: &[Ink]) -> Vec<Ink> {
     let kept: HashMap<&str, &Ink> = kept
         .iter()
@@ -90,6 +90,9 @@ fn ink(stroke: &Stroke, was: Option<&Ink>) -> Option<Ink> {
             (offsets.into(), outline.into())
         }
     };
+    if !drawable((x, y), &outline) {
+        return None;
+    }
     let tint = match stroke.color() {
         Some(Color::Preset(n)) => Some(Tint::Preset(n)),
         Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
@@ -110,6 +113,14 @@ fn ink(stroke: &Stroke, was: Option<&Ink>) -> Option<Ink> {
         .iter()
         .all(|v| v.is_finite())
         .then_some(ink)
+}
+
+/// Whether an outline from the canvas's point `place` can be drawn: the place and each point of
+/// the outline, taken apart as the board draws them, an `f32` that the closest zoom keeps
+/// finite. A place far out and a point as far back give a box near the origin, all the same.
+pub fn drawable(place: (f64, f64), outline: &[[f64; 2]]) -> bool {
+    let drawn = |v: f64| (v as f32 * MAX_ZOOM).is_finite();
+    drawn(place.0) && drawn(place.1) && outline.iter().flatten().all(|&v| drawn(v))
 }
 
 /// The stroke with an id nearest the canvas's point (`x`, `y`), no further than `reach` from
@@ -374,14 +385,17 @@ mod tests {
         {"id":"s1","x":100,"y":100,"size":4,"color":"1","points":[[0,0],[50,0],[100,0]]},
         {"id":"s2","x":100,"y":104,"size":4,"points":[[0,0],[100,0]]},
         {"points":[[0,0],[10,0]],"x":0,"y":0},
-        {"id":"far","x":1e39,"y":0,"points":[[0,0]]}
+        {"id":"far","x":1e39,"y":0,"points":[[0,0]]},
+        {"id":"back","x":-1e200,"y":0,"points":[[1e200,0]]},
+        {"id":"wide","x":0,"y":0,"points":[[0,0],[1e38,0]]}
     ]}}"##;
 
     #[test]
     fn a_strokes_outline_is_kept_while_its_points_stay_and_moves_with_it() {
         let canvas = Canvas::read(DRAWN);
         let inks = inks(&canvas, &[]);
-        // The one past an `f32` is left off the board; the one without an id is drawn.
+        // Those past an `f32`, or past it at the closest zoom, are left off the board, whatever
+        // their box; the one without an id is drawn.
         let ids: Vec<&str> = inks.iter().map(|ink| ink.id.as_str()).collect();
         assert_eq!(ids, ["s1", "s2", ""]);
         assert_eq!(inks[0].tint, Some(Tint::Preset(1)));
