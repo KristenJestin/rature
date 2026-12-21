@@ -116,27 +116,43 @@ fn invalid(error: String) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
 }
 
-/// The size of the image at `path`, read from its header and turned as its EXIF orientation
-/// turns it, as GPUI draws it; an SVG's from its `width`, `height` and `viewBox`, parsed whole
-/// but never drawn ([`svg`]). A png or a jpeg larger than [`MOST_PIXELS`] a side is refused.
+/// The size of the image at `path`, decided by its content as [`checked`] decides it, never by
+/// its name, without decoding it: a regular file of at most [`formats::LARGEST`] bytes, opened
+/// without waiting; a png, a jpeg... read from its header and turned as its EXIF orientation
+/// turns it, refused past [`MOST_PIXELS`] a side ([`raster_size`]); anything else read whole as
+/// an SVG, from its `width`, `height` and `viewBox`, parsed but never drawn ([`svg_size`]). An
+/// animated gif's or webp's frames are not counted: [`checked`] alone decodes them. Reads and
+/// parses: call it off the main thread.
 pub fn picture(path: &Path) -> io::Result<Picture> {
-    if formats::is_svg(path) {
-        let (_, width, height) = svg(path)?;
+    let file = fsio::open_regular(path)?;
+    let too_large = || invalid("it is too large".into());
+    if file.metadata()?.len() > formats::LARGEST {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    (&file).take(HEADER).read_to_end(&mut bytes)?;
+    if let Ok(known) = image::guess_format(&bytes) {
+        raster(known)
+            .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
+        let (width, height) = raster_size(&bytes)?;
         return Ok(Picture {
-            width,
-            height,
-            svg: true,
+            width: width as f32,
+            height: height as f32,
+            svg: false,
         });
     }
-    let mut head = Vec::new();
-    fsio::open_regular(path)?
-        .take(HEADER)
-        .read_to_end(&mut head)?;
-    let (width, height) = raster_size(&head)?;
+    // What GPUI would try as an SVG, read whole as `checked` reads it: it may have grown since
+    // its size was looked at.
+    let more = formats::LARGEST + 1 - bytes.len() as u64;
+    (&file).take(more).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > formats::LARGEST {
+        return Err(too_large());
+    }
+    let (width, height) = svg_size(&bytes)?;
     Ok(Picture {
-        width: width as f32,
-        height: height as f32,
-        svg: false,
+        width,
+        height,
+        svg: true,
     })
 }
 
@@ -240,20 +256,10 @@ fn turned(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
 /// What gzip, which compresses an SVG (svgz), starts with.
 const GZIP: &[u8] = &[0x1f, 0x8b];
 
-/// The SVG at `path`, read and checked: a regular file of at most [`formats::LARGEST`] bytes,
-/// parsed without reading anything it names, with its size. One that names an image outside
-/// itself (`<image href="other.png">`, not a `data:` one) is refused: GPUI's parser, which draws
-/// it, would read that file, whatever it is (`/dev/zero`). Reads and parses: call it off the
-/// main thread.
-pub fn svg(path: &Path) -> io::Result<(Vec<u8>, f32, f32)> {
-    let bytes = fsio::read_regular(path, formats::LARGEST)?;
-    let (width, height) = svg_size(&bytes)?;
-    Ok((bytes, width, height))
-}
-
 /// The size of the SVG `bytes`, parsed without reading any file it names; refused when it names
-/// one, and when it is compressed (svgz), or holds a compressed one in a `data:` image: usvg
-/// would inflate it without bound.
+/// one (`<image href="other.png">`, not a `data:` one: GPUI's parser, which draws it, would read
+/// that file, whatever it is, `/dev/zero`), and when it is compressed (svgz), or holds a
+/// compressed one in a `data:` image: usvg would inflate it without bound.
 pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     if bytes.starts_with(GZIP) {
         return Err(invalid("it is compressed, which is not read".into()));
@@ -755,6 +761,57 @@ mod tests {
         }
         assert!(frames("still.gif").is_none());
         assert!(frames("still.webp").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_images_size_is_read_from_its_content_as_its_card_decides_it() {
+        let root = folder("picture");
+        let own = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 10"><rect width="30" height="10"/></svg>"#;
+        let mut huge = png(2, 1);
+        huge.resize(formats::LARGEST as usize + 1, 0);
+        let mut long_svg = own.as_bytes().to_vec();
+        long_svg.resize(formats::LARGEST as usize + 1, b' ');
+        let files: [(&str, Vec<u8>); 10] = [
+            ("a.png", png(2, 1)),
+            ("svg-named-png.png", own.into()),
+            ("png-named-svg.svg", png(4, 3)),
+            ("text.png", b"not a picture".to_vec()),
+            ("half.svg", b"<svg".to_vec()),
+            ("zero.png", ZERO_SVG.into()),
+            ("gzip.svg", b"\x1f\x8b\x08\x00\x00\x00\x00\x00".to_vec()),
+            ("wide.png", png(MOST_PIXELS + 1, 1)),
+            ("huge.png", huge),
+            ("long.svg", long_svg),
+        ];
+        for (name, bytes) in &files {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let pipe = root.join("pipe.png");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let names = files.iter().map(|(name, _)| *name);
+        for name in names.chain(["pipe.png", "gone.png"]) {
+            let path = root.join(name);
+            match (picture(&path), read(&path, INK)) {
+                (Ok(sized), Preview::Image(drawn, ..)) => assert_eq!(sized, drawn, "{name}"),
+                (Err(_), Preview::Image(..)) => panic!("{name} is drawn, but has no size"),
+                (Ok(_), _) => panic!("{name} has a size, but is not drawn"),
+                (Err(_), _) => {}
+            }
+        }
+        assert_eq!(
+            picture(&root.join("svg-named-png.png")).unwrap(),
+            Picture {
+                width: 30.,
+                height: 10.,
+                svg: true
+            }
+        );
+        assert!(!picture(&root.join("png-named-svg.svg")).unwrap().svg);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -27,7 +27,7 @@ pub const MOST: usize = 200;
 
 /// How far into a caption its line is looked for, in bytes: a caption of a million spaces
 /// before a word is no caption, rather than a scan of all of it. Also the longest caption typed
-/// on the board ([`typable`]).
+/// on the board ([`typable`]), and the most its field holds: a longer paste is cut to fit.
 pub const LOOKED: usize = 4096;
 
 /// The canvas pixels between a card's bottom and its caption.
