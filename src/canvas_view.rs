@@ -6028,6 +6028,10 @@ fn link_host(url: &str) -> String {
 }
 
 impl Host for CanvasView {
+    /// A Markdown card's animated image shows its first frame: each frame it played would have
+    /// the whole board drawn again.
+    const PLAYS: bool = false;
+
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
     }

@@ -82,6 +82,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread |
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
 | `math.rs` | Formulas drawn to SVG by RaTeX |
+| `animation.rs` | An animated gif or webp decoded off the main thread into the frames GPUI plays, from the bytes read and checked: bounded in frames (1000) and in pixels, a side (8192) and in all (8192 by 8192), refused with why past them; a frame of 10 ms or less shown 100 ms; the frames of one read again unchanged, while still held, given back rather than decoded again |
 | `timing.rs` | The start-up timings asked for with `RATURE_TIMING` |
 | `transition.rs` | The move to another file: the page fading in as it rises, the breadcrumb's fade, the tree's highlight sliding; free of GPUI |
 | `icons.rs` | The icons Rature adds to the kit's (Lucide) |
