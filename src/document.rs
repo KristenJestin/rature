@@ -255,7 +255,9 @@ pub(crate) fn parse_embedded(source: &str, ink: &str, path: &Path, page: &Page) 
 fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> Document {
     let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
     let nodes = root.children().map(Vec::as_slice).unwrap_or_default();
-    let reader = Reader { ink };
+    let mut definitions = HashMap::new();
+    collect_definitions(&root, &mut definitions);
+    let reader = Reader { ink, definitions };
     let mut doc = Document {
         source: source.to_string(),
         blocks: Vec::new(),
@@ -305,9 +307,32 @@ fn read(source: &str, ink: &str, folder: Option<&Path>, page: Option<&Page>) -> 
 
 struct Reader<'a> {
     ink: &'a str,
+    /// Where each reference's definition leads, by its identifier.
+    definitions: HashMap<String, String>,
+}
+
+/// The address of each definition under `node`, by its identifier, into `out`: a definition may
+/// sit in a quote or a list, and the first of an identifier wins, as in CommonMark.
+fn collect_definitions(node: &Node, out: &mut HashMap<String, String>) {
+    if let Node::Definition(definition) = node {
+        out.entry(definition.identifier.clone())
+            .or_insert_with(|| definition.url.clone());
+    }
+    for child in node.children().map(Vec::as_slice).unwrap_or_default() {
+        collect_definitions(child, out);
+    }
 }
 
 impl Reader<'_> {
+    /// Where the reference `identifier` leads. markdown-rs makes a reference only of a label
+    /// that is defined, leaving any other as its text, so it is always found.
+    fn defined(&self, identifier: &str) -> String {
+        self.definitions
+            .get(identifier)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn blocks(&self, nodes: &[Node]) -> Vec<Block> {
         nodes.iter().filter_map(|node| self.block(node)).collect()
     }
@@ -321,6 +346,11 @@ impl Reader<'_> {
             Node::Paragraph(p) => match p.children.as_slice() {
                 [Node::Image(image)] => Block::Image {
                     url: image.url.clone(),
+                    alt: image.alt.clone(),
+                    file: None,
+                },
+                [Node::ImageReference(image)] => Block::Image {
+                    url: self.defined(&image.identifier),
                     alt: image.alt.clone(),
                     file: None,
                 },
@@ -430,8 +460,19 @@ impl Reader<'_> {
                     linked.link = Some(l.url.as_str().into());
                     out.extend(self.inlines(&l.children, &linked));
                 }
+                Node::LinkReference(l) => {
+                    let mut linked = marks.clone();
+                    linked.link = Some(self.defined(&l.identifier).into());
+                    out.extend(self.inlines(&l.children, &linked));
+                }
                 Node::Image(i) => out.push(Inline::Image {
                     url: i.url.clone(),
+                    alt: i.alt.clone(),
+                    file: None,
+                    marks: marks.clone(),
+                }),
+                Node::ImageReference(i) => out.push(Inline::Image {
+                    url: self.defined(&i.identifier),
                     alt: i.alt.clone(),
                     file: None,
                     marks: marks.clone(),
@@ -1474,6 +1515,25 @@ mod tests {
         };
         assert_eq!(pairs[0], ("title".into(), "Gardening".into()));
         assert_eq!(pairs[1], ("tags".into(), "seeds, soil".into()));
+    }
+
+    #[test]
+    fn a_reference_link_leads_to_its_definition_and_an_undefined_one_stays_text() {
+        let doc = parse(
+            "[text][ref], [Ref][], [ref] and [none][missing].\n\n[ref]: https://example.com\n",
+            INK,
+            None,
+        );
+        assert_eq!(doc.blocks.len(), 1, "a definition shows nothing");
+        let site = |text: &str| (text.to_string(), "https://example.com".to_string(), false);
+        assert_eq!(links_of(&doc), [site("text"), site("Ref"), site("ref")]);
+        assert_eq!(plain(&doc.blocks[0]), "text, Ref, ref and [none][missing].");
+        // An image by reference is an image.
+        let doc = parse("![sky][s]\n\n[s]: sky.png\n", INK, None);
+        let Block::Image { url, alt, .. } = &doc.blocks[0] else {
+            panic!("not an image")
+        };
+        assert_eq!((url.as_str(), alt.as_str()), ("sky.png", "sky"));
     }
 
     #[test]

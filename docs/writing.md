@@ -24,8 +24,8 @@ The canvases of the examples are in `garden/boards/`.
   alerts, Mermaid diagrams, and Obsidian's wikilinks and embeds.
 - Write links as paths relative to the note's folder (`[plan](plan.md)`), or as wikilinks
   (`[[plan]]`).
-- Raw HTML is shown as its source. A `chart` code block is shown as code. A reference link
-  (`[text][ref]`) loses its text. TOML front matter (`+++`) is not shown at all.
+- Raw HTML is shown as its source. A `chart` code block is shown as code. TOML front matter
+  (`+++`) is not shown at all.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
 - `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
@@ -247,6 +247,19 @@ Shows: link `The plan` to `plan.md`; link `its beds` to `plan.md#raised-beds`; l
   the other schemes never open.
 - A bare `https://...` address is a link too.
 
+A reference link leads where its definition says; the definition itself shows nothing. One
+whose label is not defined is plain text, brackets and all:
+
+```markdown example
+See [the plan][p], [p][] or [p], not [the orchard][o].
+
+[p]: plan.md
+```
+
+Shows: link `the plan` to `plan.md`; link `p` to `plan.md`; paragraph `See the plan, p or p, not [the orchard][o].`
+
+An image by reference, `![alt][ref]`, is an image as `![alt](address)` is.
+
 ### Wikilinks
 
 ```markdown example
@@ -379,17 +392,6 @@ superscript and subscript.
 Whatever is drawn, `r` (or the button in the bar) switches a note, a canvas, JSON, YAML, CSV or
 an SVG to its raw view: its text exactly as it is in the file, in the code font, read only, to
 select and copy; `r` again goes back. Each file opens in the view it was left in.
-
-A reference link loses its text, and its definition is not shown: write the address in the link
-instead.
-
-```markdown example
-See [the plan][p].
-
-[p]: plan.md
-```
-
-Shows: paragraph `See .`
 
 The rest, said above: raw HTML shows as its source; a `chart` block, or any language Rature does
 not draw, as code; TOML front matter not at all; an embed of anything but a note, a canvas or an
@@ -532,8 +534,8 @@ Shows: text card `idea`; in `idea`: heading 1 `Peas`; `idea` drawn by hand; edge
 
 - Write links Rature can check: a relative Markdown link or a wikilink that leads nowhere shows
   in red; an anchor in another file is not checked.
-- Prefer Markdown to HTML, inline links to reference links, `mermaid` to any other diagram
-  language, and YAML front matter to TOML.
+- Prefer Markdown to HTML, `mermaid` to any other diagram language, and YAML front matter to
+  TOML.
 - To show a file in a note, put `![[file]]` alone in its paragraph.
 - To change a canvas someone has open, use `rature canvas edit` rather than writing the file: it
   merges with their changes, under the same lock as the window.
