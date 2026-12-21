@@ -741,6 +741,24 @@ impl Node {
         node
     }
 
+    /// A new group without a label, its keys in the order Obsidian writes them; its place and
+    /// size rounded.
+    pub fn new_group(id: &str, rect: Rect) -> Self {
+        let mut fields = Map::new();
+        fields.insert("id".into(), id.into());
+        fields.insert("type".into(), "group".into());
+        let mut node = Self { fields };
+        for (key, value) in [
+            ("x", rect.x),
+            ("y", rect.y),
+            ("width", rect.width),
+            ("height", rect.height),
+        ] {
+            node.fields.insert(key.into(), integer(value));
+        }
+        node
+    }
+
     /// A node of this object: what it holds is not checked.
     pub(crate) fn from_fields(fields: Map<String, Value>) -> Self {
         Self { fields }

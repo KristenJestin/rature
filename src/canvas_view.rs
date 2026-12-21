@@ -32,6 +32,11 @@
 //! With the pen on (`p`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
 //! stroke is selected, moved and deleted as a card is.
 //!
+//! The toolbar at the board's foot ([`crate::canvas_toolbar`]) chooses what a press does: the
+//! selection, the hand, the pen, an edge dragged from a card, a text card, an image put down at
+//! the middle of the view, a group framed by a drag; and undoes, redoes or deletes. `Esc` gives
+//! the selection back.
+//!
 //! A file card whose file is a png, a jpeg, a gif, a webp or an SVG shows the image, contained in
 //! the card and centred, from the bytes read and checked as a page's images are, never from its
 //! path: a png or a jpeg decoded by GPUI off the main thread as the reader's images are; an SVG
@@ -79,6 +84,7 @@ use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
 use crate::canvas_sketch::{self as sketch, Style};
+use crate::canvas_toolbar::{self as toolbar, Act, Can, Press, Tool, Tools};
 use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
@@ -175,7 +181,8 @@ actions!(
         ToggleMinimap,
         /// The pen on, or off.
         TogglePen,
-        LeavePen,
+        /// The selection chosen again, from any other tool of the bar.
+        LeaveTool,
     ]
 );
 
@@ -228,8 +235,9 @@ pub fn keys() -> Vec<KeyBinding> {
         // In place of the workspace's `o`, the outline, which a canvas has none of.
         KeyBinding::new("o", ToggleMinimap, at),
         KeyBinding::new("p", TogglePen, at),
-        // In place of the reader's, which clears its search, while the pen is on.
-        KeyBinding::new("escape", LeavePen, Some("Canvas && Pen")),
+        // In place of the reader's, which clears its search, while a tool other than the
+        // selection is chosen.
+        KeyBinding::new("escape", LeaveTool, Some("Canvas && Tool")),
     ]
 }
 
@@ -259,7 +267,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
     let (alt, followed, mapped) = (board.clone(), board.clone(), board.clone());
     let (toggled, reset) = (board.clone(), board.clone());
-    let (pen, left_pen) = (board.clone(), board.clone());
+    let (pen, select) = (board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
         .on_action(nudge::<NudgeLeft>(board, left, false, false))
@@ -300,7 +308,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
             mapped.update(cx, |board, cx| board.toggle_minimap(cx))
         })
         .on_action(move |_: &TogglePen, _, cx| pen.update(cx, |board, cx| board.toggle_pen(cx)))
-        .on_action(move |_: &LeavePen, _, cx| left_pen.update(cx, |board, cx| board.leave_pen(cx)))
+        .on_action(move |_: &LeaveTool, _, cx| select.update(cx, |board, cx| board.leave_tool(cx)))
         .on_action(on_edit_card(board))
 }
 
@@ -1002,6 +1010,8 @@ pub struct CanvasView {
     find: Find,
     /// The pen (`p`): on or off, its colour, its strokes' paths.
     pen: Pen,
+    /// The tool of the bar chosen: the pen is on while it is the pen.
+    tools: Tools,
     /// The animated images the cards in sight play, a view each.
     players: Players,
 }
@@ -1388,6 +1398,12 @@ enum Held {
         at: Point<Pixels>,
         going: bool,
     },
+    /// A group being framed with its tool, from `from` to `at` in the window.
+    Framing {
+        from: Point<Pixels>,
+        at: Point<Pixels>,
+        going: bool,
+    },
 }
 
 struct Click {
@@ -1459,6 +1475,7 @@ impl CanvasView {
             minimap: Minimap::default(),
             find: Find::default(),
             pen: Pen::default(),
+            tools: Tools::default(),
             players: Players::default(),
         };
         view.set_file(file, cx);
@@ -1532,37 +1549,52 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// `p`: the pen on, or off. What was selected is let go: a drag draws now.
+    /// `p`: the pen on, or off, the bar showing it ([`Tools::toggle_pen`]).
     pub fn toggle_pen(&mut self, cx: &mut Context<Self>) {
-        if self.pen.on {
-            self.leave_pen(cx);
+        if !self.pen.on && self.edits.held.is_some() {
             return;
         }
-        if self.edits.held.is_some() {
-            return;
-        }
-        self.pen.on = true;
-        self.edits.selected.clear();
-        self.edits.edge = None;
-        self.hovered_card = None;
-        cx.notify();
+        let mut tools = self.tools;
+        tools.toggle_pen();
+        self.set_tools(tools, cx);
     }
 
-    /// `Esc`, or `p` again: the pen off. A stroke being drawn is let go of, not written.
-    pub fn leave_pen(&mut self, cx: &mut Context<Self>) {
-        if !self.pen.on {
+    /// `Esc`: the selection chosen again, from the pen or any other tool of the bar.
+    pub fn leave_tool(&mut self, cx: &mut Context<Self>) {
+        let mut tools = self.tools;
+        tools.leave();
+        self.set_tools(tools, cx);
+    }
+
+    /// Whether a tool other than the selection is chosen: the page's keys know it, `Esc`
+    /// leaving it.
+    pub fn tool_on(&self) -> bool {
+        self.tools.chosen() != Tool::Select
+    }
+
+    /// The tools as `tools` has them. The pen taken, what was selected is let go: a drag draws
+    /// now. A tool left, what it was drawing is let go of, not written.
+    fn set_tools(&mut self, tools: Tools, cx: &mut Context<Self>) {
+        let (was, now) = (self.tools.chosen(), tools.chosen());
+        self.tools = tools;
+        if was == now {
             return;
         }
-        self.pen.on = false;
-        if matches!(self.edits.held, Some(Held::Drawing(_))) {
+        self.pen.on = now == Tool::Pen;
+        if self.pen.on {
+            self.edits.selected.clear();
+            self.edits.edge = None;
+        }
+        let drawn = match &self.edits.held {
+            Some(Held::Drawing(_) | Held::Framing { .. }) => true,
+            Some(Held::Linking { .. }) => was == Tool::Link,
+            _ => false,
+        };
+        if drawn {
             self.edits.held = None;
         }
+        self.hovered_card = None;
         cx.notify();
-    }
-
-    /// Whether the pen is on: the page's keys know it, `Esc` leaving it.
-    pub fn pen_on(&self) -> bool {
-        self.pen.on
     }
 
     /// The pen draws in the preset `color` from now on, or in the text's colour.
@@ -1832,6 +1864,9 @@ impl CanvasView {
         let on_link = render::link_pressed(event.position);
         if self.pen.on && !self.space {
             self.press_pen(event, cx);
+            return;
+        }
+        if !self.space && self.press_tool(event, window, cx) {
             return;
         }
         if self.press_typing(event, on_link, window, cx) {
@@ -2657,13 +2692,19 @@ impl CanvasView {
             }
             return;
         }
+        if let Some(Held::Framing { from, at, going }) = &mut edits.held {
+            *at = position;
+            *going = *going || far(position - *from);
+            cx.notify();
+            return;
+        }
         let (from, going) = match &mut edits.held {
             Some(
                 Held::Moving { from, going, .. }
                 | Held::Resizing { from, going, .. }
                 | Held::Linking { from, going, .. },
             ) => (*from, going),
-            Some(Held::Drawing(_)) | None => return,
+            Some(Held::Drawing(_) | Held::Framing { .. }) | None => return,
         };
         let delta = position - from;
         if !*going && !far(delta) {
@@ -2695,7 +2736,7 @@ impl CanvasView {
                 *at = position;
                 Vec::new()
             }
-            Some(Held::Drawing(_)) | None => Vec::new(),
+            Some(Held::Drawing(_) | Held::Framing { .. }) | None => Vec::new(),
         };
         let shown = self.drawn_at(&ids);
         self.show_held();
@@ -2735,7 +2776,17 @@ impl CanvasView {
                 going: true,
                 ..
             }) => {
-                self.link(&id, side, at, cx);
+                if self.link(&id, side, at, cx) {
+                    self.made(cx);
+                }
+                return;
+            }
+            Some(Held::Framing {
+                from,
+                at,
+                going: true,
+            }) => {
+                self.frame_group(from, at, cx);
                 return;
             }
             Some(Held::Drawing(drawing)) => {
@@ -2792,9 +2843,18 @@ impl CanvasView {
                 Corner::TopLeft | Corner::BottomRight => CursorStyle::ResizeUpLeftDownRight,
                 Corner::TopRight | Corner::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
             }),
-            Some(Held::Linking { .. } | Held::Drawing(_)) => Some(CursorStyle::Crosshair),
-            // The pen's: where the stroke will start.
-            _ if self.pen.on && !self.space => Some(CursorStyle::Crosshair),
+            Some(Held::Linking { .. } | Held::Drawing(_) | Held::Framing { .. }) => {
+                Some(CursorStyle::Crosshair)
+            }
+            // The pen's, or a tool's that makes something: where it will start.
+            _ if !self.space
+                && matches!(
+                    self.tools.chosen(),
+                    Tool::Pen | Tool::Link | Tool::Text | Tool::Group
+                ) =>
+            {
+                Some(CursorStyle::Crosshair)
+            }
             _ => None,
         }
     }
@@ -5359,13 +5419,14 @@ impl CanvasView {
     }
 
     /// The card under `position`, or one of whose side's handles it is on: the card whose
-    /// handles show. None while the pointer pans or holds something.
+    /// handles show. None while the pointer pans or holds something, or with a tool of the bar
+    /// other than the selection.
     fn card_under(&self, position: Point<Pixels>, cx: &App) -> Option<String> {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return None;
         };
         if self.space
-            || self.pen.on
+            || self.tool_on()
             || self.panning.is_some()
             || self.edits.held.is_some()
             || !bounds.contains(&position)
@@ -5404,16 +5465,22 @@ impl CanvasView {
 
     /// An edge drawn from the side `side` of the card `from` let go at `at`, in the window: made
     /// to the side of the card there nearest the pointer, selected and written. Let go on empty
-    /// space, or on the card it starts from, nothing.
-    fn link(&mut self, from: &str, side: edges::Side, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// space, or on the card it starts from, nothing. Whether it was made.
+    fn link(
+        &mut self,
+        from: &str,
+        side: edges::Side,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         cx.notify();
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
-            return;
+            return false;
         };
         let (x, y) = local(at, bounds);
         let label = self.label_line(camera, cx);
         let Some((to, to_side)) = target(&self.file.cards, camera, label, from, x, y) else {
-            return;
+            return false;
         };
         let mut made = None;
         let done = self.edit(
@@ -5431,6 +5498,7 @@ impl CanvasView {
             self.edits.edge = made;
             self.save(cx);
         }
+        done
     }
 
     /// The edge selected given a colour of the presets (`1` to `6`), or none; written.
@@ -6381,29 +6449,37 @@ impl CanvasView {
     /// Files dropped from outside the window (the file manager): each image a file card where it
     /// was dropped; what is not one said.
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        self.drop_files(paths.paths(), false, window, cx);
+        let at = self.pointed(window);
+        self.drop_files(paths.paths(), false, at, cx);
     }
 
     /// A file dragged from the tree: an image as one dropped from outside the window is, any
     /// other file a file card, as Obsidian makes one.
     fn dropped_from_tree(&mut self, file: &TreeFile, window: &mut Window, cx: &mut Context<Self>) {
         file.take();
-        self.drop_files(std::slice::from_ref(&file.path), true, window, cx);
+        let at = self.pointed(window);
+        self.drop_files(std::slice::from_ref(&file.path), true, at, cx);
     }
 
-    /// `paths` dropped where the pointer is: the images' sizes read off the main thread, then each
-    /// a file card there; with `any`, each other file a file card too, else said left out.
+    /// The canvas's point under the pointer, once the board is laid out.
+    fn pointed(&self, window: &Window) -> Option<(f32, f32)> {
+        let (camera, bounds) = (self.camera?, self.bounds?);
+        Some(drop_point(camera, bounds, window.mouse_position()))
+    }
+
+    /// `paths` dropped at the canvas's point `at`: the images' sizes read off the main thread,
+    /// then each a file card there; with `any`, each other file a file card too, else said left
+    /// out.
     fn drop_files(
         &mut self,
         paths: &[PathBuf],
         any: bool,
-        window: &mut Window,
+        at: Option<(f32, f32)>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+        let Some(at) = at else {
             return;
         };
-        let at = drop_point(camera, bounds, window.mouse_position());
         let (images, mut others): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
@@ -6927,6 +7003,222 @@ fn minimap_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
         )
 }
 
+/// The toolbar ([`toolbar`]): the tool chosen, its press on the board, its actions.
+impl CanvasView {
+    /// The bar, at the foot of the board laid out at `bounds`, above the minimap when it is
+    /// shown (`mapped`) and the board too narrow for both side by side.
+    fn toolbar(&self, bounds: Bounds<Pixels>, mapped: bool, cx: &mut Context<Self>) -> AnyElement {
+        let edits = &self.edits;
+        let can = Can::new(edits.board.as_ref(), &edits.selected, edits.edge.as_deref());
+        let bottom = toolbar::bottom(f32::from(bounds.size.width), mapped);
+        toolbar::bar(self.tools, can, bottom, cx)
+    }
+
+    /// The frame of the group being drawn, once the pointer went past [`SLOP`].
+    fn framing(&self, p: &Palette) -> Option<AnyElement> {
+        match &self.edits.held {
+            Some(Held::Framing {
+                from,
+                at,
+                going: true,
+            }) => Some(toolbar::frame(*from, *at, crate::kit::link(p))),
+            _ => None,
+        }
+    }
+
+    /// A button of the bar pressed: its tool chosen, the image's file chooser opened; or its
+    /// action done, as its key does. What was typed is written first.
+    pub(crate) fn press_bar(&mut self, press: Press, cx: &mut Context<Self>) {
+        if self.edits.held.is_some() {
+            return;
+        }
+        self.stop_typing(cx);
+        match press {
+            Press::Tool(tool) => {
+                // Its chooser is open already when it is the tool chosen.
+                let pick = tool == Tool::Image && self.tools.chosen() != Tool::Image;
+                let mut tools = self.tools;
+                tools.press(press);
+                self.set_tools(tools, cx);
+                if pick {
+                    self.pick_image(cx);
+                }
+            }
+            Press::Act(Act::Undo) => self.undo(false, cx),
+            Press::Act(Act::Redo) => self.undo(true, cx),
+            Press::Act(Act::Delete) => self.delete(cx),
+            // Not in Rature yet: its button is greyed.
+            Press::Act(Act::Duplicate) => {}
+        }
+    }
+
+    /// What the tool chosen makes was made ([`Tools::made`]).
+    fn made(&mut self, cx: &mut Context<Self>) {
+        let mut tools = self.tools;
+        tools.made();
+        self.set_tools(tools, cx);
+    }
+
+    /// A press on the board, Space not held, with a tool that takes it: the hand pans from
+    /// there, the text tool puts a card down there and types in it, the edge's starts an edge
+    /// from the card pressed, the group's frames a group. False for the selection, the pen and
+    /// the image (the selection's while its chooser is open).
+    fn press_tool(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tool = self.tools.chosen();
+        if matches!(tool, Tool::Select | Tool::Pen | Tool::Image) {
+            return false;
+        }
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return false;
+        };
+        self.stop_typing(cx);
+        // What a press before still held is let go, never written by this one's release.
+        self.edits.click = None;
+        self.edits.held = None;
+        self.pointer = None;
+        let at = event.position;
+        let (x, y) = local(at, bounds);
+        match tool {
+            Tool::Hand => self.panning = Some(at),
+            Tool::Text => {
+                let (x, y) = camera.to_canvas(x, y);
+                self.make_card(x, y, window, cx);
+                if self.typing() {
+                    self.made(cx);
+                }
+                // The page, which holds the keys otherwise, would take them back on this press.
+                window.prevent_default();
+            }
+            Tool::Link => {
+                let label = self.label_line(camera, cx);
+                if let Some((id, side)) = link_from(&self.file.cards, camera, label, x, y) {
+                    self.edits.held = Some(Held::Linking {
+                        from: at,
+                        id,
+                        side,
+                        at,
+                        going: false,
+                    });
+                }
+            }
+            Tool::Group => {
+                self.edits.held = Some(Held::Framing {
+                    from: at,
+                    at,
+                    going: false,
+                });
+            }
+            Tool::Select | Tool::Pen | Tool::Image => {}
+        }
+        cx.notify();
+        true
+    }
+
+    /// A group framed from `from` to `to`, in the window ([`toolbar::framed`]): made under every
+    /// card, selected and written; the selection chosen again.
+    fn frame_group(&mut self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return;
+        };
+        let corner = |at: Point<Pixels>| {
+            let (x, y) = local(at, bounds);
+            camera.to_canvas(x, y)
+        };
+        let (from, to) = (corner(from), corner(to));
+        let mut made = None;
+        let done = self.edit(
+            |canvas| {
+                let op = toolbar::framed(canvas, from, to);
+                if let Some(Op::AddNode { node, .. }) = &op {
+                    made = node.id().map(str::to_string);
+                }
+                op.into_iter().collect()
+            },
+            cx,
+        );
+        if done {
+            self.edits.selected = made.into_iter().collect();
+            self.edits.edge = None;
+            self.show_texts(cx);
+            self.save(cx);
+            self.made(cx);
+        }
+    }
+
+    /// The image tool: the desktop's file chooser (the XDG portal), which the window waits for
+    /// off its thread.
+    fn pick_image(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let (paths, failed) = match chosen.await {
+                Ok(Ok(paths)) => (paths.unwrap_or_default(), None),
+                Ok(Err(error)) => (Vec::new(), Some(error.to_string())),
+                Err(_) => (Vec::new(), None),
+            };
+            this.update(cx, |this, cx| this.image_picked(paths, failed, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The image chosen (`paths`; none when the chooser was closed, or `failed`), put down at
+    /// the middle of the view as one dropped there is, read off the main thread; the selection
+    /// chosen again, unless another tool was meanwhile.
+    fn image_picked(
+        &mut self,
+        paths: Vec<PathBuf>,
+        failed: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tools.chosen() == Tool::Image {
+            self.made(cx);
+        }
+        if let Some(why) = failed {
+            toast(
+                Toast::failure(format!("The file chooser did not open: {why}")),
+                cx,
+            );
+        }
+        let middle = match (self.camera, self.bounds) {
+            (Some(camera), Some(bounds)) => Some(camera.to_canvas(
+                f32::from(bounds.size.width) / 2.,
+                f32::from(bounds.size.height) / 2.,
+            )),
+            _ => None,
+        };
+        self.drop_files(&paths, false, middle, cx);
+    }
+}
+
+/// The card a press with the edge's tool at the board's point (`x`, `y`) draws an edge from (a
+/// card, a group's label or its background), and its side nearest the pointer.
+fn link_from(
+    cards: &[Card],
+    camera: Camera,
+    label: f32,
+    x: f32,
+    y: f32,
+) -> Option<(String, edges::Side)> {
+    let id = match hit(cards, camera, label, None, x, y) {
+        Hit::Card(id) | Hit::Group(id) => id,
+        Hit::Handle(..) | Hit::Empty => return None,
+    };
+    let card = cards.iter().find(|card| card.id == id)?;
+    let (at_x, at_y) = camera.to_canvas(x, y);
+    let side = edges::nearest(edge_rect(card.area), edges::Point::new(at_x, at_y));
+    Some((id, side))
+}
+
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = timing::on().then(Instant::now);
@@ -6998,9 +7290,10 @@ impl Render for CanvasView {
             .when(self.panning.is_some(), |d| {
                 d.cursor(CursorStyle::ClosedHand)
             })
-            .when(self.space && self.panning.is_none(), |d| {
-                d.cursor(CursorStyle::OpenHand)
-            })
+            .when(
+                (self.space || self.tools.chosen() == Tool::Hand) && self.panning.is_none(),
+                |d| d.cursor(CursorStyle::OpenHand),
+            )
             .when_some(self.held_cursor(), |d, cursor| d.cursor(cursor))
             .child(tracker);
         let now = cx.background_executor().now();
@@ -7023,6 +7316,7 @@ impl Render for CanvasView {
         );
         let detail = Detail::at(camera.zoom, self.gesturing);
         let minimap = self.minimap_layer(camera, bounds, &p, cx);
+        let mapped = minimap.is_some();
         if self.slide(cx.background_executor().now()) {
             window.request_animation_frame();
         }
@@ -7136,6 +7430,8 @@ impl Render for CanvasView {
         board = board.children(self.edge_tools(camera, &p, cx));
         board = board.children(self.pen.tools(&p, cx));
         board = board.children(minimap);
+        board = board.children(self.framing(&p));
+        board = board.child(self.toolbar(bounds, mapped, cx));
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
             let sketches = self.sketches.clone();
@@ -9787,6 +10083,140 @@ mod pen_tests {
             Canvas::read(CARD).write().unwrap()
         );
         let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::{Camera, CanvasFile, Hit, hit, link_from, linking, new_card, target, write_now};
+    use crate::canvas::{Canvas, NodeKind};
+    use crate::canvas_board::{Board, Saved};
+    use crate::canvas_edges::Side;
+    use crate::canvas_ops::Op;
+    use crate::canvas_toolbar::{Press, Tool, Tools, framed};
+    use std::fs;
+
+    /// Cards `a` and `b` side by side.
+    const TWO: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":400,"y":0,"width":200,"height":100}
+    ],"edges":[]}"##;
+
+    const CAMERA: Camera = Camera {
+        x: -100.,
+        y: -100.,
+        zoom: 1.,
+    };
+
+    /// What `tool` makes (`make`, against the canvas being edited), done on a board of `TWO`:
+    /// one operation, written once, after which the selection is chosen again; undone by one
+    /// `Ctrl-z`, the file is as it was. The file as it was once written.
+    fn made_once(name: &str, tool: Tool, make: impl FnOnce(&Canvas) -> Option<Op>) -> Canvas {
+        let folder =
+            std::env::temp_dir().join(format!("rature-toolbar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, TWO).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let mut tools = Tools::default();
+        tools.press(Press::Tool(tool));
+        board.edit(make(board.canvas()).expect("made"));
+        assert_eq!(board.pending().len(), 1, "one operation");
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        assert!(write_now(&mut board).is_none(), "written once");
+        tools.made();
+        assert_eq!(tools.chosen(), Tool::Select);
+        let done = on_disk();
+        assert_ne!(done, Canvas::read(TWO));
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk(), Canvas::read(TWO));
+        assert!(!board.can_undo(), "one Ctrl-z");
+        let _ = fs::remove_dir_all(&folder);
+        done
+    }
+
+    #[test]
+    fn a_text_card_made_with_its_tool_is_written_once_and_undone() {
+        let mut id = String::new();
+        let done = made_once("text", Tool::Text, |canvas| {
+            let node = new_card(canvas, 700., 550.);
+            id = node.id().unwrap().to_string();
+            Some(Op::add_node(node))
+        });
+        let node = done.node(&id).unwrap();
+        assert_eq!(node.kind(), Some(NodeKind::Text));
+        assert_eq!(node.text(), Some(""));
+    }
+
+    #[test]
+    fn an_edge_made_with_its_tool_is_written_once_and_undone() {
+        let file = CanvasFile::read(TWO, "#000000", None).unwrap();
+        let screen = |x: f32, y: f32| CAMERA.to_screen(x, y);
+        // Pressed anywhere on a card: from its side nearest the pointer.
+        let (x, y) = screen(190., 50.);
+        let (from, side) = link_from(&file.cards, CAMERA, 0., x, y).unwrap();
+        assert_eq!((from.as_str(), side), ("a", Side::Right));
+        let (x, y) = screen(100., 10.);
+        assert_eq!(
+            link_from(&file.cards, CAMERA, 0., x, y),
+            Some(("a".into(), Side::Top))
+        );
+        // Pressed where no card is: nothing to draw from.
+        let (x, y) = screen(300., 50.);
+        assert_eq!(link_from(&file.cards, CAMERA, 0., x, y), None);
+        // Let go on b, near its left side.
+        let (x, y) = screen(420., 50.);
+        let (to, to_side) = target(&file.cards, CAMERA, 0., &from, x, y).unwrap();
+        assert_eq!((to.as_str(), to_side), ("b", Side::Left));
+        let done = made_once("edge", Tool::Link, |canvas| {
+            linking(canvas, &from, side, &to, to_side)
+        });
+        let edge = &done.edges()[0];
+        assert_eq!(edge.source_node(), Some("a"));
+        assert_eq!(edge.target_node(), Some("b"));
+        assert_eq!(edge.fields()["fromSide"], "right");
+        assert_eq!(edge.fields()["toSide"], "left");
+    }
+
+    #[test]
+    fn a_group_framed_with_its_tool_is_written_once_under_the_cards_and_undone() {
+        let done = made_once("group", Tool::Group, |canvas| {
+            framed(canvas, (650.4, 130.), (-20., -20.2))
+        });
+        // Framed from either corner, rounded, below the cards it holds.
+        let group = &done.nodes()[0];
+        assert_eq!(group.kind(), Some(NodeKind::Group));
+        let keys: Vec<&str> = group.fields().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "type", "x", "y", "width", "height"]);
+        let rect = group.rect().unwrap();
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (-20., -20., 670., 150.)
+        );
+        // On the board, a press inside it, off the cards, finds its background.
+        let file = CanvasFile::read(&done.write().unwrap(), "#000000", None).unwrap();
+        let (x, y) = CAMERA.to_screen(300., 50.);
+        let id = group.id().unwrap().to_string();
+        assert_eq!(hit(&file.cards, CAMERA, 0., None, x, y), Hit::Group(id));
+        // A drag shorter than a side gives it its smallest one, from where it started.
+        let canvas = Canvas::read(TWO);
+        let small = |from, to| match framed(&canvas, from, to) {
+            Some(Op::AddNode { node, .. }) => node.rect().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let rect = small((100., 100.), (105., 98.));
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (100., 60., 40., 40.)
+        );
+        // Never a group out of a number's reach.
+        assert!(framed(&canvas, (f32::NAN, 0.), (10., 10.)).is_none());
+        assert!(framed(&canvas, (0., 0.), (f32::INFINITY, 10.)).is_none());
+        assert!(framed(&canvas, (0., 0.), (2e9, 10.)).is_none());
     }
 }
 

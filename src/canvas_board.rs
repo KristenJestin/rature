@@ -191,6 +191,16 @@ impl Board {
         }
     }
 
+    /// Whether there is an action to undo, and one undone to do again: the toolbar's buttons
+    /// are greyed otherwise.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Undoes the last action; false when there is none.
     pub fn undo(&mut self) -> bool {
         let Some(action) = self.undo.pop() else {
