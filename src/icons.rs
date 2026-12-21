@@ -38,6 +38,12 @@ pub const GROUP: Icon = Icon::Lucide("square-dashed");
 pub const UNDO: Icon = Icon::Lucide("undo-2");
 pub const REDO: Icon = Icon::Lucide("redo-2");
 pub const DUPLICATE: Icon = Icon::Lucide("copy-plus");
+/// The settings' sections, and a setting's way back to its default.
+pub const LOOK: Icon = Icon::Lucide("palette");
+pub const LAYOUT: Icon = Icon::Lucide("panel-left");
+pub const READING: Icon = Icon::Lucide("book-open");
+pub const CANVAS: Icon = Icon::Lucide("workflow");
+pub const RESET: Icon = Icon::Lucide("rotate-ccw");
 /// After a link that leaves Rature: the kit's arrow out of a box.
 pub const EXTERNAL: Icon = Icon::OpenInEditor;
 
@@ -73,7 +79,12 @@ gpui_kit::assets::icon_assets!(
         SquareDashed,
         Undo2,
         Redo2,
-        CopyPlus
+        CopyPlus,
+        Palette,
+        PanelLeft,
+        BookOpen,
+        Workflow,
+        RotateCcw
     ]
 );
 
@@ -133,6 +144,11 @@ mod tests {
             UNDO,
             REDO,
             DUPLICATE,
+            LOOK,
+            LAYOUT,
+            READING,
+            CANVAS,
+            RESET,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }
