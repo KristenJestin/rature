@@ -153,9 +153,8 @@ impl Drawing {
     }
 
     /// The stroke it makes, with a new id of `canvas`, in `color` (a preset); none without a
-    /// point. Of a long drag, [`pen::MOST`] points taken evenly, its ends kept, as many as
-    /// `rature canvas` is to take (#82): the stroke the file holds is drawn as it was while the
-    /// pen moved.
+    /// point. Of a long drag, [`pen::MOST`] points taken evenly, its ends kept, the most
+    /// `rature canvas` takes: the stroke the file holds is drawn as it was while the pen moved.
     pub fn stroke(&self, canvas: &Canvas, color: Option<u8>) -> Option<Stroke> {
         if self.points.is_empty() {
             return None;
