@@ -105,7 +105,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it, and the pointer turns
   to a hand over a link only while `Ctrl` is held. Over an image it is an arrow, a hand with
-  `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. Outside Rature, only
+  `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. On a canvas, a card's
+  text and a file card's preview do the same, a plain click selecting the card: a `Ctrl`-click
+  on a link of the preview follows it, beside one it opens the card's file. Outside Rature, only
   `http`, `https` and `mailto` links open.
 - A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
   not) shows an arrow out of a box after its text, which goes to the next line with its last
