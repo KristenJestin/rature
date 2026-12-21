@@ -110,7 +110,8 @@ Operations, each a JSON object with "op":
 
 "ref" names what an operation adds, for the operations after it ("id", "from", "to", "near").
 null removes an optional field (color, label, subpath, rature-caption, sides, ends); "" removes
-a caption too. A colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or "#RRGGBB".
+a file card's caption too, whatever its file (rature-caption is refused on any other card). A
+colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or "#RRGGBB".
 Positions and sizes are canvas pixels, y growing downwards.
 
 Examples:

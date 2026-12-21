@@ -347,9 +347,11 @@ An image card may have a caption: one line under the image, small, centred, in t
 colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
 `"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
 show. Only a file card whose file is a png, jpeg or svg image, by its name, takes one:
-`rature canvas edit` refuses it on any other card, and removes it from any card with `""` or
-`null`. Spaces and line breaks in it show as one space, and no more than its first 200
-characters are drawn.
+`rature canvas edit` refuses to give it to any other card. It removes it with `""` or `null` from
+a file card, whatever its file, and refuses to name it on a text, link or group card. Spaces and
+line breaks in it show as one space, and no more than its first 200 characters are drawn. Typed
+on the board, it is one line, cut at the card's width; line breaks it already has are kept,
+unseen, and a caption longer than 4096 bytes is not typed there.
 
 ## Where it keeps things
 
