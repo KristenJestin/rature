@@ -300,6 +300,7 @@ fn the_help_shows_every_operation_with_an_example() {
             "delete_edge",
             "to_front",
             "to_back",
+            "set_style",
             "add_stroke",
             "move_stroke",
             "delete_stroke",
@@ -1994,6 +1995,158 @@ fn window_an_edge_deleted_delete_edge() {
     let canvas = place.canvas("a.canvas");
     assert_eq!(ids(&canvas["edges"]), ["af"]);
     assert_eq!(ids(&canvas["nodes"]), ["a", "f", "g"]);
+}
+
+#[test]
+fn window_w_on_cards_a_group_or_an_edge_set_style() {
+    let place = Place::new("window-style");
+    place.write("work/a.canvas", THREE);
+    let styles = |place: &Place| {
+        let canvas = place.canvas("a.canvas");
+        [
+            by_id(&canvas["nodes"], "a")["rature-style"].clone(),
+            by_id(&canvas["nodes"], "g")["rature-style"].clone(),
+            by_id(&canvas["edges"], "af")["rature-style"].clone(),
+        ]
+    };
+    let draw = json!("draw");
+    // Drawn by hand, ruled, then the canvas's own again: the field removed.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "set_style", "ids": ["a", "g", "af"], "style": "draw"}]),
+    );
+    assert_eq!(output["changed"], json!(["a", "g", "af"]));
+    assert_eq!(styles(&place), [draw.clone(), draw.clone(), draw]);
+    // `read` gives it, as any field.
+    let read = place.read("a.canvas", &["--ids", "a,af"]);
+    assert_eq!(read["nodes"][0]["rature-style"], "draw");
+    assert_eq!(read["edges"][0]["rature-style"], "draw");
+    let clean = json!("clean");
+    place.edit(
+        "a.canvas",
+        json!([{"op": "set_style", "ids": ["a", "g", "af"], "style": "clean"}]),
+    );
+    assert_eq!(styles(&place), [clean.clone(), clean.clone(), clean]);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "set_style", "ids": ["a", "g", "af"], "style": null}]),
+    );
+    assert_eq!(output["changed"], json!(["a", "g", "af"]));
+    assert_eq!(styles(&place), [Value::Null, Value::Null, Value::Null]);
+    let canvas = place.canvas("a.canvas");
+    assert!(by_id(&canvas["nodes"], "a").get("rature-style").is_none());
+    // Removed where it is not: nothing changes.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "set_style", "ids": ["a"], "style": null}]),
+    );
+    assert_eq!(output["changed"], json!([]));
+    // A card added by the call, by its ref.
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_node", "ref": "new", "type": "text", "text": "x"},
+            {"op": "set_style", "ids": ["new"], "style": "draw"}
+        ]),
+    );
+    let new = created(&output, "new");
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["nodes"], new)["rature-style"],
+        "draw"
+    );
+}
+
+#[test]
+fn set_style_refuses_an_unknown_id_or_value_and_writes_nothing() {
+    let place = Place::new("style-refused");
+    place.write("work/a.canvas", THREE);
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "set_style", "ids": ["a", "zzz"], "style": "draw"}]),
+        "not_found",
+    );
+    assert!(text.starts_with("ops[0] (set_style): "), "{text}");
+    assert!(text.contains("zzz"), "{text}");
+    assert!(text.contains("Nothing was applied"), "{text}");
+    for (ops, says) in [
+        (
+            json!([{"op": "set_style", "ids": ["a"], "style": "wavy"}]),
+            "`style` must be one of draw, clean",
+        ),
+        (
+            json!([{"op": "set_style", "ids": ["a"]}]),
+            "`style` is required",
+        ),
+        (
+            json!([{"op": "set_style", "ids": [], "style": "draw"}]),
+            "`ids` must hold at least one",
+        ),
+        (
+            json!([{"op": "set_style", "ids": "a", "style": "draw"}]),
+            "`ids` must be an array",
+        ),
+        (
+            json!([{"op": "set_style", "ids": ["a", 1], "style": "draw"}]),
+            "`ids` must be an array",
+        ),
+        (
+            json!([{"op": "set_style", "style": "draw"}]),
+            "`ids` is required",
+        ),
+        (
+            json!([{"op": "set_style", "id": "a", "ids": ["a"], "style": "draw"}]),
+            "`id` is not a field of set_style",
+        ),
+    ] {
+        let text = place.edit_refused("a.canvas", ops.clone(), "invalid");
+        assert!(text.contains(says), "{ops}: {text}");
+    }
+    // Stale.
+    let revision = place.read("a.canvas", &[])["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "a", "x": 1}]),
+    );
+    let before = fs::read(place.work().join("a.canvas")).unwrap();
+    let op = json!([{"op": "set_style", "ids": ["a"], "style": "draw"}]).to_string();
+    place.failed(
+        &["edit", "a.canvas", &op, "--if-revision", &revision],
+        "",
+        "stale",
+    );
+    assert_eq!(fs::read(place.work().join("a.canvas")).unwrap(), before);
+}
+
+#[test]
+fn a_change_that_is_no_style_keeps_the_style_field_as_it_is() {
+    let place = Place::new("style-kept");
+    place.write(
+        "work/a.canvas",
+        r#"{"nodes":[{"id":"a","type":"text","text":"A","rature-style":"draw","x":0,"y":0,"width":250,"height":60},{"id":"b","type":"text","text":"B","rature-style":"wavy","x":300,"y":0,"width":250,"height":60}],"edges":[{"id":"ab","fromNode":"a","toNode":"b","rature-style":2}]}"#,
+    );
+    place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "a", "x": 10, "text": "A2"},
+            {"op": "update_node", "id": "b", "color": "2"},
+            {"op": "update_edge", "id": "ab", "label": "to"},
+            {"op": "to_front", "id": "a"}
+        ]),
+    );
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(by_id(&canvas["nodes"], "a")["rature-style"], "draw");
+    // A value Rature does not know, kept as it is.
+    assert_eq!(by_id(&canvas["nodes"], "b")["rature-style"], "wavy");
+    assert_eq!(by_id(&canvas["edges"], "ab")["rature-style"], 2);
+    // In its place among the fields.
+    let text = fs::read_to_string(place.work().join("a.canvas")).unwrap();
+    assert!(
+        text.contains(r#""text":"B","rature-style":"wavy","x":300"#),
+        "{text}"
+    );
 }
 
 #[test]

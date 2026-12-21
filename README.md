@@ -318,6 +318,8 @@ as they are when it changes anything else.
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
+| `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
+| `W` | give their outline back to the canvas's setting |
 | `]c` `[c` | next, previous change, or card just written from outside |
 | `o` | show or hide the minimap; in it, a click or a drag moves the view |
 | `Ctrl-f`, `Enter`, `n` `N`, `Esc` | find a card, frame the first one found, the next and previous, clear |
@@ -368,7 +370,12 @@ hand: a small wobble along each side, corners that do not quite meet, an edge's 
 arrows wobbling likewise; so are the green and yellow outlines and the ghosts of what changed
 (the light of cards an outside write just touched stays ruled). Each keeps its own outline, the
 same at every frame. A card or an edge may choose for itself with a field of its own in the canvas,
-`"rature-style": "draw"` or `"clean"`, which Obsidian keeps as it is.
+`"rature-style": "draw"` or `"clean"`, which Obsidian keeps as it is. `w` on a canvas sets it on
+the cards (groups too) or the edge selected, drawn and clean in turn, the first press giving
+the other style than the one seen; `W` removes it, giving them back to the setting. Each press
+is one change, undone by `Ctrl-z`. `rature canvas edit` sets or removes it with `set_style`,
+and `rature canvas read` shows it. Another value of the field is drawn as the setting says, and
+kept by any other change; `w` replaces it, `W` removes it.
 
 An image card may have a caption: one line under the image, small, centred, in the card's
 colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,

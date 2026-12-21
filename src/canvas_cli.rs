@@ -110,6 +110,13 @@ Operations, each a JSON object with "op":
       {"op":"to_front","id":"6f0c2a91d4e83b57"}
       {"op":"to_back","id":"0d9e17a2c5b64f38"}
 
+  set_style {ids, style}
+    The outline of nodes and edges (by id or ref, together): "draw" drawn by hand, "clean"
+    ruled, null back to the canvas's own (canvas_style in the config). It is their
+    "rature-style" field, which Obsidian keeps; another change leaves it as it is.
+      {"op":"set_style","ids":["6f0c2a91d4e83b57","a41c7e09b2d5f866"],"style":"draw"}
+      {"op":"set_style","ids":["0d9e17a2c5b64f38"],"style":null}
+
   add_stroke {points, x?, y?, size?, color?, ref?}
     A stroke of the pen through "points", [[x, y], ...], 1 to 4096 of them: on the canvas, or
     from "x" and "y" when both are given. Kept as the window keeps a stroke drawn: from its
@@ -125,11 +132,11 @@ Operations, each a JSON object with "op":
   delete_stroke {id}
       {"op":"delete_stroke","id":"b72e05c9a1d4f638"}
 
-"ref" names what an operation adds, for the operations after it ("id", "from", "to", "near").
-null removes an optional field (color, label, subpath, rature-caption, sides, ends); "" removes
-a file card's caption too, whatever its file (rature-caption is refused on any other card). A
-colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or "#RRGGBB".
-Positions and sizes are canvas pixels, y growing downwards.
+"ref" names what an operation adds, for the operations after it ("id", "ids", "from", "to",
+"near"). null removes an optional field (color, label, subpath, rature-caption, sides, ends,
+style); "" removes a file card's caption too, whatever its file (rature-caption is refused on
+any other card). A colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or
+"#RRGGBB". Positions and sizes are canvas pixels, y growing downwards.
 
 Examples:
   rature canvas read plan.canvas --ids 6f0c2a91d4e83b57 --summary

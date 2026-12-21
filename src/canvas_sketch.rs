@@ -44,6 +44,30 @@ impl Style {
             _ => None,
         }
     }
+
+    /// The value of [`FIELD`] that chooses this style.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Draw => "draw",
+        }
+    }
+
+    /// The other style.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Clean => Self::Draw,
+            Self::Draw => Self::Clean,
+        }
+    }
+
+    /// The style the board's `w` gives what has `own` (none: no field of its own, or one Rature
+    /// does not know) on a canvas drawn `configured`: the other style than the one seen, so
+    /// that each press changes what is seen. Drawn and clean in turn, never back to none: that
+    /// is `Shift-w`'s, which removes the field.
+    pub fn toggled(own: Option<Self>, configured: Self) -> Self {
+        own.unwrap_or(configured).other()
+    }
 }
 
 /// A point on screen.
@@ -598,6 +622,25 @@ mod tests {
         // The same key dashed is another shape.
         let key = Key::card(ID, 250., 140., 2., 0);
         assert_ne!(key.clone().dashed(), key);
+    }
+
+    #[test]
+    fn the_style_key_gives_the_other_style_than_the_one_seen() {
+        use Style::{Clean, Draw};
+        assert_eq!(Clean.other(), Draw);
+        assert_eq!(Draw.other(), Clean);
+        for configured in [Clean, Draw] {
+            // No style of its own: the other than the canvas's, so that the first press shows.
+            assert_eq!(Style::toggled(None, configured), configured.other());
+            // Its own: drawn and clean in turn, whatever the canvas's, never back to none.
+            assert_eq!(Style::toggled(Some(Draw), configured), Clean);
+            assert_eq!(Style::toggled(Some(Clean), configured), Draw);
+        }
+        assert_eq!(Draw.name(), "draw");
+        assert_eq!(Clean.name(), "clean");
+        for style in [Clean, Draw] {
+            assert_eq!(Style::of(Some(style.name())), Some(style));
+        }
     }
 
     #[test]
