@@ -652,14 +652,13 @@ impl LiveBlock {
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
-        let at = self.layout.as_ref().map_or(0, |layout| {
-            from_shown(
+        self.layout.as_ref().map_or(0, |layout| {
+            source_at(
+                &self.text,
                 &self.hidden,
-                layout.index_for_position(position).unwrap_or_else(|ix| ix),
+                layout.index_for_position(position),
             )
-        });
-        // The layout and its hidden marks can be a frame older than the text.
-        floor_char(&self.text, at)
+        })
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,10 +1043,16 @@ impl Render for LiveBlock {
         let line_top = self.goal.map(|goal| goal.y);
         let placing = self.pending.is_some();
         let whole = self.whole;
+        let (source, hidden) = (self.text.clone(), self.hidden.clone());
+        let link_layout = layout.clone();
+        // A plain click places the caret, on a link as anywhere: the hand only with Ctrl held,
+        // and where `mouse_down` follows one, the nearest character beside the text included.
+        let over =
+            move |position| over_link(&source, &hidden, link_layout.index_for_position(position));
         div()
             .when(!closing, |d| d.key_context("LiveBlock"))
             .track_focus(&self.focus)
-            .cursor_text()
+            .cursor(crate::render::EDITABLE)
             .on_action(cx.listener(Self::moving(false, Self::left)))
             .on_action(cx.listener(Self::moving(true, Self::right)))
             .on_action(cx.listener(Self::moving(false, Self::up)))
@@ -1125,6 +1130,7 @@ impl Render for LiveBlock {
                 .left_0()
                 .size_full(),
             )
+            .child(crate::render::link_layer(over))
     }
 }
 
@@ -1330,6 +1336,21 @@ fn link_at(text: &str, at: usize) -> Option<String> {
     )
 }
 
+/// The offset of `text` a pointer is at, from the index the layout of what is drawn of it, its
+/// `hidden` marks left out, found there: `Err` the nearest one when the pointer is beside the
+/// text, before a line, past its end or below the last. A press places the caret there, or
+/// follows the link there with Ctrl held, and the cursor shows the hand over the same.
+fn source_at(text: &str, hidden: &[Range<usize>], found: Result<usize, usize>) -> usize {
+    // The layout and its hidden marks can be a frame older than the text.
+    floor_char(text, from_shown(hidden, found.unwrap_or_else(|ix| ix)))
+}
+
+/// Whether the pointer, where the layout found the index `found` of what is drawn of `text`,
+/// is over a link, which a Ctrl-press there follows (`mouse_down`).
+fn over_link(text: &str, hidden: &[Range<usize>], found: Result<usize, usize>) -> bool {
+    link_at(text, source_at(text, hidden, found)).is_some()
+}
+
 fn paint(each: &mut [Look], range: Range<usize>, change: impl Fn(&mut Look)) {
     let end = range.end.min(each.len());
     for look in &mut each[range.start.min(end)..end] {
@@ -1421,9 +1442,12 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Ink, Inks, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks, text_run,
-        to_shown,
+        Ink, Inks, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks,
+        over_link, source_at, text_run, to_shown,
     };
+    use crate::render::{EDITABLE, link_cursor};
+    use gpui_kit::CursorStyle;
+    use std::ops::Range;
 
     fn marked(text: &str) -> String {
         looks(text, &[], &|_| false)
@@ -1486,6 +1510,108 @@ mod tests {
                 assert!(run.underline.is_none(), "{shown:?} in {text}");
             }
         }
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_link_being_edited_only_while_ctrl_is_held() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        // The block's own cursor, unless the link asks for one.
+        let cursor = |over: bool, modifiers| link_cursor(over, modifiers).unwrap_or(EDITABLE);
+        // A paragraph, a heading, a list item's line and a table's cell: each is edited in a
+        // block of its own. A link and a broken one.
+        for text in [
+            "see [here](a.md) and [lost](gone.md)",
+            "## [here](a.md) and [lost](gone.md)",
+            "- [ ] [here](a.md) and **[lost](gone.md)**",
+            "[here](a.md) and [lost](gone.md)",
+        ] {
+            // Away from the caret, the marks hidden.
+            let looks = looks(text, &[], &|link| link == "gone.md");
+            let hidden: Vec<Range<usize>> = looks
+                .iter()
+                .filter(|(_, look)| look.ink == Ink::Mark && look.zone.is_some())
+                .map(|(range, _)| range.clone())
+                .collect();
+            let shown: String = looks
+                .iter()
+                .filter(|(range, _)| !hidden.contains(range))
+                .map(|(range, _)| &text[range.clone()])
+                .collect();
+            for word in ["here", "lost"] {
+                let at = shown.find(word).unwrap() + 1;
+                assert!(over_link(text, &hidden, Ok(at)), "{word} in {text}");
+                let over = over_link(text, &hidden, Ok(at));
+                // A plain click places the caret: the text cursor.
+                assert_eq!(cursor(over, Modifiers::default()), CursorStyle::IBeam);
+                // Ctrl held, a click follows the link: the hand, and the text cursor again
+                // once it is released, the pointer still.
+                assert_eq!(cursor(over, ctrl), CursorStyle::PointingHand, "{text}");
+                assert_eq!(cursor(over, Modifiers::default()), CursorStyle::IBeam);
+            }
+            let at = shown.find("and").unwrap() + 1;
+            assert!(!over_link(text, &hidden, Ok(at)), "{text}");
+            assert_eq!(cursor(false, ctrl), CursorStyle::IBeam);
+        }
+    }
+
+    #[test]
+    fn the_hand_shows_wherever_a_ctrl_press_follows_a_link_beside_the_text_too() {
+        let text = "[here](a.md) and\nmore of [there](b.md)";
+        let looks = looks(text, &[], &|_| false);
+        let hidden: Vec<Range<usize>> = looks
+            .iter()
+            .filter(|(_, look)| look.ink == Ink::Mark && look.zone.is_some())
+            .map(|(range, _)| range.clone())
+            .collect();
+        let shown: String = looks
+            .iter()
+            .filter(|(range, _)| !hidden.contains(range))
+            .map(|(range, _)| &text[range.clone()])
+            .collect();
+        assert_eq!(shown, "here and\nmore of there");
+        // Where each character drawn stands in the source, worked out apart from `from_shown`.
+        let source: Vec<usize> = (0..text.len())
+            .filter(|at| !hidden.iter().any(|range| range.contains(at)))
+            .collect();
+        assert_eq!(source.len(), shown.len());
+        // `mouse_down` follows the link at the character drawn under the pointer (`Ok`) or the
+        // nearest one beside the text (`Err`), the end of the text past the last: the cursor
+        // shows the hand over the same.
+        for ix in 0..shown.len() + 3 {
+            let under = source.get(ix).copied().unwrap_or(text.len());
+            let pressed = link_at(text, under);
+            for found in [Ok(ix), Err(ix)] {
+                assert_eq!(source_at(text, &hidden, found), under, "{found:?}");
+                assert_eq!(
+                    over_link(text, &hidden, found),
+                    pressed.is_some(),
+                    "{found:?}"
+                );
+            }
+        }
+        // Left of the first line, which starts with a link: followed, so the hand.
+        assert_eq!(
+            link_at(text, source_at(text, &hidden, Err(0))),
+            Some("a.md".into())
+        );
+        assert!(over_link(text, &hidden, Err(0)));
+        // Past the end of the first line, after "and": no link pressed, no hand.
+        let end = shown.find('\n').unwrap();
+        assert_eq!(source_at(text, &hidden, Err(end)), text.find('\n').unwrap());
+        assert!(!over_link(text, &hidden, Err(end)));
+        // On the last line, inside "there", found beside the text or on it: b.md.
+        let there = shown.find("there").unwrap() + 2;
+        assert!(over_link(text, &hidden, Err(there)));
+        assert_eq!(
+            link_at(text, source_at(text, &hidden, Err(there))),
+            Some("b.md".into())
+        );
+        // Below the text, far past its end: the end of the text, the caret placed there.
+        assert_eq!(source_at(text, &hidden, Err(shown.len() + 40)), text.len());
+        assert!(!over_link(text, &hidden, Err(shown.len() + 40)));
     }
 
     #[test]

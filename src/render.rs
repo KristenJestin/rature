@@ -29,6 +29,10 @@ use gpui_design_system::{Icon, Palette, icon};
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
 /// asks of it.
 pub trait Host: Sized + 'static {
+    /// Whether a click on a block drawn edits it, the block showing `EDITABLE` (the reader's,
+    /// when its file is edited at all): an image drawn in it shows `IMAGE`, since no text is
+    /// edited there.
+    const CLICK_EDITS: bool = false;
     /// A link was clicked: the click on its block, which comes next, edits the block, or
     /// follows the link with Ctrl held.
     fn link_clicked(&mut self, link: String);
@@ -486,6 +490,118 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
     }
 }
 
+/// The cursor over a block a click edits.
+pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
+
+/// The cursor over an image drawn in a block a click edits, Ctrl not held: a plain click there
+/// does not put the caret where it points, but edits the block with the caret at the end of its
+/// source (`Click::EditImage`). With Ctrl held, the hand (`image_cursor`).
+pub const IMAGE: CursorStyle = CursorStyle::Arrow;
+
+/// The cursor over a block read: `EDITABLE` where a click edits it, the arrow over a file shown
+/// but never edited (text that is not UTF-8), where a click does nothing but follow a link with
+/// Ctrl held.
+pub fn block_cursor(editable: bool) -> CursorStyle {
+    if editable {
+        EDITABLE
+    } else {
+        CursorStyle::Arrow
+    }
+}
+
+/// The cursor over an image drawn: `IMAGE`, and the hand while Ctrl is held when a Ctrl-click
+/// follows it (`follows`), as over a link.
+pub fn image_cursor(follows: bool, modifiers: Modifiers) -> CursorStyle {
+    link_cursor(follows, modifiers).unwrap_or(IMAGE)
+}
+
+/// The cursor over a link, or over an image a Ctrl-click follows: the hand only while Ctrl is
+/// held, since only then does a click follow it. Otherwise none, and the cursor of what holds
+/// the link shows what a plain click does there: `EDITABLE` over a block it edits.
+pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle> {
+    (over_link && modifiers.secondary()).then_some(CursorStyle::PointingHand)
+}
+
+/// Whether the hand shows at a point of a link layer: Ctrl held, the point inside the layer,
+/// and over a link there. `over` is asked only with Ctrl held, so a move without it costs
+/// nothing.
+fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
+    modifiers.secondary() && inside && over()
+}
+
+thread_local! {
+    /// Whether Ctrl was held when a layer that shows the hand was last painted.
+    static PAINTED_CTRL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The window's root hears every change of the modifiers, wherever the focus is: GPUI draws
+/// no frame for one, and the cursor is chosen as a frame is painted. When Ctrl is pressed or
+/// released since the layers were painted, the window is drawn again, and the hand comes or
+/// goes with the pointer still. Shift or Alt alone draw nothing.
+pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
+    if PAINTED_CTRL.get() != event.modifiers.secondary() {
+        window.refresh();
+    }
+}
+
+/// A layer the size of what holds it, laid over links, that shows the hand where `over` says
+/// a point of the window falls on one, only while Ctrl is held (`link_cursor`). The cursor is
+/// chosen as the layer is painted, and GPUI paints nothing for a modifier pressed nor for a
+/// move inside the same hitbox: `modifiers_changed` draws the window again when Ctrl changes,
+/// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
+/// draws nothing.
+pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let modifiers = window.modifiers();
+            let at = window.mouse_position();
+            let shown = hand_at(modifiers, hitbox.bounds.contains(&at), || over(at));
+            PAINTED_CTRL.set(modifiers.secondary());
+            if let Some(cursor) = link_cursor(shown, modifiers) {
+                window.set_cursor_style(cursor, &hitbox);
+            }
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                // Capture: nothing in front stops it.
+                if phase == DispatchPhase::Capture
+                    && hand_at(
+                        event.modifiers,
+                        hitbox.bounds.contains(&event.position),
+                        || over(event.position),
+                    ) != shown
+                {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// A layer the size of an image drawn that shows `image_cursor`, a Ctrl-click on it following
+/// something always: the image's own where the block holding it shows `EDITABLE` (`edits`),
+/// else the cursor of what holds it but the hand while Ctrl is held.
+fn image_layer(edits: bool) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let modifiers = window.modifiers();
+            // Over the whole image, so only Ctrl changes it (`modifiers_changed`).
+            PAINTED_CTRL.set(modifiers.secondary());
+            if edits || modifiers.secondary() {
+                window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// The images a block draws, as they are read, to stand under its source while it is edited:
 /// the page below does not move up when the source takes their place. An image not found is
 /// left out, its address no more than its source says. None when none is left.
@@ -529,9 +645,18 @@ fn image<H: Host>(
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
+    // Not the block's text cursor over the picture; over its address, as over a link's text, it
+    // stays.
+    let layer = if drawn {
+        image_layer(H::CLICK_EDITS).into_any_element()
+    } else {
+        link_layer(|_| true).into_any_element()
+    };
     div()
         .id(ctx.id("image"))
+        .relative()
         .child(shown)
+        .child(layer)
         .on_click(move |_, _, cx| {
             host.update(cx, |this, _| {
                 if drawn {
@@ -740,19 +865,7 @@ fn text_between<H: Host>(ctx: &Ctx<H>, mut text: Vec<Inline>) -> Option<Div> {
 /// edit, it keeps its width to the pixel.
 fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let t = ctx.theme;
-    let mut text = String::new();
-    let mut pieces = Vec::new();
-    for inline in inlines {
-        if let Inline::Text(piece, marks) = inline {
-            let start = text.len();
-            if piece == "\n" {
-                text.push('\n');
-            } else {
-                text.push_str(&piece.replace('\n', " "));
-            }
-            pieces.push((start..text.len(), marks));
-        }
-    }
+    let (text, pieces) = laid_out(inlines);
     let mut each = vec![HighlightStyle::default(); text.len()];
     let mut code = Vec::new();
     let mut links = Vec::new();
@@ -815,13 +928,61 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     }
     let host = ctx.cx.entity().downgrade();
     let (ranges, targets): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-    InteractiveText::new(ctx.id("text"), styled)
-        .on_click(ranges, move |ix, _, cx| {
+    let layout = styled.layout().clone();
+    // Not `InteractiveText`: it shows the hand over its links whatever the modifiers.
+    let link_at = move |ranges: &[Range<usize>], position| {
+        let ix = layout.index_for_position(position).ok()?;
+        link_under(ranges, ix)
+    };
+    let over = {
+        let (ranges, link_at) = (ranges.clone(), link_at.clone());
+        move |position| link_at(&ranges[..], position).is_some()
+    };
+    div()
+        .id(ctx.id("text"))
+        .relative()
+        .child(styled)
+        .child(link_layer(over))
+        .on_click(move |event, _, cx| {
+            // Pressed and released on the same link, as a link's click is.
+            let ClickEvent::Mouse(click) = event else {
+                return;
+            };
+            let Some(ix) = link_at(&ranges[..], click.down.position) else {
+                return;
+            };
+            if link_at(&ranges[..], click.up.position) != Some(ix) {
+                return;
+            }
             // The block's own click edits it, or follows this with Ctrl held.
             let link = targets[ix].to_string();
             host.update(cx, |this, _| this.link_clicked(link)).ok();
         })
         .into_any_element()
+}
+
+/// The text of a paragraph without formulas, as it is laid out, and the range each of its
+/// pieces takes in it, with their marks.
+fn laid_out(inlines: &[Inline]) -> (String, Vec<(Range<usize>, &Marks)>) {
+    let mut text = String::new();
+    let mut pieces = Vec::new();
+    for inline in inlines {
+        if let Inline::Text(piece, marks) = inline {
+            let start = text.len();
+            if piece == "\n" {
+                text.push('\n');
+            } else {
+                text.push_str(&piece.replace('\n', " "));
+            }
+            pieces.push((start..text.len(), marks));
+        }
+    }
+    (text, pieces)
+}
+
+/// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
+fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
+    links.iter().position(|range| range.contains(&ix))
 }
 
 /// Text with formulas: laid out word by word, a formula kept on the line of what follows it.
@@ -913,7 +1074,8 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change) -> Any
         .when(marks.link.is_some(), |d| {
             d.text_color(if marks.broken { t.fail } else { ctx.link })
                 .underline()
-                .cursor_pointer()
+                .relative()
+                .child(link_layer(|_| true))
         })
         .when(change == Change::Inserted, |d| d.bg(t.ok.opacity(0.25)))
         .when(change == Change::Deleted, |d| {
@@ -1302,12 +1464,198 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Click, LINE, REM, click, data_lines, formula_drop, line_height, node_at, one_line,
+        Click, EDITABLE, IMAGE, LINE, REM, block_cursor, click, data_lines, formula_drop, hand_at,
+        image_cursor, laid_out, line_height, link_cursor, link_under, node_at, one_line,
     };
     use crate::config::Config;
+    use crate::document::{Block, Inline, Marks};
     use crate::formats::{Kind, Node, Value};
-    use gpui_kit::{DefiniteLength, px, rems};
+    use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, px, rems};
     use std::collections::HashSet;
+    use std::ops::Range;
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// The cursor shown over a block a click edits, with `modifiers` held, over a link or not:
+    /// the link's own when it asks for one, else the block's.
+    fn shown(over_link: bool, modifiers: Modifiers) -> CursorStyle {
+        link_cursor(over_link, modifiers).unwrap_or(EDITABLE)
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_link_only_while_ctrl_is_held() {
+        // A plain click edits the block, the link's text as the rest: the text cursor.
+        assert_eq!(shown(true, Modifiers::default()), CursorStyle::IBeam);
+        // Ctrl held, a click follows the link: the hand.
+        assert_eq!(shown(true, ctrl()), CursorStyle::PointingHand);
+        // Off the link, Ctrl changes nothing.
+        assert_eq!(shown(false, ctrl()), CursorStyle::IBeam);
+        assert_eq!(shown(false, Modifiers::default()), CursorStyle::IBeam);
+        // Shift or Alt alone follow nothing.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(shown(true, shift), CursorStyle::IBeam);
+        // The pointer still over the link, Ctrl pressed then released: the modifiers alone
+        // change the cursor.
+        let held = [Modifiers::default(), ctrl(), Modifiers::default()];
+        assert_eq!(
+            held.map(|modifiers| shown(true, modifiers)),
+            [
+                CursorStyle::IBeam,
+                CursorStyle::PointingHand,
+                CursorStyle::IBeam
+            ]
+        );
+    }
+
+    #[test]
+    fn a_move_asks_where_the_links_are_only_while_ctrl_is_held() {
+        // Without Ctrl, nothing is asked: a move costs nothing, and draws nothing.
+        let asked = std::cell::Cell::new(0);
+        let over = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        assert!(!hand_at(Modifiers::default(), true, || over(true)));
+        assert_eq!(asked.get(), 0);
+        // Outside the layer, nothing is asked either.
+        assert!(!hand_at(ctrl(), false, || over(true)));
+        assert_eq!(asked.get(), 0);
+        // Ctrl held inside it: the hand over a link, none beside.
+        assert!(hand_at(ctrl(), true, || over(true)));
+        assert!(!hand_at(ctrl(), true, || over(false)));
+        assert_eq!(asked.get(), 2);
+        // A frame painted with the hand on a link: a move off the link, out of the layer, or the
+        // same move with Ctrl released draws again; a move along the link does not.
+        let shown = hand_at(ctrl(), true, || true);
+        assert_ne!(hand_at(ctrl(), true, || false), shown);
+        assert_ne!(hand_at(ctrl(), false, || true), shown);
+        assert_ne!(hand_at(Modifiers::default(), true, || true), shown);
+        assert_eq!(hand_at(ctrl(), true, || true), shown);
+        // Painted without Ctrl, a move with it onto a link draws again.
+        let shown = hand_at(Modifiers::default(), true, || true);
+        assert_ne!(hand_at(ctrl(), true, || true), shown);
+    }
+
+    #[test]
+    fn a_broken_link_shows_the_hand_only_while_ctrl_is_held_too() {
+        let gone = Marks {
+            link: Some("gone.md".into()),
+            broken: true,
+            ..Marks::default()
+        };
+        let inlines = [
+            Inline::Text("See ".into(), Marks::default()),
+            Inline::Text("the plan".into(), gone),
+            Inline::Text(" now.".into(), Marks::default()),
+        ];
+        let (text, pieces) = laid_out(&inlines);
+        assert_eq!(text, "See the plan now.");
+        let links: Vec<_> = pieces
+            .into_iter()
+            .filter(|(_, marks)| marks.link.is_some())
+            .map(|(range, _)| range)
+            .collect();
+        assert_eq!(links.as_slice(), [Range { start: 4, end: 12 }]);
+        assert_eq!(link_under(&links, 6), Some(0));
+        assert_eq!(link_under(&links, 1), None);
+        assert_eq!(link_under(&links, 12), None);
+        let over = link_under(&links, 6).is_some();
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        assert_eq!(shown(over, ctrl()), CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn a_link_in_a_table_cell_read_shows_the_hand_only_while_ctrl_is_held() {
+        let doc = crate::document::parse(
+            "| Where |\n|---|\n| see [the plan](plan.md) |\n",
+            "#000000",
+            None,
+        );
+        let Block::Table(rows) = &doc.blocks[0] else {
+            panic!("not a table")
+        };
+        // A cell is laid out as a paragraph is.
+        let (text, pieces) = laid_out(&rows[1][0]);
+        assert_eq!(text, "see the plan");
+        let links: Vec<_> = pieces
+            .into_iter()
+            .filter(|(_, marks)| marks.link.is_some())
+            .map(|(range, _)| range)
+            .collect();
+        assert_eq!(links.as_slice(), [Range { start: 4, end: 12 }]);
+        let over = link_under(&links, 5).is_some();
+        assert!(over);
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        assert_eq!(shown(over, ctrl()), CursorStyle::PointingHand);
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        let off = link_under(&links, 1).is_some();
+        assert_eq!(shown(off, ctrl()), CursorStyle::IBeam);
+    }
+
+    #[test]
+    fn an_image_shows_the_arrow_and_the_hand_only_while_ctrl_follows_it() {
+        // An image in a link, or alone: a Ctrl-click follows the link, or the image itself.
+        for link in [Some("plan.md"), Some("pump.png")] {
+            let follows = matches!(
+                click(link.map(str::to_string), true, true),
+                Click::Follow(_)
+            );
+            assert!(follows, "{link:?}");
+            // A plain click places no caret in any text: the arrow, not the block's text cursor.
+            assert_eq!(
+                image_cursor(follows, Modifiers::default()),
+                CursorStyle::Arrow
+            );
+            assert_ne!(image_cursor(follows, Modifiers::default()), EDITABLE);
+            assert_eq!(image_cursor(follows, ctrl()), CursorStyle::PointingHand);
+            // Ctrl released, the pointer still: the arrow again.
+            assert_eq!(
+                image_cursor(follows, Modifiers::default()),
+                CursorStyle::Arrow
+            );
+        }
+        // An image a Ctrl-click would not follow: the arrow, Ctrl held or not.
+        let follows = matches!(click(None, true, true), Click::Follow(_));
+        assert!(!follows);
+        assert_eq!(
+            image_cursor(follows, Modifiers::default()),
+            CursorStyle::Arrow
+        );
+        assert_eq!(image_cursor(follows, ctrl()), CursorStyle::Arrow);
+        assert_eq!(IMAGE, CursorStyle::Arrow);
+    }
+
+    #[test]
+    fn a_file_never_edited_shows_the_arrow_over_its_blocks() {
+        // Text that is not UTF-8: shown, but a click edits nothing, so no text cursor.
+        let folder =
+            std::env::temp_dir().join(format!("rature-render-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.md");
+        std::fs::write(&file, b"# Caf\xe9\n\nSee [the plan](plan.md).\n").unwrap();
+        let loaded = crate::formats::load(&file, "#ffffff").unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!loaded.editable);
+        assert_eq!(block_cursor(loaded.editable), CursorStyle::Arrow);
+        assert_eq!(block_cursor(true), EDITABLE);
+        // Its links still followed with Ctrl: the hand then, the arrow without.
+        let over = |modifiers| link_cursor(true, modifiers).unwrap_or(block_cursor(false));
+        assert_eq!(over(Modifiers::default()), CursorStyle::Arrow);
+        assert_eq!(over(ctrl()), CursorStyle::PointingHand);
+        assert_eq!(
+            link_cursor(false, ctrl()).unwrap_or(block_cursor(false)),
+            CursorStyle::Arrow
+        );
+    }
 
     /// The line of 16 px text at `zoom`, where the rem is `rem`.
     fn line_under(zoom: f32, rem: f32) -> f32 {
