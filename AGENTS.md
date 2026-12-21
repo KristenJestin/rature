@@ -119,7 +119,8 @@ Besides `src/`:
   - `screenshots.sh`: the README's images made again from the example, through `capture.sh`;
   - `xkeys.py`: keys typed, clicks, the wheel and drags into `capture.sh`'s nested display;
   - `canvas-gen.sh`: canvases of any number of cards, for measuring the board;
-  - `brand.sh`: the brand's PNGs from its SVGs;
+  - `brand.sh`: the favicon, the marks and the social previews' icon composed from the logo, and
+    the brand's PNGs from its SVGs;
   - `version.sh`, `changelog.sh`, `package.sh`: the version, the notes and the archive of a
     build (`docs/releases.md`);
   - `commit-message.sh`: the Angular convention of "Commits" checked, on a message or a range;
