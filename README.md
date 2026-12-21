@@ -85,6 +85,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   or by clicking it: it shows under the table until clicked again or `Esc`. The line under the
   table gives its rows, its columns and its separator.
 - Code opens in an editor, highlighted by its extension.
+- A file drawn as something else than its text (Markdown, JSON, YAML, CSV, an SVG image, a
+  canvas) also has a raw view: its text exactly as it is written, in the code font, with its own
+  line breaks, wrapped at the window's width, highlighted, to select and copy. `r`, or the button
+  in the bar, switches between the two views, and each file opens in the one it was left in. The
+  raw view is read only, and reads the file within the same bounds. A binary image has none; code,
+  TOML and plain text are shown as their text already.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
 
@@ -207,6 +213,7 @@ opens something else, until they are read again.
 | `o` | outline |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
+| `r` | the file's raw text, or back to the view it is drawn in (a canvas too) |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | quit |
 
@@ -285,16 +292,16 @@ folders folding, fades and slides. Left on, the desktop's wish for reduced motio
 ## Where it keeps things
 
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
-`$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, recent files
-and folders, the files shown last, a snapshot of each file as you last read it, which "what
-changed" compares to, and the drafts of the blank notes not saved yet (`drafts/`, one Markdown
-file each).
+`$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, the files left
+in their raw view, recent files and folders, the files shown last, a snapshot of each file as you
+last read it, which "what changed" compares to, and the drafts of the blank notes not saved yet
+(`drafts/`, one Markdown file each).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
 - It does not grow for ever: snapshots are kept for the 500 most recent files and 90 days at
-  most, reading positions for 1000 files and 90 days. Drafts stay until saved or discarded; an
-  empty one goes.
+  most, reading positions for 1000 files and 90 days, and so are the files left raw. Drafts stay
+  until saved or discarded; an empty one goes, and one is always drawn when it opens.
 - The files shown last are the last 200 files shown and folders opened, however you reached
   them: `f` lists them first, and a blank note's save dialog opens in the folder of the latest.
   A file or folder renamed in the tree is followed; one deleted there is forgotten.
@@ -313,6 +320,9 @@ file each).
 - A CSV file shows its first 100,000 rows, 1,000,000 cells and 256 columns, and 4 KB of each
   cell; the line under the table says what is left out. A quote not closed within 64 KB is read
   as a plain character.
+- A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
+  the folder search does not scroll it, and the drawn view's position stays as it was. It shows
+  no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
 
 ## Development
 
