@@ -26,7 +26,8 @@ pub const FIELD: &str = "rature-caption";
 pub const MOST: usize = 200;
 
 /// How far into a caption its line is looked for, in bytes: a caption of a million spaces
-/// before a word is no caption, rather than a scan of all of it.
+/// before a word is no caption, rather than a scan of all of it. Also the longest caption typed
+/// on the board ([`typable`]).
 pub const LOOKED: usize = 4096;
 
 /// The canvas pixels between a card's bottom and its caption.
@@ -98,6 +99,13 @@ fn joins(c: char) -> bool {
         | '\u{FE20}'..='\u{FE2F}'
         | '\u{1F3FB}'..='\u{1F3FF}'
         | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Whether `caption` may be typed on the board: no longer than [`LOOKED`] bytes. A longer one,
+/// which only a program writes, would be laid out whole in its field at every frame; it is
+/// changed from the command line.
+pub fn typable(caption: &str) -> bool {
+    caption.len() <= LOOKED
 }
 
 /// What is written of a caption typed or given: as it is, or `None`, the field removed, when it
@@ -215,6 +223,16 @@ mod tests {
         assert_eq!(shown(&spaced), None);
         let line = shown(&format!("start{}end", " ".repeat(LOOKED))).unwrap();
         assert_eq!(line, "start…");
+    }
+
+    #[test]
+    fn a_caption_far_too_long_is_not_typed_on_the_board() {
+        assert!(typable(""));
+        assert!(typable("The harbour\nat dawn"));
+        assert!(typable(&"a".repeat(LOOKED)));
+        assert!(!typable(&"a".repeat(LOOKED + 1)));
+        // Counted in bytes, as it is laid out.
+        assert!(!typable(&"é".repeat(LOOKED / 2 + 1)));
     }
 
     #[test]

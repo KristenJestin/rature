@@ -3219,7 +3219,8 @@ impl CanvasView {
     }
 
     /// The caption of the image card `id` typed in, as the canvas being edited has it: empty when
-    /// it has none, the caption made by the first key.
+    /// it has none, the caption made by the first key. One far too long to type is left as it is,
+    /// and said ([`canvas_caption::typable`]).
     fn type_caption(
         &mut self,
         id: String,
@@ -3234,10 +3235,16 @@ impl CanvasView {
         let Some(node) = board.canvas().node(&id) else {
             return;
         };
-        let (text, mark) = (
-            node.caption().unwrap_or_default().to_string(),
-            board.actions(),
-        );
+        let caption = node.caption().unwrap_or_default();
+        if !canvas_caption::typable(caption) {
+            let said = format!(
+                "This caption is too long to type here ({} bytes): change it with `rature canvas edit`",
+                caption.len()
+            );
+            toast(Toast::failure(said), cx);
+            return;
+        }
+        let (text, mark) = (caption.to_string(), board.actions());
         self.start_typing(id, text, caret, Typed::Caption, mark, window, cx);
     }
 
@@ -3644,8 +3651,8 @@ impl CanvasView {
     }
 
     /// The captions under the image cards `shown`, at the full detail only, in their cards' ink,
-    /// cut by GPUI at their width; the one typed in at every detail, as its field. Where each is
-    /// drawn goes to [`CanvasView::captions_drawn`].
+    /// cut by GPUI at their width; the one typed in at every detail, as its field, one line high
+    /// and cut at the same width. Where each is drawn goes to [`CanvasView::captions_drawn`].
     fn captions(
         &self,
         shown: &[&Card],
@@ -3683,9 +3690,13 @@ impl CanvasView {
             let element = match field {
                 Some(typing) => {
                     let typed_at = self.caption_drawn.clone();
-                    // Laid out from its left, as a label's field: its caret is placed so.
+                    // Laid out from its left, as a label's field: its caret is placed so. One
+                    // line, never wrapped, cut at the card's width: a long caption, or one with
+                    // line breaks, lies over no card below; what is past them is kept, unseen.
                     place
-                        .min_h(px(line))
+                        .h(px(line))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_left()
                         .key_context("CanvasCard")
                         .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
