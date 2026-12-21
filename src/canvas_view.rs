@@ -6561,13 +6561,7 @@ impl CanvasView {
             Vec::new()
         };
         if !others.is_empty() {
-            toast(
-                Toast::failure(format!(
-                    "Only a png, jpeg or svg image makes a card here: {} left out",
-                    names(&others)
-                )),
-                cx,
-            );
+            toast(Toast::failure(left_out(&names(&others))), cx);
         }
         if images.is_empty() && files.is_empty() {
             return;
@@ -6749,6 +6743,12 @@ pub fn dropped_cards(
             Node::new_file(&id, file, rect)
         })
         .collect()
+}
+
+/// What is said of the files dropped that make no card, by their `names`: the images that make
+/// one, as [`model::is_card_image`] finds them.
+fn left_out(names: &str) -> String {
+    format!("Only a png, jpeg, gif, webp or svg image makes a card here: {names} left out")
 }
 
 /// The names of `paths`, for a message: the files' own, without their folders.
@@ -8500,6 +8500,18 @@ mod tests {
         assert!(said.contains("too large"), "{said}");
         assert!(said.ends_with("), notes.png"), "{said}");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_dropped_that_makes_no_card_is_said_with_every_image_that_does() {
+        let said = super::left_out("notes.txt");
+        assert!(said.ends_with(": notes.txt left out"), "{said}");
+        // Each image a card draws, named; each named, one that makes a card.
+        for kind in ["png", "jpeg", "gif", "webp", "svg"] {
+            assert!(said.contains(kind), "{kind}: {said}");
+            let file = std::path::PathBuf::from(format!("sky.{kind}"));
+            assert!(crate::canvas::is_card_image(&file), "{kind}");
+        }
     }
 
     #[test]
