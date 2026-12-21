@@ -1032,7 +1032,10 @@ mod tests {
         // Without a window, a guard on the source (#118). One menu for the window: opened from
         // the tree's header or from the content's bar, it lists the same entries, and its keys
         // and its focus are the same (#60).
-        assert_eq!(lines_of(include_str!("workspace.rs"), "OpenMenu::new(").len(), 1);
+        assert_eq!(
+            lines_of(include_str!("workspace.rs"), "OpenMenu::new(").len(),
+            1
+        );
         // Where it stands is decided once, from what the reader is told of the tree, and the
         // tree's header gets it only when the bar does not.
         let told = between("fn tree_changed(", "\n    }\n");
@@ -1089,6 +1092,9 @@ mod tests {
         let add = header.find(".child(self.add.clone())").unwrap();
         assert!(menu < gear && gear < add);
         assert!(header[gear..add].contains("window.dispatch_action(settings_button().1, cx)"));
-        assert_eq!(lines_of(tree, "self.open_menu = "), ["self.open_menu = menu;"]);
+        assert_eq!(
+            lines_of(tree, "self.open_menu = "),
+            ["self.open_menu = menu;"]
+        );
     }
 }
