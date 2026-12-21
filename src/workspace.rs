@@ -769,7 +769,7 @@ impl Workspace {
         let Some(direction) = reader::navigation(event.button) else {
             return;
         };
-        let hidden = self.settings.is_some() || self.start.is_some() || self.launching.is_some();
+        let hidden = self.settings.is_some() || self.start.is_some() || self.launching();
         let covered = self.picker.is_some() || self.discarding.is_some() || self.deleting;
         if hidden || covered {
             return;
