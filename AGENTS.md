@@ -109,7 +109,7 @@ Besides `src/`:
 - `build.rs`: the version `rature --version` prints (`docs/releases.md`, "The version").
 - `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the fonts' licence,
   the Mermaid syntax for highlighting.
-- `packaging/linux/`: the desktop entry and the icon, installed by `install.sh` and packaged by
+- `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
   links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a

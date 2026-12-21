@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Renders the PNGs of assets/brand from its SVGs, and copies the icon to the launcher's icon in
-# packaging/linux. The SVGs hold no text, only outlines, so no font is needed. Needs
+# Renders the PNGs of assets/brand from its SVGs, and copies the icon and its symbolic form to the
+# launcher's icons in packaging/linux. The SVGs hold no text, only outlines, so no font is needed. Needs
 # rsvg-convert (librsvg). The PNGs are committed: run this again after changing an SVG.
 # usage: tools/brand.sh (from anywhere).
 set -euo pipefail
@@ -25,4 +25,7 @@ rsvg-convert -w 512 -h 512 "$brand/mark-on-light.svg" -o "$png/mark-on-light-512
 for name in social-preview social-preview-fr; do
   rsvg-convert -w 1280 -h 640 "$brand/$name.svg" -o "$png/$name.png"
 done
-cp "$brand/icon.svg" "$root/packaging/linux/icons/hicolor/scalable/apps/rature.svg"
+icons=$root/packaging/linux/icons/hicolor
+mkdir -p "$icons/scalable/apps" "$icons/symbolic/apps"
+cp "$brand/icon.svg" "$icons/scalable/apps/rature.svg"
+cp "$brand/icon-symbolic.svg" "$icons/symbolic/apps/rature-symbolic.svg"

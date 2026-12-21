@@ -431,18 +431,19 @@ fn ago(at: u64) -> String {
 
 /// Rature's icon, `assets/brand/icon.svg`: its tile and its ink are put in the theme's colours.
 const ICON: &str = include_str!("../assets/brand/icon.svg");
-const ICON_TILE: &str = r##"<rect width="64" height="64" rx="15" fill="#161412"/>"##;
-const ICON_INK: &str = "#EDE6D8";
+const ICON_TILE: &str = r##"<rect width="256" height="256" rx="56" fill="#E0512F"/>"##;
+const ICON_INK: &str = "#161412";
 
-/// The mark: the R of the icon, in the theme's text colour on a tile of its cards.
+/// The mark: the drawing of the icon, in the theme's text colour on a tile of its cards. The ink
+/// goes first: a theme's cards may be of the ink's own colour.
 fn logo_svg(p: &Palette) -> String {
     let tile = format!(
-        r##"<rect x=".5" y=".5" width="63" height="63" rx="14.5" fill="{}" stroke="{}"/>"##,
+        r##"<rect x="2" y="2" width="252" height="252" rx="54" fill="{}" stroke="{}" stroke-width="4"/>"##,
         hex(p.card),
         hex(p.line2),
     );
-    ICON.replacen(ICON_TILE, &tile, 1)
-        .replace(ICON_INK, &hex(p.text))
+    ICON.replace(ICON_INK, &hex(p.text))
+        .replacen(ICON_TILE, &tile, 1)
 }
 
 impl Render for Start {

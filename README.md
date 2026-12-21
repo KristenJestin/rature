@@ -320,7 +320,7 @@ Requirements:
 
 It downloads the release's archive, checks its SHA-256 sum (a wrong one installs nothing),
 installs it as `~/.local/bin/rature`, with `rt` as a link to it, and adds Rature to the
-application launcher (its desktop entry and icon go to `$XDG_DATA_HOME`). Then it prints
+application launcher (its desktop entry and icons go to `$XDG_DATA_HOME`). Then it prints
 `rature --version`. Run it again to update; a window already open keeps the former version until
 it is closed.
 
