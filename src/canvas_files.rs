@@ -120,9 +120,10 @@ fn invalid(error: String) -> io::Error {
 /// its name, without decoding it: a regular file of at most [`formats::LARGEST`] bytes, opened
 /// without waiting; a png, a jpeg... read from its header and turned as its EXIF orientation
 /// turns it, refused past [`MOST_PIXELS`] a side ([`raster_size`]); anything else read whole as
-/// an SVG, from its `width`, `height` and `viewBox`, parsed but never drawn ([`svg_size`]). An
-/// animated gif's or webp's frames are not counted: [`checked`] alone decodes them. Reads and
-/// parses: call it off the main thread.
+/// an SVG, from its `width`, `height` and `viewBox`, parsed but never drawn ([`svg_size`]). A
+/// gif or a webp is read whole, and refused past the bounds of an animation
+/// ([`animation::check`]): its frames counted from its blocks, never decoded, as [`checked`]
+/// decodes them. Reads and parses: call it off the main thread.
 pub fn picture(path: &Path) -> io::Result<Picture> {
     let file = fsio::open_regular(path)?;
     let too_large = || invalid("it is too large".into());
@@ -131,23 +132,31 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
     }
     let mut bytes = Vec::new();
     (&file).take(HEADER).read_to_end(&mut bytes)?;
+    // The rest of it, read as `checked` reads it: it may have grown since its size was looked at.
+    let whole = |bytes: &mut Vec<u8>| -> io::Result<()> {
+        let more = formats::LARGEST + 1 - bytes.len() as u64;
+        (&file).take(more).read_to_end(bytes)?;
+        if bytes.len() as u64 > formats::LARGEST {
+            return Err(too_large());
+        }
+        Ok(())
+    };
     if let Ok(known) = image::guess_format(&bytes) {
         raster(known)
             .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
         let (width, height) = raster_size(&bytes)?;
+        if matches!(known, image::ImageFormat::Gif | image::ImageFormat::WebP) {
+            whole(&mut bytes)?;
+            animation::check(&bytes, (width, height))?;
+        }
         return Ok(Picture {
             width: width as f32,
             height: height as f32,
             svg: false,
         });
     }
-    // What GPUI would try as an SVG, read whole as `checked` reads it: it may have grown since
-    // its size was looked at.
-    let more = formats::LARGEST + 1 - bytes.len() as u64;
-    (&file).take(more).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > formats::LARGEST {
-        return Err(too_large());
-    }
+    // What GPUI would try as an SVG, read whole.
+    whole(&mut bytes)?;
     let (width, height) = svg_size(&bytes)?;
     Ok(Picture {
         width,
@@ -766,13 +775,15 @@ mod tests {
 
     #[test]
     fn an_images_size_is_read_from_its_content_as_its_card_decides_it() {
+        use crate::animation::{MOST_FRAMES, samples};
         let root = folder("picture");
+        let frames = |count: usize| vec![(samples::RED, 100u32); count];
         let own = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 10"><rect width="30" height="10"/></svg>"#;
         let mut huge = png(2, 1);
         huge.resize(formats::LARGEST as usize + 1, 0);
         let mut long_svg = own.as_bytes().to_vec();
         long_svg.resize(formats::LARGEST as usize + 1, b' ');
-        let files: [(&str, Vec<u8>); 10] = [
+        let files: [(&str, Vec<u8>); 14] = [
             ("a.png", png(2, 1)),
             ("svg-named-png.png", own.into()),
             ("png-named-svg.svg", png(4, 3)),
@@ -783,6 +794,10 @@ mod tests {
             ("wide.png", png(MOST_PIXELS + 1, 1)),
             ("huge.png", huge),
             ("long.svg", long_svg),
+            ("pump.gif", samples::gif(3, 2, &frames(3))),
+            ("pump.webp", samples::webp(3, 2, &frames(3))),
+            ("many.gif", samples::gif(1, 1, &frames(MOST_FRAMES + 1))),
+            ("many.webp", samples::webp(1, 1, &frames(MOST_FRAMES + 1))),
         ];
         for (name, bytes) in &files {
             std::fs::write(root.join(name), bytes).unwrap();
@@ -812,6 +827,11 @@ mod tests {
             }
         );
         assert!(!picture(&root.join("png-named-svg.svg")).unwrap().svg);
+        // An animation the window refuses, its frames counted, never decoded.
+        for name in ["many.gif", "many.webp"] {
+            let why = picture(&root.join(name)).unwrap_err().to_string();
+            assert!(why.contains("more than 1000 frames"), "{name}: {why}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

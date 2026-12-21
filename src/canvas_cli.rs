@@ -67,9 +67,10 @@ Operations, each a JSON object with "op":
     Without x and y, Rature places it where it overlaps no card, right of "near" (a node's id or
     ref) or of all the cards; without a size, one that fits its text, or an image's aspect. A
     file card showing an image may have a caption, "rature-caption", a string: one line drawn
-    under its image. Its file must be there, named as a png, jpeg or svg, and read as the window
-    reads it, by its content; a caption is refused on any other card, and update_node giving a
-    card a file that is not such an image removes its caption. read prints a caption a card
+    under its image. Its file must be there, named as a png, jpeg, svg, gif or webp, and read as
+    the window reads it, by its content (an animation within the frames and pixels it plays); a
+    caption is refused on any other card, and update_node giving a card a file that is not such
+    an image removes its caption. read prints a caption a card
     holds even when the window does not draw it.
       {"op":"add_node","ref":"plan","type":"text","text":"# Plan\n\nThree steps."}
       {"op":"add_node","type":"file","file":"photos/harbour.png","x":0,"y":400}

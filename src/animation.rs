@@ -51,6 +51,99 @@ pub fn frames(bytes: &[u8]) -> io::Result<Option<Arc<RenderImage>>> {
     Ok(Some(frames))
 }
 
+/// Refuses the gif or webp `bytes`, `width` by `height` as their header says, as [`frames`]
+/// refuses them for their number of frames or their pixels in all, without decoding them: their
+/// frames are counted from their blocks (a gif's image descriptors, an animated webp's `ANMF`
+/// chunks), each as large as the whole image, as decoded. Any other image, a still one, passes;
+/// so does a frame that [`frames`] could not decode, which this does not look into.
+pub fn check(bytes: &[u8], (width, height): (u32, u32)) -> io::Result<()> {
+    let count = match image::guess_format(bytes) {
+        Ok(ImageFormat::Gif) => gif_frames(bytes, MOST_FRAMES),
+        Ok(ImageFormat::WebP) => webp_frames(bytes, MOST_FRAMES),
+        _ => return Ok(()),
+    };
+    // A still one is drawn by GPUI from its bytes.
+    if count < 2 {
+        return Ok(());
+    }
+    // [`bounded`] counts the pixels of the frames it decodes, up to the last it keeps.
+    let frame = u64::from(width) * u64::from(height);
+    if count.min(MOST_FRAMES) as u64 * frame > MOST_PIXELS {
+        return Err(too_many_pixels(MOST_PIXELS));
+    }
+    if count > MOST_FRAMES {
+        return Err(too_many_frames(MOST_FRAMES));
+    }
+    Ok(())
+}
+
+/// The frames of the gif `bytes`, counted up to one past `most`: its image descriptors, the
+/// blocks between them skipped by their lengths, their pixels never decompressed.
+fn gif_frames(bytes: &[u8], most: usize) -> usize {
+    // The colour table after a block whose flags are `packed`, when it has one.
+    let table = |packed: u8| {
+        if packed & 0x80 == 0 {
+            0
+        } else {
+            3usize << ((packed & 0x07) + 1)
+        }
+    };
+    // Where the sub-blocks starting at `at` end, past their empty one.
+    let blocks = |mut at: usize| {
+        while let Some(&length) = bytes.get(at) {
+            at += 1 + usize::from(length);
+            if length == 0 {
+                break;
+            }
+        }
+        at
+    };
+    // The signature, then the logical screen's descriptor, its flags last but two.
+    let Some(&screen) = bytes.get(10) else {
+        return 0;
+    };
+    let mut at = 13 + table(screen);
+    let mut count = 0;
+    while count <= most {
+        match bytes.get(at) {
+            // An extension: its label, then its sub-blocks.
+            Some(0x21) => at = blocks(at + 2),
+            // An image: its descriptor's nine bytes, its own colour table, the LZW code size,
+            // then its data's sub-blocks.
+            Some(0x2C) => {
+                count += 1;
+                let Some(&packed) = bytes.get(at + 9) else {
+                    break;
+                };
+                at = blocks(at + 10 + table(packed) + 1);
+            }
+            // The trailer, or what is no block.
+            _ => break,
+        }
+    }
+    count
+}
+
+/// The frames of the webp `bytes`, counted up to one past `most`: its `ANMF` chunks, when its
+/// `VP8X` chunk says it is animated; none when it is not, as it is then drawn still.
+fn webp_frames(bytes: &[u8], most: usize) -> usize {
+    // `RIFF`, its size, `WEBP`, then its chunks.
+    let mut at = 12;
+    let mut animated = false;
+    let mut count = 0;
+    while count <= most && at + 8 <= bytes.len() {
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+            as usize;
+        match &bytes[at..at + 4] {
+            b"VP8X" => animated = bytes.get(at + 8).is_some_and(|flags| flags & 0x02 != 0),
+            b"ANMF" => count += 1,
+            _ => {}
+        }
+        at = at.saturating_add(8 + size + size % 2);
+    }
+    if animated { count } else { 0 }
+}
+
 /// The bytes `frames` take, decoded: what they count against the room of a page's images.
 pub fn size(frames: &RenderImage) -> u64 {
     (0..frames.frame_count())
@@ -137,7 +230,7 @@ fn bounded(
     let mut pixels = 0u64;
     for frame in frames {
         if kept.len() == most_frames {
-            return Err(invalid(format!("it has more than {most_frames} frames")));
+            return Err(too_many_frames(most_frames));
         }
         let frame = frame.map_err(image_error)?;
         let delay = lasting(frame.delay());
@@ -145,9 +238,7 @@ fn bounded(
         let (across, down) = buffer.dimensions();
         pixels += u64::from(across) * u64::from(down);
         if pixels > most_pixels {
-            return Err(invalid(format!(
-                "its frames hold more than {most_pixels} pixels in all"
-            )));
+            return Err(too_many_pixels(most_pixels));
         }
         for pixel in buffer.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
@@ -165,6 +256,14 @@ fn lasting(delay: Delay) -> Delay {
     } else {
         delay
     }
+}
+
+fn too_many_frames(most: usize) -> io::Error {
+    invalid(format!("it has more than {most} frames"))
+}
+
+fn too_many_pixels(most: u64) -> io::Error {
+    invalid(format!("its frames hold more than {most} pixels in all"))
 }
 
 fn invalid(error: String) -> io::Error {
@@ -387,6 +486,41 @@ mod tests {
         ] {
             assert!(frames(&still).unwrap().is_none());
         }
+    }
+
+    type Encode = fn(u32, u32, &[([u8; 4], u32)]) -> Vec<u8>;
+
+    #[test]
+    fn check_counts_the_frames_and_refuses_what_frames_refuses_without_decoding() {
+        for (format, encode) in [("gif", gif as Encode), ("webp", webp as Encode)] {
+            for count in [2, 3, MOST_FRAMES] {
+                let bytes = encode(1, 1, &vec![(RED, 100); count]);
+                let counted = if format == "gif" {
+                    gif_frames(&bytes, MOST_FRAMES)
+                } else {
+                    webp_frames(&bytes, MOST_FRAMES)
+                };
+                assert_eq!(counted, count, "{format}");
+            }
+            let most = encode(1, 1, &vec![(RED, 100); MOST_FRAMES]);
+            check(&most, (1, 1)).unwrap();
+            let past = encode(1, 1, &vec![(RED, 100); MOST_FRAMES + 1]);
+            let why = check(&past, (1, 1)).unwrap_err().to_string();
+            assert!(why.contains("more than 1000 frames"), "{format}: {why}");
+            assert_eq!(why, refused(&past), "{format}");
+            // Each frame decoded as large as the whole image: its size, as its header says.
+            let two = encode(1, 1, &[(RED, 100); 2]);
+            check(&two, (MOST_SIDE, MOST_SIDE / 2)).unwrap();
+            let why = check(&two, (MOST_SIDE, MOST_SIDE / 2 + 1))
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("pixels in all"), "{format}: {why}");
+        }
+        // A still one, of any size, is GPUI's to draw.
+        for still in [gif(1, 1, &[(RED, 100)]), still_webp(1, 1, RED)] {
+            check(&still, (MOST_SIDE, MOST_SIDE)).unwrap();
+        }
+        assert_eq!(webp_frames(&still_webp(1, 1, RED), MOST_FRAMES), 0);
     }
 
     #[test]

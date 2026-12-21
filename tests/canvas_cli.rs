@@ -2567,6 +2567,50 @@ fn a_caption_goes_to_a_file_the_window_draws_by_its_content_not_its_name() {
     );
 }
 
+/// A gif of `count` frames, 1 by 1, each a tenth of a second.
+fn gif(count: usize) -> Vec<u8> {
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut encoded);
+        let frames = (0..count).map(|_| {
+            let pixels = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255]));
+            Frame::from_parts(pixels, 0, 0, Delay::from_numer_denom_ms(100, 1))
+        });
+        encoder.encode_frames(frames).unwrap();
+    }
+    encoded
+}
+
+#[test]
+fn a_caption_is_refused_on_an_animation_the_window_refuses() {
+    let place = Place::new("caption-animation");
+    place.write("work/a.canvas", THREE);
+    // More frames than the window plays: it draws none of them.
+    fs::create_dir_all(place.work().join("photos")).unwrap();
+    fs::write(place.work().join("photos/long.gif"), gif(1001)).unwrap();
+    fs::write(place.work().join("photos/pump.gif"), gif(3)).unwrap();
+    for op in [
+        json!({"op": "add_node", "type": "file", "file": "photos/long.gif", "rature-caption": "No"}),
+        json!({"op": "update_node", "id": "f", "file": "photos/long.gif", "rature-caption": "No"}),
+    ] {
+        let text = place.edit_refused("a.canvas", json!([op]), "invalid");
+        assert!(
+            text.contains("`rature-caption` is the caption of a card showing an image"),
+            "{text}"
+        );
+        assert!(text.contains("\"photos/long.gif\""), "{text}");
+        assert!(text.contains("more than 1000 frames"), "{text}");
+    }
+    // Within the window's bounds, it is an image card's.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "pump", "type": "file", "file": "photos/pump.gif", "rature-caption": "The pump"}]),
+    );
+    let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "pump")).clone();
+    assert_eq!(card["rature-caption"], "The pump");
+}
+
 #[test]
 fn window_a_drag_with_the_pen_add_stroke() {
     let place = Place::new("window-pen");

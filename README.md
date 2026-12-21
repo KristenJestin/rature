@@ -136,7 +136,8 @@ Images:
   a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
   keeps and does not show. Only a file card that shows an image takes one: its file named as a
   png, jpeg, gif, webp or svg, and an image the window draws, by its content. `rature canvas
-  edit` reads the file's header as the window does, and refuses to give a caption to any other
+  edit` reads the file's header as the window does, counts an animation's frames without
+  decoding them, refuses one past the window's bounds, and refuses to give a caption to any other
   card; it removes the caption of a card it gives a file that is not such an image. It removes
   it with `""` or `null` from a file card, whatever its file, and refuses to name it on a text,
   link or group card. A caption left on a card that shows no image, written by another program,
