@@ -439,7 +439,10 @@ mod tests {
         let lists = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
         assert!(!yaml_too_deep(&lists(MOST_DATA)));
         assert!(yaml_too_deep(&lists(MOST_DATA + 1)));
-        assert!(yaml_too_deep(&"[".repeat(100_000)));
+        // Past 255 lists on a line, the parser itself says no, before its first list.
+        let far = "[".repeat(100_000);
+        assert!(!yaml_too_deep(&far));
+        assert!(yaml_rust2::YamlLoader::load_from_str(&far).is_err());
         let maps: String = (0..300)
             .map(|level| format!("{}a:\n", " ".repeat(level)))
             .collect();
