@@ -388,8 +388,12 @@ file each).
   apart. The images decoded to be drawn take more: up to four bytes a pixel. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
-  SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP
-  shows its first frame.
+  SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
+- An animated GIF or WebP plays in a page and opened on its own, round and round; it shows its
+  first frame in a canvas, and with `motion = false`. A frame said to last 10 ms or less lasts
+  100 ms, as in a browser. One of more than 1000 frames, or of more than 8192 by 8192 pixels in
+  all its frames together, is not drawn, wherever it is. Its frames are decoded once read, four
+  bytes a pixel, and count as such against the 256 MiB of a page's images.
 - Obsidian does not show the pen's strokes.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is

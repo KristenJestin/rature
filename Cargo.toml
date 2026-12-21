@@ -20,8 +20,9 @@ ignore = "0.4.34"
 # Already built for GPUI: a rename that never replaces (`renameat2`), and the local time a
 # trashed file's `.trashinfo` is dated in.
 libc = "0.2"
-# GPUI's own, already built: an image's size read from its header, for a canvas's image cards.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# GPUI's own, already built: an image's size read from its header, for a canvas's image cards;
+# the frames of an animated gif or webp, decoded and bounded before GPUI plays them.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 markdown = "1"
 merman = { version = "=0.10.0-alpha.2", default-features = false, features = ["all-diagrams", "complete-svg"] }
 notify = { version = "8", default-features = false }

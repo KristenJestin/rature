@@ -292,6 +292,9 @@ pub struct Reader {
     crumbs: Arrival,
     /// The diagrams and code's colours the file shows.
     drawn: Drawn,
+    /// The animations the page no longer shows: GPUI keeps each frame it drew of them until the
+    /// window, at its next frame, is told to let go.
+    retired: Vec<Arc<RenderImage>>,
     /// The link under the last click, followed if Ctrl was held.
     clicked_link: Option<String>,
     /// The last click fell on an image drawn: its block is not edited for it.
@@ -397,6 +400,7 @@ impl Reader {
             page: Arrival::default(),
             crumbs: Arrival::default(),
             drawn: Drawn::default(),
+            retired: Vec::new(),
             clicked_link: None,
             clicked_image: false,
             folded: HashSet::new(),
@@ -838,6 +842,13 @@ impl Reader {
             }
             (_, None) => None,
         };
+        // The same animation read again is the same frames ([`crate::animation`]): kept drawn.
+        let kept = animations(&content);
+        self.retired.extend(
+            animations(&self.content)
+                .into_iter()
+                .filter(|old| !kept.iter().any(|new| Arc::ptr_eq(old, new))),
+        );
         self.content = content;
         self.prints = prints;
         self.relist(cx);
@@ -2941,8 +2952,26 @@ fn notice(
     .into_any_element()
 }
 
+/// The animations `content` plays: a page's, or an image's opened on its own.
+fn animations(content: &Content) -> Vec<Arc<RenderImage>> {
+    let mut found = Vec::new();
+    match content {
+        Content::Markdown(doc) => document::animations(&doc.blocks, &mut found),
+        Content::Image(file) => {
+            if let document::Draw::Frames(frames) = &file.draw {
+                found.push(frames.clone());
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for frames in self.retired.drain(..) {
+            window.drop_image(frames).ok();
+        }
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);

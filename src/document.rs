@@ -5,10 +5,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::Image;
+use gpui_kit::{Image, RenderImage};
 use markdown::mdast::Node;
 
-use crate::{canvas_files, math};
+use crate::{animation, canvas_files, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -79,6 +79,10 @@ pub enum Draw {
     /// [`canvas_files::MOST_PIXELS`] a side, or an SVG that names no file. GPUI decodes these,
     /// and never reads the file.
     Image(Arc<Image>),
+    /// The frames of an animated gif or webp, decoded from its bytes as they were checked, and
+    /// bounded ([`animation::frames`]): GPUI plays them. Given those bytes, it would draw a
+    /// webp's first frame only.
+    Frames(Arc<RenderImage>),
     /// Not drawn, and why.
     Refused(String),
 }
@@ -87,8 +91,9 @@ impl ImageFile {
     /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
     /// device; reads a file whole, and parses an SVG: call it off the main thread.
     pub fn check(path: PathBuf) -> Self {
-        let draw = match canvas_files::checked(&path) {
-            Ok((image, _)) => Draw::Image(Arc::new(image)),
+        let draw = match canvas_files::checked_frames(&path) {
+            Ok((_, _, Some(frames))) => Draw::Frames(frames),
+            Ok((image, _, None)) => Draw::Image(Arc::new(image)),
             Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
         };
         Self { path, draw }
@@ -536,7 +541,7 @@ pub struct Links {
 }
 
 /// The most bytes a document's images take, all together, or a canvas's: each is held whole,
-/// up to [`crate::formats::LARGEST`].
+/// up to [`crate::formats::LARGEST`], and an animation of a document as its frames, decoded.
 pub const IMAGES_MOST: u64 = 256 * 1024 * 1024;
 
 impl Links {
@@ -582,8 +587,14 @@ impl Links {
             });
         }
         let mut checked = ImageFile::check(file);
-        if let Draw::Image(image) = &checked.draw {
-            match self.room.get().checked_sub(image.bytes.len() as u64) {
+        let taken = match &checked.draw {
+            Draw::Image(image) => Some(image.bytes.len() as u64),
+            // Held decoded: they take far more than the file they come from.
+            Draw::Frames(frames) => Some(animation::size(frames)),
+            Draw::Refused(_) => None,
+        };
+        if let Some(taken) = taken {
+            match self.room.get().checked_sub(taken) {
                 Some(left) => self.room.set(left),
                 None => {
                     checked.draw = Draw::Refused(format!(
@@ -789,6 +800,27 @@ pub fn diagrams(blocks: &[Block], out: &mut Vec<String>) {
             | Block::Footnote { blocks: inner, .. } => diagrams(inner, out),
             Block::List { items, .. } => items.iter().for_each(|item| diagrams(&item.blocks, out)),
             _ => {}
+        }
+    }
+}
+
+/// The animations the images of `blocks` play, at any depth: what GPUI holds of each frame it
+/// drew is let go of once a page no longer shows them.
+pub fn animations(blocks: &[Block], out: &mut Vec<Arc<RenderImage>>) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner)
+            | Block::Alert(_, inner)
+            | Block::Footnote { blocks: inner, .. } => animations(inner, out),
+            Block::List { items, .. } => {
+                items.iter().for_each(|item| animations(&item.blocks, out))
+            }
+            _ => out.extend(block_images(block).into_iter().filter_map(|shown| {
+                match shown.file.map(|file| &file.draw) {
+                    Some(Draw::Frames(frames)) => Some(frames.clone()),
+                    _ => None,
+                }
+            })),
         }
     }
 }
@@ -1303,6 +1335,90 @@ mod tests {
         );
         // Already read, `a.png` takes no more room.
         assert_eq!(links.image("./a.png").unwrap().draw, a.draw);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animated_image_in_a_page_plays_and_one_past_the_bound_is_refused_with_why() {
+        use crate::animation::{MOST_FRAMES, samples::*};
+        let folder = images_folder("page-animated");
+        let webp = webp(3, 2, &[(RED, 100), (GREEN, 200), (BLUE, 300)]);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let many = gif(1, 1, &vec![(RED, 100); MOST_FRAMES + 1]);
+        std::fs::write(folder.join("many.gif"), many).unwrap();
+        std::fs::write(folder.join("still.gif"), gif(2, 2, &[(RED, 100)])).unwrap();
+        let doc = parse(
+            "![Pump](pump.webp)\n\n![Many](many.gif)\n\nSee ![Still](still.gif).\n",
+            INK,
+            Some(&folder),
+        );
+        // Changed after the page was read: what plays is what was checked.
+        std::fs::write(folder.join("pump.webp"), ZERO_SVG).unwrap();
+        let first = draws(&doc.blocks[0]);
+        let [Some(Draw::Frames(frames))] = first.as_slice() else {
+            panic!("pump.webp not played: {first:?}")
+        };
+        assert_eq!(frames.frame_count(), 3);
+        let delays: Vec<_> = (0..3)
+            .map(|frame| std::time::Duration::from(frames.delay(frame)))
+            .collect();
+        assert_eq!(
+            delays,
+            [100, 200, 300].map(std::time::Duration::from_millis)
+        );
+        let why = refused(&doc.blocks[1]);
+        assert!(why.starts_with("It cannot be drawn: "), "{why}");
+        assert!(why.contains("more than 1000 frames"), "{why}");
+        // One frame: drawn by GPUI from its bytes, as before.
+        assert!(matches!(
+            draws(&doc.blocks[2]).as_slice(),
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Gif
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animation_takes_its_decoded_frames_from_the_room_of_its_document() {
+        use crate::animation::samples::*;
+        let folder = images_folder("page-animated-room");
+        // Three frames of 64 by 64, four bytes a pixel: far more than their file.
+        let decoded = 3 * 64 * 64 * 4;
+        let webp = webp(64, 64, &[(RED, 100), (GREEN, 100), (BLUE, 100)]);
+        assert!((webp.len() as u64) < decoded / 2);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let links = Links::new(folder.clone(), Vec::new());
+        links.room.set(decoded - 1);
+        let pump = links.image("pump.webp").unwrap();
+        assert!(
+            matches!(&pump.draw, Draw::Refused(why) if why.contains("256 MiB")),
+            "{:?}",
+            pump.draw
+        );
+        let links = Links::new(folder.clone(), Vec::new());
+        links.room.set(decoded + 1);
+        let pump = links.image("pump.webp").unwrap();
+        assert!(matches!(pump.draw, Draw::Frames(_)), "{:?}", pump.draw);
+        assert_eq!(links.room.get(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_animations_of_a_page_are_found_at_any_depth() {
+        use crate::animation::samples::*;
+        let folder = images_folder("page-animations");
+        let webp = webp(2, 2, &[(RED, 100), (BLUE, 100)]);
+        std::fs::write(folder.join("pump.webp"), &webp).unwrap();
+        let doc = parse(
+            "> ![A](pump.webp)\n\n- See ![B](./pump.webp)\n\n![C](a.png)\n\n# ![D](pump.webp)\n",
+            INK,
+            Some(&folder),
+        );
+        let mut found = Vec::new();
+        animations(&doc.blocks, &mut found);
+        // A heading shows its image's alt text, and a png does not play.
+        assert_eq!(found.len(), 2);
+        // Read once: both play the same frames.
+        assert!(Arc::ptr_eq(&found[0], &found[1]));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
