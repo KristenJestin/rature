@@ -7209,9 +7209,8 @@ impl CanvasView {
         element: E,
         cx: &Context<Self>,
     ) -> E {
-        let pressed = cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
-            this.take_keys(window, cx)
-        });
+        let pressed = cx
+            .listener(|this: &mut Self, _: &MouseDownEvent, window, cx| this.take_keys(window, cx));
         element
             .debug_selector(|| name.to_string())
             .capture_any_mouse_down(pressed)

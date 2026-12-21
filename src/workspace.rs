@@ -1545,9 +1545,8 @@ mod tests {
 
         let middle = at(&workspace, (350., 50.), cx);
         cx.simulate_click(middle, Modifiers::default());
-        let edge = board(&workspace, cx).read_with(cx, |board, _| {
-            board.selected_edge().map(str::to_string)
-        });
+        let edge = board(&workspace, cx)
+            .read_with(cx, |board, _| board.selected_edge().map(str::to_string));
         assert_eq!(edge.as_deref(), Some("ab"));
         press("edge-tools", cx);
 
