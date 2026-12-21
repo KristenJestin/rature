@@ -565,7 +565,7 @@ fn gone(node: &Node, place: Area, ink: &str, folder: Option<&Path>) -> Gone {
         Some(NodeKind::Group) => (named(node.label().unwrap_or_default()), None),
         Some(NodeKind::File) => (named(node.file().unwrap_or_default()), None),
         Some(NodeKind::Link) => (named(node.url().unwrap_or_default()), None),
-        Some(NodeKind::Other(kind)) => (named(&kind.to_string()), None),
+        Some(NodeKind::Other(kind)) => (named(kind), None),
         None => (Summary::default(), None),
     };
     Gone {
