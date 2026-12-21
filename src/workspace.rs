@@ -213,7 +213,16 @@ impl Workspace {
                             if latest.is_none() {
                                 timing::end();
                             }
-                            this.open(latest, window, cx)
+                            // The settings page opened meanwhile stays: what the launch lands
+                            // on goes behind it, shown once it is left.
+                            let kept = this.settings.take();
+                            this.open(latest, window, cx);
+                            if let Some((settings, subscription)) = kept {
+                                let focus = settings.read(cx).focus_handle().clone();
+                                this.settings = Some((settings, subscription));
+                                window.focus(&focus, cx);
+                                cx.notify();
+                            }
                         })
                     })
                     .ok();
@@ -335,6 +344,15 @@ impl Workspace {
         let focus = self.page_focus(cx);
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// What the window holds, as far as the page in front goes.
+    fn pages(&self) -> Pages {
+        Pages {
+            settings: self.settings.is_some(),
+            launching: self.launching.is_some(),
+            start: self.start.is_some(),
+        }
     }
 
     /// What holds the keys when nothing over the window does: the settings page, the start page,
@@ -987,14 +1005,16 @@ impl Render for Workspace {
             .bg(t.bg)
             .text_color(t.text)
             .font_family(config.font.clone())
-            .map(|d| match (&self.settings, &self.start, config.tree) {
-                (Some((settings, _)), _, _) => d.child(settings.clone()),
-                // Neither the reader nor the start page before the launch knows which: either
-                // then shows at once, as it did when the drafts were read on the main thread.
-                _ if self.launching.is_some() => d,
-                (None, Some((start, _)), _) => d.child(start.clone()),
-                (None, None, Side::Left) => d.children(panel).child(reader),
-                (None, None, Side::Right) => d.child(reader).children(panel),
+            .map(|d| match (self.pages().front(), config.tree) {
+                (Front::Settings, _) => {
+                    d.children(self.settings.as_ref().map(|(settings, _)| settings.clone()))
+                }
+                (Front::Nothing, _) => d,
+                (Front::Start, _) => {
+                    d.children(self.start.as_ref().map(|(start, _)| start.clone()))
+                }
+                (Front::Reader, Side::Left) => d.children(panel).child(reader),
+                (Front::Reader, Side::Right) => d.child(reader).children(panel),
             })
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.asked.as_ref().map(|path| {
@@ -1033,10 +1053,43 @@ impl Render for Workspace {
     }
 }
 
+/// Which of the window's pages it holds: the settings page, the drafts being read at launch, the
+/// start page; else the reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pages {
+    settings: bool,
+    launching: bool,
+    start: bool,
+}
+
+/// The page drawn in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    Settings,
+    /// Neither the reader nor the start page before the launch knows which: either then shows at
+    /// once, as it did when the drafts were read on the main thread.
+    Nothing,
+    Start,
+    Reader,
+}
+
+impl Pages {
+    fn front(self) -> Front {
+        match self {
+            Pages { settings: true, .. } => Front::Settings,
+            Pages {
+                launching: true, ..
+            } => Front::Nothing,
+            Pages { start: true, .. } => Front::Start,
+            _ => Front::Reader,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{OpenSettings, settings_key};
+    use super::{Front, OpenSettings, Pages, settings_key};
     use crate::reader::settings_button;
     use gpui_kit::Keystroke;
 
@@ -1096,9 +1149,57 @@ mod tests {
             lines("self.launching.is_some()"),
             [
                 "self.launching.is_some()",
-                "_ if self.launching.is_some() => d,"
+                "launching: self.launching.is_some(),"
             ]
         );
+    }
+
+    #[test]
+    fn the_settings_opened_during_the_launch_stay_open_when_it_lands() {
+        // No test builds a window here: the page in front, as `render` decides it, through the
+        // states the window goes by, and a guard on the source for the launch's landing.
+        let launching = Pages {
+            launching: true,
+            ..Pages::default()
+        };
+        assert_eq!(launching.front(), Front::Nothing);
+        let settings = Pages {
+            settings: true,
+            ..launching
+        };
+        assert_eq!(settings.front(), Front::Settings);
+        // The draft written last lands behind the settings page, which stays in front.
+        let landed = Pages {
+            launching: false,
+            ..settings
+        };
+        assert_eq!(landed.front(), Front::Settings);
+        // Left, the draft shows; with no draft, the start page.
+        let left = Pages {
+            settings: false,
+            ..landed
+        };
+        assert_eq!(left.front(), Front::Reader);
+        let no_draft = Pages {
+            start: true,
+            ..left
+        };
+        assert_eq!(no_draft.front(), Front::Start);
+
+        // `open` leaves the settings page: the launch takes it out first and puts it back after,
+        // with the keys.
+        let landing = between("let latest = latest.await;", "pub fn launching(");
+        let taken = landing
+            .find("let kept = this.settings.take();")
+            .expect("the settings page taken out");
+        let opened = landing
+            .find("this.open(latest, window, cx);")
+            .expect("the launch lands");
+        let put_back = landing
+            .find("this.settings = Some((settings, subscription));")
+            .expect("the settings page put back");
+        assert!(taken < opened && opened < put_back);
+        assert!(landing[put_back..].contains("window.focus(&focus, cx);"));
     }
 
     #[test]
