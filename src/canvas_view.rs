@@ -76,6 +76,7 @@ use crate::canvas_animation::{self as playing, Key, Playable, Players};
 use crate::canvas_board::{self, Board, Saved, Written};
 use crate::canvas_caption::{self, Spot};
 use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
+use crate::canvas_duplicate::duplicating;
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
 use crate::canvas_find::Find;
@@ -197,6 +198,8 @@ actions!(
         FreeUpFar,
         FreeDownFar,
         DeleteSelection,
+        /// The cards, groups and strokes selected copied beside them, the copies selected.
+        DuplicateSelection,
         Undo,
         Redo,
         /// The camera follows the cards outside writes add or change, or no more.
@@ -253,6 +256,8 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-up", FreeUpFar, at),
         KeyBinding::new("ctrl-shift-down", FreeDownFar, at),
         KeyBinding::new("delete", DeleteSelection, at),
+        // In place of the reader's half a page down, which a board has no use for.
+        KeyBinding::new("ctrl-d", DuplicateSelection, at),
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
         KeyBinding::new("enter", EditCard, at),
@@ -294,7 +299,7 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
     let (alt, followed, mapped) = (board.clone(), board.clone(), board.clone());
-    let (toggled, reset) = (board.clone(), board.clone());
+    let (toggled, reset, duplicated) = (board.clone(), board.clone(), board.clone());
     let (pen, select) = (board.clone(), board.clone());
     let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
@@ -320,6 +325,9 @@ pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) ->
         })
         .on_action(move |_: &DeleteSelection, _, cx| {
             deleted.update(cx, |board, cx| board.delete(cx))
+        })
+        .on_action(move |_: &DuplicateSelection, _, cx| {
+            duplicated.update(cx, |board, cx| board.duplicate(cx))
         })
         .on_action(move |_: &Undo, _, cx| undone.update(cx, |board, cx| board.undo(false, cx)))
         .on_action(move |_: &Redo, _, cx| redone.update(cx, |board, cx| board.undo(true, cx)))
@@ -3111,6 +3119,36 @@ impl CanvasView {
         let ids = std::mem::take(&mut self.edits.selected);
         if self.edit(|canvas| deleting(canvas, &ids), cx) {
             self.save(cx);
+        }
+    }
+
+    /// `Ctrl-d` or the toolbar's button: the cards, groups and strokes selected copied a step
+    /// of the grid away, with the edges between them ([`duplicating`]), as one action; the
+    /// copies selected, their texts read, written. Nothing while a card is typed in: the bar's
+    /// button writes what was typed first.
+    fn duplicate(&mut self, cx: &mut Context<Self>) {
+        if self.edits.held.is_some() || self.edits.typing.is_some() {
+            return;
+        }
+        if self.edits.selected.is_empty() {
+            return;
+        }
+        let selected = self.edits.selected.clone();
+        let mut copies = Vec::new();
+        let done = self.edit(
+            |canvas| {
+                let duplicate = duplicating(canvas, &selected);
+                copies = duplicate.copies;
+                duplicate.ops
+            },
+            cx,
+        );
+        if done {
+            self.edits.selected = copies;
+            self.edits.edge = None;
+            self.show_texts(cx);
+            self.save(cx);
+            cx.notify();
         }
     }
 
@@ -7286,8 +7324,7 @@ impl CanvasView {
             Press::Act(Act::Undo) => self.undo(false, cx),
             Press::Act(Act::Redo) => self.undo(true, cx),
             Press::Act(Act::Delete) => self.delete(cx),
-            // Not in Rature yet: its button is greyed.
-            Press::Act(Act::Duplicate) => {}
+            Press::Act(Act::Duplicate) => self.duplicate(cx),
         }
     }
 
@@ -11061,6 +11098,7 @@ mod readme_tests {
         `Ctrl-Enter`              | stop typing          | ctrl-enter       | typing | canvas_card::StopTyping
         `Ctrl-s`                  | write what was typed | ctrl-s           | typing | canvas_card::WriteCard
         `Delete`                  | delete               | delete           | board  | canvas::DeleteSelection
+        `Ctrl-d`                  | duplicate            | ctrl-d           | board  | canvas::DuplicateSelection
         `Ctrl-z`                  | undo                 | ctrl-z           | board  | canvas::Undo
         `Ctrl-Shift-z`            | redo                 | ctrl-shift-z     | board  | canvas::Redo
         `p`                       | pen                  | p                | board  | canvas::TogglePen

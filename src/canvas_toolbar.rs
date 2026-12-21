@@ -3,7 +3,7 @@
 //! board does already: the selection (the default), the hand that pans, the pen (`p`), an edge
 //! dragged from one card onto another, a text card put down by a click, an image chosen in the
 //! desktop's file chooser and put down at the middle of the view, a group framed by a drag;
-//! undo, redo, the selection deleted. A card, an edge, a group or an image made, the selection
+//! undo, redo, the selection deleted or duplicated. A card, an edge, a group or an image made, the selection
 //! is chosen again; the pen and the hand stay until they are left (`Esc`).
 //!
 //! The bar is the design system's buttons, each with its name and its key in its tooltip. It is
@@ -103,7 +103,6 @@ pub enum Act {
     Undo,
     Redo,
     Delete,
-    /// Not in Rature yet: always greyed.
     Duplicate,
 }
 
@@ -116,7 +115,7 @@ impl Act {
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::Delete => "Delete the selection",
-            Self::Duplicate => "Duplicate the selection (not in Rature yet)",
+            Self::Duplicate => "Duplicate the selection",
         }
     }
 
@@ -125,7 +124,7 @@ impl Act {
             Self::Undo => Some("Ctrl-z"),
             Self::Redo => Some("Ctrl-Shift-z"),
             Self::Delete => Some("Delete"),
-            Self::Duplicate => None,
+            Self::Duplicate => Some("Ctrl-d"),
         }
     }
 
@@ -241,8 +240,8 @@ impl Can {
             undo: board.is_some_and(Board::can_undo),
             redo: board.is_some_and(Board::can_redo),
             delete: !selected.is_empty() || edge.is_some(),
-            // Rature has no way to duplicate yet.
-            duplicate: false,
+            // An edge is copied only with its two cards.
+            duplicate: !selected.is_empty(),
         }
     }
 
@@ -429,6 +428,10 @@ mod tests {
         assert_eq!(Press::Tool(Tool::Group).tip(), "Group");
         assert_eq!(Press::Act(Act::Undo).tip(), "Undo (Ctrl-z)");
         assert_eq!(Press::Act(Act::Redo).tip(), "Redo (Ctrl-Shift-z)");
+        assert_eq!(
+            Press::Act(Act::Duplicate).tip(),
+            "Duplicate the selection (Ctrl-d)"
+        );
     }
 
     #[test]
@@ -494,11 +497,12 @@ mod tests {
     fn the_actions_are_greyed_when_they_would_do_nothing() {
         let all = |can: Can| Act::ALL.map(|act| can.of(act));
         let selected = ["a".to_string()];
-        // Nothing edited yet, nothing selected: every action greyed.
+        // Nothing edited yet, nothing selected: every action greyed. Duplicate takes cards or
+        // strokes, an edge alone being copied only with its cards.
         assert_eq!(all(Can::new(None, &[], None)), [false; 4]);
         assert_eq!(
             all(Can::new(None, &selected, None)),
-            [false, false, true, false]
+            [false, false, true, true]
         );
         assert_eq!(
             all(Can::new(None, &[], Some("ab"))),
@@ -524,7 +528,7 @@ mod tests {
         assert!(board.undo());
         assert_eq!(
             all(Can::new(Some(&board), &selected, None)),
-            [false, true, true, false]
+            [false, true, true, true]
         );
         assert!(board.redo());
         assert_eq!(

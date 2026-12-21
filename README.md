@@ -98,10 +98,12 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
   Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
-  inside it), a corner of the card selected resizes it, `Delete` deletes them. An edge is drawn
-  from the handle at the middle of a card's side onto another card; selected, its tools give it
-  a colour and its arrows, and a double click or `Enter` types its label. `Ctrl-z` undoes each
-  change.
+  inside it), a corner of the card selected resizes it, `Delete` deletes them, `Ctrl-d`
+  duplicates them a step of the grid away, with the edges between them, and selects the copies
+  (a group brings the cards inside it; an edge to a card not copied stays behind). An edge is
+  drawn from the handle at the middle of a card's side onto another card; selected, its tools
+  give it a colour and its arrows, and a double click or `Enter` types its label. `Ctrl-z`
+  undoes each change.
 - A toolbar stands at the foot of the board, centred, always there: what a press on the board
   does, one tool at a time, the one chosen filled, its name and its key in its tooltip.
   **Select** (`Esc`), the default, selects, moves and resizes, and draws an edge from a side's
@@ -112,8 +114,8 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   desktop's file chooser, the image chosen put down at the middle of the view as one dropped
   there; **Group** frames a group by a drag, 40 pixels a side at least, under the cards it
   holds. Once a card, an edge, a group or an image is made, the selection is chosen again; the
-  pen and the hand stay until `Esc`. Beside the tools, undo, redo and delete the selection, each
-  greyed when it would do nothing, and duplicate, always greyed. The bar stays clear of the
+  pen and the hand stay until `Esc`. Beside the tools, undo, redo, delete and duplicate the
+  selection, each greyed when it would do nothing. The bar stays clear of the
   pen's colours, at the top, and of the minimap, rising above it when the board is too narrow
   for both side by side.
 - Each change is written as it is made (typing and nudges once they rest 800 ms), merged with the
@@ -489,6 +491,7 @@ Rature, but Obsidian does not find it.
 | `Esc`, `Ctrl-Enter`, `Ctrl-s` | stop typing; write what was typed now |
 | `Enter` on an image card, a double click on its caption | type its caption (a click on it selects the card); `Enter` or `Esc` stops, a blank caption is removed |
 | `Delete` | delete the cards, the strokes or the edge selected |
+| `Ctrl-d` | duplicate the cards, groups and strokes selected, with the edges between them, a step of the grid away; the copies selected, one `Ctrl-z` takes them away |
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg, gif, webp or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
@@ -631,9 +634,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   card or side, nor a card above or below the others; `rature canvas edit` does all of these
   (`update_node`, `update_edge`, `to_front`, `to_back`).
 - On the board, cards are selected by clicks only, not by a box drawn around them (a drag on
-  empty space pans), and they are not copied, pasted or duplicated: duplicating comes with
-  [#110](https://github.com/KristenJestin/rature/issues/110), the toolbar's button greyed until
-  then. `Ctrl-z` undoes the window's own changes, not those written from outside.
+  empty space pans), and they are duplicated (`Ctrl-d`) but not copied or pasted. `Ctrl-z`
+  undoes the window's own changes, not those written from outside.
 - A canvas embedded in a page is a picture of it, its cards drawn as the board draws them at the
   same zoom: it is not moved, zoomed nor edited there, and its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
   cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block

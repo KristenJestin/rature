@@ -994,6 +994,11 @@ impl Stroke {
         Self { fields }
     }
 
+    /// A stroke of this object: what it holds is not checked.
+    pub(crate) fn from_fields(fields: Map<String, Value>) -> Self {
+        Self { fields }
+    }
+
     /// The stroke's object, as the file has it.
     pub fn fields(&self) -> &Map<String, Value> {
         &self.fields
