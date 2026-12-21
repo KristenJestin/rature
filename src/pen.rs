@@ -17,8 +17,8 @@ const THINNING: f64 = 0.6;
 const PRECISION: f64 = 10.;
 /// The most points a stroke keeps, and an outline is drawn around: past them (a minute of
 /// drawing, or a file made to freeze the window), they are taken evenly ([`thinned`]), so that
-/// the outline stays a polygon the window fills in a frame. `rature canvas` refuses a stroke of
-/// more, so the window never writes one.
+/// the outline stays a polygon the window fills in a frame. The window writes no stroke of more:
+/// the bound `rature canvas` is to hold the strokes it writes to (#82).
 pub const MOST: usize = 4096;
 /// The most points an outline has: a hand that zigzags gives a dozen or more for each point it
 /// goes through, and a path filled is cut into triangles counted in 16 bits, 65,535 at most.
