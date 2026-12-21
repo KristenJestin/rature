@@ -15,6 +15,10 @@
 //! presets and its ends, its label is typed in a [`LiveBlock`] where it is drawn, `Delete`
 //! deletes it; each change an operation, undone by `Ctrl-z`.
 //!
+//! Cards and groups selected have a bar of tools above them ([`crate::canvas_selection`]): their
+//! colour, their outline style, their order, a group's title typed in a [`LiveBlock`] of one line
+//! where it is drawn, their copy, their deletion; each one action.
+//!
 //! What changed since the canvas was last read is drawn on it as [`crate::canvas_changes`] has
 //! it: the cards' colours, the ghosts of what was deleted or moved, the cards that rise. The
 //! cards an outside write added or changed are lit a moment, whatever the change marks; with `f`
@@ -84,6 +88,7 @@ use crate::canvas_grid as grid;
 use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
+use crate::canvas_selection::{self as selecting, Order};
 use crate::canvas_sketch::{self as sketch, Style};
 use crate::canvas_text::{self, Summary};
 use crate::canvas_toolbar::{self as toolbar, Act, Can, Press, Tool, Tools};
@@ -852,11 +857,6 @@ fn card(
     parse: impl FnOnce(&str) -> Document,
 ) -> Option<Card> {
     let area = board_area(node.rect()?)?;
-    let tint = match node.color() {
-        Some(Color::Preset(n)) => Some(Tint::Preset(n)),
-        Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
-        Some(Color::Other(_)) | None => None,
-    };
     let named = |name: Option<&str>| name.unwrap_or_default().to_string();
     let mut level = None;
     let (kind, title) = match node.kind() {
@@ -903,7 +903,7 @@ fn card(
         index,
         id: node.id().unwrap_or_default().to_string(),
         area,
-        tint,
+        tint: tint_of(node),
         style: Style::of(node.style()),
         kind,
         title,
@@ -911,6 +911,55 @@ fn card(
         background,
         caption,
     })
+}
+
+/// The colour of a card's own.
+fn tint_of(node: &Node) -> Option<Tint> {
+    match node.color() {
+        Some(Color::Preset(n)) => Some(Tint::Preset(n)),
+        Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
+        Some(Color::Other(_)) | None => None,
+    }
+}
+
+/// What the board draws of a card besides its place and what it holds.
+#[derive(Debug, PartialEq)]
+struct Dress {
+    tint: Option<Tint>,
+    style: Option<Style>,
+    /// A group's; no other card's title is told here.
+    title: Option<String>,
+}
+
+/// The cards of `cards` whose colour, outline style or, a group's, title are no longer the ones
+/// `canvas` has, by their place in `cards`, with what it has: a change made on the board shows
+/// before the file is read again.
+fn redressed(cards: &[Card], canvas: &Canvas) -> Vec<(usize, Dress)> {
+    let mut nodes: HashMap<&str, &Node> = HashMap::new();
+    for node in canvas.nodes() {
+        if let Some(id) = node.id() {
+            nodes.entry(id).or_insert(node);
+        }
+    }
+    cards
+        .iter()
+        .enumerate()
+        .filter(|(_, card)| !card.id.is_empty())
+        .filter_map(|(index, card)| {
+            let node = nodes.get(card.id.as_str())?;
+            let (tint, style) = (tint_of(node), Style::of(node.style()));
+            let title = matches!(card.kind, CardKind::Group)
+                .then(|| node.label().unwrap_or_default())
+                .filter(|title| *title != card.title);
+            let same = tint == card.tint && style == card.style && title.is_none();
+            let dress = Dress {
+                tint,
+                style,
+                title: title.map(str::to_owned),
+            };
+            (!same).then_some((index, dress))
+        })
+        .collect()
 }
 
 /// The file a card names `file`, where `root` found it ([`model::CardRoot::known`]); from the
@@ -1002,7 +1051,7 @@ pub struct CanvasView {
     sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
     labels: Labels,
-    /// Where the caption typed in was last drawn, in the window.
+    /// Where the caption or the group's title typed in was last drawn, in the window.
     caption_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where each caption's text, or the field of the one typed, was last drawn, in the window,
     /// by its card's id, in the order painted: what a press or a hover finds of them.
@@ -1377,9 +1426,12 @@ enum Typed {
     Label,
     /// An image card's caption.
     Caption,
+    /// A group's title.
+    Title,
 }
 
-/// A text card whose Markdown is typed whole, an edge's label or an image card's caption.
+/// A text card whose Markdown is typed whole, an edge's label, an image card's caption or a
+/// group's title.
 struct Typing {
     /// The card's id, or the edge's when its label is typed.
     id: String,
@@ -1975,8 +2027,10 @@ impl CanvasView {
     }
 
     fn release(&mut self, cx: &mut Context<Self>) {
+        // The tools of what is selected hide while it is held: drawn again, moved or not.
+        let held = self.edits.held.is_some();
         self.release_held(cx);
-        if self.panning.take().is_some() {
+        if self.panning.take().is_some() || held {
             cx.notify();
         }
     }
@@ -3212,12 +3266,22 @@ impl CanvasView {
     /// Does the operations `make` makes against the canvas being edited, as one action. False
     /// when there were none.
     fn edit(&mut self, make: impl FnOnce(&Canvas) -> Vec<Op>, cx: &mut Context<Self>) -> bool {
+        self.edit_joining(make, true, cx)
+    }
+
+    /// [`CanvasView::edit`], the action never one with the one before unless it `joins`.
+    fn edit_joining(
+        &mut self,
+        make: impl FnOnce(&Canvas) -> Vec<Op>,
+        joins: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.open_board(cx);
         let mut done = false;
         if let Some(board) = &mut self.edits.board {
             let ops = make(board.canvas());
             done = !ops.is_empty();
-            act(board, ops, true);
+            act(board, ops, joins);
         }
         self.show_board();
         cx.notify();
@@ -3258,7 +3322,8 @@ impl CanvasView {
     }
 
     /// The cards where the canvas being edited has them (the file's, before any edit), those it
-    /// no longer has left out, with their captions; the cards held where the pointer has them.
+    /// no longer has left out, with their captions, colours, outline styles and groups' titles;
+    /// the cards held where the pointer has them.
     fn show_board(&mut self) {
         let disk = self.file.canvas.clone();
         let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
@@ -3317,6 +3382,17 @@ impl CanvasView {
             let file = Arc::make_mut(&mut self.file);
             for (index, caption) in captioned {
                 file.cards[index].caption = caption;
+            }
+        }
+        let dressed = redressed(&self.file.cards, canvas);
+        if !dressed.is_empty() {
+            let file = Arc::make_mut(&mut self.file);
+            for (index, dress) in dressed {
+                let card = &mut file.cards[index];
+                (card.tint, card.style) = (dress.tint, dress.style);
+                if let Some(title) = dress.title {
+                    card.title = title;
+                }
             }
         }
         let strokes = canvas_pen::inks(canvas, &self.file.strokes);
@@ -3660,7 +3736,7 @@ impl CanvasView {
                 Typed::Label => self
                     .label_bounds(&typing.id)
                     .is_some_and(|at| at.contains(&event.position)),
-                Typed::Caption => {
+                Typed::Caption | Typed::Title => {
                     (self.caption_drawn.get()).is_some_and(|at| at.contains(&event.position))
                 }
                 Typed::Text => hit == Hit::Card(typing.id.clone()),
@@ -3746,6 +3822,7 @@ impl CanvasView {
             Some((Typed::Label, id)) => self.type_label(id, Caret::End, window, cx),
             Some((Typed::Text, id)) => self.type_in(id, Caret::End, window, cx),
             Some((Typed::Caption, id)) => self.type_caption(id, Caret::End, window, cx),
+            Some((Typed::Title, id)) => self.type_title(id, window, cx),
             None => {}
         }
     }
@@ -3816,6 +3893,30 @@ impl CanvasView {
         self.start_typing(id, text, caret, Typed::Caption, mark, window, cx);
     }
 
+    /// The title of the group `id` typed in, as the canvas being edited has it, the caret at its
+    /// end: empty when it has none. One far too long to type is left as it is, and said, as a
+    /// caption is.
+    fn type_title(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_board(cx);
+        let Some(board) = &self.edits.board else {
+            return;
+        };
+        let Some(node) = board.canvas().node(&id) else {
+            return;
+        };
+        let title = node.label().unwrap_or_default();
+        if !canvas_caption::typable(title) {
+            let said = format!(
+                "This title is too long to type here ({} bytes): change it with `rature canvas edit`",
+                title.len()
+            );
+            toast(Toast::failure(said), cx);
+            return;
+        }
+        let (text, mark) = (title.to_string(), board.actions());
+        self.start_typing(id, text, Caret::End, Typed::Title, mark, window, cx);
+    }
+
     /// A text card made at the canvas's point (`x`, `y`), empty, and typed in: written once the
     /// keys rest, undone at once with what is typed in it.
     fn make_card(&mut self, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -3842,7 +3943,8 @@ impl CanvasView {
         );
     }
 
-    /// The text or the caption of the card `id`, or the label of the edge `id`, typed in a field.
+    /// The text, the caption or the title of the card `id`, or the label of the edge `id`, typed
+    /// in a field.
     #[allow(clippy::too_many_arguments)]
     fn start_typing(
         &mut self,
@@ -3872,7 +3974,9 @@ impl CanvasView {
             match what {
                 // Bounded as the caption it opens on ([`canvas_caption::typable`]): a long paste
                 // would be laid out whole at every frame.
-                Typed::Caption => field.single_line().at_most(canvas_caption::LOOKED),
+                Typed::Caption | Typed::Title => {
+                    field.single_line().at_most(canvas_caption::LOOKED)
+                }
                 Typed::Text | Typed::Label => field,
             }
         });
@@ -3883,7 +3987,7 @@ impl CanvasView {
                 LiveEvent::Change => this.typed(cx),
                 LiveEvent::Blur => this.stop_typing(cx),
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
-                // Enter in a caption's field, the one of a single line: it is done.
+                // Enter in a caption's or a title's field, of a single line: it is done.
                 LiveEvent::Break(_) => this.stop_typing(cx),
                 // Typed whole: nothing past its edges, no line of an owner to break or join, no
                 // note around it (Ctrl-a selects the card's text).
@@ -3937,6 +4041,10 @@ impl CanvasView {
                         .into_iter()
                         .collect(),
                     canvas.node(&id).and_then(Node::caption),
+                ),
+                Typed::Title => (
+                    selecting::titling(canvas, &id, &text),
+                    canvas.node(&id).and_then(Node::label),
                 ),
                 Typed::Text => (
                     typing_ops(canvas, &id, &text),
@@ -4020,6 +4128,10 @@ impl CanvasView {
             Typed::Caption => (
                 (board.canvas().node(&typing.id)).map(|node| node.caption().unwrap_or_default()),
                 caption_waits(board.pending(), &typing.id),
+            ),
+            Typed::Title => (
+                (board.canvas().node(&typing.id)).map(|node| node.label().unwrap_or_default()),
+                title_waits(board.pending(), &typing.id),
             ),
             Typed::Text => (
                 board.canvas().node(&typing.id).and_then(Node::text),
@@ -4205,6 +4317,54 @@ impl CanvasView {
         let zoom = camera.text_zoom(config.font_size);
         let ctx = Ctx::new(p, config, zoom, &self.drawn, None, cx);
         Some(self.full_card(&ctx, card, camera, p, None))
+    }
+
+    /// The field of the group's title typed in, over the title it changes: where `rows` has it
+    /// ([`label_rows`]), else above the group; at every detail, never smaller than legible.
+    fn typed_title(
+        &self,
+        camera: Camera,
+        rows: &HashMap<usize, Option<f32>>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let typing = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Title)?;
+        let card = self.file.cards.iter().find(|card| card.id == typing.id)?;
+        let font = cx.global::<Config>().font_size;
+        let size = (font * camera.text_zoom(font)).max(canvas_text::LEGIBLE);
+        let line = size * canvas_text::LABEL_LINE;
+        let area = camera.on_screen(card.area);
+        let row = rows.get(&card.index).copied().flatten();
+        let top = row.map_or(area.y - line, |row| area.y + row * camera.zoom);
+        let typed_at = self.caption_drawn.clone();
+        let field = div()
+            .absolute()
+            .left(px(area.x))
+            .top(px(top))
+            .w(px(area.width.max(TITLE_MIN)))
+            .h(px(line))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_left()
+            .text_size(px(size))
+            .line_height(px(line))
+            .text_color(card.tint.map_or(p.mute, |t| tint(p, t)))
+            .bg(p.bg)
+            .key_context("CanvasCard")
+            .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
+            .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+            .child(typing.field.clone())
+            .child(
+                canvas(
+                    move |bounds, _, _| typed_at.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        Some(field.into_any_element())
     }
 
     /// How large a caption's text is on screen, and how high its line, at the board's text
@@ -4430,10 +4590,10 @@ fn rebased(mut ops: Vec<Op>, now: &str, shown: &str, what: Typed) -> Vec<Op> {
     if now == shown {
         return ops;
     }
-    // As `labelling` gives a label, and `canvas_caption::set` a caption: none when it says
-    // nothing.
+    // As `labelling` gives a label, `selecting::titling` a title and `canvas_caption::set` a
+    // caption: none when it says nothing.
     let base = match what {
-        Typed::Label => (!shown.trim().is_empty()).then(|| shown.into()),
+        Typed::Label | Typed::Title => (!shown.trim().is_empty()).then(|| shown.into()),
         Typed::Caption => canvas_caption::stored(shown).map(Into::into),
         Typed::Text => Some(shown.into()),
     };
@@ -4460,6 +4620,11 @@ fn label_waits(pending: &[Op], id: &str) -> bool {
 /// Whether a caption typed for the card `id` waits in `pending` to be written.
 fn caption_waits(pending: &[Op], id: &str) -> bool {
     field_waits(pending, Target::Node, id, canvas_caption::FIELD)
+}
+
+/// Whether a title typed for the group `id` waits in `pending` to be written.
+fn title_waits(pending: &[Op], id: &str) -> bool {
+    field_waits(pending, Target::Node, id, "label")
 }
 
 fn field_waits(pending: &[Op], target: Target, id: &str, key: &str) -> bool {
@@ -6007,13 +6172,15 @@ fn coloring(canvas: &Canvas, id: &str, color: Option<u8>) -> Vec<Op> {
         .collect()
 }
 
-/// What a style key does to the cards or the edge selected.
+/// What a style key, or the selection's bar, does to the cards or the edge selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Restyle {
     /// `w`: each given the style [`Style::toggled`] gives the first of them still there.
     Toggle,
-    /// `Shift-w`: the canvas's again, the field removed.
+    /// `Shift-w`, or the bar's "As canvas": the canvas's again, the field removed.
     Reset,
+    /// The bar's: each given this style.
+    As(Style),
 }
 
 /// A style key pressed on `board`, with the cards `cards` or the edge `edge` selected, on a
@@ -6052,6 +6219,7 @@ fn styling(
         .collect();
     let value = match what {
         Restyle::Reset => None,
+        Restyle::As(style) => Some(style.name().into()),
         Restyle::Toggle => {
             let own = |&(target, id): &(Target, &str)| match target {
                 Target::Node => canvas.node(id).map(Node::style),
@@ -6276,38 +6444,16 @@ impl CanvasView {
             }
             _ => 0.,
         };
-        let accent = crate::kit::link(p);
         let swatch = |n: Option<u8>| {
-            let chosen = color == n;
-            div()
-                .id(("edge-color", n.map_or(0, usize::from)))
-                .size(px(16.))
-                .rounded_full()
-                .border(px(if chosen { 2. } else { 1. }))
-                .border_color(if chosen { accent } else { p.line2 })
-                .bg(n.map_or(p.bg, |n| tint(p, Tint::Preset(n))))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.color_edge(n, cx);
-                    }),
-                )
+            swatch(("edge-color", n.map_or(0, usize::from)), n, color == n, p).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.color_edge(n, cx);
+                }),
+            )
         };
-        let tool = |name: &'static str, chosen: bool| {
-            div()
-                .id(name)
-                .h(px(22.))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .text_size(px(13.))
-                .text_color(if chosen { p.text } else { p.mute })
-                .when(chosen, |d| d.bg(p.sel))
-                .cursor_pointer()
-        };
+        let tool = |name: &'static str, chosen: bool| tool(name, chosen, p);
         let end = |name: &'static str, glyph: &'static str, to: Ends| {
             tool(name, ends == to).child(glyph).on_mouse_down(
                 MouseButton::Left,
@@ -6317,21 +6463,10 @@ impl CanvasView {
                 }),
             )
         };
-        let gap = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2);
+        let gap = || tools_gap(p);
         let typed = id.clone();
-        let tools = div()
-            .id("edge-tools")
-            .occlude()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .p(px(4.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(p.line2)
-            .bg(p.card)
-            .shadow_md()
-            .children([None, Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)].map(swatch))
+        let tools = tools_box("edge-tools", p)
+            .children(swatches().map(swatch))
             .child(gap())
             .child(end("edge-plain", "—", Ends::Plain))
             .child(end("edge-one", "→", Ends::One))
@@ -6375,6 +6510,204 @@ impl CanvasView {
 /// How far above an edge's middle (or its label) its tools stand, on screen: their height and a
 /// gap.
 const TOOLS_ABOVE: f32 = 42.;
+
+/// The colours a bar of tools offers: none, then the presets.
+fn swatches() -> impl Iterator<Item = Option<u8>> {
+    std::iter::once(None).chain((1..=6).map(Some))
+}
+
+/// The box of the tools of what is selected, an edge or cards: the board below sees neither the
+/// pointer nor its press.
+fn tools_box(id: &'static str, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .p(px(4.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(p.line2)
+        .bg(p.card)
+        .shadow_md()
+}
+
+/// The preset `n` in such a box, or none, ringed when it is the one `chosen`.
+fn swatch(id: (&'static str, usize), n: Option<u8>, chosen: bool, p: &Palette) -> Stateful<Div> {
+    let ring = if chosen { crate::kit::link(p) } else { p.line2 };
+    div()
+        .id(id)
+        .size(px(16.))
+        .rounded_full()
+        .border(px(if chosen { 2. } else { 1. }))
+        .border_color(ring)
+        .bg(n.map_or(p.bg, |n| tint(p, Tint::Preset(n))))
+        .cursor_pointer()
+}
+
+/// A button in such a box, filled when it is the one `chosen`.
+fn tool(name: &'static str, chosen: bool, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(name)
+        .h(px(22.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .text_color(if chosen { p.text } else { p.mute })
+        .when(chosen, |d| d.bg(p.sel))
+        .cursor_pointer()
+}
+
+/// What parts the tools in such a box.
+fn tools_gap(p: &Palette) -> Div {
+    div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2)
+}
+
+/// The narrowest a group's title is typed in, on screen.
+const TITLE_MIN: f32 = 160.;
+
+/// The tools of the cards and groups selected ([`crate::canvas_selection`]).
+impl CanvasView {
+    /// Does the operations `make` makes for the selection, as one action of its own, never one
+    /// with the one before; written.
+    fn change_selection(
+        &mut self,
+        make: impl FnOnce(&Canvas, &[String]) -> Vec<Op>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edits.held.is_some() {
+            return;
+        }
+        let selected = self.edits.selected.clone();
+        if self.edit_joining(|canvas| make(canvas, &selected), false, cx) {
+            self.save(cx);
+        }
+    }
+
+    /// The bar above the cards and groups selected, in the look of an edge's tools: only what
+    /// applies to all of them. None while the pointer holds something or something is typed.
+    fn selection_tools(
+        &self,
+        camera: Camera,
+        bounds: Bounds<Pixels>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let edits = &self.edits;
+        let disk = self.file.canvas.clone();
+        let canvas = edits.board.as_ref().map_or(&*disk, Board::canvas);
+        let busy = edits.held.is_some() || edits.typing.is_some();
+        let shown = selecting::shown(canvas, &edits.selected, busy)?;
+        let picked = |id: &String| !id.is_empty() && edits.selected.contains(id);
+        let cards: Vec<&Card> = (self.file.cards.iter())
+            .filter(|card| picked(&card.id))
+            .collect();
+        let strokes = self.file.strokes.iter().filter(|ink| picked(&ink.id));
+        let area = cards
+            .iter()
+            .map(|card| card.area)
+            .chain(strokes.map(Ink::area))
+            .reduce(Area::union)?;
+        // Clear of the title above a group.
+        let titled = |card: &&Card| matches!(card.kind, CardKind::Group);
+        let label = match cards.iter().any(titled) {
+            true => self.label_line(camera, cx),
+            false => 0.,
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let (left, top) = selecting::place(camera.on_screen(area), label, width, height)?;
+        let swatch = |n: Option<u8>| {
+            let id = ("selection-color", n.map_or(0, usize::from));
+            swatch(id, n, shown.color == Some(n), p).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.change_selection(|canvas, ids| selecting::coloring(canvas, ids, n), cx);
+                }),
+            )
+        };
+        let style = |name: &'static str, said: &'static str, to: Option<Style>| {
+            let what = to.map_or(Restyle::Reset, Restyle::As);
+            tool(name, shown.style == Some(to), p)
+                .child(said)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.style_selection(what, cx);
+                    }),
+                )
+        };
+        let order = |name: &'static str, said: &'static str, to: Order| {
+            tool(name, false, p).child(said).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.change_selection(|canvas, ids| selecting::ordering(canvas, ids, to), cx);
+                }),
+            )
+        };
+        let mut tools = tools_box("selection-tools", p)
+            .children(swatches().map(swatch))
+            .child(tools_gap(p));
+        if shown.cards {
+            tools = tools
+                .child(style("selection-clean", "Clean", Some(Style::Clean)))
+                .child(style("selection-draw", "Hand-drawn", Some(Style::Draw)))
+                .child(style("selection-canvas", "As canvas", None))
+                .child(tools_gap(p))
+                .child(order("selection-front", "Front", Order::Front))
+                .child(order("selection-back", "Back", Order::Back))
+                .child(tools_gap(p));
+        }
+        if let Some(id) = shown.title.clone() {
+            let title = tool("selection-title", false, p)
+                .child("Title")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        // The page, which holds the keys otherwise, would take them back.
+                        window.prevent_default();
+                        this.type_title(id.clone(), window, cx);
+                    }),
+                );
+            tools = tools.child(title);
+        }
+        let duplicate = tool("selection-duplicate", false, p)
+            .child(icon(icons::DUPLICATE).size(px(14.)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.duplicate(cx);
+                }),
+            );
+        let delete = tool("selection-delete", false, p)
+            .child(icon(Icon::Trash).size(px(14.)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.delete(cx);
+                }),
+            );
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(selecting::WIDE))
+                .flex()
+                .justify_center()
+                .child(tools.child(duplicate).child(delete))
+                .into_any_element(),
+        )
+    }
+}
 
 /// File cards: their files read off the main thread, watched, and opened; link cards opened.
 impl CanvasView {
@@ -7735,9 +8068,11 @@ impl Render for CanvasView {
         if !embedded {
             board = board.children(self.found_layer(&shown, camera, &p));
             board = board.children(self.typed_card(detail, camera, &p, &config, cx));
+            board = board.children(self.typed_title(camera, &labels, &p, cx));
             board = board.children(self.selection(camera, &p));
             board = board.children(self.link_layer(camera, &p, cx));
             board = board.children(self.edge_tools(camera, &p, cx));
+            board = board.children(self.selection_tools(camera, bounds, &p, cx));
             board = board.children(self.pen.tools(&p, cx));
         }
         board = board.children(minimap);
@@ -10401,6 +10736,253 @@ mod style_tests {
             Canvas::read(BOARD).write().unwrap()
         );
         let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+/// The bar over the cards and groups selected, each tool as it is pressed, on a file.
+#[cfg(test)]
+mod selection_tests {
+    use super::{CanvasFile, Restyle, Tint, act, press_style, redressed, title_waits, write_now};
+    use crate::canvas::{Canvas, Node};
+    use crate::canvas_board::Board;
+    use crate::canvas_ops::Op;
+    use crate::canvas_selection::{Order, Shown, coloring, ordering, shown, titling};
+    use crate::canvas_sketch::{FIELD, Style};
+    use serde_json::Value;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A group, a card with a colour of its own, a card drawn by hand, an edge, and a stroke.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","label":"Field","x":-50,"y":-50,"width":800,"height":300},
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100,"color":"#aabbcc"},
+        {"id":"b","type":"text","text":"B","rature-style":"draw","x":400,"y":0,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","toNode":"b"}
+    ],"rature":{"strokes":[
+        {"id":"s","x":0,"y":0,"points":[[0,0],[10,10]],"size":4,"color":"2"}
+    ]}}"##;
+
+    /// [`BOARD`] in a folder of its own, removed once the test is done.
+    struct File(PathBuf);
+
+    impl File {
+        fn new(name: &str) -> (Self, Board) {
+            let folder = std::env::temp_dir().join(format!(
+                "rature-view-selection-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("a.canvas");
+            fs::write(&path, BOARD).unwrap();
+            let board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+            (Self(folder), board)
+        }
+
+        /// The canvas on disk, once what waits is written.
+        fn written(&self, board: &mut Board) -> Canvas {
+            write_now(board).unwrap().unwrap();
+            Canvas::read(&fs::read_to_string(self.0.join("a.canvas")).unwrap())
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    /// Does `ops` as a press on the bar does.
+    fn press(board: &mut Board, ops: Vec<Op>) {
+        assert!(!ops.is_empty());
+        act(board, ops, false);
+    }
+
+    fn field(canvas: &Canvas, id: &str, key: &str) -> Option<Value> {
+        canvas.node(id).unwrap().fields().get(key).cloned()
+    }
+
+    fn order(canvas: &Canvas) -> String {
+        let ids: Vec<&str> = canvas.nodes().iter().filter_map(Node::id).collect();
+        ids.concat()
+    }
+
+    #[test]
+    fn the_bar_shows_on_a_selection_and_hides_without_one_or_while_busy() {
+        let canvas = Canvas::read(BOARD);
+        let bar = |names: &[&str], busy| shown(&canvas, &ids(names), busy);
+        assert!(bar(&["a"], false).is_some());
+        assert!(bar(&["g"], false).is_some());
+        assert!(bar(&["a", "b", "g"], false).is_some());
+        assert_eq!(bar(&[], false), None);
+        // A card gone, an edge, a stroke alone: no card nor group.
+        for id in ["gone", "ab", "s"] {
+            assert_eq!(bar(&[id], false), None, "{id}");
+        }
+        // Something held by the pointer, or typed.
+        assert_eq!(bar(&["a"], true), None);
+    }
+
+    #[test]
+    fn the_bar_has_what_all_the_selection_has_as_chosen() {
+        let canvas = Canvas::read(BOARD);
+        let bar = |names: &[&str]| shown(&canvas, &ids(names), false).unwrap();
+        // The group has no colour and no style of its own; `a` a colour that is no preset.
+        assert_eq!(bar(&["g"]).color, Some(None));
+        assert_eq!(bar(&["a"]).color, None);
+        assert_eq!(bar(&["g", "b"]).color, Some(None));
+        assert_eq!(bar(&["g", "a"]).color, None);
+        assert_eq!(bar(&["g", "a"]).style, Some(None));
+        assert_eq!(bar(&["b"]).style, Some(Some(Style::Draw)));
+        assert_eq!(bar(&["a", "b"]).style, None);
+    }
+
+    #[test]
+    fn a_mixed_selection_shows_only_the_tools_they_share() {
+        let canvas = Canvas::read(BOARD);
+        let bar = |names: &[&str]| shown(&canvas, &ids(names), false).unwrap();
+        // A group alone: all of them, its title too.
+        let group = bar(&["g"]);
+        assert!(group.cards);
+        assert_eq!(group.title.as_deref(), Some("g"));
+        // A card alone, or with a group: no title.
+        for names in [&["a"][..], &["g", "a"]] {
+            let Shown { cards, title, .. } = bar(names);
+            assert!(cards && title.is_none(), "{names:?}");
+        }
+        // With a stroke, which has a colour alone: neither style, order nor title.
+        for names in [&["a", "s"][..], &["g", "s"]] {
+            let Shown { cards, title, .. } = bar(names);
+            assert!(!cards && title.is_none(), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_colour_goes_to_all_the_selection_written_and_one_undo_restores_it() {
+        let (file, mut board) = File::new("colour");
+        let before = board.canvas().clone();
+        let selected = ids(&["g", "a", "s"]);
+        let ops = coloring(board.canvas(), &selected, Some(4));
+        press(&mut board, ops);
+        assert_eq!(board.actions(), 1);
+        let disk = file.written(&mut board);
+        for id in ["g", "a"] {
+            assert_eq!(field(&disk, id, "color"), Some("4".into()), "{id}");
+        }
+        assert_eq!(disk.stroke("s").unwrap().fields()["color"], "4");
+        assert_eq!(field(&disk, "b", "color"), None, "not selected");
+        assert!(board.undo());
+        assert_eq!(*board.canvas(), before);
+        assert_eq!(file.written(&mut board), before);
+        // Two colours one after the other, before any write: an action each.
+        for color in [Some(1), None] {
+            let ops = coloring(board.canvas(), &ids(&["a"]), color);
+            press(&mut board, ops);
+        }
+        assert_eq!(field(board.canvas(), "a", "color"), None);
+        assert!(board.undo());
+        assert_eq!(field(board.canvas(), "a", "color"), Some("1".into()));
+        assert!(board.undo());
+        assert_eq!(*board.canvas(), before);
+    }
+
+    #[test]
+    fn a_style_is_set_on_each_and_as_the_canvas_removes_it() {
+        let (file, mut board) = File::new("style");
+        let before = board.canvas().clone();
+        let selected = ids(&["g", "a", "b"]);
+        // Whatever the canvas's own style is: the one chosen.
+        let style =
+            |board: &mut Board, what| press_style(board, &selected, None, Style::Draw, what);
+        for (own, name) in [(Style::Draw, "draw"), (Style::Clean, "clean")] {
+            assert!(style(&mut board, Restyle::As(own)));
+            let disk = file.written(&mut board);
+            for id in ["g", "a", "b"] {
+                assert_eq!(field(&disk, id, FIELD), Some(name.into()), "{id}");
+            }
+            // They have it already: nothing.
+            assert!(!style(&mut board, Restyle::As(own)));
+        }
+        assert!(style(&mut board, Restyle::Reset));
+        let disk = file.written(&mut board);
+        for id in ["g", "a", "b"] {
+            assert_eq!(field(&disk, id, FIELD), None, "{id}");
+        }
+        // One undo a press.
+        assert_eq!(board.actions(), 3);
+        for _ in 0..3 {
+            assert!(board.undo());
+        }
+        assert_eq!(*board.canvas(), before);
+    }
+
+    #[test]
+    fn front_and_back_change_the_order_in_the_file_and_are_undone() {
+        let (file, mut board) = File::new("order");
+        assert_eq!(order(board.canvas()), "gab");
+        let ops = ordering(board.canvas(), &ids(&["a", "g"]), Order::Front);
+        press(&mut board, ops);
+        assert_eq!(order(&file.written(&mut board)), "bga");
+        let ops = ordering(board.canvas(), &ids(&["a"]), Order::Back);
+        press(&mut board, ops);
+        assert_eq!(order(&file.written(&mut board)), "abg");
+        assert!(board.undo());
+        assert_eq!(order(&file.written(&mut board)), "bga");
+        assert!(board.undo());
+        assert_eq!(order(&file.written(&mut board)), "gab");
+        assert!(!board.can_undo());
+    }
+
+    #[test]
+    fn a_groups_title_is_typed_written_and_undone_at_once() {
+        let (file, mut board) = File::new("title");
+        let before = board.canvas().clone();
+        let type_title = |board: &mut Board, texts: &[&str]| {
+            let mark = board.actions();
+            for text in texts {
+                let ops = titling(board.canvas(), "g", text);
+                act(board, ops, true);
+            }
+            board.join_since(mark);
+        };
+        type_title(&mut board, &["Field n", "Field notes"]);
+        assert!(title_waits(board.pending(), "g"));
+        let disk = file.written(&mut board);
+        assert!(!title_waits(board.pending(), "g"));
+        assert_eq!(disk.node("g").unwrap().label(), Some("Field notes"));
+        assert!(board.undo());
+        assert_eq!(*board.canvas(), before);
+        // Typed blank, it goes.
+        type_title(&mut board, &["", " "]);
+        assert_eq!(field(&file.written(&mut board), "g", "label"), None);
+        assert!(board.undo());
+        assert_eq!(*board.canvas(), before);
+    }
+
+    #[test]
+    fn a_change_shows_on_the_board_before_the_file_is_read_again() {
+        let file = CanvasFile::read(BOARD, "#000000", None).unwrap();
+        let mut canvas = Canvas::read(BOARD);
+        assert!(redressed(&file.cards, &canvas).is_empty());
+        let mut ops = coloring(&canvas, &ids(&["a"]), Some(3));
+        ops.extend(titling(&canvas, "g", "Notes"));
+        for op in &ops {
+            op.apply(&mut canvas, &mut Default::default());
+        }
+        let changed = redressed(&file.cards, &canvas);
+        let of = |id: &str| {
+            let at = file.cards.iter().position(|card| card.id == id).unwrap();
+            &changed.iter().find(|(index, _)| *index == at).unwrap().1
+        };
+        assert_eq!(changed.len(), 2);
+        assert_eq!(of("a").tint, Some(Tint::Preset(3)));
+        assert_eq!(of("a").title, None);
+        assert_eq!(of("g").title.as_deref(), Some("Notes"));
     }
 }
 
