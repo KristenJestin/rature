@@ -45,7 +45,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
 | `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |
-| `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept |
+| `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
