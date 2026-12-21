@@ -2539,7 +2539,10 @@ fn a_caption_goes_to_a_file_the_window_draws_by_its_content_not_its_name() {
         "invalid",
     );
     assert!(text.contains("[2Jfolder.png is a folder"), "{text}");
-    assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
     // A card's own file, read under the lock: the same answer.
     place.write(
         "work/a.canvas",
