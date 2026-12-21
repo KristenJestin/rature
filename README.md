@@ -86,7 +86,8 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   image, link cards their address, groups their label and background image; edges join them
   with their arrows and labels. A file card whose file is not there is red. A double click or a
   `Ctrl`-click opens a file card's file in the reader (back returns to the board) or a link
-  card's address.
+  card's address; a `Ctrl`-click on a link or an image of a text card, or of a file card's
+  preview, follows that link (or opens the image) instead.
 - The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
   zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
   does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
@@ -120,8 +121,11 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
 
 Images:
 
-- A file card whose file is a png, jpeg or svg image, by its name, shows the image, contained
-  and centred; an SVG is drawn again at its size once the board rests, so that it stays sharp.
+- A file card whose file is a png, jpeg, gif, webp or svg image, by its name, shows the image,
+  contained and centred; an SVG is drawn again at its size once the board rests, so that it
+  stays sharp. An animated GIF or WebP plays, round and round, while it is in sight and at least
+  24 pixels a side on screen, as does one in a Markdown card's text; further out, behind a
+  group, or with `motion = false`, it shows its first frame.
 - An image dragged from the file manager, or any file dragged from the tree, makes a card where
   it is dropped: an image 400 wide and as high as its aspect, another file of the tree a file
   card of Obsidian's size. An image that would not be drawn (too large, not a regular file...)
@@ -145,6 +149,9 @@ Grid, style and pen:
 
 - Cards moved, resized or nudged snap to the board's grid, of dots by default (`canvas_grid`,
   see Config); `Alt` held while dragging, or `Ctrl` with the arrows, places them freely.
+- A card, a group or a link with no colour of its own stands out from the board, dark theme or
+  light: its outline at a contrast of at least 3:1 against the board, its fill a step above it,
+  the grid fainter than that outline. A card with a colour of its own keeps it.
 - Outlines are ruled, or drawn by hand with `canvas_style = "draw"`. `w` gives the cards or the
   edge selected a style of their own, drawn and clean in turn; `W` gives them back to the
   setting.
