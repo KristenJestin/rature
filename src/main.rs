@@ -2,6 +2,7 @@ mod animation;
 mod cache;
 mod canvas;
 mod canvas_board;
+mod canvas_caption;
 mod canvas_changes;
 mod canvas_cli;
 mod canvas_cli_edit;

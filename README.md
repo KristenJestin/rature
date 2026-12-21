@@ -312,6 +312,7 @@ as they are when it changes anything else.
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
+| `Enter` on an image card, a double click on its caption | type its caption (a click on it selects the card); `Enter` or `Esc` stops, a blank caption is removed |
 | `Delete` | delete the cards, the strokes or the edge selected |
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
@@ -368,6 +369,16 @@ arrows wobbling likewise; so are the green and yellow outlines and the ghosts of
 (the light of cards an outside write just touched stays ruled). Each keeps its own outline, the
 same at every frame. A card or an edge may choose for itself with a field of its own in the canvas,
 `"rature-style": "draw"` or `"clean"`, which Obsidian keeps as it is.
+
+An image card may have a caption: one line under the image, small, centred, in the card's
+colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
+`"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
+show. Only a file card whose file is a png, jpeg or svg image, by its name, takes one:
+`rature canvas edit` refuses to give it to any other card. It removes it with `""` or `null` from
+a file card, whatever its file, and refuses to name it on a text, link or group card. Spaces and
+line breaks in it show as one space, and no more than its first 200 characters are drawn. Typed
+on the board, it is one line, cut at the card's width; line breaks it already has are kept,
+unseen, and a caption longer than 4096 bytes is not typed there.
 
 ## Where it keeps things
 

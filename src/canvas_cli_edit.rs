@@ -23,10 +23,10 @@ use serde_json::{Map, Value, json};
 
 use crate::canvas::{self, Canvas, Color, Edge, Node, NodeKind, Stroke, revision};
 use crate::canvas_board;
+use crate::canvas_caption;
 use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
-use crate::formats;
 use crate::fsio::{self, Update};
 use crate::pen;
 
@@ -45,13 +45,38 @@ const OPS: [&str; 11] = [
 ];
 
 /// The fields an operation takes, besides `op`.
-const ADD_NODE: [&str; 13] = [
-    "ref", "type", "text", "file", "subpath", "url", "label", "x", "y", "width", "height", "color",
+const ADD_NODE: [&str; 14] = [
+    "ref",
+    "type",
+    "text",
+    "file",
+    "subpath",
+    canvas_caption::FIELD,
+    "url",
+    "label",
+    "x",
+    "y",
+    "width",
+    "height",
+    "color",
     "near",
 ];
-const UPDATE_NODE: [&str; 13] = [
-    "id", "x", "y", "width", "height", "color", "text", "replace", "label", "url", "file",
-    "subpath", "alone",
+/// `alone` last: it is no change of its own.
+const UPDATE_NODE: [&str; 14] = [
+    "id",
+    "x",
+    "y",
+    "width",
+    "height",
+    "color",
+    "text",
+    "replace",
+    "label",
+    "url",
+    "file",
+    "subpath",
+    canvas_caption::FIELD,
+    "alone",
 ];
 const ADD_EDGE: [&str; 9] = [
     "ref", "from", "to", "fromSide", "toSide", "fromEnd", "toEnd", "label", "color",
@@ -74,7 +99,7 @@ const COLOR: &str = "\"1\" to \"6\" (red, orange, yellow, green, cyan, purple) o
 /// The fields of each type of card, besides those of every card.
 const CONTENT: [(&str, &[&str]); 4] = [
     ("text", &["text"]),
-    ("file", &["file", "subpath"]),
+    ("file", &["file", "subpath", canvas_caption::FIELD]),
     ("link", &["url"]),
     ("group", &["label"]),
 ];
@@ -135,7 +160,8 @@ struct NewStroke {
 struct NewNode {
     name: Option<String>,
     kind: &'static str,
-    /// Its text, file and subpath, url or label, in the order Obsidian writes them.
+    /// Its text, file and subpath, url or label, in the order Obsidian writes them; a file's
+    /// caption after them.
     content: Vec<(&'static str, Value)>,
     place: Option<(f64, f64)>,
     width: Option<f64>,
@@ -274,7 +300,7 @@ fn size_images(steps: &mut [Step], root: &mut canvas::CardRoot) {
         let path = root.find(file);
         // A pipe would hold the read waiting.
         let regular = std::fs::metadata(&path).is_ok_and(|meta| fsio::not_a_file(&meta).is_none());
-        if !formats::is_card_image(&path) || !regular {
+        if !canvas::is_card_image(&path) || !regular {
             continue;
         }
         if let Ok(picture) = canvas_files::picture(&path) {
@@ -583,6 +609,16 @@ impl Args<'_> {
         }
     }
 
+    /// A file card's caption: a string, never an object or a list (Obsidian up to 1.6.5 could not
+    /// read a canvas holding one); a blank one, `""` or `null` is none.
+    fn caption(&self) -> Result<Option<String>, Failure> {
+        let caption = self.string(canvas_caption::FIELD)?;
+        Ok(caption
+            .as_deref()
+            .and_then(canvas_caption::stored)
+            .map(str::to_string))
+    }
+
     fn subpath(&self) -> Result<Option<String>, Failure> {
         match self.string("subpath")? {
             Some(subpath) if !subpath.starts_with('#') => Err(self.invalid(format!(
@@ -743,9 +779,16 @@ fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, Failure
         }
         "file" => {
             let file = args.required("file", "the path of the file the card shows")?;
+            let (subpath, caption) = (args.subpath()?, args.caption()?);
+            if caption.is_some() && !canvas::is_card_image(Path::new(&file)) {
+                return Err(args.invalid(no_caption("this card", &file)));
+            }
             content.push(("file", file.into()));
-            if let Some(subpath) = args.subpath()? {
+            if let Some(subpath) = subpath {
                 content.push(("subpath", subpath.into()));
+            }
+            if let Some(caption) = caption {
+                content.push((canvas_caption::FIELD, caption.into()));
             }
         }
         "link" => content.push(("url", args.required("url", "the address shown")?.into())),
@@ -803,6 +846,7 @@ fn update_node(args: &Args) -> Result<Edit, Failure> {
     args.set("url", |a| a.name("url"), &mut fields, "an address")?;
     args.set("file", |a| a.name("file"), &mut fields, "a path")?;
     args.set_or_remove("subpath", Args::subpath, &mut fields)?;
+    args.set_or_remove(canvas_caption::FIELD, Args::caption, &mut fields)?;
     let replace = match args.fields.get("replace") {
         None | Some(Value::Null) => None,
         Some(Value::Object(replace)) => {
@@ -1066,6 +1110,22 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
                         ));
                     }
                 }
+                // A caption given, not removed: the file the card shows once the operation is
+                // applied must be an image, the one it sets or else its own.
+                let captioned = fields
+                    .iter()
+                    .any(|(key, value)| *key == canvas_caption::FIELD && value.is_some());
+                if captioned {
+                    let file = fields
+                        .iter()
+                        .find(|(key, _)| *key == "file")
+                        .and_then(|(_, file)| file.as_ref()?.as_str())
+                        .or_else(|| node.file())
+                        .unwrap_or_default();
+                    if !canvas::is_card_image(Path::new(file)) {
+                        return Err(step.fail("invalid", no_caption(&id, file)));
+                    }
+                }
                 if let Some((old, new)) = replace {
                     if kind != "text" {
                         return Err(step.fail(
@@ -1221,6 +1281,15 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
         }
     }
     Ok(applied)
+}
+
+/// Why a caption is refused on the card `card`, which shows `file`: not an image
+/// ([`canvas_caption::takes`]).
+fn no_caption(card: &str, file: &str) -> String {
+    format!(
+        "`{}` is the caption of a card showing an image (png, jpeg or svg), and {card} shows {file:?}, which is not one: give it to an image card, or leave it out.",
+        canvas_caption::FIELD
+    )
 }
 
 /// Where the cards lying wholly inside the group `id` go when `fields` move it, as a drag of
