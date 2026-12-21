@@ -1330,7 +1330,7 @@ mod tests {
         link_cursor, link_under, node_at, one_line,
     };
     use crate::config::Config;
-    use crate::document::{Inline, Marks};
+    use crate::document::{Block, Inline, Marks};
     use crate::formats::{Kind, Node, Value};
     use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, px, rems};
     use std::collections::HashSet;
@@ -1402,6 +1402,34 @@ mod tests {
         let over = link_under(&links, 6).is_some();
         assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
         assert_eq!(shown(over, ctrl()), CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn a_link_in_a_table_cell_read_shows_the_hand_only_while_ctrl_is_held() {
+        let doc = crate::document::parse(
+            "| Where |\n|---|\n| see [the plan](plan.md) |\n",
+            "#000000",
+            None,
+        );
+        let Block::Table(rows) = &doc.blocks[0] else {
+            panic!("not a table")
+        };
+        // A cell is laid out as a paragraph is.
+        let (text, pieces) = laid_out(&rows[1][0]);
+        assert_eq!(text, "see the plan");
+        let links: Vec<_> = pieces
+            .into_iter()
+            .filter(|(_, marks)| marks.link.is_some())
+            .map(|(range, _)| range)
+            .collect();
+        assert_eq!(links, [4..12]);
+        let over = link_under(&links, 5).is_some();
+        assert!(over);
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        assert_eq!(shown(over, ctrl()), CursorStyle::PointingHand);
+        assert_eq!(shown(over, Modifiers::default()), CursorStyle::IBeam);
+        let off = link_under(&links, 1).is_some();
+        assert_eq!(shown(off, ctrl()), CursorStyle::IBeam);
     }
 
     /// The line of 16 px text at `zoom`, where the rem is `rem`.
