@@ -1,25 +1,27 @@
 # The brand of Rature
 
-The icon is a reviewer glancing sideways over half-moon glasses, the night drawing on a red tile.
-The mark, the favicon and the social previews still hold the drawing before it: an R written by
-hand with a wide parallel pen held at 35°, cream on a near black ground. The SVGs of this folder are the one source of the drawing; the PNGs are rendered
-from them by `tools/brand.sh` and committed. To change the brand, edit the SVGs and run it again.
+The logo is a reviewer glancing sideways over half-moon glasses, near black on a red tile. It is
+drawn in `icon.svg` and `icon-symbolic.svg` alone: `tools/brand.sh` composes the favicon, the
+marks and the icon of the social previews from them, then renders the PNGs, all committed. To
+change the logo, edit these two and run it again; `tests/brand.rs` checks that the others follow.
 
 | Source | For |
 | --- | --- |
-| `mark.svg` | the mark alone, for a dark background (the default) |
-| `mark-on-light.svg` | the mark alone, for a light background |
 | `icon.svg` | the icon: the reviewer on the red tile, a rounded square; the launcher's icon, and the start page's in the theme's colours |
 | `icon-symbolic.svg` | the icon in one colour, `currentColor`, with no tile: the desktop's symbolic icon |
-| `favicon.svg` | the R drawn for 16 to 64 pixels: simpler, thicker and without its finest turns |
-| `social-preview.svg` | the social preview of the repository (1280 by 640): the R on its tile, the name and the tagline |
+| `favicon.svg` | the icon for 16 to 64 pixels: its drawing larger on the tile, on whole pixels at 16; made from `icon.svg` |
+| `mark.svg` | the mark alone, with no tile, for a dark background (the default); made from `icon-symbolic.svg` |
+| `mark-on-light.svg` | the same for a light background |
+| `social-preview.svg` | the social preview of the repository (1280 by 640): the icon, put between its two comments from `icon.svg`, the name and the tagline |
 | `social-preview-fr.svg` | the same with the French tagline, for French pages |
 
-The colours: the icon's drawing `#161412` on the tile `#E0512F`; the R's ink `#EDE6D8` on the
-tile `#161412`, `#1B1A18` on a light ground. The name is set in Geist SemiBold and the tagline in Geist Regular (SIL Open Font License), both turned into
-outlines: no SVG of this folder needs a font.
+The colours: the icon's drawing `#161412` on the tile `#E0512F`; the mark `#EDE6D8` on a dark
+ground, `#1B1A18` on a light one. The name is set in Geist SemiBold and the tagline in Geist
+Regular (SIL Open Font License), both turned into outlines: no SVG of this folder needs a font.
 
 ## What is generated
+
+`favicon.svg`, `mark.svg` and `mark-on-light.svg`, whole; the icon in the social previews.
 
 `png/`: the icon at 128, 256, 512 and 1024 pixels (`icon-*.png`), the favicon at 16, 32 and 64,
 the marks at 512, `social-preview.png` and `social-preview-fr.png` (1280 by 640).
