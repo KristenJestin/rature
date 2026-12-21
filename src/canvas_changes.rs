@@ -33,6 +33,7 @@ use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Paths};
 use crate::canvas_sketch::Style;
+use crate::canvas_text::{self, Summary};
 use crate::canvas_view::{
     self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
 };
@@ -89,13 +90,15 @@ struct Place {
     area: Area,
 }
 
-/// A card deleted: where it was, its title, and a text card's Markdown; its id and its own
-/// style, which draw its outline by hand as the card's was.
+/// A card deleted: where it was, its title (a text card's summary, at its heading's level when
+/// it is one), and a text card's Markdown; its id and its own style, which draw its outline by
+/// hand as the card's was.
 struct Gone {
     id: String,
     style: Option<Style>,
     area: Area,
     title: String,
+    level: Option<u8>,
     doc: Option<Arc<Document>>,
 }
 
@@ -339,12 +342,15 @@ impl BoardChanges {
     }
 
     /// What is no more where it was, in the canvas's area `seen`, to go below the cards: the
-    /// places cards left, dashed; the edges and cards deleted, in red, a card's title struck, or
-    /// its Markdown at the full detail (`ctx`). Each drawn by hand when its own style, or
+    /// places cards left, dashed; the edges and cards deleted, in red, a card's text struck as
+    /// the board draws a card's ([`canvas_view::card_body`]): its Markdown when `whole`, else its
+    /// summary; no text without `ctx`, as rectangles. Each drawn by hand when its own style, or
     /// `style` for one without, says so, from the shapes `sketches` keeps.
+    #[allow(clippy::too_many_arguments)]
     pub fn ghosts<H: Host>(
         &self,
         ctx: Option<&Ctx<H>>,
+        whole: bool,
         camera: Camera,
         seen: &Area,
         p: &Palette,
@@ -455,41 +461,28 @@ impl BoardChanges {
                 ),
                 None => (
                     frame
-                        .rounded(px(8. * zoom))
+                        .rounded(px(canvas_view::CARD_RADIUS * zoom))
                         .border(px(width(zoom)))
                         .border_color(p.fail)
                         .bg(p.fail_bg),
                     None,
                 ),
             };
-            let struck = div()
-                .size_full()
-                .opacity(0.55)
-                .line_through()
-                .text_color(p.text);
-            let shown = match (ctx, &gone.doc) {
-                (Some(ctx), Some(doc)) => frame.child(render::scaled(
-                    ctx.zoom,
-                    struck
-                        .px_5()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_size(ctx.size(1.))
-                        .line_height(ctx.line_height(render::LINE))
-                        .children(doc.blocks.iter().map(|block| render::block(ctx, block))),
+            let struck = div().opacity(0.55).line_through().text_color(p.text);
+            let text = match (ctx, &gone.doc) {
+                (Some(ctx), Some(doc)) if whole => Some((
+                    ctx,
+                    struck.children(doc.blocks.iter().map(|block| render::block(ctx, block))),
                 )),
-                (Some(ctx), None) => frame
-                    .p(px(16. * zoom))
-                    .child(struck.text_size(ctx.size(1.)).child(gone.title.clone())),
-                (None, _) => frame.p(px(6.)).child(
-                    struck
-                        .text_size(px(13.))
-                        .line_height(px(13. * 1.3))
-                        .child(gone.title.clone()),
-                ),
+                (Some(ctx), _) => {
+                    let area = gone.area;
+                    let words = canvas_view::summary(ctx, area, &gone.title, gone.level, p.text);
+                    Some((ctx, struck.child(words)))
+                }
+                (None, _) => None,
             };
+            let shown = frame
+                .children(text.map(|(ctx, text)| canvas_view::card_body(ctx, gone.area, text)));
             out.push(shown.children(outline).into_any_element());
         }
         out
@@ -560,24 +553,27 @@ fn area_of(rect: edges::Rect) -> Area {
 
 /// A deleted card as its ghost shows it.
 fn gone(node: &Node, place: Area, ink: &str, folder: Option<&Path>) -> Gone {
-    let named = |name: Option<&str>| name.unwrap_or_default().to_string();
+    let named = |name: &str| Summary {
+        text: name.to_string(),
+        level: None,
+    };
     let (title, doc) = match node.kind() {
         Some(NodeKind::Text) => {
-            let text = node.text().unwrap_or_default();
-            let doc = document::parse(text, ink, folder);
-            (canvas_view::title(&doc, text), Some(Arc::new(doc)))
+            let doc = document::parse(node.text().unwrap_or_default(), ink, folder);
+            (canvas_text::summary(&doc), Some(Arc::new(doc)))
         }
-        Some(NodeKind::Group) => (named(node.label()), None),
-        Some(NodeKind::File) => (named(node.file()), None),
-        Some(NodeKind::Link) => (named(node.url()), None),
-        Some(NodeKind::Other(kind)) => (kind.to_string(), None),
-        None => (String::new(), None),
+        Some(NodeKind::Group) => (named(node.label().unwrap_or_default()), None),
+        Some(NodeKind::File) => (named(node.file().unwrap_or_default()), None),
+        Some(NodeKind::Link) => (named(node.url().unwrap_or_default()), None),
+        Some(NodeKind::Other(kind)) => (named(kind), None),
+        None => (Summary::default(), None),
     };
     Gone {
         id: node.id().unwrap_or_default().to_string(),
         style: Style::of(node.style()),
         area: place,
-        title,
+        title: title.text,
+        level: title.level,
         doc,
     }
 }

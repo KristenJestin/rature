@@ -84,6 +84,7 @@ use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
 use crate::canvas_sketch::{self as sketch, Style};
+use crate::canvas_text::{self, Summary};
 use crate::canvas_toolbar::{self as toolbar, Act, Can, Press, Tool, Tools};
 use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
@@ -100,10 +101,16 @@ pub const MAX_ZOOM: f32 = 4.;
 pub const STEP: f32 = 1.1;
 /// From this zoom up, a card shows its whole Markdown.
 const FULL: f32 = 0.5;
-/// From this zoom up to `FULL`, a box and its title; below it, rectangles only.
+/// From this zoom up to `FULL`, a box and its summary; below it, rectangles only.
 const LIGHT: f32 = 0.2;
-/// The light version's titles, on screen, whatever the zoom.
-const TITLE: f32 = 13.;
+/// How round a card's and a group's corners are, in the canvas's pixels: as round on screen as
+/// the zoom makes them, at every detail.
+pub(crate) const CARD_RADIUS: f32 = 8.;
+const GROUP_RADIUS: f32 = 6.;
+/// How dim the soft lines a card's text is drawn as below a legible size are, against its ink.
+const SOFT_INK: f32 = 0.3;
+/// How thick a soft line is, against its line.
+const SOFT_LINE: f32 = 0.45;
 /// How far beyond the board, on screen, cards are still built: a pan finds them ready.
 const MARGIN: f32 = 200.;
 /// The room left around everything when it is framed.
@@ -513,11 +520,11 @@ impl Camera {
         }
     }
 
-    /// The zoom a card's text is drawn at: its size, `font_size` at zoom 1, rounded to half a
-    /// pixel, so that a gesture does not lay its glyphs out again at each of its sizes.
+    /// The zoom a card's text is drawn at: its size, `font_size` at zoom 1, to half a pixel below
+    /// ([`canvas_text::size`]), so that a gesture does not lay its glyphs out again at each of its
+    /// sizes, and text laid out at this zoom never takes more room than its card.
     pub fn text_zoom(&self, font_size: f32) -> f32 {
-        let size = ((font_size * self.zoom * 2.).round() / 2.).max(0.5);
-        size / font_size
+        canvas_text::size(font_size, self.zoom) / font_size
     }
 
     /// As the state keeps it; `None` for a camera no board could have, never kept: JSON has no
@@ -601,9 +608,11 @@ pub struct Card {
     /// Its own outline's style, when it chooses one.
     pub style: Option<Style>,
     pub kind: CardKind,
-    /// What the light version shows: a text's first heading, else its first line; a group's
-    /// label, a file's path, a link's address.
+    /// What the light version shows: a text's summary, its first block as the parser read it
+    /// ([`canvas_text::summary`]); a group's label, a file's path, a link's address.
     pub title: String,
+    /// The heading level of a text's summary, when its first block is a heading.
+    pub level: Option<u8>,
     /// A group's background image, found from the canvas's [`model::CardRoot`], drawn to cover
     /// it: with `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
     pub background: Option<PathBuf>,
@@ -841,12 +850,13 @@ fn card(
         Some(Color::Other(_)) | None => None,
     };
     let named = |name: Option<&str>| name.unwrap_or_default().to_string();
+    let mut level = None;
     let (kind, title) = match node.kind() {
         Some(NodeKind::Text) => {
-            let text = node.text().unwrap_or_default();
-            let doc = parse(text);
-            let title = title(&doc, text);
-            (CardKind::Text(Arc::new(doc)), title)
+            let doc = parse(node.text().unwrap_or_default());
+            let summary = canvas_text::summary(&doc);
+            level = summary.level;
+            (CardKind::Text(Arc::new(doc)), summary.text)
         }
         Some(NodeKind::Group) => (CardKind::Group, named(node.label())),
         Some(NodeKind::File) => {
@@ -889,6 +899,7 @@ fn card(
         style: Style::of(node.style()),
         kind,
         title,
+        level,
         background,
         caption,
     })
@@ -918,21 +929,6 @@ pub(crate) fn board_area(rect: Rect) -> Option<Area> {
         .iter()
         .all(|v| v.is_finite())
         .then_some(area)
-}
-
-/// A text card's title: its first heading, else its first line that says something.
-pub(crate) fn title(doc: &Document, text: &str) -> String {
-    if let Some(heading) = doc.headings.first() {
-        return heading.text.clone();
-    }
-    text.lines()
-        .map(|line| {
-            line.trim_start_matches(['#', '>', '-', '*', '+', ' ', '\t'])
-                .trim()
-        })
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// A card's colour in this theme. The theme has a red, a yellow and a green; orange, cyan and
@@ -2023,8 +2019,16 @@ impl CanvasView {
         }));
     }
 
-    /// A card at its whole Markdown, or a group, at the camera's zoom.
-    fn full_card(&self, ctx: &Ctx<Self>, card: &Card, camera: Camera, p: &Palette) -> AnyElement {
+    /// A card at its whole Markdown, or a group, its label at `label` from its top in the
+    /// canvas's pixels ([`canvas_text::label_rows`]), at the camera's zoom.
+    fn full_card(
+        &self,
+        ctx: &Ctx<Self>,
+        card: &Card,
+        camera: Camera,
+        p: &Palette,
+        label: Option<f32>,
+    ) -> AnyElement {
         let (area, shown) = self.changes.risen(&card.id, camera.on_screen(card.area));
         let color = card.tint.map(|t| tint(p, t));
         let marks = self.changes.changes();
@@ -2046,7 +2050,7 @@ impl CanvasView {
                 border,
                 fill,
                 width: width(zoom),
-                radius: 8. * zoom,
+                radius: corner(card, zoom),
             };
             dressed(
                 frame,
@@ -2059,28 +2063,21 @@ impl CanvasView {
                 card,
                 area,
                 changed.map(|(border, _)| border).or(color),
-                px(TITLE.max(f32::from(ctx.size(1.)))),
+                (ctx.size(1.), label),
+                zoom,
                 self.files.background(card),
                 sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
                 self.line,
                 p,
             ),
-            CardKind::Text(doc) => {
+            CardKind::Text(_) => {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .child(render::scaled(
-                        ctx.zoom,
-                        div()
-                            .size_full()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_size(ctx.size(1.))
-                            .line_height(ctx.line_height(render::LINE))
-                            .map(|body| self.card_text(ctx, card, doc, body)),
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
                     ))
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
@@ -2117,59 +2114,63 @@ impl CanvasView {
                         .into_any_element();
                 }
                 frame
-                    .child(render::scaled(
-                        ctx.zoom,
-                        div()
-                            .size_full()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_size(ctx.size(1.))
-                            .line_height(ctx.line_height(render::LINE))
-                            .children(self.file_body(ctx, card, file, broken, p)),
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, broken),
                     ))
                     // The press opened the file, unless it fell on a link with Ctrl held.
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
                     .into_any_element()
             }
-            CardKind::Link => {
+            CardKind::Link | CardKind::Other => {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .p(px(16. * zoom))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8. * zoom))
-                    .text_size(ctx.size(1.))
-                    .line_height(ctx.line_height(render::LINE))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6. * zoom))
-                            .text_size(ctx.size(0.85))
-                            .text_color(p.mute)
-                            .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
-                            .child(link_host(&card.title)),
-                    )
-                    .child(div().text_color(ctx.link).child(card.title.clone()))
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
+                    ))
                     .children(outline)
                     .into_any_element()
             }
-            CardKind::Other => {
-                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
-                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
-                frame
-                    .p(px(16. * zoom))
-                    .text_size(ctx.size(1.))
-                    .text_color(p.mute)
-                    .child(card.title.clone())
-                    .children(outline)
-                    .into_any_element()
+        }
+    }
+
+    /// What a card shows inside its body ([`card_body`]), the one way the board draws a card's
+    /// text, at every detail but the rectangles, on the board as on a canvas embedded in a page:
+    /// `whole`, a text card's Markdown and a file card's name and preview; else a text card's
+    /// summary ([`summary`]) and a file card's name. A link card shows its site and address, a
+    /// node of a type the board does not know its type's name. Where it is not whole, below a
+    /// legible size, soft lines stand for its words. `broken`: a file card whose file is not
+    /// there.
+    fn body_of(&self, ctx: &Ctx<Self>, card: &Card, whole: bool, broken: bool) -> Div {
+        let (body, p) = (div(), ctx.theme);
+        let ink = if broken { p.fail } else { p.text };
+        let legible = whole || f32::from(ctx.size(1.)) >= canvas_text::LEGIBLE;
+        match &card.kind {
+            CardKind::Text(doc) if whole => self.card_text(ctx, card, doc, body),
+            CardKind::Text(_) => body.child(summary(ctx, card.area, &card.title, card.level, ink)),
+            _ if !legible => body.child(soft(ctx, card.area, &card.title, None, ink)),
+            CardKind::File(file) if whole => {
+                body.children(self.file_body(ctx, card, file, broken, p))
             }
+            CardKind::File(file) => body.child(self.file_name(ctx, card, file, broken, p)),
+            CardKind::Link => body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(ctx.size(0.85))
+                        .text_color(p.mute)
+                        .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
+                        .child(link_host(&card.title)),
+                )
+                .child(div().text_color(ctx.link).child(card.title.clone())),
+            CardKind::Group | CardKind::Other => body.text_color(p.mute).child(card.title.clone()),
         }
     }
 
@@ -2199,30 +2200,7 @@ impl CanvasView {
             }
             _ => None,
         };
-        let missing_heading = section.as_ref().is_some_and(|(_, s)| s.missing);
-        let kind = file.path.as_deref().map_or(Icon::File, formats::file_icon);
-        let ink = if broken { p.fail } else { p.mute };
-        let name = match (broken, missing_heading) {
-            (true, _) => format!("{}: not found", card.title),
-            (false, true) => format!("{}: no such heading, all of it shown", card.title),
-            _ => card.title.clone(),
-        };
-        let mut out = vec![
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(ctx.size(0.85))
-                .text_color(ink)
-                .when(missing_heading && !broken, |d| d.text_color(p.wait))
-                .child(
-                    icon(if broken { Icon::Warning } else { kind })
-                        .size(ctx.size(0.9))
-                        .text_color(ink),
-                )
-                .child(name)
-                .into_any_element(),
-        ];
+        let mut out = vec![self.file_name(ctx, card, file, broken, p)];
         let said = |text: String| div().text_color(p.mute).child(text).into_any_element();
         match (preview, section) {
             (_, Some((doc, section))) => out.extend(
@@ -2242,32 +2220,84 @@ impl CanvasView {
         out
     }
 
-    /// A card as a coloured box and its title, at a fixed size on screen; in red when it is a
-    /// file card whose file is not there (`broken`); an `image` as a tinted box alone.
+    /// A file card's first line, at every detail but the rectangles: its file's name, and why it
+    /// shows nothing more when its file is not there or has no such heading.
+    fn file_name(
+        &self,
+        ctx: &Ctx<Self>,
+        card: &Card,
+        file: &FileCard,
+        broken: bool,
+        p: &Palette,
+    ) -> AnyElement {
+        let missing_heading = match self.preview(file) {
+            Some(Preview::Markdown(doc)) => {
+                canvas_files::section(doc, file.subpath.as_deref()).missing
+            }
+            _ => false,
+        };
+        let kind = file.path.as_deref().map_or(Icon::File, formats::file_icon);
+        let ink = if broken { p.fail } else { p.mute };
+        let name = match (broken, missing_heading) {
+            (true, _) => format!("{}: not found", card.title),
+            (false, true) => format!("{}: no such heading, all of it shown", card.title),
+            _ => card.title.clone(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(ctx.size(0.85))
+            .text_color(ink)
+            .when(missing_heading && !broken, |d| d.text_color(p.wait))
+            .child(
+                icon(if broken { Icon::Warning } else { kind })
+                    .size(ctx.size(0.9))
+                    .text_color(ink),
+            )
+            .child(name)
+            .into_any_element()
+    }
+
+    /// A card as a coloured box and its summary ([`CanvasView::body_of`]), its text at the
+    /// board's scale as at the full detail; in red when it is a file card whose file is not
+    /// there; an image as a tinted box alone. A group with its label at `label` from its top.
     fn light_card(
         &self,
+        ctx: &Ctx<Self>,
         card: &Card,
         camera: Camera,
         p: &Palette,
-        broken: bool,
-        image: bool,
+        label: Option<f32>,
     ) -> AnyElement {
+        let (broken, image) = (self.broken(card), self.is_image(card));
         let changes = &self.changes;
         let (area, shown) = changes.risen(&card.id, camera.on_screen(card.area));
         let color = card.tint.map(|t| tint(p, t));
         let changed = changes.changes().and_then(|c| c.card_colors(&card.id, p));
-        // A line as wide on screen at every zoom.
-        let width = if changed.is_some() { 2. } else { 1. };
-        let line = |_: f32| match card.kind {
+        // As wide on screen as at the full detail.
+        let width = |zoom: f32| edge_width(zoom, changed.is_some());
+        let line = |zoom: f32| match card.kind {
             CardKind::Group => GROUP_LINE,
-            _ => width,
+            _ => width(zoom),
         };
         let sketch = (self.by_hand(card.style))
             .then(|| CardSketch::new(&card.id, card.area, camera.zoom, line, false));
         let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
-            return group(card, area, color, px(TITLE), None, sketch, self.line, p);
+            let label = (ctx.size(1.), label);
+            return group(
+                card,
+                area,
+                color,
+                label,
+                camera.zoom,
+                None,
+                sketch,
+                self.line,
+                p,
+            );
         }
         let look = Look {
             border: changed.map_or(
@@ -2286,19 +2316,17 @@ impl CanvasView {
                     (false, None) => p.card2,
                     (false, Some(c)) => mix(p.card, c, 0.3),
                 }),
-            width,
-            radius: 4.,
+            width: width(camera.zoom),
+            radius: corner(card, camera.zoom),
         };
         let frame = placed(div().id(("card", card.index)), area)
             .opacity(shown)
             .overflow_hidden();
         let (frame, outline) = dressed(frame, look, sketch);
+        let text = (!image).then(|| self.body_of(ctx, card, false, broken));
         frame
-            .p(px(6.))
-            .text_size(px(TITLE))
-            .line_height(px(TITLE * 1.3))
             .text_color(if broken { p.fail } else { p.text })
-            .when(!image, |d| d.child(card.title.clone()))
+            .children(text.map(|text| card_body(ctx, card.area, text)))
             .children(outline)
             .into_any_element()
     }
@@ -2307,24 +2335,38 @@ impl CanvasView {
     /// tinted as in the light version; drawn by hand when its style says so.
     fn rects(&self, cards: &[&Card], camera: Camera, p: &Palette) -> AnyElement {
         let changes = self.changes.changes();
-        let quads: Vec<(Area, Hsla, Hsla, Option<CardSketch>)> = cards
+        let zoom = camera.zoom;
+        let quads: Vec<(Area, Look, Option<CardSketch>)> = cards
             .iter()
             .map(|card| {
                 let sketch = (self.by_hand(card.style))
-                    .then(|| CardSketch::new(&card.id, card.area, camera.zoom, |_| 1., false));
-                let (area, background, border) = self.rect(card, camera, p, changes);
-                (area, background, border, sketch)
+                    .then(|| CardSketch::new(&card.id, card.area, zoom, |_| 1., false));
+                let (area, fill, border) = self.rect(card, camera, p, changes);
+                // Outlined and rounded as at every other detail.
+                let changed = changes.and_then(|c| c.card_colors(&card.id, p)).is_some();
+                let width = match card.kind {
+                    CardKind::Group => GROUP_LINE,
+                    _ => edge_width(zoom, changed),
+                };
+                let radius = corner(card, zoom);
+                let look = Look {
+                    border,
+                    fill,
+                    width,
+                    radius,
+                };
+                (area, look, sketch)
             })
             .collect();
         let sketches = self.sketches.clone();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                for (area, background, border, sketch) in quads {
+                for (area, look, sketch) in quads {
                     let origin = bounds.origin + point(px(area.x), px(area.y));
                     if let Some(sketch) = sketch {
-                        sketch.paint(&sketches, Part::Fill, origin, background, window);
-                        sketch.paint(&sketches, Part::Stroke, origin, border, window);
+                        sketch.paint(&sketches, Part::Fill, origin, look.fill, window);
+                        sketch.paint(&sketches, Part::Stroke, origin, look.border, window);
                         continue;
                     }
                     let at = Bounds::new(
@@ -2333,10 +2375,10 @@ impl CanvasView {
                     );
                     window.paint_quad(quad(
                         at,
-                        px(2.),
-                        background,
-                        px(1.),
-                        border,
+                        px(look.radius),
+                        look.fill,
+                        px(look.width),
+                        look.border,
                         BorderStyle::Solid,
                     ));
                 }
@@ -2425,7 +2467,7 @@ impl CanvasView {
                     };
                     window.paint_quad(quad(
                         at,
-                        px(8. * zoom + HALO),
+                        px(CARD_RADIUS * zoom + HALO),
                         fill,
                         px(HALO),
                         ink.opacity(glow),
@@ -2440,17 +2482,15 @@ impl CanvasView {
 
 /// The selection, and what is done to the cards: pressed, dragged, let go, keys, writes.
 impl CanvasView {
-    /// How high a group's label stands above it on screen, at the detail drawn.
+    /// How high a group's label stands above it on screen, at the detail drawn: its line at the
+    /// board's scale, none where labels are not drawn.
     fn label_line(&self, camera: Camera, cx: &App) -> f32 {
-        let size = match Detail::at(camera.zoom, self.gesturing) {
-            Detail::Full => {
-                let font = cx.global::<Config>().font_size;
-                TITLE.max(font * camera.text_zoom(font))
-            }
-            Detail::Light => TITLE,
-            Detail::Rects => return 0.,
-        };
-        size * 1.4
+        let font = cx.global::<Config>().font_size;
+        match Detail::at(camera.zoom, self.gesturing) {
+            Detail::Rects => 0.,
+            _ if !canvas_text::legible(font, camera.zoom) => 0.,
+            _ => canvas_text::LABEL_LINE * font * camera.text_zoom(font),
+        }
     }
 
     /// A press, Space not held: an edge starts from a side's handle, a handle or cards are held,
@@ -2929,17 +2969,18 @@ impl CanvasView {
         }
         // The theme's accent, or its blue when the accent is grey: as links are.
         let accent = crate::kit::link(p);
+        // A stroke's ring as round as it always was; a card's as its corners are.
         let strokes = (self.file.strokes.iter())
             .filter(|ink| !ink.id.is_empty() && selected.contains(&ink.id))
-            .map(Ink::area);
-        let outlines: Vec<Area> = self
+            .map(|ink| (ink.area(), 2.));
+        let outlines: Vec<(Area, f32)> = self
             .file
             .cards
             .iter()
             .filter(|card| selected.contains(&card.id))
-            .map(|card| card.area)
+            .map(|card| (card.area, corner(card, camera.zoom)))
             .chain(strokes)
-            .map(|area| camera.on_screen(area))
+            .map(|(area, radius)| (camera.on_screen(area), radius))
             .collect();
         let handles: Vec<Area> = self
             .edits
@@ -2959,16 +3000,17 @@ impl CanvasView {
                         size(px(area.width), px(area.height)),
                     )
                 };
-                for area in outlines {
+                for (area, radius) in outlines {
                     let around = Area {
                         x: area.x - 2.,
                         y: area.y - 2.,
                         width: area.width + 4.,
                         height: area.height + 4.,
                     };
+                    // Two pixels out of the card: its corners' radius two more.
                     window.paint_quad(quad(
                         at(around),
-                        px(4.),
+                        px(radius + 2.),
                         clear,
                         px(2.),
                         accent,
@@ -4027,8 +4069,8 @@ impl CanvasView {
             read.into_iter()
                 .map(|(id, text)| {
                     let doc = document::parse(&text, &ink, folder.as_deref());
-                    let title = title(&doc, &text);
-                    (id, Arc::new(doc), title)
+                    let summary = canvas_text::summary(&doc);
+                    (id, Arc::new(doc), summary)
                 })
                 .collect::<Vec<_>>()
         });
@@ -4041,10 +4083,10 @@ impl CanvasView {
 
     /// Markdown read off the window's thread, put on its cards unless their text changed again
     /// meanwhile.
-    fn texts_read(&mut self, read: Vec<(String, Arc<Document>, String)>, cx: &mut Context<Self>) {
+    fn texts_read(&mut self, read: Vec<(String, Arc<Document>, Summary)>, cx: &mut Context<Self>) {
         let disk = self.file.canvas.clone();
         let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
-        let now: Vec<(String, Arc<Document>, String)> = read
+        let now: Vec<(String, Arc<Document>, Summary)> = read
             .into_iter()
             .filter(|(id, doc, _)| canvas.node(id).and_then(Node::text) == Some(&doc.source))
             .collect();
@@ -4052,10 +4094,11 @@ impl CanvasView {
             return;
         }
         let file = Arc::make_mut(&mut self.file);
-        for (id, doc, title) in now {
+        for (id, doc, summary) in now {
             if let Some(card) = file.cards.iter_mut().find(|card| card.id == id) {
                 card.kind = CardKind::Text(doc);
-                card.title = title;
+                card.title = summary.text;
+                card.level = summary.level;
             }
         }
         cx.notify();
@@ -4111,7 +4154,7 @@ impl CanvasView {
         let card = self.file.cards.iter().find(|card| card.id == typing.id)?;
         let zoom = camera.text_zoom(config.font_size);
         let ctx = Ctx::new(p, config, zoom, &self.drawn, None, cx);
-        Some(self.full_card(&ctx, card, camera, p))
+        Some(self.full_card(&ctx, card, camera, p, None))
     }
 
     /// How large a caption's text is on screen, and how high its line, at the board's text
@@ -4767,6 +4810,107 @@ fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
         .h(px(area.height))
 }
 
+/// Where the labels of the groups among `shown` are drawn ([`canvas_text::label_rows`]), by
+/// their card's index, for the board's text size `font`.
+fn label_rows(shown: &[&Card], font: f32) -> HashMap<usize, Option<f32>> {
+    let groups: Vec<&Card> = shown
+        .iter()
+        .copied()
+        .filter(|card| matches!(card.kind, CardKind::Group))
+        .collect();
+    let areas: Vec<Area> = groups.iter().map(|card| card.area).collect();
+    let rows = canvas_text::label_rows(&areas, canvas_text::LABEL_LINE * font);
+    groups.iter().map(|card| card.index).zip(rows).collect()
+}
+
+/// How round `card`'s corners are on screen at `zoom`, at every detail.
+fn corner(card: &Card, zoom: f32) -> f32 {
+    match card.kind {
+        CardKind::Group => GROUP_RADIUS * zoom,
+        _ => CARD_RADIUS * zoom,
+    }
+}
+
+/// A card's body: its text laid out in `area`, the card's in the canvas's pixels, at the text's
+/// zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
+/// the board's text size times the zoom, never a size of its own on screen. Every card's text
+/// goes through it, at every detail: a text card's Markdown or summary, a file card's, a link
+/// card's, a deleted card's ghost; on the board as on a canvas embedded in a page. `inner` is
+/// what it holds.
+pub(crate) fn card_body<H: Host>(ctx: &Ctx<H>, area: Area, inner: Div) -> render::Scaled {
+    let laid = canvas_text::body(area.width, area.height, ctx.zoom);
+    render::scaled(
+        ctx.zoom,
+        inner
+            .w(px(laid.width))
+            .h(px(laid.height))
+            .px_5()
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ctx.size(1.))
+            .line_height(ctx.line_height(render::LINE)),
+    )
+}
+
+/// A card's summary `text` ([`canvas_text::summary`]), at its heading's `level` when it is one,
+/// inside the body of a card at `area` of the canvas: as words while they are legible, the
+/// heading drawn as the card's Markdown draws it; else as soft lines in `ink`.
+pub(crate) fn summary<H: Host>(
+    ctx: &Ctx<H>,
+    area: Area,
+    text: &str,
+    level: Option<u8>,
+    ink: Hsla,
+) -> AnyElement {
+    if f32::from(ctx.size(1.)) < canvas_text::LEGIBLE {
+        return soft(ctx, area, text, level, ink);
+    }
+    let words = div().child(text.to_string());
+    match level {
+        Some(level) => render::heading(ctx, level, words).into_any_element(),
+        None => words.into_any_element(),
+    }
+}
+
+/// `text` as soft lines in `ink`, dimmed, inside the body of a card at `area` of the canvas: one
+/// where each line of its words would be ([`canvas_text::soft_lines`]), worked out in the
+/// canvas's pixels so that they are the same at every zoom, as many as the card holds.
+pub(crate) fn soft<H: Host>(
+    ctx: &Ctx<H>,
+    area: Area,
+    text: &str,
+    level: Option<u8>,
+    ink: Hsla,
+) -> AnyElement {
+    let font = ctx.config.font_size;
+    let scale = level.map_or(1., render::heading_scale);
+    let per_line = canvas_text::per_line(area.width, font, scale);
+    let rows = canvas_text::rows(area.height, font, scale);
+    let lines = canvas_text::soft_lines(text, per_line, rows);
+    let line = canvas_text::LINE * font * scale * ctx.zoom;
+    let (high, ink) = (line * lines.len() as f32, ink.opacity(SOFT_INK));
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let thick = line * SOFT_LINE;
+            for (i, share) in lines.iter().enumerate() {
+                let top = i as f32 * line + (line - thick) / 2.;
+                let at = Bounds::new(
+                    bounds.origin + point(px(0.), px(top)),
+                    size(bounds.size.width * *share, px(thick)),
+                );
+                window.paint_quad(fill(at, ink).corner_radii(px(thick / 2.)));
+            }
+        },
+    )
+    .w_full()
+    .h(px(high))
+    .flex_none()
+    .into_any_element()
+}
+
 /// A group's outline, on screen, drawn by hand: as a clean one's border.
 const GROUP_LINE: f32 = 1.;
 
@@ -4803,22 +4947,25 @@ fn dressed<E: Styled + ParentElement>(
     }
 }
 
-/// A group: a tinted background, its `background` image over it when it is drawn, from the bytes
-/// read and checked, its label above its top left corner in `label` type; outlined in its
-/// colour, or `outline` without one, by hand when `sketch` draws it, from the shapes kept with
-/// it.
+/// A group at `area` on screen, seen at `zoom`: a tinted background, its `background` image over
+/// it when it is drawn, from the bytes read and checked; its label in `label`'s text size, at
+/// the place its line has from the group's top in the canvas's pixels
+/// ([`canvas_text::label_rows`]), cut by "…" at the group's width, drawn only where it has a
+/// place and is legible; outlined in its colour, or `outline` without one, by hand when `sketch`
+/// draws it, from the shapes kept with it.
 #[allow(clippy::too_many_arguments)]
 fn group(
     card: &Card,
     area: Area,
     color: Option<Hsla>,
-    label: Pixels,
+    (label, row): (Pixels, Option<f32>),
+    zoom: f32,
     background: Option<&Arc<Image>>,
     sketch: Option<(&CardSketch, &Sketches)>,
     outline: Hsla,
     p: &Palette,
 ) -> AnyElement {
-    let line = label * 1.4;
+    let line = label * canvas_text::LABEL_LINE;
     let background = background.map(|image| {
         img(image.clone())
             .absolute()
@@ -4829,32 +4976,34 @@ fn group(
         border: color.map_or(outline, |c| c.opacity(0.6)),
         fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
         width: GROUP_LINE,
-        radius: 6.,
+        radius: GROUP_RADIUS * zoom,
     };
-    let inside = div().flex_1().relative().overflow_hidden();
-    let (inside, outline) = dressed(inside, look, sketch);
-    div()
-        .id(("card", card.index))
+    let inside = div()
         .absolute()
-        .left(px(area.x))
-        .top(px(area.y) - line)
-        .w(px(area.width))
-        .h(px(area.height) + line)
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .h(line)
-                .flex_none()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(label)
-                .line_height(line)
-                .text_color(color.unwrap_or(p.mute))
-                .child(card.title.clone()),
-        )
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden();
+    let (inside, outline) = dressed(inside, look, sketch);
+    let row = row.filter(|_| f32::from(label) >= canvas_text::LEGIBLE);
+    let title = row.map(|top| {
+        div()
+            .absolute()
+            .left_0()
+            .top(px(top * zoom))
+            .w_full()
+            .h(line)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(label)
+            .line_height(line)
+            .text_color(color.unwrap_or(p.mute))
+            .child(card.title.clone())
+    });
+    placed(div().id(("card", card.index)), area)
         .child(inside.children(background).children(outline))
+        .children(title)
         .into_any_element()
 }
 
@@ -5328,8 +5477,9 @@ impl EdgeSketch {
 /// The edges: painted below the cards, their labels, the one under the pointer.
 impl CanvasView {
     /// The edges in the canvas's area `seen` added to `board`, below the cards it gets next:
-    /// their curves and arrows in one element, then their labels at the full detail only, each
-    /// with text `font_size` at zoom 1. The hovered edge is highlighted.
+    /// their curves and arrows in one element, then their labels at the board's scale while they
+    /// are legible ([`canvas_text::legible`]), each with text `font_size` at zoom 1. The hovered
+    /// edge is highlighted.
     #[allow(clippy::too_many_arguments)]
     fn edges(
         &self,
@@ -5364,9 +5514,11 @@ impl CanvasView {
             })
             .collect();
         self.labels.borrow_mut().clear();
-        // The label typed is drawn at every detail, the others at the full one only.
+        // The label typed is drawn at every detail, the others at the board's scale while they
+        // are legible.
         let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Label);
         let size = px(camera.text_zoom(font_size) * font_size);
+        let legible = detail != Detail::Rects && canvas_text::legible(font_size, camera.zoom);
         let labels: Vec<AnyElement> = shown
             .iter()
             .filter_map(|&(i, _, _)| {
@@ -5390,7 +5542,7 @@ impl CanvasView {
                         drawn,
                     ));
                 }
-                if detail != Detail::Full {
+                if !legible {
                     return None;
                 }
                 let text = edge.label.clone()?.into_any_element();
@@ -5647,8 +5799,11 @@ fn label(
         .items_center()
         .justify_center()
         .child(
+            // Cut at its room: a long label lies over no more than its share of the board.
             div()
                 .max_w(px(width))
+                .max_h(px(height))
+                .overflow_hidden()
                 .px(px(6. * zoom))
                 .py(px(2. * zoom))
                 .rounded(px(4. * zoom))
@@ -6061,8 +6216,10 @@ impl CanvasView {
         let (x, y) = camera.to_screen(middle.x, middle.y);
         // Half the label drawn there, at the full detail: its lines and its box's padding.
         let font = cx.global::<Config>().font_size;
-        let above = match (&line.label, Detail::at(camera.zoom, self.gesturing)) {
-            (Some(label), Detail::Full) => {
+        let drawn = Detail::at(camera.zoom, self.gesturing) != Detail::Rects
+            && canvas_text::legible(font, camera.zoom);
+        let above = match &line.label {
+            Some(label) if drawn => {
                 let lines = label.lines().count().max(1) as f32;
                 let size = camera.text_zoom(font) * font;
                 (lines * size * 1.4 + 4. * camera.zoom) / 2.
@@ -7448,49 +7605,58 @@ impl Render for CanvasView {
         let marks = self.changes.changes();
         let paths = self.pen.paths();
         board = board.children(marks.and_then(|m| m.stroke_ghosts(camera, &seen, &p, &paths)));
+        // Every text at the board's scale, at the full detail as at the light one.
+        let text_zoom = camera.text_zoom(config.font_size);
+        let labels = match detail {
+            Detail::Rects => HashMap::new(),
+            Detail::Full | Detail::Light => label_rows(&shown, config.font_size),
+        };
+        let label = |card: &Card| labels.get(&card.index).copied().flatten();
         board = match detail {
             Detail::Full => {
-                let zoom = camera.text_zoom(config.font_size);
                 let query = self.find.query();
                 let players = &self.players;
                 let play = |frames: &Arc<RenderImage>| players.met(frames);
-                let mut ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
+                let mut ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, query, cx);
                 ctx.animations = Some(&play);
+                let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
-                        m.ghosts(Some(&ctx), camera, &seen, &p, self.style, &self.sketches)
+                        m.ghosts(Some(&ctx), true, camera, &seen, &p, style, &self.sketches)
                     }))
                     .children(shown.iter().map(|card| {
                         // What the card shows of an animation is its own view, met once.
                         players.enter(card.index);
-                        let drawn = self.full_card(&ctx, card, camera, &p);
+                        let drawn = self.full_card(&ctx, card, camera, &p, label(card));
                         players.leave();
                         drawn
                     }))
             }
             // The card typed in is drawn whole, after them.
-            Detail::Light => board
-                .children(marks.into_iter().flat_map(|m| {
-                    m.ghosts::<Self>(None, camera, &seen, &p, self.style, &self.sketches)
-                }))
-                .children(
-                    shown
-                        .iter()
-                        .filter(|card| !self.is_typed(card))
-                        .map(|card| {
-                            let (broken, image) = (self.broken(card), self.is_image(card));
-                            self.light_card(card, camera, &p, broken, image)
-                        }),
-                ),
+            Detail::Light => {
+                let ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, None, cx);
+                let style = self.style;
+                board
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts(Some(&ctx), false, camera, &seen, &p, style, &self.sketches)
+                    }))
+                    .children(
+                        shown
+                            .iter()
+                            .filter(|card| !self.is_typed(card))
+                            .map(|card| self.light_card(&ctx, card, camera, &p, label(card))),
+                    )
+            }
             Detail::Rects => {
                 let shown: Vec<&Card> = shown
                     .iter()
                     .copied()
                     .filter(|card| !self.is_typed(card))
                     .collect();
+                let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
-                        m.ghosts::<Self>(None, camera, &seen, &p, self.style, &self.sketches)
+                        m.ghosts::<Self>(None, false, camera, &seen, &p, style, &self.sketches)
                     }))
                     .child(self.rects(&shown, camera, &p))
             }
@@ -7555,10 +7721,11 @@ mod tests {
         STEP, Tint, Typed, caption_spot, carried, deleting, edge_id, handle_at, handle_beside, hit,
         moved, placing, rebased, resized, tint, typing_ops,
     };
-    use super::{lost, write_now};
+    use super::{embedded_height, lost, write_now};
     use crate::canvas::Canvas;
     use crate::canvas_board::{Board, Saved};
     use crate::canvas_ops::{Op, Report};
+    use crate::canvas_text;
     use gpui_design_system::Palette;
 
     fn close(a: f32, b: f32) -> bool {
@@ -7822,13 +7989,52 @@ mod tests {
     }
 
     #[test]
-    fn text_is_sized_to_half_a_pixel() {
+    fn text_is_sized_to_half_a_pixel_never_above_the_zoom() {
         let camera = |zoom| Camera { x: 0., y: 0., zoom };
         assert_eq!(camera(1.).text_zoom(16.), 1.);
-        // 16 × 0.77 = 12.32: drawn at 12.5.
-        assert!(close(camera(0.77).text_zoom(16.) * 16., 12.5));
-        assert!(close(camera(0.76).text_zoom(16.) * 16., 12.));
+        // 16 × 0.78 = 12.48: drawn at 12, never more than its card holds.
+        assert!(close(camera(0.78).text_zoom(16.) * 16., 12.));
+        assert!(close(camera(0.79).text_zoom(16.) * 16., 12.5));
         assert!(close(camera(0.6).text_zoom(15.) * 15., 9.));
+    }
+
+    #[test]
+    fn an_embedded_canvas_draws_a_card_as_the_board_does_at_its_zoom() {
+        // Wider than a page's column: framed whole, it is seen from afar.
+        let text = r##"{"nodes":[
+            {"id":"m","type":"text","text":"**Module**\n\ngrille 3 × 3","x":0,"y":0,"width":250,"height":120},
+            {"id":"far","type":"text","text":"Far","x":1400,"y":0,"width":250,"height":120}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        let card = &file.cards[0];
+        // What it shows from afar is its first block as it reads: no mark of its Markdown.
+        assert_eq!(card.title, "Module");
+        assert!(!card.title.contains('*'));
+        let all = file.all.unwrap();
+        let column = 700.;
+        let embedded = Camera::framing(all, column, embedded_height(Some(all), column));
+        assert_eq!(Detail::at(embedded.zoom, false), Detail::Light);
+        let board = Camera {
+            x: 0.,
+            y: 0.,
+            zoom: embedded.zoom,
+        };
+        // Its text at the board's scale, in the same box, the same lines: a picture of the board.
+        let font = 16.;
+        assert_eq!(embedded.text_zoom(font), board.text_zoom(font));
+        let (width, height) = (card.area.width, card.area.height);
+        let laid = |camera: Camera| canvas_text::body(width, height, camera.text_zoom(font));
+        assert_eq!(laid(embedded), laid(board));
+        assert!(laid(embedded).width <= width * embedded.zoom + 1e-3);
+        // Too small to read there: soft lines, none wider than the card, as on the board.
+        assert!(!canvas_text::legible(font, embedded.zoom));
+        let lines = canvas_text::soft_lines(
+            &card.title,
+            canvas_text::per_line(width, font, 1.),
+            canvas_text::rows(height, font, 1.),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines.iter().all(|&share| share > 0. && share <= 1.));
     }
 
     #[test]
@@ -7902,7 +8108,8 @@ mod tests {
         // The group below the rest; the card without a place left out.
         assert_eq!(ids, [1, 0, 2, 3]);
         let titles: Vec<&str> = file.cards.iter().map(|c| c.title.as_str()).collect();
-        assert_eq!(titles, ["Ideas", "Plan", "first item", "notes/a.md"]);
+        // A text's first block as it reads, not the first heading further down.
+        assert_eq!(titles, ["Ideas", "Intro line", "first item", "notes/a.md"]);
         assert_eq!(file.cards[1].tint, Some(Tint::Preset(2)));
         assert_eq!(file.cards[2].tint, Some(Tint::Rgb([255, 0, 0])));
         assert_eq!(
