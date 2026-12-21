@@ -21,8 +21,8 @@ use gpui_design_system::{Palette, Type, dismiss_on_navigate, fade, layer, palett
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Styled, TestSupportExt, Window, anchored, deferred,
-    div, point, px,
+    MouseButton, ParentElement, Pixels, Styled, TestSupportExt, Window, anchored, deferred, div,
+    point, px,
 };
 
 /// The colour of links: the theme's primary, or its blue when the primary is grey or near the

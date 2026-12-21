@@ -150,11 +150,9 @@ enum Control {
 
 fn control(key: Key) -> Control {
     match key {
-        Key::Theme => Control::Choice(&[
-            ("desktop", "Desktop"),
-            ("dark", "Dark"),
-            ("light", "Light"),
-        ]),
+        Key::Theme => {
+            Control::Choice(&[("desktop", "Desktop"), ("dark", "Dark"), ("light", "Light")])
+        }
         Key::Tree => Control::Choice(&[("left", "Left"), ("right", "Right")]),
         Key::CanvasGrid => {
             Control::Choice(&[("dots", "Dots"), ("lines", "Lines"), ("none", "None")])
@@ -630,12 +628,14 @@ impl Settings {
     }
 
     fn pick_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let marked = self.list.as_ref().filter(|list| list.open).and_then(|l| {
-            match l.rows.get(l.at)? {
-                Row::Font(name) => Some(name.clone()),
-                Row::Heading(_) => None,
-            }
-        });
+        let marked =
+            self.list
+                .as_ref()
+                .filter(|list| list.open)
+                .and_then(|l| match l.rows.get(l.at)? {
+                    Row::Font(name) => Some(name.clone()),
+                    Row::Heading(_) => None,
+                });
         if let Some(name) = marked {
             self.pick(name, window, cx);
         }
@@ -659,7 +659,12 @@ impl Settings {
         range
             .filter_map(|ix| Some((ix, list.rows.get(ix)?.clone())))
             .map(|(ix, row)| {
-                let line = div().w_full().h(px(ROW)).px(space::SM).flex().items_center();
+                let line = div()
+                    .w_full()
+                    .h(px(ROW))
+                    .px(space::SM)
+                    .flex()
+                    .items_center();
                 let name = match row {
                     Row::Heading(heading) => {
                         return line
@@ -686,7 +691,7 @@ impl Settings {
                             .font_family(name.clone())
                             .child(name.clone()),
                     )
-                    .when(used == name.as_ref(), |d| {
+                    .when(used == name.as_str(), |d| {
                         d.child(icon(Icon::Check).text_color(p.text))
                     })
                     .on_click(move |_, window, cx| {
@@ -737,9 +742,8 @@ impl Settings {
                 .test_support();
             let line = div().h(px(1.)).my(px(4.)).bg(p.line);
             let count = list.rows.len();
-            let view = cx.processor(|this: &mut Self, range: Range<usize>, _, cx| {
-                this.font_rows(range, cx)
-            });
+            let view = cx
+                .processor(|this: &mut Self, range: Range<usize>, _, cx| this.font_rows(range, cx));
             let rows = match count {
                 0 => div()
                     .id("settings-font-none")
@@ -1250,18 +1254,20 @@ impl Render for Settings {
             .absolute()
             .key_context("Settings")
             .on_action(cx.listener(Self::close))
-            .on_action(cx.listener(|this, _: &NextSection, window, cx| {
-                this.move_section(true, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &NextSection, window, cx| {
+                    this.move_section(true, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &PreviousSection, window, cx| {
                 this.move_section(false, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &NextStop, window, cx| this.move_stop(true, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &PreviousStop, window, cx| {
-                this.move_stop(false, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &PreviousStop, window, cx| this.move_stop(false, window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &NextChoice, window, cx| this.move_choice(true, window, cx)),
             )
@@ -1568,7 +1574,10 @@ mod tests {
         });
         let file = folder.config();
         assert!(Config::parse(&file).unwrap().holds(key, &value), "{file}");
-        assert!(file.starts_with("# My reader.\nunknown = \"kept\"\n"), "{file}");
+        assert!(
+            file.starts_with("# My reader.\nunknown = \"kept\"\n"),
+            "{file}"
+        );
     }
 
     #[gpui_kit::test]
@@ -1695,9 +1704,15 @@ mod tests {
         let settings = open(cx, &workspace);
         update(cx, &settings, |settings, _, _| {
             settings.fonts = Some(Arc::new(
-                ["Cantarell", "Geist", "Geist Mono", "Noto Sans", "Noto Serif"]
-                    .map(SharedString::from)
-                    .to_vec(),
+                [
+                    "Cantarell",
+                    "Geist",
+                    "Geist Mono",
+                    "Noto Sans",
+                    "Noto Serif",
+                ]
+                .map(SharedString::from)
+                .to_vec(),
             ));
         });
         press(cx, "tab");

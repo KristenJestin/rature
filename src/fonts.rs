@@ -68,7 +68,7 @@ pub fn rows(
     let (own, rest): (Vec<_>, Vec<_>) = families
         .iter()
         .filter(kept)
-        .partition(|family| bundled.contains(&family.as_ref()));
+        .partition(|family| bundled.contains(&family.as_str()));
     let is_fixed = |family: &&SharedString| fixed.is_some_and(|fixed| fixed.contains(*family));
     let groups = match (code, fixed) {
         (true, Some(_)) => {
@@ -104,7 +104,7 @@ pub fn moved(rows: &[Row], at: usize, forward: bool) -> usize {
 
 /// The row of `family`, else the first font's, else the top.
 pub fn row_of(rows: &[Row], family: Option<&str>) -> usize {
-    let named = |row: &Row| matches!(row, Row::Font(name) if Some(name.as_ref()) == family);
+    let named = |row: &Row| matches!(row, Row::Font(name) if Some(name.as_str()) == family);
     rows.iter()
         .position(named)
         .or_else(|| rows.iter().position(|row| matches!(row, Row::Font(_))))
@@ -131,7 +131,7 @@ mod tests {
 
     /// The widths of `i` and `M`, as the text system would give them.
     fn widths(family: &SharedString) -> Option<(f32, f32)> {
-        match family.as_ref() {
+        match family.as_str() {
             "Fira Code" | "Geist Mono" | "Noto Sans Mono" => Some((60., 60.)),
             "Symbols" => None,
             _ => Some((25.8, 90.7)),
@@ -142,7 +142,7 @@ mod tests {
         rows.iter()
             .map(|row| match row {
                 Row::Heading(heading) => *heading,
-                Row::Font(name) => name.as_ref(),
+                Row::Font(name) => name.as_str(),
             })
             .collect()
     }
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn a_font_has_a_fixed_width_when_its_i_is_as_wide_as_its_m() {
         let fixed = fixed_among(&families(), widths);
-        let mut fixed: Vec<&str> = fixed.iter().map(|name| name.as_ref()).collect();
+        let mut fixed: Vec<&str> = fixed.iter().map(SharedString::as_str).collect();
         fixed.sort_unstable();
         assert_eq!(fixed, ["Fira Code", "Geist Mono", "Noto Sans Mono"]);
         // A font that draws nothing for either is not one.
