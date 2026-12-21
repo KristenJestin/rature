@@ -77,11 +77,18 @@ pub struct Done {
     pub took: Duration,
 }
 
-/// Reads `path`, its formulas in `ink`, and compares it to `baseline` (none: change marks are
-/// off), reusing `cached` when it is the version compared to.
-pub fn load(path: PathBuf, ink: String, baseline: Option<Baseline>, cached: Option<Old>) -> Done {
+/// Reads `path`, its formulas in `ink`, beside the folder `shown` (the tree's, where a wikilink's
+/// name is looked for), and compares it to `baseline` (none: change marks are off), reusing
+/// `cached` when it is the version compared to.
+pub fn load(
+    path: PathBuf,
+    ink: String,
+    shown: Option<PathBuf>,
+    baseline: Option<Baseline>,
+    cached: Option<Old>,
+) -> Done {
     let started = Instant::now();
-    let loaded = formats::load(&path, &ink);
+    let loaded = formats::load_page(&path, &ink, shown.as_deref());
     let (against, prints) = match &loaded {
         Ok(Loaded {
             content: Content::Markdown(doc),
@@ -314,7 +321,7 @@ mod tests {
         let path = files.join("doc.md");
         std::fs::write(&path, "# A\n\nOne.\n\nTwo.\n").unwrap();
         // Not in git: compared to its last commit, it says so.
-        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(path, "#000000".into(), None, Some(Baseline::Head), None);
         assert!(matches!(
             done.loaded,
             Ok(Loaded {
@@ -376,19 +383,19 @@ mod tests {
         let off = crate::config::Config::default()
             .changes
             .then_some(Baseline::Head);
-        let done = load(path.clone(), "#000000".into(), off, None);
+        let done = load(path.clone(), "#000000".into(), None, off, None);
         assert!(matches!(done.against, Against::Latest));
-        let done = load(board.clone(), "#000000".into(), off, None);
+        let done = load(board.clone(), "#000000".into(), None, off, None);
         assert!(matches!(done.against, Against::Latest));
         // On: today's marks, a change and an addition in one run; the card changed.
-        let done = load(path, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(path, "#000000".into(), None, Some(Baseline::Head), None);
         let Against::Old(_, changes) = done.against else {
             panic!("not compared");
         };
         assert_eq!(changes.stops(), [1]);
         assert!(matches!(changes.marks[1], diff::Mark::Changed(Some(_))));
         assert!(matches!(changes.marks[2], diff::Mark::Added));
-        let done = load(board, "#000000".into(), Some(Baseline::Head), None);
+        let done = load(board, "#000000".into(), None, Some(Baseline::Head), None);
         let Against::Canvas(changes) = done.against else {
             panic!("canvas not compared");
         };

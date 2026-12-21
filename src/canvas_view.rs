@@ -134,6 +134,27 @@ const FLIGHT: Duration = Duration::from_millis(420);
 const FOLLOW_REST: Duration = Duration::from_secs(4);
 /// How far a fresh card's light stands out of it, on screen.
 const HALO: f32 = 3.;
+/// The bytes the images of a canvas embedded in a page take, all together: a page draws
+/// [`crate::embed::MOST_BOARDS`] of them at most, which take no more than a board's own room.
+const EMBEDDED_ROOM: u64 = document::IMAGES_MOST / crate::embed::MOST_BOARDS as u64;
+/// How high a canvas embedded in a page is, at zoom 1: as high as its cards are for the page's
+/// width, within these.
+const EMBEDDED_LOWEST: f32 = 160.;
+const EMBEDDED_HIGHEST: f32 = 420.;
+
+/// How high a canvas embedded in a page is drawn, at zoom 1, in a column `column` wide: as its
+/// cards are, `all`, within [`EMBEDDED_LOWEST`] and [`EMBEDDED_HIGHEST`]; the lowest for a canvas
+/// with nothing on it, or of no size.
+pub fn embedded_height(all: Option<Area>, column: f32) -> f32 {
+    let aspect = all
+        .filter(|all| all.width > 0. && all.height.is_finite() && all.width.is_finite())
+        .map_or(0., |all| all.height / all.width);
+    let height = column * aspect;
+    if !height.is_finite() {
+        return EMBEDDED_LOWEST;
+    }
+    height.clamp(EMBEDDED_LOWEST, EMBEDDED_HIGHEST)
+}
 
 actions!(
     canvas,
@@ -991,6 +1012,8 @@ pub struct CanvasView {
     find: Find,
     /// The pen (`p`): on or off, its colour, its strokes' paths.
     pen: Pen,
+    /// Drawn in a page that embeds the canvas ([`CanvasView::embedded`]): read only, framed whole.
+    embedded: bool,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1439,9 +1462,34 @@ impl CanvasView {
             minimap: Minimap::default(),
             find: Find::default(),
             pen: Pen::default(),
+            embedded: false,
         };
         view.set_file(file, cx);
         view
+    }
+
+    /// The canvas at `path` as a page that embeds it draws it: read only, its cards, edges,
+    /// groups and strokes drawn as the board draws them, the whole canvas framed in the board's
+    /// bounds and framed again as they or the file change. Nothing moves the camera, nothing
+    /// edits it: what holds it opens the canvas on a click.
+    pub fn embedded(
+        file: Arc<CanvasFile>,
+        path: PathBuf,
+        reader: WeakEntity<Reader>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(file, None, path, reader, cx);
+        view.embedded = true;
+        view
+    }
+
+    /// The camera framing the whole canvas within `bounds`, as an embedded board shows it.
+    fn framed(&self, bounds: Bounds<Pixels>) -> Camera {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        match self.file.all {
+            Some(all) => Camera::framing(all, width, height),
+            None => Camera::origin(width, height),
+        }
     }
 
     /// The canvas read again: the camera stays where it is. What is not written yet is replayed
@@ -1454,7 +1502,7 @@ impl CanvasView {
         // With change marks off, or without motion, a card another program added is simply
         // there.
         let now = cx.background_executor().now();
-        if cx.global::<Config>().changes && !cx.reduce_motion() {
+        if cx.global::<Config>().changes && !cx.reduce_motion() && !self.embedded {
             self.changes.arrived(&self.file, &file, now);
         }
         let read = Arc::clone(&self.file.canvas);
@@ -1464,7 +1512,11 @@ impl CanvasView {
         self.pen.forget(&was.strokes, &self.file.strokes);
         self.find.refresh(&self.file.cards);
         let (before, after) = self.read_again(read, cx);
-        self.compare_fresh(before, after, cx);
+        if self.embedded {
+            self.camera = self.bounds.map(|bounds| self.framed(bounds));
+        } else {
+            self.compare_fresh(before, after, cx);
+        }
         // Asked for before the file held them: framed now, or never.
         if let Some(bounds) = self.bounds
             && let Some(ids) = self.showing.take()
@@ -1786,7 +1838,16 @@ impl CanvasView {
         if self.bounds == Some(bounds) {
             return false;
         }
+        let resized = self.bounds.is_none_or(|was| was.size != bounds.size);
         self.bounds = Some(bounds);
+        // Embedded, moved with the page as it scrolls: what is drawn moves with it, and only a
+        // new size frames it anew.
+        if self.embedded {
+            if resized {
+                self.camera = Some(self.framed(bounds));
+            }
+            return resized;
+        }
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         // Cards asked to be shown before: framed at once, there being nothing to move from.
         let shown = self.showing.as_deref().and_then(|ids| self.cards_area(ids));
@@ -5189,6 +5250,10 @@ impl CanvasView {
     /// The pointer moved to `position`, `over` the board or not: the edge under it is
     /// highlighted.
     fn hover(&mut self, position: Point<Pixels>, over: bool, cx: &mut Context<Self>) {
+        // Embedded, the board is no more than a picture of the canvas.
+        if self.embedded {
+            return;
+        }
         let hovered = if over {
             self.edge_under(position, cx)
         } else {
@@ -6134,7 +6199,11 @@ impl CanvasView {
 
     /// Files read off the main thread, for the reads `asked`.
     fn files_read(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>, cx: &mut Context<Self>) {
-        if self.files.put(asked, read, document::IMAGES_MOST) {
+        let room = match self.embedded {
+            true => EMBEDDED_ROOM,
+            false => document::IMAGES_MOST,
+        };
+        if self.files.put(asked, read, room) {
             self.fill_drawn(cx);
             cx.notify();
         }
@@ -6518,6 +6587,10 @@ impl Host for CanvasView {
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Embedded, a click anywhere opens the canvas: the page follows that.
+        if self.embedded {
+            return;
+        }
         let (reader, link) = (self.reader.clone(), link.to_string());
         // The reader may open another file and let this board go: not while it is updated.
         window.defer(cx, move |window, cx| {
@@ -6760,6 +6833,7 @@ impl Render for CanvasView {
         self.sketches.borrow_mut().next_frame();
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
+        let embedded = self.embedded;
         // Where the board is: what the camera frames, and the cards it shows.
         let tracker = canvas(
             move |bounds, window, cx| {
@@ -6781,6 +6855,10 @@ impl Render for CanvasView {
             // Listened to at every frame, whatever is held: gpui-fast does not draw between two
             // events, and a tap's press and release come together.
             move |_, _, window, _| {
+                // Embedded, nothing is held, nothing pans.
+                if embedded {
+                    return;
+                }
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         moved
@@ -6803,19 +6881,19 @@ impl Render for CanvasView {
             .size_full()
             .overflow_hidden()
             .bg(p.bg)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-            .on_drop(cx.listener(Self::dropped))
-            .on_drop(cx.listener(Self::dropped_from_tree))
-            .drag_over::<ExternalPaths>({
+            // Embedded, a picture of the canvas: what holds it hears the click, and the wheel
+            // scrolls the page.
+            .when(!embedded, |board| {
                 let tint = mix(p.bg, p.mute, 0.08);
-                move |style, _, _, _| style.bg(tint)
+                board
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                    .on_drop(cx.listener(Self::dropped))
+                    .on_drop(cx.listener(Self::dropped_from_tree))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(tint))
+                    .drag_over::<TreeFile>(move |style, _, _, _| style.bg(tint))
+                    .on_scroll_wheel(cx.listener(Self::wheel))
+                    .on_pinch(cx.listener(Self::pinch))
             })
-            .drag_over::<TreeFile>({
-                let tint = mix(p.bg, p.mute, 0.08);
-                move |style, _, _, _| style.bg(tint)
-            })
-            .on_scroll_wheel(cx.listener(Self::wheel))
-            .on_pinch(cx.listener(Self::pinch))
             .when(self.panning.is_some(), |d| {
                 d.cursor(CursorStyle::ClosedHand)
             })
@@ -6843,7 +6921,10 @@ impl Render for CanvasView {
             MARGIN,
         );
         let detail = Detail::at(camera.zoom, self.gesturing);
-        let minimap = self.minimap_layer(camera, bounds, &p, cx);
+        let minimap = match embedded {
+            true => None,
+            false => self.minimap_layer(camera, bounds, &p, cx),
+        };
         if self.slide(cx.background_executor().now()) {
             window.request_animation_frame();
         }
@@ -6933,12 +7014,15 @@ impl Render for CanvasView {
             window.request_animation_frame();
             board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
         }
-        board = board.children(self.found_layer(&shown, camera, &p));
-        board = board.children(self.typed_card(detail, camera, &p, &config, cx));
-        board = board.children(self.selection(camera, &p));
-        board = board.children(self.link_layer(camera, &p, cx));
-        board = board.children(self.edge_tools(camera, &p, cx));
-        board = board.children(self.pen.tools(&p, cx));
+        // Embedded, nothing is found, typed, selected nor drawn on it.
+        if !embedded {
+            board = board.children(self.found_layer(&shown, camera, &p));
+            board = board.children(self.typed_card(detail, camera, &p, &config, cx));
+            board = board.children(self.selection(camera, &p));
+            board = board.children(self.link_layer(camera, &p, cx));
+            board = board.children(self.edge_tools(camera, &p, cx));
+            board = board.children(self.pen.tools(&p, cx));
+        }
         board = board.children(minimap);
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());

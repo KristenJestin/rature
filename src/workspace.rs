@@ -369,7 +369,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Before it is read: its wikilinks' names are looked for in the folder shown.
+        let shown = self.tree.as_ref().map(|t| t.read(cx).root().to_path_buf());
         self.reader.update(cx, |reader, cx| {
+            reader.set_folder(shown, cx);
             reader.open(path, jump, opening, window, cx)
         });
         let focus = self.reader.read(cx).focus_handle().clone();

@@ -1147,8 +1147,9 @@ impl CardRoot {
 
 /// The root of the vault the folder `folder` is in, no higher than `top`; none outside a vault.
 /// Looked for up the folder's absolute path, `..` taken out on its text and links not followed;
-/// `folder` itself when it is the vault's root, as it was given.
-fn vault_root(folder: &Path, top: &Path) -> Option<PathBuf> {
+/// `folder` itself when it is the vault's root, as it was given. A page's wikilinks are found
+/// from it too ([`crate::wikilink::Finder`]).
+pub(crate) fn vault_root(folder: &Path, top: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     let start = match folder.as_os_str().is_empty() {
         true => Path::new("."),

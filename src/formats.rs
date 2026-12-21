@@ -54,6 +54,11 @@ pub enum Kind {
 
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
 
+/// Whether the file at `path` is shown as an image, by its name: a page shows it as one.
+pub fn is_image(path: &Path) -> bool {
+    IMAGES.contains(&extension(path).as_str())
+}
+
 pub fn is_svg(path: &Path) -> bool {
     extension(path) == "svg"
 }
@@ -112,8 +117,20 @@ impl Loaded {
 
 /// Reads the file at `path`, as its kind says. Formulas are drawn in `ink`. Only a regular file
 /// is read: a pipe or a device would hold the window waiting. It reads, parses and draws: call it
-/// off the main thread.
+/// off the main thread. A Markdown file is read as a canvas's card shows it: [`load_page`] reads
+/// the page the reader shows.
 pub fn load(path: &Path, ink: &str) -> std::io::Result<Loaded> {
+    load_in(path, ink, None)
+}
+
+/// As [`load`], a Markdown file read as the page the reader shows, beside the folder `shown`:
+/// what it embeds read too, its wikilinks' names looked for in `shown`
+/// ([`document::parse_page`]).
+pub fn load_page(path: &Path, ink: &str, shown: Option<&Path>) -> std::io::Result<Loaded> {
+    load_in(path, ink, Some(shown))
+}
+
+fn load_in(path: &Path, ink: &str, page: Option<Option<&Path>>) -> std::io::Result<Loaded> {
     use std::io::Read as _;
     if let Some(what) = fsio::not_a_file(&std::fs::metadata(path)?) {
         return Ok(Loaded::shown(not_read(what)));
@@ -155,10 +172,13 @@ pub fn load(path: &Path, ink: &str) -> std::io::Result<Loaded> {
             false,
         ),
     };
-    Ok(Loaded {
-        content: read(path, &ext, text, ink),
-        editable,
-    })
+    let content = match page {
+        Some(shown) if is_markdown(path) => {
+            Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
+        }
+        _ => read(path, &ext, text, ink),
+    };
+    Ok(Loaded { content, editable })
 }
 
 fn not_read(what: &str) -> Content {
