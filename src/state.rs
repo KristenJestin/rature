@@ -322,6 +322,10 @@ fn now() -> u64 {
 }
 
 pub(crate) fn folder() -> PathBuf {
+    // The tests that build a window keep a state: never the user's.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("rature-state-{}", std::process::id()));
+    }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state"))

@@ -273,9 +273,12 @@ A large board:
 
 **Settings**
 
-- A settings page, the ⚙ button at the end of the bar or `Ctrl-,`, shows every key of the
-  config with what it does and its default, and writes a change into `config.toml` at once,
-  keeping the rest of the file as it is (see Config).
+- The settings, the ⚙ button beside "Open" or `Ctrl-,`, open over the window in four sections:
+  Look, Layout, Reading and Canvas. Every key of the config is there with what it does and its
+  default; a change is in use at once, written into `config.toml` with the rest of the file kept
+  as it is (see Config).
+- The fonts are chosen among those installed, each shown in its own face, with a search; the
+  fixed-width ones come first for the code.
 
 ## Install
 
@@ -444,7 +447,9 @@ Rature, but Obsidian does not find it.
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-Shift-n` | a new window, on the start page |
-| `Ctrl-,` | the settings page, from anywhere in the window (or the ⚙ button beside "Open"); again, or `Esc`, goes back |
+| `Ctrl-,` | the settings, from anywhere in the window (or the ⚙ button beside "Open"); again, or `Esc`, closes them |
+| the settings: `↑` `↓`, `Tab` `Shift-Tab` | the section before, the next one; into the settings and through them, round to the sections |
+| on a setting: `←` `→`, `Space`, `Enter` | the choice beside; a switch turned, a font's list opened, a reset done (in the list: `↑` `↓`, `Enter`, `Esc`) |
 | the "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser, the settings; close |
 | in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
@@ -564,14 +569,20 @@ kept by any other change; `w` replaces it, `W` removes it.
 Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
 whatever the desktop.
 
-The settings page (`Ctrl-,`, the ⚙ button beside "Open", or "Settings" in the "Open" menu) shows every key with what it does and its default, and "Reset" brings a key back to
-it. A change is in use at once: it is written into `config.toml` as an edit of that one value, so
-the file's comments, the order of its keys and the keys Rature does not know stay as they are; a
-link to the file is written through.
-A value refused says why under its field and is not written: a font that is not installed, a
-width or a size out of its bounds (tree 120 to 800 pixels, column 320 to 2400, text 8 to 48). The
+The settings (`Ctrl-,`, the ⚙ button beside "Open", or "Settings" in the "Open" menu) open over
+the window, on the section Look; a bar on their left goes to Layout, Reading and Canvas. They show
+every key with what it does and its default, and the arrow beside a key that is not at its default
+brings it back. There is nothing to confirm: a change is in use at once, on the page or the canvas
+behind too. It is written into `config.toml` as an edit of that one value, so the file's comments,
+the order of its keys and the keys Rature does not know stay as they are; a link to the file is
+written through.
+A font is chosen in the list of those installed, which a search narrows by name; for the code, the
+fonts whose `i` is as wide as their `M` come first. A font installed while Rature runs is listed
+at its next start.
+A number refused says why in its card and is not written: a width or a size out of its bounds
+(tree 120 to 800 pixels, column 320 to 2400, text 8 to 48). The
 file edited by hand while the window is open is read again; one that does not read keeps the
-settings in use, and the page says why. A file over 64 KB, or not UTF-8, is neither read nor
+settings in use, and they say why. A file over 64 KB, or not UTF-8, is neither read nor
 written.
 
 ## Where it keeps things
