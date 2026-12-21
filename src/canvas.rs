@@ -700,6 +700,12 @@ impl Node {
         string(&self.fields, crate::canvas_sketch::FIELD)
     }
 
+    /// A file card's caption, Rature's own ([`crate::canvas_caption::FIELD`]), when it is a
+    /// string.
+    pub fn caption(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_caption::FIELD)
+    }
+
     /// Moves the node. Each coordinate that changes is rounded to an integer; one that does
     /// not is left as the file has it.
     #[cfg(test)]

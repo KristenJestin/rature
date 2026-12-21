@@ -63,14 +63,16 @@ Operations, each a JSON object with "op":
     A card: type text (its Markdown in "text"), file ("file", from the vault's root, see above, or
     absolute, and a heading or block in "subpath", "#..."), link ("url") or group ("label").
     Without x and y, Rature places it where it overlaps no card, right of "near" (a node's id or
-    ref) or of all the cards; without a size, one that fits its text, or an image's aspect.
+    ref) or of all the cards; without a size, one that fits its text, or an image's aspect. A
+    file card may have a caption, "rature-caption", a string: one line drawn under its image.
       {"op":"add_node","ref":"plan","type":"text","text":"# Plan\n\nThree steps."}
       {"op":"add_node","type":"file","file":"photos/harbour.png","x":0,"y":400}
+      {"op":"add_node","type":"file","file":"photos/quay.png","rature-caption":"The quay"}
       {"op":"add_node","type":"link","url":"https://example.org","near":"plan"}
       {"op":"add_node","type":"group","label":"Ideas","x":-40,"y":-40,"width":900,"height":600}
 
   update_node {id, x?, y?, width?, height?, color?, text? | replace?, label?, url?, file?, subpath?,
-               alone?}
+               rature-caption?, alone?}
     Moves, resizes, recolours a card, or changes its content. "replace": {"old","new"} changes
     words of a text card only if they are in its text once, keeping what was typed around them.
     A group moved carries the cards lying wholly inside it, as a drag in the window does;
@@ -81,6 +83,7 @@ Operations, each a JSON object with "op":
       {"op":"update_node","id":"6f0c2a91d4e83b57","replace":{"old":"Three","new":"Four"}}
       {"op":"update_node","id":"6f0c2a91d4e83b57","text":"# Plan\n\nDone.","color":"4"}
       {"op":"update_node","id":"0d9e17a2c5b64f38","label":"Later","color":null}
+      {"op":"update_node","id":"b7e2f0c93a1d4e65","rature-caption":"The harbour at dawn"}
 
   delete_node {id}
     A card, with its edges.
@@ -105,9 +108,9 @@ Operations, each a JSON object with "op":
       {"op":"to_back","id":"0d9e17a2c5b64f38"}
 
 "ref" names what an operation adds, for the operations after it ("id", "from", "to", "near").
-null removes an optional field (color, label, subpath, sides, ends). A colour is "1" to "6"
-(red, orange, yellow, green, cyan, purple) or "#RRGGBB". Positions and sizes are canvas pixels,
-y growing downwards.
+null removes an optional field (color, label, subpath, rature-caption, sides, ends); "" removes
+a caption too. A colour is "1" to "6" (red, orange, yellow, green, cyan, purple) or "#RRGGBB".
+Positions and sizes are canvas pixels, y growing downwards.
 
 Examples:
   rature canvas read plan.canvas --ids 6f0c2a91d4e83b57 --summary

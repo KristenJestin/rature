@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::canvas::{self, Canvas, Color, Edge, Node, NodeKind, revision};
 use crate::canvas_board;
+use crate::canvas_caption;
 use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
@@ -38,13 +39,38 @@ const OPS: [&str; 8] = [
 ];
 
 /// The fields an operation takes, besides `op`.
-const ADD_NODE: [&str; 13] = [
-    "ref", "type", "text", "file", "subpath", "url", "label", "x", "y", "width", "height", "color",
+const ADD_NODE: [&str; 14] = [
+    "ref",
+    "type",
+    "text",
+    "file",
+    "subpath",
+    canvas_caption::FIELD,
+    "url",
+    "label",
+    "x",
+    "y",
+    "width",
+    "height",
+    "color",
     "near",
 ];
-const UPDATE_NODE: [&str; 13] = [
-    "id", "x", "y", "width", "height", "color", "text", "replace", "label", "url", "file",
-    "subpath", "alone",
+/// `alone` last: it is no change of its own.
+const UPDATE_NODE: [&str; 14] = [
+    "id",
+    "x",
+    "y",
+    "width",
+    "height",
+    "color",
+    "text",
+    "replace",
+    "label",
+    "url",
+    "file",
+    "subpath",
+    canvas_caption::FIELD,
+    "alone",
 ];
 const ADD_EDGE: [&str; 9] = [
     "ref", "from", "to", "fromSide", "toSide", "fromEnd", "toEnd", "label", "color",
@@ -59,7 +85,7 @@ const COLOR: &str = "\"1\" to \"6\" (red, orange, yellow, green, cyan, purple) o
 /// The fields of each type of card, besides those of every card.
 const CONTENT: [(&str, &[&str]); 4] = [
     ("text", &["text"]),
-    ("file", &["file", "subpath"]),
+    ("file", &["file", "subpath", canvas_caption::FIELD]),
     ("link", &["url"]),
     ("group", &["label"]),
 ];
@@ -102,7 +128,8 @@ enum Edit {
 struct NewNode {
     name: Option<String>,
     kind: &'static str,
-    /// Its text, file and subpath, url or label, in the order Obsidian writes them.
+    /// Its text, file and subpath, url or label, in the order Obsidian writes them; a file's
+    /// caption after them.
     content: Vec<(&'static str, Value)>,
     place: Option<(f64, f64)>,
     width: Option<f64>,
@@ -487,6 +514,16 @@ impl Args<'_> {
         }
     }
 
+    /// A file card's caption: a string, never an object or a list (Obsidian up to 1.6.5 could not
+    /// read a canvas holding one); a blank one, `""` or `null` is none.
+    fn caption(&self) -> Result<Option<String>, Failure> {
+        let caption = self.string(canvas_caption::FIELD)?;
+        Ok(caption
+            .as_deref()
+            .and_then(canvas_caption::stored)
+            .map(str::to_string))
+    }
+
     fn subpath(&self) -> Result<Option<String>, Failure> {
         match self.string("subpath")? {
             Some(subpath) if !subpath.starts_with('#') => Err(self.invalid(format!(
@@ -648,6 +685,9 @@ fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, Failure
             if let Some(subpath) = args.subpath()? {
                 content.push(("subpath", subpath.into()));
             }
+            if let Some(caption) = args.caption()? {
+                content.push((canvas_caption::FIELD, caption.into()));
+            }
         }
         "link" => content.push(("url", args.required("url", "the address shown")?.into())),
         _ => {
@@ -704,6 +744,7 @@ fn update_node(args: &Args) -> Result<Edit, Failure> {
     args.set("url", |a| a.name("url"), &mut fields, "an address")?;
     args.set("file", |a| a.name("file"), &mut fields, "a path")?;
     args.set_or_remove("subpath", Args::subpath, &mut fields)?;
+    args.set_or_remove(canvas_caption::FIELD, Args::caption, &mut fields)?;
     let replace = match args.fields.get("replace") {
         None | Some(Value::Null) => None,
         Some(Value::Object(replace)) => {
