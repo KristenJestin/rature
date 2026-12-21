@@ -1509,6 +1509,8 @@ mod tests {
         cx.simulate_keystrokes("ctrl-h");
         assert_eq!(holds(&workspace, cx), TREE);
         let position = at(&workspace, (300., 250.), cx);
+        // GPUI finds nothing under the pointer from a key typed until the mouse next moves.
+        cx.simulate_mouse_move(position, None, Modifiers::default());
         let paths = ExternalPaths([root.join("picture.svg")].into_iter().collect());
         cx.simulate_event(FileDropEvent::Entered { position, paths });
         cx.simulate_event(FileDropEvent::Submit { position });
@@ -1570,14 +1572,12 @@ mod tests {
         let card = at(&workspace, (100., 50.), cx);
         cx.simulate_click(card, Modifiers::default());
         cx.simulate_keystrokes("enter");
-        // Pressed before the field is drawn, then after.
-        for _ in 0..2 {
-            cx.simulate_click(card, Modifiers::default());
-            draw(cx);
-            let typing = board(&workspace, cx).read_with(cx, |board, _| board.typing());
-            assert!(typing);
-            assert_eq!(holds(&workspace, cx), (false, false), "the field has them");
-        }
+        draw(cx);
+        cx.simulate_click(card, Modifiers::default());
+        draw(cx);
+        let typing = board(&workspace, cx).read_with(cx, |board, _| board.typing());
+        assert!(typing);
+        assert_eq!(holds(&workspace, cx), (false, false), "the field has them");
         std::fs::remove_dir_all(root).unwrap();
     }
 

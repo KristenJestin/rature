@@ -7222,12 +7222,7 @@ impl CanvasView {
             return;
         };
         let page = reader.read(cx).focus_handle().clone();
-        // A field just opened is not in the page yet, as last drawn.
-        let typing = self.edits.typing.as_ref().is_some_and(|typing| {
-            let field = typing.field.read(cx).focus_handle();
-            field.is_focused(window)
-        });
-        if !typing && !page.contains_focused(window, cx) {
+        if !page.contains_focused(window, cx) {
             window.focus(&page, cx);
         }
     }
