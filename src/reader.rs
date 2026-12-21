@@ -2773,6 +2773,9 @@ impl Reader {
         };
         div()
             .id(("block", ix))
+            // A click edits it, on a link as anywhere, unless the file is never edited: the link
+            // shows the hand with Ctrl only.
+            .cursor(render::block_cursor(self.editable))
             .child(arrived)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
@@ -2837,6 +2840,8 @@ fn save_folder(cx: &App) -> PathBuf {
 }
 
 impl Host for Reader {
+    const CLICK_EDITS: bool = true;
+
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
     }
