@@ -213,6 +213,7 @@ until they are, and the recent ones `O` lists, shown meanwhile as the last `O` f
 | `Shift-Space`, `PageUp`, `Ctrl-b` | a page up |
 | `gg` `G`, `Home` `End` | top, bottom |
 | `Ctrl-o` `Ctrl-i`, `Alt-Left` `Alt-Right` | back, forward |
+| the mouse's back and forward buttons | back, forward, from anywhere in the window: the page, the tree, a canvas |
 | `o` | outline |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node |
