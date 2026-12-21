@@ -13,7 +13,7 @@ use std::io::{self, Cursor, ErrorKind, Read as _};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gpui_kit::{Image, ImageFormat, RenderImage};
 use image::ImageDecoder as _;
@@ -23,6 +23,7 @@ use crate::animation;
 use crate::document::{Document, Heading};
 use crate::formats::{self, Content, Loaded};
 use crate::fsio;
+use crate::nesting;
 use crate::wikilink::Bounds;
 
 /// What a file card shows of its file.
@@ -285,14 +286,29 @@ fn turned(width: u32, height: u32, orientation: Orientation) -> (u32, u32) {
 /// What gzip, which compresses an SVG (svgz), starts with.
 const GZIP: &[u8] = &[0x1f, 0x8b];
 
+/// How many `data:` images of an SVG are read one inside the other.
+const MOST_INSIDE: usize = 2;
+
 /// The size of the SVG `bytes`, parsed without reading any file it names; refused when it names
 /// one (`<image href="other.png">`, not a `data:` one: GPUI's parser, which draws it, would read
 /// that file, whatever it is, `/dev/zero`), and when it is compressed (svgz), or holds a
-/// compressed one in a `data:` image: usvg would inflate it without bound.
+/// compressed one in a `data:` image: usvg would inflate it without bound. Refused too when its
+/// elements nest too deep for a worker's stack ([`nesting::svg_too_deep`]), or its `data:` SVGs.
 pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     if bytes.starts_with(GZIP) {
         return Err(invalid("it is compressed, which is not read".into()));
     }
+    let too_deep = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok_and(nesting::svg_too_deep);
+    let refused = || {
+        let most = nesting::MOST_SVG;
+        invalid(format!("its elements nest more than {most} deep"))
+    };
+    if too_deep(bytes) {
+        return Err(refused());
+    }
+    // Whether a `data:` SVG is too deep, and how many the one being parsed is inside of.
+    let deep = Arc::new(AtomicBool::new(false));
+    let inside = AtomicUsize::new(0);
     let named = Arc::new(AtomicBool::new(false));
     let compressed = Arc::new(AtomicBool::new(false));
     let mut options = usvg::Options::default();
@@ -306,17 +322,28 @@ pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     // An SVG inside it is parsed with these same options, its own inside it too.
     options.image_href_resolver.resolve_data = Box::new({
         let compressed = compressed.clone();
+        let deep = deep.clone();
         let resolve = usvg::ImageHrefResolver::default_data_resolver();
         move |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options| {
             if data.starts_with(GZIP) {
                 compressed.store(true, Ordering::Relaxed);
                 return None;
             }
-            resolve(mime, data, options)
+            if inside.load(Ordering::Relaxed) >= MOST_INSIDE || too_deep(&data) {
+                deep.store(true, Ordering::Relaxed);
+                return None;
+            }
+            inside.fetch_add(1, Ordering::Relaxed);
+            let image = resolve(mime, data, options);
+            inside.fetch_sub(1, Ordering::Relaxed);
+            image
         }
     });
     let tree =
         usvg::Tree::from_data(bytes, &options).map_err(|error| invalid(error.to_string()))?;
+    if deep.load(Ordering::Relaxed) {
+        return Err(refused());
+    }
     if compressed.load(Ordering::Relaxed) {
         return Err(invalid(
             "it holds a compressed image, which is not read".into(),
@@ -420,18 +447,35 @@ mod tests {
         document::parse(source, INK, None)
     }
 
-    /// usvg bounds what it nests (1024), which a worker's stack holds.
     #[test]
-    fn an_svg_nested_deep_is_read_or_refused() {
-        let svg = |levels: usize| {
-            format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">{}<rect width="20" height="10"/>{}</svg>"#,
-                r#"<g opacity="0.5">"#.repeat(levels),
-                "</g>".repeat(levels)
-            )
+    fn an_svg_nested_deep_is_read_down_to_the_bound_and_refused_past_it() {
+        let svg = |inside: &str| {
+            let head = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">"#;
+            format!("{head}{inside}</svg>")
         };
-        assert_eq!(svg_size(svg(1000).as_bytes()).unwrap(), (20., 10.));
-        assert!(svg_size(svg(100_000).as_bytes()).is_err());
+        let rect = r#"<rect width="20" height="10"/>"#;
+        let groups = |levels: usize| {
+            let open = r#"<g opacity="0.5">"#.repeat(levels);
+            svg(&format!("{open}{rect}{}", "</g>".repeat(levels)))
+        };
+        // The image itself and the rectangle are two of the levels.
+        let within = groups(nesting::MOST_SVG - 2);
+        assert_eq!(svg_size(within.as_bytes()).unwrap(), (20., 10.));
+        // Each group shows the one before it, none written inside another.
+        let uses = |levels: usize| {
+            let each = (1..levels).map(|n| {
+                let before = n - 1;
+                format!("<g id=\"g{n}\"><use href=\"#g{before}\"/></g>")
+            });
+            let first = format!("<g id=\"g0\">{rect}</g>");
+            svg(&(first + &each.collect::<String>()))
+        };
+        assert_eq!(svg_size(uses(10).as_bytes()).unwrap(), (20., 10.));
+        let past = nesting::MOST_SVG - 1;
+        for deep in [groups(past), groups(1000), groups(100_000), uses(500)] {
+            let error = svg_size(deep.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("nest more than 100 deep"), "{error}");
+        }
     }
 
     /// Blocks: 0 `# Garden`, 1 intro, 2 `## Beds`, 3 text, 4 `### Raised`, 5 text, 6 `## Tools`,

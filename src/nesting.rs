@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use markdown::ParseOptions;
 use markdown::mdast::{Code, Node, Root, Text};
 use markdown::unist::Position;
+use usvg::roxmltree;
 use yaml_rust2::Event;
 use yaml_rust2::parser::Parser;
 
@@ -26,6 +27,9 @@ const MOST_PARSED: usize = 100;
 /// How many lists and maps of a YAML file one inside the other are read: serde_json's own bound
 /// for a JSON file.
 const MOST_DATA: usize = 128;
+/// How many elements of an SVG one inside the other are drawn. usvg stops at 1024 only, which
+/// overflows a worker's stack (2 MiB).
+pub const MOST_SVG: usize = 100;
 
 /// A Markdown text parsed, nested no deeper than asked.
 pub struct Tree {
@@ -259,6 +263,56 @@ pub fn yaml_too_deep(text: &str) -> bool {
         }
         if let Some((_, inside)) = open.last_mut() {
             *inside = levels.max(*inside);
+        }
+    }
+    false
+}
+
+/// Whether the SVG `text` nests its elements deeper than [`MOST_SVG`], one that an attribute
+/// names (`<use href="#a">`, `clip-path="url(#a)"`) counted inside the one that names it, as it
+/// is drawn. What a style sheet names is not counted. A text that does not parse is not told
+/// apart: usvg says so.
+pub fn svg_too_deep(text: &str) -> bool {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(svg) = roxmltree::Document::parse_with_options(text, options) else {
+        return false;
+    };
+    let mut named: HashMap<&str, roxmltree::Node> = HashMap::new();
+    for node in svg.descendants() {
+        if let Some(id) = node.attribute("id") {
+            named.entry(id).or_insert(node);
+        }
+    }
+    let named = &named;
+    // The levels each element holds, itself one, once those inside it are known.
+    let mut levels: HashMap<roxmltree::NodeId, usize> = HashMap::new();
+    let mut seen: HashSet<roxmltree::NodeId> = HashSet::new();
+    let mut left = vec![(svg.root_element(), false)];
+    while let Some((node, inside_known)) = left.pop() {
+        if !inside_known && !seen.insert(node.id()) {
+            continue;
+        }
+        let targets = node.attributes().flat_map(|attribute| {
+            let names = attribute.value().split('#').skip(1);
+            names.filter_map(move |rest| {
+                let end = rest.find([')', '"', '\'', ' ']).unwrap_or(rest.len());
+                named.get(&rest[..end]).copied()
+            })
+        });
+        let inside = node.children().filter(|n| n.is_element()).chain(targets);
+        if inside_known {
+            let deepest = inside.filter_map(|n| levels.get(&n.id())).max();
+            let own = deepest.map_or(1, |deepest| deepest + 1);
+            if own > MOST_SVG {
+                return true;
+            }
+            levels.insert(node.id(), own);
+        } else {
+            left.push((node, true));
+            left.extend(inside.map(|n| (n, false)));
         }
     }
     false

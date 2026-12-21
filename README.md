@@ -659,7 +659,7 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   apart. The images decoded to be drawn take more: up to four bytes a pixel. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
-  SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
+  SVG; nor one whose elements nest more than 100 deep, or that holds images three deep. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
 - An animated GIF or WebP plays in a page and opened on its own, round and round, and on a
   canvas in an image card or a Markdown card, close up. On a canvas it plays only while it is in
   sight and at least 24 pixels a side on screen (a Markdown card's image counted at its own size,
