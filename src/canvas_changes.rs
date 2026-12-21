@@ -117,10 +117,15 @@ struct GoneEdge {
 
 impl BoardChanges {
     /// How `file`, as read now, differs from `before`; the Markdown of a text card as it was
-    /// parsed as `file`'s are, its formulas in `ink`, its links checked from `folder`. Slow on
+    /// parsed as `file`'s are, its formulas in `ink`, its links checked from `folder`, its images
+    /// held as `file`'s are. Slow on
     /// a large canvas much changed: off the main thread.
     pub fn new(before: &Canvas, file: &CanvasFile, ink: &str, folder: Option<&Path>) -> Self {
         let now = &*file.canvas;
+        let parse = |node: &Node| {
+            let text = node.text().unwrap_or_default();
+            Arc::new(document::parse_card(text, ink, folder, file.shown()))
+        };
         let changes = model::compare(before, now);
         let docs: HashMap<&str, &Arc<Document>> = file
             .cards
@@ -155,8 +160,7 @@ impl BoardChanges {
                     && was.text() != node.text()
                     && let Some(doc) = docs.get(id.as_str())
                 {
-                    let old =
-                        Arc::new(document::parse(was.text().unwrap_or_default(), ink, folder));
+                    let old = parse(was);
                     words = Some(Words {
                         changes: diff::compare(&old, doc),
                         now: Arc::clone(doc),
@@ -173,7 +177,7 @@ impl BoardChanges {
                 continue;
             };
             out.stops.push(place);
-            out.gone.push(gone(node, place, ink, folder));
+            out.gone.push(gone(node, place, parse));
         }
         // An edge that comes or goes with its card is part of that card's change: no stop of
         // its own.
@@ -551,16 +555,16 @@ fn area_of(rect: edges::Rect) -> Area {
     }
 }
 
-/// A deleted card as its ghost shows it.
-fn gone(node: &Node, place: Area, ink: &str, folder: Option<&Path>) -> Gone {
+/// A deleted card as its ghost shows it, a text card's Markdown read by `parse`.
+fn gone(node: &Node, place: Area, parse: impl Fn(&Node) -> Arc<Document>) -> Gone {
     let named = |name: &str| Summary {
         text: name.to_string(),
         level: None,
     };
     let (title, doc) = match node.kind() {
         Some(NodeKind::Text) => {
-            let doc = document::parse(node.text().unwrap_or_default(), ink, folder);
-            (canvas_text::summary(&doc), Some(Arc::new(doc)))
+            let doc = parse(node);
+            (canvas_text::summary(&doc), Some(doc))
         }
         Some(NodeKind::Group) => (named(node.label().unwrap_or_default()), None),
         Some(NodeKind::File) => (named(node.file().unwrap_or_default()), None),

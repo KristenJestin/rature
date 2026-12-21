@@ -373,6 +373,7 @@ mod tests {
             out.push("not a canvas".into());
             return out;
         };
+        let bounds = file.bounds.as_ref();
         let on_board: HashSet<&str> = file.cards.iter().map(|card| card.id.as_str()).collect();
         for node in canvas.nodes() {
             if let Some(id) = node.id().filter(|id| !on_board.contains(id)) {
@@ -396,13 +397,14 @@ mod tests {
                     let preview = file
                         .path
                         .as_deref()
-                        .map(|path| canvas_files::read(path, INK));
+                        .map(|path| canvas_files::read_within(path, INK, bounds));
                     let what = match &preview {
                         Some(Preview::Markdown(_)) => "note",
                         Some(Preview::Image(_, _, Some(_))) => "animated image",
                         Some(Preview::Image(..)) => "image",
                         Some(Preview::Missing) | None => "missing",
                         Some(Preview::Folder) => "folder",
+                        Some(Preview::Refused(_)) => "refused",
                         Some(Preview::Other) => "other",
                         Some(Preview::Unread(_)) => "unread",
                     };

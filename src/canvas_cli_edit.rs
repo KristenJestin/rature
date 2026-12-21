@@ -31,6 +31,7 @@ use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_sketch::{self as sketch, Style};
 use crate::fsio::Update;
 use crate::pen;
+use crate::wikilink::Bounds;
 
 const OPS: [&str; 12] = [
     "add_node",
@@ -248,9 +249,32 @@ impl Applied {
     }
 
     /// Warns of each file card whose file the operations set and which is not there, found as
-    /// the window finds it (`root`): a path given wrong is written, and said (#105).
-    fn missing_files(&mut self, canvas: &Canvas, root: &mut canvas::CardRoot) {
+    /// the window finds it (`images`): a path given wrong is written, and said (#105); and of
+    /// each card added, changed or given a file which shows one the window refuses, out of the
+    /// vault.
+    fn check_files(&mut self, canvas: &Canvas, images: &mut Images) {
+        let Images { root, bounds, .. } = images;
+        let named: HashSet<&str> = self
+            .created_ids
+            .iter()
+            .chain(&self.changed)
+            .chain(&self.filed)
+            .map(String::as_str)
+            .collect();
+        let mut refused = HashSet::new();
+        for node in canvas.nodes() {
+            let Some(id) = node.id().filter(|id| named.contains(id)) else {
+                continue;
+            };
+            if let Some(why) = outside_file(node, root, bounds) {
+                self.problems.push(why);
+                refused.insert(id);
+            }
+        }
         for id in &self.filed {
+            if refused.contains(id.as_str()) {
+                continue;
+            }
             let Some(file) = canvas.node(id).and_then(Node::file) else {
                 continue;
             };
@@ -273,6 +297,29 @@ impl Applied {
             self.deleted.push(id.into());
         }
     }
+}
+
+/// What is said of `node`, a file card or a group with a background image, when the window
+/// refuses the file it shows, out of `bounds` once found from `root`: looked for, never opened.
+pub(crate) fn outside_file(
+    node: &Node,
+    root: &mut canvas::CardRoot,
+    bounds: &Bounds,
+) -> Option<String> {
+    let (file, said) = match node.kind()? {
+        NodeKind::File => (node.file()?, "file card"),
+        NodeKind::Group => (node.background()?, "background image of the group"),
+        _ => return None,
+    };
+    if file.trim().is_empty() {
+        return None;
+    }
+    bounds.refuses(&root.find(file))?;
+    Some(format!(
+        "The {said} {} shows {file:?}, which the window refuses to show: {}, symbolic links followed.",
+        node.id().unwrap_or_default(),
+        bounds.outside()
+    ))
 }
 
 /// The operations of OPS, read and checked, before any file is: `empty` says whether none at
@@ -322,16 +369,20 @@ const NOT_NAMED: &str = "its name is not a png's, a jpeg's, an svg's, a gif's or
 /// The files the operations' file cards show, looked at as the window looks at them: an image
 /// when its name is a png's, a jpeg's, an svg's, a gif's or a webp's ([`canvas::is_card_image`])
 /// and its content one the window draws, read from its header, an animation's frames counted
-/// ([`canvas_files::picture`]); else why not. Each file is looked at once a call, found from the
-/// canvas's [`canvas::CardRoot`].
+/// ([`canvas_files::picture`]); else why not. One out of the vault is refused, never opened. Each
+/// file is looked at once a call, found from the canvas's [`canvas::CardRoot`].
 struct Images {
     root: canvas::CardRoot,
+    /// What the files may not lead out of. No folder is shown beside the command line: outside a
+    /// vault, nothing bounds them.
+    bounds: Bounds,
     seen: HashMap<String, Result<canvas_files::Picture, String>>,
 }
 
 impl Images {
     fn new(root: canvas::CardRoot) -> Self {
         Self {
+            bounds: Bounds::new(&root.folder, None),
             root,
             seen: HashMap::new(),
         }
@@ -343,13 +394,17 @@ impl Images {
             return seen.clone();
         }
         let seen = if canvas::is_card_image(Path::new(file)) {
-            // Said on the terminal, the path the canvas names in it: no control character.
-            canvas_files::picture(&self.root.find(file)).map_err(|error| {
-                let said = error.to_string();
-                said.chars()
-                    .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-                    .collect()
-            })
+            let path = self.root.find(file);
+            match self.bounds.refuses(&path) {
+                Some(_) => Err(self.bounds.outside()),
+                // Said on the terminal, the path the canvas names in it: no control character.
+                None => canvas_files::picture(&path).map_err(|error| {
+                    let said = error.to_string();
+                    said.chars()
+                        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+                        .collect()
+                }),
+            }
         } else {
             Err(NOT_NAMED.into())
         };
@@ -411,7 +466,7 @@ fn size_images(steps: &mut [Step], images: &mut Images) {
 /// What the file cards of the canvas `asked` (`real`, links followed) start from: looked for up
 /// the path it was given, made absolute, links not followed, as the window looks for it from the
 /// path it opened.
-fn cards_root(asked: &Path, real: &Path) -> canvas::CardRoot {
+pub(crate) fn cards_root(asked: &Path, real: &Path) -> canvas::CardRoot {
     let folder = std::path::absolute(asked)
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
@@ -488,7 +543,7 @@ fn edit_text(
     }
     let mut applied = apply(&mut canvas, steps, images)?;
     let text = written(&canvas, path)?;
-    applied.missing_files(&canvas, &mut images.root);
+    applied.check_files(&canvas, images);
     Ok((applied, (text != now).then_some(text)))
 }
 
@@ -507,7 +562,7 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     let mut canvas = Canvas::default();
     let mut applied = apply(&mut canvas, &steps, &mut images)?;
     let text = written(&canvas, &path)?;
-    applied.missing_files(&canvas, &mut images.root);
+    applied.check_files(&canvas, &mut images);
     match canvas_board::create_in(&folder, name, &canvas_board::runtime_locks(), &text) {
         Ok(Update::Busy) => Err(busy(&path)),
         Ok(_) => Ok(applied.output(&text)),

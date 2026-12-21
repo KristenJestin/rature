@@ -173,27 +173,37 @@ impl Loaded {
 /// would hold the window waiting. It reads, parses and draws: call it off the main thread. A
 /// Markdown file is read as a canvas's card shows it: [`load_page`] reads the page the reader
 /// shows.
+#[cfg(test)]
 pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
-    load_in(path, ink, view, None)
+    load_in(path, ink, view, false, None)
 }
 
-/// As [`load`], a Markdown file read as the page the reader shows, beside the folder `shown`:
+/// The file at `path` read as it is drawn, a Markdown file as a canvas's card shows it, beside
+/// the folder `shown`: outside a vault, its images may not lead out of it. Within the bounds of
+/// [`load_page`], and off the main thread as it is.
+pub fn load_card(path: &Path, ink: &str, shown: Option<&Path>) -> std::io::Result<Loaded> {
+    load_in(path, ink, View::Drawn, false, shown)
+}
+
+/// Reads the file at `path`, as its kind says, or as its text in its raw view (`view`), within
+/// the same bounds; a Markdown file as the page the reader shows, beside the folder `shown`:
 /// what it embeds read too, its wikilinks' names looked for in `shown`
-/// ([`document::parse_page`]).
+/// ([`document::parse_page`]). Only a regular file is read, off the main thread.
 pub fn load_page(
     path: &Path,
     ink: &str,
     view: View,
     shown: Option<&Path>,
 ) -> std::io::Result<Loaded> {
-    load_in(path, ink, view, Some(shown))
+    load_in(path, ink, view, true, shown)
 }
 
 fn load_in(
     path: &Path,
     ink: &str,
     view: View,
-    page: Option<Option<&Path>>,
+    page: bool,
+    shown: Option<&Path>,
 ) -> std::io::Result<Loaded> {
     use std::io::Read as _;
     if let Some(what) = fsio::not_a_file(&std::fs::metadata(path)?) {
@@ -246,10 +256,10 @@ fn load_in(
             lang,
             text: text.into(),
         },
-        (None, Some(shown)) if is_markdown(path) => {
+        (None, true) if is_markdown(path) => {
             Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
         }
-        (None, _) => read(path, &ext, text, ink),
+        (None, _) => read(path, &ext, text, ink, shown),
     };
     Ok(Loaded { content, editable })
 }
@@ -258,12 +268,13 @@ fn not_read(what: &str) -> Content {
     Content::Message(format!("It is {what}: only regular files are read here."))
 }
 
-fn read(path: &Path, ext: &str, text: String, ink: &str) -> Content {
+fn read(path: &Path, ext: &str, text: String, ink: &str, shown: Option<&Path>) -> Content {
     match ext {
         "md" | "markdown" | "mdx" | "mdown" => {
-            Content::Markdown(Arc::new(document::parse(&text, ink, path.parent())))
+            let doc = document::parse_card(&text, ink, path.parent(), shown);
+            Content::Markdown(Arc::new(doc))
         }
-        "canvas" => match CanvasFile::read(&text, ink, path.parent()) {
+        "canvas" => match CanvasFile::read_beside(&text, ink, path.parent(), shown) {
             Some(file) => Content::Canvas(Arc::new(file)),
             None => code("json", text),
         },
@@ -349,7 +360,7 @@ mod tests {
 
     fn kind(name: &str, text: &str) -> Content {
         let path = Path::new(name);
-        read(path, &extension(path), text.to_string(), "#ffffff")
+        read(path, &extension(path), text.to_string(), "#ffffff", None)
     }
 
     #[test]

@@ -368,7 +368,7 @@ Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among te
   brackets stands for it, a link to the image.
 - An image whose real file, symbolic links followed, is outside the vault, or without one outside
   the folder shown, is refused, and says why; so is a lone `![](board.canvas)`. In a note opened
-  with neither, or in a canvas's card outside a vault, the address may lead anywhere.
+  with neither, the address may lead anywhere. A canvas's text card follows the same rule.
 - Rature never fetches an image from the web: it shows its alternative text and address, as it
   does for a file that is not there.
 - An image is drawn by what its file holds, not by its name: PNG, JPEG, GIF, WebP, BMP, TIFF,
@@ -450,10 +450,14 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
   (`"#Heading"`, `"#A#B"`; `"#^id"` shows it whole). A `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or
   `.svg` file shows its image, contained and centred, within the bounds of a page's images; an
   animated GIF or WebP plays (see Images). Any other file shows its name.
-  A file that is not there, or a folder, shows in red.
+  A file that is not there, or a folder, shows in red. So does one whose real place, symbolic
+  links followed, is outside the vault, or without one outside the folder shown: it is refused,
+  neither read nor watched, and the card says why, in a canvas embedded in a note too. In a
+  canvas opened with neither, a card may show any file.
 - `link`: `url`, shown as its address; a double click or a `Ctrl`-click opens it.
 - `group`: `label`, and `background`, an image found as a file card's is, drawn to cover the
-  group when `backgroundStyle` is `cover` or left out (`ratio` and `repeat` are not drawn).
+  group when `backgroundStyle` is `cover` or left out (`ratio` and `repeat` are not drawn). It
+  is refused as a file card's file is, the group saying why at its foot.
 - A node of another `type` is drawn as a card bearing its type's name.
 - Every edge: `id`, `fromNode` and `toNode`; `fromSide` and `toSide` (`top`, `right`, `bottom`,
   `left`; the facing sides when left out); `fromEnd` and `toEnd` (`none` or `arrow`; when left
@@ -513,12 +517,14 @@ rature canvas --help                                  # every operation, with an
 ```
 
 - `read` prints `revision` (a hash of the file's text), `nodes`, `edges` and `strokes`, and
-  `problems` when the canvas has flaws.
+  `problems` when the canvas has flaws, or, in a vault, when a file card's file or a group's
+  background is outside it, which the window refuses to show.
 - `edit` applies a JSON array of operations, in order, all or none, in one write, replayed by id
   on the file as it is then: what changed meanwhile, in the window too, stays. With
   `--if-revision`, it is refused as stale if the file changed since that revision; with `[]`
   and `--if-revision`, it checks the revision and writes nothing. A file card given a file that
-  is not there is written, and named in `problems`. Positions and sizes are rounded to whole
+  is not there is written, and named in `problems`, as is a card added or changed that shows a
+  file outside the vault. Positions and sizes are rounded to whole
   pixels.
 - `create` makes a new canvas, never over a file that exists, and no folder.
 - The operations: `add_node`, `update_node`, `delete_node`, `add_edge`, `update_edge`,

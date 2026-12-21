@@ -140,8 +140,13 @@ Images:
   group, or with `motion = false`, it shows its first frame.
 - An image dragged from the file manager, or any file dragged from the tree, makes a card where
   it is dropped: an image 400 wide and as high as its aspect, another file of the tree a file
-  card of Obsidian's size. An image that would not be drawn (too large, not a regular file...)
-  makes no card, and the window says why; nor does another file from the file manager.
+  card of Obsidian's size. An image that would not be drawn (too large, not a regular file...),
+  and any file its card would refuse (see below), make no card, and the window says why; nor does another file from the file manager.
+- A file card or a group's background whose real file, symbolic links followed, is outside the
+  vault, or without one outside the folder shown, is refused, as an embed of a note is: neither
+  read nor watched, on the board as on a canvas embedded in a note. The card shows its name in
+  red and why, and opens nothing; the group says why at its foot. A link to a file inside is
+  followed. In a canvas opened with neither, a card may show any file.
 - An image card may have a caption: one line under the image, small, centred, in the card's
   colour, cut by "…" at the card's width, shown close up. `Enter` on the image card, or a double
   click on its caption, types it (a click on it selects the card); `Enter` or `Esc` ends it, and
@@ -266,9 +271,9 @@ A large board:
   embeds in turn, three deep at most; a page embeds 32 notes and canvases, 10 MB of them and 8
   canvases at most, the images it embeds held within its own images' room. One not found, refused, too deep, or
   holding the note that embeds it shows in red, with why. So does one outside the vault, or
-  without one outside the folder shown, as for a wikilink, and an image `![](image.png)` too; but
-  in a note opened with neither, or a canvas's card outside a vault, an image's address may lead
-  anywhere. Among other text, `![[image.png]]`
+  without one outside the folder shown, as for a wikilink, and an image `![](image.png)` too, in a
+  canvas's text card as in a note; but in a note or a canvas opened with neither, an image's
+  address may lead anywhere. Among other text, `![[image.png]]`
   is an image and any other embed a link. A block being edited shows its Markdown as written.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
@@ -401,13 +406,17 @@ rature canvas --help                              # every operation, with an exa
   with all their fields, in the file's order, and `problems` when it has flaws (a duplicate id,
   an edge to a missing node): such a canvas is not changed until it is mended. `--ids` keeps to
   the nodes, edges and strokes of those ids, `--summary` cuts each card's text to its first
-  line.
+  line. In a vault, a file card or a group whose file or background image is outside it is named
+  in `problems` too, as the window refuses to show it; that does not keep the canvas from being
+  changed. No folder is shown beside the command: outside a vault, none is named.
 - `edit` applies the operations (`-` reads them from stdin) in order, all or none, in one write.
   Each touches only the fields it names, replayed by id on the file as it is when it is written,
   under the same lock as the window's own writes: what changed meanwhile, in the window too,
   stays. It prints the new `revision`, and the ids it `created` (by the `ref` each operation
   gave), `changed` and `deleted`. A file card given a file that is not there is written all the
-  same, and named in `problems`, beside them (`create` too). Positions and sizes are rounded to
+  same, and named in `problems`, beside them (`create` too); so is a card added or changed that
+  shows a file outside the vault, whose file is never read (its size and its caption are then not
+  an image's). Positions and sizes are rounded to
   whole pixels (199.3 is written 199), a stroke's points to a tenth of a pixel.
 - `--if-revision REV`: `edit` is refused as `[stale]`, and writes nothing, if the file's
   revision is no longer `REV`, the one `read` gave: a change is made only to the canvas as you

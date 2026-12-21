@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::canvas::{Canvas, Problem, revision};
 use crate::canvas_cli_edit;
+use crate::wikilink::Bounds;
 
 pub const USAGE: &str = r##"usage: rature canvas read FILE [--ids ID,...] [--summary]
        rature canvas edit FILE OPS|- [--if-revision REV]
@@ -43,7 +44,10 @@ read FILE
   fields, unknown ones included, in the file's order (the first node is drawn below the others,
   the strokes in the order they were drawn, above the cards). "revision" is a hash of the file's
   text: another one means the file changed. A canvas with flaws (a duplicate id, an edge to a
-  missing node) comes with "problems", and cannot be changed until it is mended.
+  missing node) comes with "problems", and cannot be changed until it is mended. In a vault,
+  a file card or a group whose file or background image is outside it, symbolic links
+  followed, is named in "problems" too, as the window refuses to show it: that alone does not
+  keep the canvas from being changed.
   --ids ID,...  only the nodes, edges and strokes with these ids
   --summary     each card's text cut to its first line
 
@@ -53,7 +57,8 @@ edit FILE OPS
   it is written: what was changed elsewhere meanwhile (in the window too) stays. Prints
   {"revision", "created", "changed", "deleted"}: "created" gives the id of each node, edge or
   stroke added, by its "ref" (or its place, "ops[2]"). A file card given a file that is not
-  there is written all the same, and named in "problems", added to what is printed.
+  there is written all the same, and named in "problems", added to what is printed; so is a
+  card added or changed that shows a file outside the vault, which is never read.
   --if-revision REV  refused, as stale, if the file's revision is no longer REV; with OPS [],
                      the revision is checked and nothing is written
 
@@ -598,12 +603,22 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
     output.insert("nodes".into(), nodes.into());
     output.insert("edges".into(), edges.into());
     output.insert("strokes".into(), strokes.into());
-    if !problems.is_empty() {
-        let problems: Vec<String> = problems
+    let mut said: Vec<String> = problems
+        .iter()
+        .map(|p| format!("{}.", capital(&p.to_string())))
+        .collect();
+    // The cards printed whose file the window refuses.
+    let mut root = canvas_cli_edit::cards_root(asked, asked);
+    let bounds = Bounds::new(&root.folder, None);
+    said.extend(
+        canvas
+            .nodes()
             .iter()
-            .map(|p| format!("{}.", capital(&p.to_string())))
-            .collect();
-        output.insert("problems".into(), problems.into());
+            .filter(|node| kept(node.id()))
+            .filter_map(|node| canvas_cli_edit::outside_file(node, &mut root, &bounds)),
+    );
+    if !said.is_empty() {
+        output.insert("problems".into(), said.into());
     }
     Ok(Value::Object(output))
 }

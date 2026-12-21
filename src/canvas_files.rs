@@ -4,7 +4,8 @@
 //! with its links checked from its own folder, and cut to the heading the card's `subpath`
 //! names; of an image (png, jpeg, svg, gif, webp), its bytes, read once and checked as a page's
 //! images are ([`checked`]), and its size, with an animation's frames decoded from them: GPUI is
-//! only ever given those bytes or frames, never the path. The board
+//! only ever given those bytes or frames, never the path. A file whose real place is out of the
+//! vault is refused, and not read ([`Bounds`]). The board
 //! keeps what was read by path, and reads and checks a file again when the watch on its folder
 //! says it changed.
 
@@ -22,6 +23,7 @@ use crate::animation;
 use crate::document::{Document, Heading};
 use crate::formats::{self, Content, Loaded};
 use crate::fsio;
+use crate::wikilink::Bounds;
 
 /// What a file card shows of its file.
 #[derive(Clone)]
@@ -30,6 +32,9 @@ pub enum Preview {
     Missing,
     /// A folder, not a file: broken too.
     Folder,
+    /// Out of the vault, or outside one of the folder shown, symbolic links followed: refused,
+    /// neither read nor watched, and why.
+    Refused(String),
     /// A Markdown file, parsed.
     Markdown(Arc<Document>),
     /// An image: its size, and its bytes as they were read and checked ([`checked`]), which GPUI
@@ -44,9 +49,9 @@ pub enum Preview {
 }
 
 impl Preview {
-    /// Whether the card leads nowhere: drawn in red, as a broken link is.
+    /// Whether the card leads nowhere, or where it may not: drawn in red, as a broken link is.
     pub fn is_broken(&self) -> bool {
-        matches!(self, Self::Missing | Self::Folder)
+        matches!(self, Self::Missing | Self::Folder | Self::Refused(_))
     }
 }
 
@@ -58,10 +63,25 @@ pub struct Picture {
     pub svg: bool,
 }
 
-/// Reads the file at `path` as a file card shows it, its formulas drawn in `ink`. Only a Markdown
-/// file is read, and an image, checked; of any other, its name says enough. Reads and parses:
-/// call it off the main thread.
+/// Reads the file at `path` as a file card shows it, its formulas drawn in `ink`, unless
+/// `bounds`, its canvas's, refuse it: looked at again each time it is read, a link on the way may
+/// lead elsewhere by then. Only a Markdown file is read, and an image, checked; of any other, its
+/// name says enough. Reads and parses: call it off the main thread.
+pub fn read_within(path: &Path, ink: &str, bounds: Option<&Bounds>) -> Preview {
+    match bounds.and_then(|bounds| bounds.refuses(path)) {
+        Some(why) => Preview::Refused(why),
+        None => read_held(path, ink, bounds.and_then(Bounds::shown)),
+    }
+}
+
+/// As [`read_within`], nothing bounding it.
+#[cfg(test)]
 pub fn read(path: &Path, ink: &str) -> Preview {
+    read_within(path, ink, None)
+}
+
+/// The file at `path`, not refused, its images held in the folder `shown` outside a vault.
+fn read_held(path: &Path, ink: &str, shown: Option<&Path>) -> Preview {
     let gone = |kind: ErrorKind| matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory);
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -86,7 +106,7 @@ pub fn read(path: &Path, ink: &str) -> Preview {
     if !formats::is_markdown(path) {
         return Preview::Other;
     }
-    match formats::load(path, ink, formats::View::Drawn) {
+    match formats::load_card(path, ink, shown) {
         Ok(Loaded {
             content: Content::Markdown(doc),
             ..
