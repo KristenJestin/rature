@@ -497,6 +497,16 @@ pub fn image_card_size(width: f64, height: f64) -> (f64, f64) {
     (IMAGE_CARD_WIDTH, height)
 }
 
+/// The images a file card shows, and an image dropped onto the board makes a card of.
+const CARD_IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "svg"];
+
+/// Whether a file card showing `path` shows it as an image, by its name alone: the window and
+/// `rature canvas` decide by it which file cards are images, and which take a caption.
+pub fn is_card_image(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    extension.is_some_and(|e| CARD_IMAGES.contains(&e.as_str()))
+}
+
 /// Takes the entries of the list at `key` out of `top`, leaving `null` in its place; what is
 /// not a list of objects is told in `broken`, and left out.
 fn take_list(
@@ -811,6 +821,12 @@ impl Node {
     /// Rature's own style for its outline ([`crate::canvas_sketch::FIELD`]), when it is a string.
     pub fn style(&self) -> Option<&str> {
         string(&self.fields, crate::canvas_sketch::FIELD)
+    }
+
+    /// A file card's caption, Rature's own ([`crate::canvas_caption::FIELD`]), when it is a
+    /// string.
+    pub fn caption(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_caption::FIELD)
     }
 
     /// Moves the node. Each coordinate that changes is rounded to an integer; one that does
@@ -1522,6 +1538,34 @@ mod tests {
         assert_eq!(
             canvas.write().unwrap(),
             text.replace("\"x\":0,", "\"x\":5,")
+        );
+    }
+
+    #[test]
+    fn a_caption_is_read_from_its_string_field_and_written_back_unchanged() {
+        let text = concat!(
+            "{\n",
+            "\t\"nodes\":[\n",
+            "\t\t{\"id\":\"p\",\"type\":\"file\",\"file\":\"photos/harbour.png\",\"rature-caption\":\"The harbour at dawn\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":400,\"height\":300,\"zz\":1},\n",
+            "\t\t{\"id\":\"q\",\"type\":\"file\",\"file\":\"photos/quay.png\",\"rature-caption\":7,\"x\":420,\"y\":0,\"width\":400,\"height\":300}\n",
+            "\t],\n",
+            "\t\"edges\":[]\n",
+            "}"
+        );
+        let mut canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(
+            canvas.node("p").unwrap().caption(),
+            Some("The harbour at dawn")
+        );
+        // Anything but a string is no caption: kept as it is, never read.
+        assert_eq!(canvas.node("q").unwrap().caption(), None);
+        assert_eq!(canvas.write().unwrap(), text);
+        // The card moved, its caption, its style and the field nobody knows stay where they were.
+        canvas.node_mut("p").unwrap().set_position(5., 0.);
+        assert_eq!(
+            canvas.write().unwrap(),
+            text.replacen("\"x\":0,", "\"x\":5,", 1)
         );
     }
 
