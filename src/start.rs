@@ -87,8 +87,12 @@ impl Row {
     }
 }
 
+/// The drafts, then the files and folders read last: what the start page and the open menu list.
+pub type Lists = (Vec<Row>, Vec<Row>);
+
 /// The drafts kept, the latest first, and the files and folders read last that are still there,
-/// as many as the start page lists; `open`, the file shown now, is left out of both.
+/// as many as the start page lists; `open`, the file shown now, is left out of both. It reads the
+/// disk: never on the main thread ([`read_again`]).
 pub fn listed(
     drafts: Vec<(PathBuf, SystemTime)>,
     state: &State,
@@ -118,6 +122,106 @@ pub fn listed(
     (drafts, recent)
 }
 
+/// What [`listed`] needs of the state: the recent ones and when each was opened, a few dozen
+/// paths, taken on the main thread to be read off it.
+pub fn recent_of(state: &State) -> State {
+    State {
+        recent: state.recent.clone(),
+        opened_at: state
+            .recent
+            .iter()
+            .filter_map(|p| state.opened_at.get(p).map(|at| (p.clone(), *at)))
+            .collect(),
+        ..State::default()
+    }
+}
+
+/// The lists last read, by the start page or the open menu, shown while they are read again, and
+/// the reads asked, numbered: a read that lands after a later one is let go.
+#[derive(Default)]
+pub struct Listed {
+    asked: u64,
+    /// The read the lists are from; 0 before any.
+    kept: u64,
+    drafts: Vec<Row>,
+    recent: Vec<Row>,
+}
+
+impl Global for Listed {}
+
+impl Listed {
+    /// A new read asked: its number.
+    pub fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// The lists of read `n`, kept unless a later read's already are. True when kept.
+    pub fn offer(&mut self, n: u64, (drafts, recent): &Lists) -> bool {
+        if n <= self.kept {
+            return false;
+        }
+        self.kept = n;
+        self.drafts = drafts.clone();
+        self.recent = recent.clone();
+        true
+    }
+
+    /// The lists last read, `open` left out of them, to show while they are read again; none
+    /// before any read.
+    pub fn meanwhile(&self, open: Option<&Path>) -> Option<Lists> {
+        let other = |rows: &[Row]| -> Vec<Row> {
+            rows.iter()
+                .filter(|row| Some(row.path.as_path()) != open)
+                .cloned()
+                .collect()
+        };
+        (self.kept > 0).then(|| (other(&self.drafts), other(&self.recent)))
+    }
+
+    /// `path` is gone (a draft thrown away): it is no longer shown meanwhile.
+    pub fn forget(&mut self, path: &Path) {
+        self.drafts.retain(|row| row.path != path);
+        self.recent.retain(|row| row.path != path);
+    }
+}
+
+/// Reads the lists again off the main thread, `open` left out of them: the drafts' folder and the
+/// recent ones can be on a slow disk, and the window never waits for them. Gives the lists last
+/// read, to show meanwhile (none before any read), and the read's task: once read, `then` puts the
+/// new lists in place, unless `T` is gone. Dropping the task lets its read go: an owner that keeps
+/// only its latest read's never has an older one land over it.
+pub fn read_again<T: 'static>(
+    open: Option<PathBuf>,
+    cx: &mut Context<T>,
+    then: impl FnOnce(&mut T, Lists, &mut Context<T>) + 'static,
+) -> (Option<Lists>, Task<()>) {
+    let recent = recent_of(cx.global::<State>());
+    let last = cx.default_global::<Listed>();
+    let meanwhile = last.meanwhile(open.as_deref());
+    let n = last.ask();
+    let read = cx
+        .background_executor()
+        .spawn(async move { listed(drafts::list(), &recent, open.as_deref()) });
+    let task = cx.spawn(async move |this, cx| {
+        let lists = read.await;
+        this.update(cx, |this, cx| {
+            cx.default_global::<Listed>().offer(n, &lists);
+            then(this, lists, cx);
+        })
+        .ok();
+    });
+    (meanwhile, task)
+}
+
+/// Where the selection goes once the lists are read again: on what the keys moved to (`chosen`)
+/// if it is still listed, at the top otherwise, where a list opens.
+pub fn reselected<T: PartialEq>(chosen: Option<T>, listed: impl IntoIterator<Item = T>) -> usize {
+    chosen
+        .and_then(|chosen| listed.into_iter().position(|item| item == chosen))
+        .unwrap_or(0)
+}
+
 /// The desktop's file chooser (the XDG portal), for a file or for a folder: it cannot offer both
 /// at once. What is chosen is asked to be opened, as a row of the start page is.
 pub fn choose<T: EventEmitter<StartEvent>>(directories: bool, cx: &mut Context<T>) {
@@ -143,6 +247,13 @@ pub struct Start {
     rows: Vec<Row>,
     drafts: usize,
     selected: usize,
+    /// Whether the keys moved the selection since the page showed: the lists read again keep it
+    /// on the same row then.
+    moved: bool,
+    /// Whether the rows are a read's: before, an empty list says nothing.
+    read: bool,
+    /// The lists being read; dropped with the page.
+    _reading: Task<()>,
     focus: FocusHandle,
     /// Rature's mark in the colours of the theme it was drawn for.
     logo: Option<(Palette, Arc<Image>)>,
@@ -150,16 +261,34 @@ pub struct Start {
 
 impl Start {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (mut rows, recent) = listed(drafts::list(), cx.global::<State>(), None);
-        let drafts = rows.len();
-        rows.extend(recent);
-        Self {
-            rows,
-            drafts,
+        let (meanwhile, reading) = read_again(None, cx, |this: &mut Self, lists, cx| {
+            this.show(lists);
+            this.read = true;
+            cx.notify();
+        });
+        let mut start = Self {
+            rows: Vec::new(),
+            drafts: 0,
             selected: 0,
+            moved: false,
+            read: meanwhile.is_some(),
+            _reading: reading,
             focus: cx.focus_handle(),
             logo: None,
-        }
+        };
+        start.show(meanwhile.unwrap_or_default());
+        start
+    }
+
+    fn show(&mut self, (drafts, recent): Lists) {
+        let chosen = match self.moved {
+            true => self.rows.get(self.selected).map(|row| row.path.clone()),
+            false => None,
+        };
+        self.drafts = drafts.len();
+        self.rows = drafts;
+        self.rows.extend(recent);
+        self.selected = reselected(chosen.as_ref(), self.rows.iter().map(|row| &row.path));
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -169,12 +298,14 @@ impl Start {
     fn next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected + 1 < self.rows.len() {
             self.selected += 1;
+            self.moved = true;
             cx.notify();
         }
     }
 
     fn previous(&mut self, _: &Previous, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = self.selected.saturating_sub(1);
+        self.moved = true;
         cx.notify();
     }
 
@@ -406,7 +537,10 @@ impl Render for Start {
                             .children(drafts)
                             .child(div().h(space::XL))
                     })
-                    .child(heading(if empty { "NOTHING READ YET" } else { "RECENT" }))
+                    // Before the lists are read, nothing is said of what was read.
+                    .when(self.read || !empty, |d| {
+                        d.child(heading(if empty { "NOTHING READ YET" } else { "RECENT" }))
+                    })
                     .children(recent)
                     .child(enter(
                         "choosers",

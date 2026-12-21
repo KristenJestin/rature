@@ -10,8 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::start::{self, Row, StartEvent};
-use crate::state::State;
-use crate::{drafts, formats, icons};
+use crate::{formats, icons};
 use gpui_design_system::{
     Align, Dropdown, Icon, MenuItem, Type, palette, selectable, space, tipped,
 };
@@ -54,6 +53,17 @@ pub enum Pick {
 }
 
 impl Pick {
+    /// What it opens, whatever its time says: a draft written again since is the same entry.
+    fn same(&self) -> Pick {
+        match self {
+            Pick::Open(row) => Pick::Open(Row {
+                at: None,
+                ..row.clone()
+            }),
+            pick => pick.clone(),
+        }
+    }
+
     /// What the window is asked at once: the chooser asks only once a path is chosen.
     pub fn event(&self) -> Option<StartEvent> {
         match self {
@@ -71,7 +81,8 @@ pub enum Section {
     Actions,
 }
 
-/// An entry of the menu, worked out when it opens: no disk is looked at while it is drawn.
+/// An entry of the menu, worked out off the main thread as it opens: no disk is looked at while
+/// it is drawn.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub section: Section,
@@ -179,6 +190,11 @@ pub struct OpenMenu {
     settle: Settle,
     /// The entry the keys move and `Enter` chooses.
     selected: usize,
+    /// Whether the keys moved the selection since the menu opened: the lists read meanwhile keep
+    /// it on the same entry then.
+    moved: bool,
+    /// The lists being read for the menu last opened; a new opening lets the one before go.
+    reading: Option<Task<()>>,
     /// The menu holds the keys while it is open; what had them gets them back, the page if
     /// nothing had them or it is gone since (a canvas card no longer typed in).
     keys: Keys<WeakFocusHandle>,
@@ -215,6 +231,8 @@ impl OpenMenu {
             shown: Rc::new(shown),
             settle: Box::new(settle),
             selected: 0,
+            moved: false,
+            reading: None,
             keys: Keys::default(),
             focus,
             page,
@@ -223,11 +241,25 @@ impl OpenMenu {
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The lists last read meanwhile, or only what opens something else before any read: the
+        // menu opens at once, whatever the disk.
         let shown = (self.shown)(cx);
-        let (drafts, recent) =
-            start::listed(drafts::list(), cx.global::<State>(), shown.as_deref());
+        let (meanwhile, reading) =
+            start::read_again(shown, cx, |this: &mut Self, (drafts, recent), cx| {
+                let chosen = match this.moved {
+                    true => this.entries.get(this.selected).map(|e| e.pick.same()),
+                    false => None,
+                };
+                this.entries = entries(drafts, recent);
+                this.selected =
+                    start::reselected(chosen, this.entries.iter().map(|e| e.pick.same()));
+                cx.notify();
+            });
+        let (drafts, recent) = meanwhile.unwrap_or_default();
+        self.reading = Some(reading);
         self.entries = entries(drafts, recent);
         self.selected = 0;
+        self.moved = false;
         (self.settle)(window, cx);
         let focused = window.focused(cx).map(|focused| focused.downgrade());
         self.keys.open(focused, &self.focus.downgrade());
@@ -249,11 +281,13 @@ impl OpenMenu {
 
     fn next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = moved(self.selected, self.entries.len(), true);
+        self.moved = true;
         cx.notify();
     }
 
     fn previous(&mut self, _: &Previous, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = moved(self.selected, self.entries.len(), false);
+        self.moved = true;
         cx.notify();
     }
 
@@ -376,7 +410,9 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Icon, Keys, Pick, Row, Section, StartEvent, State, entries, moved, start};
+    use super::{Icon, Keys, Pick, Row, Section, StartEvent, entries, moved, start};
+    use crate::start::Listed;
+    use crate::state::State;
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -461,6 +497,170 @@ mod tests {
         assert_eq!(entries[5].note.as_deref(), Some("Ctrl-n"));
         assert_eq!(entries[6].note, None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_lists_read_off_the_main_thread_are_those_read_on_it_before() {
+        let dir = folder("off-main");
+        let (a, b, open) = (dir.join("a.md"), dir.join("b.md"), dir.join("open.md"));
+        for file in [&a, &b, &open] {
+            fs::write(file, "x").unwrap();
+        }
+        let mut state = State::default();
+        for path in [&b, &dir.join("gone.md"), &open, &a] {
+            state.opened(path);
+        }
+        state.set_position(&a, (3, 0.5));
+        let drafts = vec![(dir.join("drafts/Untitled.md"), UNIX_EPOCH)];
+        let taken = start::recent_of(&state);
+        assert!(taken.positions.is_empty(), "only what the lists need");
+        // Read on another thread, as the background executor does.
+        let read = {
+            let (drafts, open) = (drafts.clone(), open.clone());
+            std::thread::spawn(move || start::listed(drafts, &taken, Some(&open)))
+                .join()
+                .unwrap()
+        };
+        assert_eq!(read, start::listed(drafts, &state, Some(&open)));
+        let paths: Vec<&PathBuf> = read.1.iter().map(|r| &r.path).collect();
+        assert_eq!(
+            paths,
+            [&a, &b],
+            "the order kept, the open and missing ones left out"
+        );
+        assert!(read.1.iter().all(|r| r.at.is_some()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_menu_opens_with_what_opens_something_else_before_any_read_then_the_last_lists_read() {
+        let mut listed = Listed::default();
+        assert_eq!(listed.meanwhile(None), None);
+        let (drafts, recent) = listed.meanwhile(None).unwrap_or_default();
+        let picks: Vec<Pick> = entries(drafts, recent)
+            .into_iter()
+            .map(|e| e.pick)
+            .collect();
+        assert_eq!(picks, [Pick::New, Pick::Choose(false), Pick::Choose(true)]);
+
+        let (draft, a, b) = (
+            row(Path::new("/d/Untitled.md"), true),
+            row(Path::new("/notes/a.md"), false),
+            row(Path::new("/notes/b.md"), false),
+        );
+        let read = (vec![draft.clone()], vec![a.clone(), b.clone()]);
+        let n = listed.ask();
+        assert!(listed.offer(n, &read));
+        assert_eq!(listed.meanwhile(None), Some(read));
+        // The file shown now is left out of the lists last read, as a read leaves it out.
+        assert_eq!(
+            listed.meanwhile(Some(&a.path)),
+            Some((vec![draft.clone()], vec![b.clone()]))
+        );
+        // A draft thrown away is not offered meanwhile.
+        listed.forget(&draft.path);
+        assert_eq!(listed.meanwhile(None), Some((vec![], vec![a, b])));
+    }
+
+    #[test]
+    fn the_menu_opens_without_waiting_for_the_reads() {
+        // The read held as a slow disk would hold it: the lists shown meanwhile are had at once,
+        // then the read's land.
+        let mut listed = Listed::default();
+        let before = (vec![], vec![row(Path::new("/notes/old.md"), false)]);
+        let n = listed.ask();
+        listed.offer(n, &before);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let reading = std::thread::spawn(move || {
+            held.recv().unwrap();
+            (vec![], vec![row(Path::new("/notes/new.md"), false)])
+        });
+        let n = listed.ask();
+        let shown = entries(Vec::new(), listed.meanwhile(None).unwrap().1);
+        assert_eq!(shown.len(), 4);
+        assert_eq!(shown[0].label, "old.md");
+        assert!(!reading.is_finished(), "opened while the read is held");
+        release.send(()).unwrap();
+        let read = reading.join().unwrap();
+        assert!(listed.offer(n, &read));
+        assert_eq!(listed.meanwhile(None), Some(read));
+    }
+
+    #[test]
+    fn the_menu_and_the_start_page_read_the_disk_only_off_the_main_thread() {
+        // Without a window, a guard on the source: the drafts are listed and the recent ones
+        // checked only in `start::listed`, which runs only on the background executor.
+        let code = |source: &'static str| {
+            source
+                .split_once("#[cfg(test)]")
+                .expect("the tests' module")
+                .0
+        };
+        let (menu, page) = (
+            code(include_str!("open_menu.rs")),
+            code(include_str!("start.rs")),
+        );
+        let lines = |code: &'static str, word: &str| -> Vec<&'static str> {
+            code.lines()
+                .filter(|line| line.contains(word) && !line.trim_start().starts_with("//"))
+                .map(str::trim)
+                .collect()
+        };
+        for word in ["drafts::", ".exists()", "listed(", "State"] {
+            assert_eq!(lines(menu, word), Vec::<&str>::new(), "{word}");
+        }
+        assert_eq!(
+            lines(page, "drafts::list("),
+            [".spawn(async move { listed(drafts::list(), &recent, open.as_deref()) });"]
+        );
+        assert_eq!(
+            lines(page, ".exists()"),
+            [".filter(|p| other(p) && p.exists())"]
+        );
+    }
+
+    #[test]
+    fn a_read_that_lands_after_a_later_one_is_let_go() {
+        let mut listed = Listed::default();
+        let (older, later) = (listed.ask(), listed.ask());
+        let new = (vec![], vec![row(Path::new("/notes/new.md"), false)]);
+        let old = (vec![], vec![row(Path::new("/notes/old.md"), false)]);
+        assert!(listed.offer(later, &new));
+        assert!(!listed.offer(older, &old));
+        assert_eq!(listed.meanwhile(None), Some(new));
+    }
+
+    #[test]
+    fn the_lists_read_keep_the_entry_the_keys_moved_to() {
+        let at = |r: Row, at| Row { at: Some(at), ..r };
+        let draft = row(Path::new("/d/Untitled.md"), true);
+        let (a, b) = (
+            row(Path::new("/notes/a.md"), false),
+            row(Path::new("/notes/b.md"), false),
+        );
+        let other = row(Path::new("/d/Untitled 2.md"), true);
+        let read = entries(
+            vec![at(other, 30), at(draft.clone(), 20)],
+            vec![a.clone(), b.clone()],
+        );
+        let again = |chosen: Option<Pick>| {
+            start::reselected(chosen.map(|p| p.same()), read.iter().map(|e| e.pick.same()))
+        };
+        // Not moved: the top, where the menu opens.
+        assert_eq!(again(None), 0);
+        // Moved to the chooser among the entries shown before any read: still on it.
+        assert_eq!(
+            read[again(Some(Pick::Choose(false)))].pick,
+            Pick::Choose(false)
+        );
+        // A draft written since is the same entry.
+        assert_eq!(again(Some(Pick::Open(at(draft, 10)))), 1);
+        assert_eq!(again(Some(Pick::Open(b))), 3);
+        // Gone: the top.
+        assert_eq!(
+            again(Some(Pick::Open(row(Path::new("/gone.md"), false)))),
+            0
+        );
     }
 
     #[test]

@@ -46,13 +46,14 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `windows.rs` | The process's windows: which one shows which file or folder, a path routed to the window showing it or to a new one, a window opened, brought forward, closed (the last ends the process) |
 | `workspace.rs` | A window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state, in every window |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it (a canvas's cards, through its board), the block being edited |
-| `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept |
+| `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
 | `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
 | `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, or code |
+| `delimited.rs` | A CSV or TSV file read as a table, free of GPUI: its separator found from its first records, quotes kept whole, what is kept bounded (rows, cells, columns, a cell's bytes, a quote's reach), its numeric columns, its columns' widths in characters, the line under it |
 | `canvas.rs` | JSON Canvas 1.0 (Obsidian's `.canvas`), read and written without losing anything: unknown fields, key order and node order kept; the pen's strokes in Rature's own top-level key, `rature.strokes`; a text's revision; where a new card goes, and its default size, or an image's; which file card shows an image (png, jpeg, svg), by its name; a file card's path, found from the vault's root (the nearest folder up the canvas's path, links not followed, holding a `.obsidian` of the user's or of the canvas folder's owner), else the canvas's folder, and written from it, a file not there looked for from the canvas's folder; what changed between two canvases, by id and by value, never by text |
 | `pen.rs` | A stroke of the pen, free of GPUI: its points kept to a tenth of a pixel, the outline `perfect_freehand` draws around them (thinner where the hand went fast), the pointer's distance to it |
 | `canvas_pen.rs` | The pen on the board (`p`, `Esc`): a drag drawn as a stroke and written as an operation; the strokes as the board draws them, their outlines worked out once, filled as one path each kept until the zoom changes, above the cards; found under the pointer; the pen's colours |
@@ -79,7 +80,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |
 | `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files; its `+` button and right-click menu, a name typed in place, `F2` and `Delete`; a file row dragged onto a canvas |
 | `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open |
-| `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser |
+| `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser; its lists and the open menu's read off the main thread, the last ones read shown meanwhile |
 | `open_menu.rs` | The bar's "Open" menu, with a file open: the start page's drafts, recent files and chooser, and a new note |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional |
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread |
