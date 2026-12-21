@@ -2651,6 +2651,9 @@ impl CanvasView {
         if self.edits.held.is_some() {
             return;
         }
+        if self.edits.selected.is_empty() && self.edits.edge.is_none() {
+            return;
+        }
         self.open_board(cx);
         let configured = self.style;
         let edits = &mut self.edits;

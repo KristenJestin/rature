@@ -346,8 +346,8 @@ same at every frame. A card or an edge may choose for itself with a field of its
 the cards (groups too) or the edge selected, drawn and clean in turn, the first press giving
 the other style than the one seen; `W` removes it, giving them back to the setting. Each press
 is one change, undone by `Ctrl-z`. `rature canvas edit` sets or removes it with `set_style`,
-and `rature canvas read` shows it. Another value of the field is left as it is, and drawn as
-the setting says.
+and `rature canvas read` shows it. Another value of the field is drawn as the setting says, and
+kept by any other change; `w` replaces it, `W` removes it.
 
 ## Where it keeps things
 

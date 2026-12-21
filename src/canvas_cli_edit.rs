@@ -10,8 +10,9 @@
 //! lock named after the path that folder has, as the window names it.
 //!
 //! An operation names a node or an edge by its `id` (`set_style` several, in `ids`), or by the
-//! `ref` an earlier operation of the call gave the one it added. It touches only the fields it names, set on the canvas as it
-//! is when it is written: what the user changed elsewhere meanwhile stays.
+//! `ref` an earlier operation of the call gave the one it added. It touches only the fields it
+//! names, set on the canvas as it is when it is written: what the user changed elsewhere
+//! meanwhile stays.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -841,7 +842,8 @@ fn update_edge(args: &Args) -> Result<Edit, Failure> {
     })
 }
 
-/// `set_style`: what the window's style key does to the cards or the edge selected.
+/// `set_style`: the outline style of nodes and edges set, or removed (`null`) to leave them to
+/// the canvas's: what `w` and `Shift-w` write.
 fn set_style(args: &Args) -> Result<Edit, Failure> {
     args.only("set_style", &["ids", "style"])?;
     let ids = match args.fields.get("ids") {
@@ -1262,11 +1264,15 @@ fn any_id(
     step: &Step,
     name: &str,
 ) -> Result<(Target, String), Failure> {
-    let id = refs.get(name).map_or(name, |(_, id)| id.as_str());
-    if canvas.node(id).is_some() {
+    // A ref names what this call added, node or edge: never what an id of the canvas holds.
+    let (target, id) = match refs.get(name) {
+        Some((target, id)) => (Some(*target), id.as_str()),
+        None => (None, name),
+    };
+    if target != Some(Target::Edge) && canvas.node(id).is_some() {
         return Ok((Target::Node, id.into()));
     }
-    if canvas.edges().iter().any(|e| e.id() == Some(id)) {
+    if target != Some(Target::Node) && canvas.edges().iter().any(|e| e.id() == Some(id)) {
         return Ok((Target::Edge, id.into()));
     }
     Err(step.fail(
