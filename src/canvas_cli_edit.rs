@@ -29,7 +29,7 @@ use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_sketch::{self as sketch, Style};
-use crate::fsio::{self, Update};
+use crate::fsio::Update;
 use crate::pen;
 
 const OPS: [&str; 12] = [
@@ -287,11 +287,73 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
+/// Why a file card's file is no image, by its name alone.
+const NOT_NAMED: &str = "its name is not a png's, a jpeg's or an svg's";
+
+/// The files the operations' file cards show, looked at as the window looks at them: an image
+/// when its name is a png's, a jpeg's or an svg's ([`canvas::is_card_image`]) and its content
+/// one the window draws, read from its header ([`canvas_files::picture`]); else why not. Each
+/// file is looked at once a call, found from the canvas's [`canvas::CardRoot`].
+struct Images {
+    root: canvas::CardRoot,
+    seen: HashMap<String, Result<canvas_files::Picture, String>>,
+}
+
+impl Images {
+    fn new(root: canvas::CardRoot) -> Self {
+        Self {
+            root,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// The image a file card showing `file` shows, or why it shows none.
+    fn picture(&mut self, file: &str) -> Result<canvas_files::Picture, String> {
+        if let Some(seen) = self.seen.get(file) {
+            return seen.clone();
+        }
+        let seen = if canvas::is_card_image(Path::new(file)) {
+            // Said on the terminal, the path the canvas names in it: no control character.
+            canvas_files::picture(&self.root.find(file)).map_err(|error| {
+                let said = error.to_string();
+                said.chars()
+                    .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+                    .collect()
+            })
+        } else {
+            Err(NOT_NAMED.into())
+        };
+        self.seen.insert(file.into(), seen.clone());
+        seen
+    }
+
+    /// Looks at the files `steps` name, before the canvas's lock is taken: under it, only a
+    /// card's own file, which no operation names, is looked at.
+    fn look(&mut self, steps: &[Step]) {
+        for step in steps {
+            let file = match &step.edit {
+                Edit::AddNode(new) => new
+                    .content
+                    .iter()
+                    .find(|(key, _)| *key == "file")
+                    .map(|(_, file)| file),
+                Edit::UpdateNode { fields, .. } => fields
+                    .iter()
+                    .find(|(key, _)| *key == "file")
+                    .and_then(|(_, file)| file.as_ref()),
+                _ => None,
+            };
+            if let Some(file) = file.and_then(Value::as_str) {
+                let _ = self.picture(file);
+            }
+        }
+    }
+}
+
 /// Gives each file card added without a size whose file is an image (png, jpeg, svg) the size
-/// the window gives one dropped on it. Its file is found from `root`, the canvas's, and read
-/// here, before the canvas's lock is taken: a file that cannot be read as an image keeps a file
-/// card's size.
-fn size_images(steps: &mut [Step], root: &mut canvas::CardRoot) {
+/// the window gives one dropped on it ([`Images`]): a file that cannot be read as an image keeps
+/// a file card's size.
+fn size_images(steps: &mut [Step], images: &mut Images) {
     for step in steps {
         let Edit::AddNode(new) = &mut step.edit else {
             continue;
@@ -307,13 +369,7 @@ fn size_images(steps: &mut [Step], root: &mut canvas::CardRoot) {
         else {
             continue;
         };
-        let path = root.find(file);
-        // A pipe would hold the read waiting.
-        let regular = std::fs::metadata(&path).is_ok_and(|meta| fsio::not_a_file(&meta).is_none());
-        if !canvas::is_card_image(&path) || !regular {
-            continue;
-        }
-        if let Ok(picture) = canvas_files::picture(&path) {
+        if let Ok(picture) = images.picture(file) {
             new.image = Some(canvas::image_card_size(
                 f64::from(picture.width),
                 f64::from(picture.height),
@@ -339,14 +395,16 @@ pub(crate) fn edit(asked: &Path, ops: &str, if_revision: Option<&str>) -> Result
     let mut steps = parse_ops(ops, false)?;
     let real = canvas_cli::canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
-    size_images(&mut steps, &mut cards_root(asked, &real));
+    let mut images = Images::new(cards_root(asked, &real));
+    images.look(&steps);
+    size_images(&mut steps, &mut images);
     let path = asked.display().to_string();
     let path = path.as_str();
     // What the last try found: the file is read again when it changed meanwhile.
     let mut found = None;
     let locks = canvas_board::runtime_locks();
     let update = canvas_board::update_in(&folder, name, &locks, |now| {
-        let (result, text) = match edit_text(now, path, if_revision, &steps) {
+        let (result, text) = match edit_text(now, path, if_revision, &steps, &mut images) {
             Ok((applied, text)) => (Ok(applied), text),
             Err(error) => (Err(error), None),
         };
@@ -370,6 +428,7 @@ fn edit_text(
     path: &str,
     if_revision: Option<&str>,
     steps: &[Step],
+    images: &mut Images,
 ) -> Result<(Applied, Option<String>), Failure> {
     if let Some(asked) = if_revision {
         let current = revision(now);
@@ -393,7 +452,7 @@ fn edit_text(
             ),
         ));
     }
-    let applied = apply(&mut canvas, steps)?;
+    let applied = apply(&mut canvas, steps, images)?;
     let text = written(&canvas, path)?;
     Ok((applied, (text != now).then_some(text)))
 }
@@ -406,10 +465,12 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     };
     let real = canvas_cli::new_canvas_file(asked)?;
     let (folder, name) = canvas_cli::open_folder(&real, asked)?;
-    size_images(&mut steps, &mut cards_root(asked, &real));
+    let mut images = Images::new(cards_root(asked, &real));
+    images.look(&steps);
+    size_images(&mut steps, &mut images);
     let path = asked.display().to_string();
     let mut canvas = Canvas::default();
-    let applied = apply(&mut canvas, &steps)?;
+    let applied = apply(&mut canvas, &steps, &mut images)?;
     let text = written(&canvas, &path)?;
     match canvas_board::create_in(&folder, name, &canvas_board::runtime_locks(), &text) {
         Ok(Update::Busy) => Err(busy(&path)),
@@ -791,8 +852,9 @@ fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, Failure
         "file" => {
             let file = args.required("file", "the path of the file the card shows")?;
             let (subpath, caption) = (args.subpath()?, args.caption()?);
+            // Its content is looked at once the files are read ([`Images`]).
             if caption.is_some() && !canvas::is_card_image(Path::new(&file)) {
-                return Err(args.invalid(no_caption("this card", &file)));
+                return Err(args.invalid(no_caption("this card", &file, NOT_NAMED)));
             }
             content.push(("file", file.into()));
             if let Some(subpath) = subpath {
@@ -1086,13 +1148,24 @@ fn shown(value: &Value) -> String {
 type Refs = HashMap<String, (Target, String)>;
 
 /// Applies each step to `canvas`, in order; the first that cannot be is the error, and the
-/// canvas is then to be dropped.
-fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
+/// canvas is then to be dropped. A file card's caption goes with an image only, as `images`
+/// says it.
+fn apply(canvas: &mut Canvas, steps: &[Step], images: &mut Images) -> Result<Applied, Failure> {
     let mut refs = Refs::new();
     let mut applied = Applied::default();
     for step in steps {
         match &step.edit {
             Edit::AddNode(new) => {
+                let content = |key| {
+                    let found = new.content.iter().find(|(own, _)| *own == key);
+                    found.and_then(|(_, value)| value.as_str())
+                };
+                if content(canvas_caption::FIELD).is_some() {
+                    let file = content("file").unwrap_or_default();
+                    if let Err(why) = images.picture(file) {
+                        return Err(step.fail("invalid", no_caption("this card", file, &why)));
+                    }
+                }
                 let id = free_ref(canvas, step, new.name.as_deref())?;
                 let kind = match new.kind {
                     "text" => NodeKind::Text,
@@ -1163,19 +1236,26 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
                 }
                 // A caption given, not removed: the file the card shows once the operation is
                 // applied must be an image, the one it sets or else its own.
-                let captioned = fields
+                let caption = fields.iter().find(|(key, _)| *key == canvas_caption::FIELD);
+                let captioned = caption.is_some_and(|(_, value)| value.is_some());
+                let named = caption.is_some();
+                let set = fields
                     .iter()
-                    .any(|(key, value)| *key == canvas_caption::FIELD && value.is_some());
+                    .find(|(key, _)| *key == "file")
+                    .and_then(|(_, file)| file.as_ref()?.as_str());
                 if captioned {
-                    let file = fields
-                        .iter()
-                        .find(|(key, _)| *key == "file")
-                        .and_then(|(_, file)| file.as_ref()?.as_str())
-                        .or_else(|| node.file())
-                        .unwrap_or_default();
-                    if !canvas::is_card_image(Path::new(file)) {
-                        return Err(step.fail("invalid", no_caption(&id, file)));
+                    let file = set.or_else(|| node.file()).unwrap_or_default();
+                    if let Err(why) = images.picture(file) {
+                        return Err(step.fail("invalid", no_caption(&id, file, &why)));
                     }
+                }
+                // The card given a file it shows no image of: its caption, which the window would
+                // no longer draw nor let be typed, goes with its image.
+                let stale = !named
+                    && node.caption().is_some()
+                    && set.is_some_and(|file| images.picture(file).is_err());
+                if stale {
+                    fields.push((canvas_caption::FIELD, None));
                 }
                 if let Some((old, new)) = replace {
                     if kind != "text" {
@@ -1345,11 +1425,11 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
     Ok(applied)
 }
 
-/// Why a caption is refused on the card `card`, which shows `file`: not an image
-/// ([`canvas_caption::takes`]).
-fn no_caption(card: &str, file: &str) -> String {
+/// Why a caption is refused on the card `card`, which shows `file`: not an image, for the
+/// reason `why` ([`Images`]).
+fn no_caption(card: &str, file: &str, why: &str) -> String {
     format!(
-        "`{}` is the caption of a card showing an image (png, jpeg or svg), and {card} shows {file:?}, which is not one: give it to an image card, or leave it out.",
+        "`{}` is the caption of a card showing an image (a png, jpeg or svg file the window draws), and {card} shows {file:?}, which is not one ({why}): give it to an image card, or leave it out.",
         canvas_caption::FIELD
     )
 }
@@ -1660,9 +1740,16 @@ mod tests {
         assert_eq!(occurrences("a b a b a", "a"), 2);
     }
 
-    /// The canvas `ops` leave `canvas`, and what they did.
+    /// The canvas `ops` leave `canvas`, and what they did: no file card's file is there.
     fn applied(canvas: &mut Canvas, ops: Value) -> Applied {
-        apply(canvas, &parse_ops(&ops.to_string(), false).unwrap()).unwrap()
+        let nowhere = Path::new("/nonexistent-rature-canvas");
+        let mut images = Images::new(canvas::CardRoot::within(nowhere, nowhere));
+        apply(
+            canvas,
+            &parse_ops(&ops.to_string(), false).unwrap(),
+            &mut images,
+        )
+        .unwrap()
     }
 
     #[test]

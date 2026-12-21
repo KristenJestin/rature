@@ -54,10 +54,6 @@ pub enum Kind {
 
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
 
-pub fn is_svg(path: &Path) -> bool {
-    extension(path) == "svg"
-}
-
 pub fn is_markdown(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
