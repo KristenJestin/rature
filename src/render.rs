@@ -8,8 +8,11 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// The narrowest a CSV column gets.
-const CELL: f32 = 90.;
+/// A character of a CSV cell, on average, against the text size: generous, so that a cell
+/// counted to fit its column is not cut.
+const CHAR: f32 = 0.6;
+/// The room either side of a CSV cell's text, at zoom 1.
+const CELL_PAD: f32 = 12.;
 /// The narrowest a Markdown table's cell gets, at zoom 1.
 pub const TABLE_CELL: f32 = 90.;
 /// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom.
@@ -22,6 +25,7 @@ use gpui_kit::*;
 
 use crate::cache::{Cache, Slot};
 use crate::config::Config;
+use crate::delimited::{self, Sheet};
 use crate::diagram;
 use crate::diff::{Change, Word};
 use crate::document::{self, Alert, Block, Inline, Item, Marks, Picture};
@@ -1506,37 +1510,60 @@ pub fn grid(id: ElementId, t: &Palette, cell: Pixels, rows: Vec<Vec<AnyElement>>
     )
 }
 
-/// A row of a CSV file, `ix` of `count`, its first row the head: one line, its cells cut to
-/// their column, so that every row is as high and only those shown are built. `columns` the
-/// most cells a row has.
-pub fn table_row<H: Host>(
-    ctx: &Ctx<H>,
-    row: &[String],
+/// The width of a CSV column `chars` characters wide, at the page's zoom. Its characters are
+/// counted, not measured: no cell is laid out to size its column.
+pub fn sheet_column(font_size: f32, zoom: f32, chars: usize) -> Pixels {
+    px((font_size * CHAR * chars as f32 + 2. * CELL_PAD) * zoom)
+}
+
+/// Row `ix` of a CSV file, its first the head: one line, its cells as wide as `widths` and cut to
+/// them, so that every row is as high and only those shown are built. A numeric column is
+/// aligned right. A cell cut is read whole by hovering it; a click selects a cell, `selected`,
+/// which the line under the table shows whole.
+pub fn sheet_row(
+    ctx: &Ctx<crate::reader::Reader>,
+    sheet: &Sheet,
     ix: usize,
-    count: usize,
-    columns: usize,
+    widths: &[Pixels],
+    selected: Option<(usize, usize)>,
 ) -> AnyElement {
     let t = ctx.theme;
-    let cells = (0..columns).map(|column| {
+    let row = sheet.rows.get(ix).map_or(&[][..], Vec::as_slice);
+    let cells = widths.iter().enumerate().map(|(column, width)| {
         let cell = row.get(column).map_or("", String::as_str);
         let hit = ctx
             .query
             .is_some_and(|q| !q.is_empty() && cell.to_lowercase().contains(q));
+        let numeric = sheet.numeric.get(column).copied().unwrap_or(false);
+        let cut = sheet
+            .widths
+            .get(column)
+            .is_some_and(|chars| delimited::is_cut(cell, *chars));
+        let tip = cut.then(|| CellTip::new(ctx, cell));
         div()
-            .flex_1()
-            .min_w(px(CELL))
-            .px_3()
+            .id(ElementId::NamedInteger("cell".into(), column as u64))
+            .flex_none()
+            .w(*width)
+            .px(ctx.px(CELL_PAD))
             .py_1()
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
+            .when(numeric, |d| d.text_right())
             .when(hit, |d| d.bg(t.wait.opacity(0.35)))
-            .child(cell.to_string())
+            .when(selected == Some((ix, column)), |d| d.bg(t.sel))
+            .on_click(
+                ctx.cx
+                    .listener(move |this, _: &ClickEvent, _, cx| this.select_cell(ix, column, cx)),
+            )
+            .when_some(tip, |d, tip| {
+                d.tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+            })
+            .child(one_line(cell))
     });
     div()
+        .id(ElementId::NamedInteger("row".into(), ix as u64))
         .flex()
-        .w_full()
-        .min_w(px(CELL * columns as f32))
         .border_x_1()
         .border_b_1()
         .border_color(t.line)
@@ -1546,9 +1573,112 @@ pub fn table_row<H: Host>(
                 .bg(t.card)
                 .font_weight(FontWeight::BOLD)
         })
-        .when(ix + 1 == count, |row| row.rounded_b_md())
+        .when(ix + 1 == sheet.rows.len(), |row| row.rounded_b_md())
         .children(cells)
         .into_any_element()
+}
+
+/// The line under a CSV file's table: its rows, columns and separator, and the cell selected,
+/// whole, with where it stands.
+pub fn sheet_footer<H: Host>(
+    ctx: &Ctx<H>,
+    sheet: &Sheet,
+    selected: Option<(usize, usize)>,
+) -> AnyElement {
+    let t = ctx.theme;
+    let cell =
+        selected.and_then(|(row, column)| Some((row, column, sheet.rows.get(row)?.get(column)?)));
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .pb_3()
+        .text_size(ctx.size(0.8))
+        .text_color(t.mute)
+        .child(sheet.summary())
+        .when_some(cell, |d, (row, column, text)| {
+            let head = sheet
+                .rows
+                .first()
+                .and_then(|head| head.get(column))
+                .map(String::as_str)
+                .filter(|head| !head.trim().is_empty())
+                .map_or_else(|| format!("Column {}", column + 1), one_line);
+            let place = if row == 0 {
+                format!("{head}, the head")
+            } else {
+                format!("{head}, row {row}")
+            };
+            d.child(
+                div()
+                    .id("cell-whole")
+                    .max_h(ctx.px(160.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.card)
+                    .child(place)
+                    .child(
+                        div()
+                            .text_color(t.text)
+                            .text_size(ctx.size(0.875))
+                            .child(lines(text)),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+/// A CSV cell cut in its column, read whole over the table.
+#[derive(Clone)]
+struct CellTip {
+    text: SharedString,
+    font: SharedString,
+    size: Pixels,
+    bg: Hsla,
+    ink: Hsla,
+    line: Hsla,
+}
+
+impl CellTip {
+    fn new<H: Host>(ctx: &Ctx<H>, cell: &str) -> Self {
+        Self {
+            text: lines(cell).into(),
+            font: ctx.config.font.clone().into(),
+            size: ctx.size(0.875),
+            bg: ctx.theme.card,
+            ink: ctx.theme.text,
+            line: ctx.theme.line2,
+        }
+    }
+}
+
+impl Render for CellTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(480.))
+            .m_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(self.line)
+            .bg(self.bg)
+            .shadow_md()
+            .font_family(self.font.clone())
+            .text_size(self.size)
+            .text_color(self.ink)
+            .child(self.text.clone())
+    }
+}
+
+/// A cell's text on its own lines, whatever ends them.
+fn lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// A line of a JSON or YAML tree as shown: the node at `path` (its index among the documents,
@@ -1673,10 +1803,11 @@ pub fn data_row(
     }
 }
 
-/// A value on one line: its line breaks shown as `↵`, so that every line of a tree is as high.
+/// A value on one line: its line breaks shown as `↵`, so that every line of a tree or a table is
+/// as high.
 fn one_line(text: &str) -> String {
-    if text.contains('\n') {
-        text.replace("\r\n", "↵").replace('\n', "↵")
+    if text.contains(['\n', '\r']) {
+        text.replace("\r\n", "↵").replace(['\n', '\r'], "↵")
     } else {
         text.to_string()
     }
@@ -1745,8 +1876,8 @@ mod tests {
     use super::{
         ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
         address_under, block_cursor, click, data_lines, formula_drop, hand_at, icon_after,
-        icon_box, image_cursor, laid_out, line_height, link_cursor, link_ranges, link_under,
-        next_word, node_at, one_line, shown_address,
+        icon_box, image_cursor, laid_out, line_height, lines, link_cursor, link_ranges, link_under,
+        next_word, node_at, one_line, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2204,6 +2335,23 @@ mod tests {
 
     fn line_px(zoom: f32) -> f32 {
         line_under(zoom, REM)
+    }
+
+    #[test]
+    fn a_csv_column_follows_its_characters_and_the_zoom() {
+        let six = sheet_column(16., 1., 6);
+        let forty = sheet_column(16., 1., 40);
+        assert!(six < forty);
+        // 6 characters of 16 px text, 9.6 px each, and 12 px either side.
+        assert!((f32::from(six) - 81.6).abs() < 1e-3);
+        assert!((f32::from(sheet_column(16., 2., 6)) - 2. * 81.6).abs() < 1e-3);
+        assert!(f32::from(sheet_column(20., 1., 6)) > f32::from(six));
+    }
+
+    #[test]
+    fn a_cell_is_one_line_in_its_row_and_its_own_lines_whole() {
+        assert_eq!(one_line("a\r\nb\nc\rd"), "a↵b↵c↵d");
+        assert_eq!(lines("a\r\nb\rc"), "a\nb\nc");
     }
 
     #[test]
