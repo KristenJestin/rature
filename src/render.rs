@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::panic;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The narrowest a CSV column gets.
@@ -26,7 +27,8 @@ use crate::diff::{Change, Word};
 use crate::document::{self, Alert, Block, Inline, Item, Marks, Picture};
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
-use gpui_design_system::{Icon, Palette, icon};
+use crate::icons;
+use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
 /// asks of it.
@@ -601,6 +603,239 @@ fn image_layer(edits: bool) -> impl IntoElement {
     .size_full()
 }
 
+/// Laid out after the text of a link that leaves Rature, the room its icon is drawn in: no-break
+/// spaces, which GPUI never breaks a line before, so that the icon keeps to the link's last word.
+const ICON_ROOM: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
+/// The spaces of `ICON_ROOM`.
+const ROOM_SPACES: usize = 4;
+/// The icon's side against the width of its room: about as high as the text's capitals.
+const ICON: f32 = 0.75;
+/// The icon's side against the text size, in a line laid out word by word.
+const ICON_WORD: f32 = 0.8;
+
+/// The link that leaves Rature that the text with `marks` ends, `next` the marks of the text
+/// after it: its icon goes after this text. None for a link of the folder, a broken one, or one
+/// that goes on in the next text (two links side by side to one address read as one).
+fn icon_after<'a>(marks: &'a Marks, next: Option<&Marks>) -> Option<&'a Arc<str>> {
+    let link = marks.link.as_ref()?;
+    let goes_on = next.and_then(|next| next.link.as_ref()) == Some(link);
+    (!marks.broken && !goes_on && document::external(link)).then_some(link)
+}
+
+/// The word after `words[ix]` on its side of the change: the file as it was has none of the words
+/// added, the file now none of the words deleted.
+fn next_word(words: &[Word], ix: usize) -> Option<&Word> {
+    let old = words[ix].change == Change::Deleted;
+    words[ix + 1..].iter().find(|word| match word.change {
+        Change::Same => true,
+        Change::Deleted => old,
+        Change::Inserted => !old,
+    })
+}
+
+/// Where the icon after a link is drawn, `first` and `last` where the first and the last space
+/// of its room start, on a line `line` high: across the room, `ICON` of its width, centred on
+/// the line. None when the room was cut across two lines, in a word longer than the line.
+fn icon_box(first: Point<Pixels>, last: Point<Pixels>, line: Pixels) -> Option<Bounds<Pixels>> {
+    let (left, top) = (f32::from(first.x), f32::from(first.y));
+    let each = (f32::from(last.x) - left) / (ROOM_SPACES - 1) as f32;
+    if first.y != last.y || each <= 0. {
+        return None;
+    }
+    let room = each * ROOM_SPACES as f32;
+    let side = room * ICON;
+    Some(Bounds::new(
+        point(
+            px(left + (room - side) * 0.6),
+            px(top + (f32::from(line) - side) / 2.),
+        ),
+        size(px(side), px(side)),
+    ))
+}
+
+/// A layer the size of a laid out text, `layout`, that draws in `color` the icons after its links
+/// that leave Rature, each across its room, once the text is placed.
+fn icons_layer(layout: TextLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, cx| {
+            let line = layout.line_height();
+            for room in &rooms {
+                let last = room.end - '\u{a0}'.len_utf8();
+                let (Some(first), Some(last)) = (
+                    layout.position_for_index(room.start),
+                    layout.position_for_index(last),
+                ) else {
+                    continue;
+                };
+                if let Some(bounds) = icon_box(first, last, line) {
+                    let path = icons::EXTERNAL.path();
+                    let unit = TransformationMatrix::default();
+                    // An icon of the kit's own: drawn, or else nothing to say.
+                    let _ = window.paint_svg(bounds, path, None, unit, color, cx);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The icon after a link that leaves Rature, in a line laid out word by word, in `color`.
+fn icon_word<H: Host>(ctx: &Ctx<H>, color: Hsla) -> Svg {
+    icon(icons::EXTERNAL)
+        .size(ctx.size(ICON_WORD))
+        .ml(ctx.size(0.2))
+        .text_color(color)
+}
+
+/// The most characters of an address a tooltip shows; a longer one is cut in its middle.
+const ADDRESS_SHOWN: usize = 64;
+/// Of an address cut, the characters shown after the cut.
+const ADDRESS_END: usize = 20;
+
+/// What the tooltip over a link says, `address` where the link leads when it leaves Rature: its
+/// address, only while Ctrl is held, when a click opens it.
+fn address_tip(address: Option<&str>, modifiers: Modifiers) -> Option<SharedString> {
+    let address = address.filter(|_| modifiers.secondary())?;
+    Some(shown_address(address).into())
+}
+
+/// `address` as a tooltip shows it, as text and nothing else. What would not show as itself (a
+/// control, a mark that turns the text right to left, a space of no width) is written as its
+/// `%XX` bytes, so that it cannot pass for another address; longer than `ADDRESS_SHOWN`, it is
+/// cut in its middle, between two characters: its start says where it leads, its end what. Only
+/// the characters shown are read, an address in a file being of any length.
+fn shown_address(address: &str) -> String {
+    let shown = || address.chars().flat_map(escaped);
+    if shown().nth(ADDRESS_SHOWN).is_none() {
+        return shown().collect();
+    }
+    let mut end: Vec<char> = shown().rev().take(ADDRESS_END).collect();
+    end.reverse();
+    shown()
+        .take(ADDRESS_SHOWN - ADDRESS_END - 1)
+        .chain(['…'])
+        .chain(end)
+        .collect()
+}
+
+/// `c` as an address shows it: itself, or its `%XX` bytes when it would not show as itself.
+fn escaped(c: char) -> Vec<char> {
+    if !unseen(c) {
+        return vec![c];
+    }
+    let mut bytes = [0; 4];
+    c.encode_utf8(&mut bytes)
+        .bytes()
+        .flat_map(|byte| format!("%{byte:02X}").chars().collect::<Vec<_>>())
+        .collect()
+}
+
+/// A character that does not show as itself: a control, a mark of direction, a space of no
+/// width, a soft hyphen, a filler, a variation selector, a tag.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// The address of the link that leaves Rature at a point of an address layer: Ctrl held, the
+/// point inside the layer, and over such a link there (`under`). `under` is asked only with Ctrl
+/// held inside the layer, so a move without it costs nothing.
+fn address_under(
+    modifiers: Modifiers,
+    inside: bool,
+    under: impl FnOnce() -> Option<Arc<str>>,
+) -> Option<Arc<str>> {
+    (modifiers.secondary() && inside).then(under).flatten()
+}
+
+/// A layer the size of what holds it, laid over links, that shows below the pointer, while Ctrl
+/// is held, the address of the link that leaves Rature `under` says it is over: what a click
+/// opens then. As `link_layer`, it reads the pointer only while Ctrl is held, is drawn again by
+/// `modifiers_changed` when Ctrl changes, and draws the window again when a move with Ctrl held
+/// changes the address under the pointer. The tooltip is drawn above the page, on its own text
+/// style: what holds the layer may be bold or a heading.
+fn address_layer(
+    under: impl Fn(Point<Pixels>) -> Option<Arc<str>> + 'static,
+    p: &Palette,
+) -> impl IntoElement {
+    let (ground, edge, ink) = (p.card2, p.line2, p.text);
+    let under = Rc::new(under);
+    let asked = under.clone();
+    canvas(
+        move |bounds, window, _| {
+            let modifiers = window.modifiers();
+            let pointer = window.mouse_position();
+            let address = address_under(modifiers, bounds.contains(&pointer), || asked(pointer))?;
+            let text = address_tip(Some(&address), modifiers)?;
+            let tip = anchored()
+                .position(pointer)
+                .offset(point(px(0.), px(20.)))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(ground)
+                        .border_1()
+                        .border_color(edge)
+                        .text_color(ink)
+                        .ui_text()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .not_italic()
+                        .whitespace_nowrap()
+                        .child(text),
+                );
+            window.defer_draw(
+                tip.into_any_element(),
+                Point::default(),
+                layer::TOOLTIP,
+                None,
+            );
+            Some(address)
+        },
+        move |bounds, shown, window, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                // Capture: nothing in front stops it.
+                if phase == DispatchPhase::Capture
+                    && address_under(event.modifiers, bounds.contains(&event.position), || {
+                        under(event.position)
+                    }) != shown
+                {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// The images a block draws, as they are read, to stand under its source while it is edited:
 /// the page below does not move up when the source takes their place. An image not found is
 /// left out, its address no more than its source says. None when none is left.
@@ -826,10 +1061,9 @@ fn text_between<H: Host>(ctx: &Ctx<H>, mut text: Vec<Inline>) -> Option<Div> {
 /// edit, it keeps its width to the pixel.
 fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let t = ctx.theme;
-    let (text, pieces) = laid_out(inlines);
+    let (text, pieces, rooms) = laid_out(inlines);
     let mut each = vec![HighlightStyle::default(); text.len()];
     let mut code = Vec::new();
-    let mut links = Vec::new();
     for (range, marks) in &pieces {
         let style = HighlightStyle {
             font_weight: marks.strong.then_some(FontWeight::BOLD),
@@ -857,10 +1091,8 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
                 SharedString::from(ctx.config.code_font.clone()),
             ));
         }
-        if let Some(link) = &marks.link {
-            links.push((range.clone(), link.clone()));
-        }
     }
+    let links = link_ranges(&pieces, &rooms);
     if let Some(query) = ctx.query.filter(|q| !q.is_empty()) {
         let lower = text.to_lowercase();
         // Lowercasing can move bytes: the hits are only marked when it did not.
@@ -888,7 +1120,16 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         return styled.into_any_element();
     }
     let host = ctx.cx.entity().downgrade();
-    let (ranges, targets): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+    let mut ranges = Vec::with_capacity(links.len());
+    let mut targets = Vec::with_capacity(links.len());
+    let mut addresses = Vec::with_capacity(links.len());
+    for (range, link, external) in links {
+        ranges.push(range);
+        addresses.push(external.then(|| link.clone()));
+        targets.push(link);
+    }
+    let rooms: Vec<Range<usize>> = rooms.into_iter().map(|(room, _)| room).collect();
+    let drawn = (!rooms.is_empty()).then(|| icons_layer(styled.layout().clone(), rooms, ctx.link));
     let layout = styled.layout().clone();
     // Not `InteractiveText`: it shows the hand over its links whatever the modifiers.
     let link_at = move |ranges: &[Range<usize>], position| {
@@ -899,11 +1140,18 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         let (ranges, link_at) = (ranges.clone(), link_at.clone());
         move |position| link_at(&ranges[..], position).is_some()
     };
+    let leaves = addresses.iter().any(Option::is_some);
+    let address = {
+        let (ranges, link_at) = (ranges.clone(), link_at.clone());
+        move |position| addresses[link_at(&ranges[..], position)?].clone()
+    };
     div()
         .id(ctx.id("text"))
         .relative()
         .child(styled)
+        .children(drawn)
         .child(link_layer(over))
+        .when(leaves, |d| d.child(address_layer(address, t)))
         .on_click(move |event, _, cx| {
             // Pressed and released on the same link, as a link's click is.
             let ClickEvent::Mouse(click) = event else {
@@ -922,23 +1170,57 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .into_any_element()
 }
 
+/// The pieces of a laid out text, by the range each takes in it, with their marks.
+type Pieces<'a> = Vec<(Range<usize>, &'a Marks)>;
+/// The rooms left in a laid out text for the icons after links, with the link each follows.
+type Rooms = Vec<(Range<usize>, Arc<str>)>;
+
 /// The text of a paragraph without formulas, as it is laid out, and the range each of its
-/// pieces takes in it, with their marks.
-fn laid_out(inlines: &[Inline]) -> (String, Vec<(Range<usize>, &Marks)>) {
+/// pieces takes in it, with their marks; after each link that leaves Rature, the room of its
+/// icon (`ICON_ROOM`), with the link.
+fn laid_out(inlines: &[Inline]) -> (String, Pieces<'_>, Rooms) {
+    let texts: Vec<(&str, &Marks)> = inlines
+        .iter()
+        .filter_map(|inline| match inline {
+            Inline::Text(piece, marks) => Some((piece.as_str(), marks)),
+            _ => None,
+        })
+        .collect();
     let mut text = String::new();
     let mut pieces = Vec::new();
-    for inline in inlines {
-        if let Inline::Text(piece, marks) = inline {
+    let mut rooms = Vec::new();
+    for (ix, &(piece, marks)) in texts.iter().enumerate() {
+        let start = text.len();
+        if piece == "\n" {
+            text.push('\n');
+        } else {
+            text.push_str(&piece.replace('\n', " "));
+        }
+        pieces.push((start..text.len(), marks));
+        if let Some(link) = icon_after(marks, texts.get(ix + 1).map(|&(_, next)| next)) {
             let start = text.len();
-            if piece == "\n" {
-                text.push('\n');
-            } else {
-                text.push_str(&piece.replace('\n', " "));
-            }
-            pieces.push((start..text.len(), marks));
+            text.push_str(ICON_ROOM);
+            rooms.push((start..text.len(), link.clone()));
         }
     }
-    (text, pieces)
+    (text, pieces, rooms)
+}
+
+/// The ranges of a laid out text a click follows a link from: each piece of a link's text, and
+/// the room of its icon. Each with where it leads, and whether that leaves Rature.
+fn link_ranges(
+    pieces: &[(Range<usize>, &Marks)],
+    icons: &[(Range<usize>, Arc<str>)],
+) -> Vec<(Range<usize>, Arc<str>, bool)> {
+    let text = pieces.iter().filter_map(|(range, marks)| {
+        let link = marks.link.as_ref()?;
+        let external = !marks.broken && document::external(link);
+        Some((range.clone(), link.clone(), external))
+    });
+    let rooms = icons
+        .iter()
+        .map(|(room, link)| (room.clone(), link.clone(), true));
+    text.chain(rooms).collect()
 }
 
 /// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
@@ -955,7 +1237,11 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
     let below = formula_drop(size, line);
     // A formula waits for what follows: punctuation right after it stays on its line.
     let mut formula: Option<Div> = None;
-    for inline in inlines {
+    for (ix, inline) in inlines.iter().enumerate() {
+        let next = match inlines.get(ix + 1) {
+            Some(Inline::Text(_, marks)) => Some(marks),
+            _ => None,
+        };
         match inline {
             // The row lines its pieces up by their bottom edge (margins aside): moved so the
             // formula's baseline meets the text's, where the line box ends `below` under it.
@@ -977,13 +1263,17 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             }
             // A code span is one piece: split, its background would show a gap per word.
             Inline::Text(text, marks) if marks.code => {
+                let icon = icon_after(marks, next).is_some();
                 row = row
                     .children(formula.take())
-                    .child(word(ctx, text, marks, Change::Same))
+                    .child(word(ctx, text, marks, Change::Same, icon))
             }
             Inline::Text(text, marks) => {
-                for piece in text.split_inclusive(char::is_whitespace) {
-                    let piece = word(ctx, &piece.replace('\n', " "), marks, Change::Same);
+                let ends = icon_after(marks, next).is_some();
+                let mut pieces = text.split_inclusive(char::is_whitespace).peekable();
+                while let Some(piece) = pieces.next() {
+                    let icon = ends && pieces.peek().is_none();
+                    let piece = word(ctx, &piece.replace('\n', " "), marks, Change::Same, icon);
                     row = match formula.take() {
                         Some(f) if !text.starts_with(char::is_whitespace) => {
                             row.child(f.child(piece))
@@ -1010,10 +1300,22 @@ pub fn changed_words<H: Host>(ctx: &Ctx<H>, words: &[Word]) -> Div {
         .flex()
         .flex_wrap()
         .items_baseline()
-        .children(words.iter().map(|w| word(ctx, &w.text, &w.marks, w.change)))
+        .children(words.iter().enumerate().map(|(ix, w)| {
+            let next = next_word(words, ix).map(|next| &next.marks);
+            let icon = icon_after(&w.marks, next).is_some();
+            word(ctx, &w.text, &w.marks, w.change, icon)
+        }))
 }
 
-fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change) -> AnyElement {
+/// A word, `icon` when it ends a link that leaves Rature: the icon follows it, and never goes
+/// to the next line without it.
+fn word<H: Host>(
+    ctx: &Ctx<H>,
+    text: &str,
+    marks: &Marks,
+    change: Change,
+    icon: bool,
+) -> AnyElement {
     let t = ctx.theme;
     let hit = ctx
         .query
@@ -1044,7 +1346,7 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change) -> Any
         })
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
         .child(text.to_string());
-    match &marks.link {
+    let shown = match &marks.link {
         Some(link) => {
             let link = link.clone();
             element
@@ -1063,7 +1365,30 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change) -> Any
                 .into_any_element()
         }
         None => element.into_any_element(),
-    }
+    };
+    let Some(address) = marks
+        .link
+        .clone()
+        .filter(|link| !marks.broken && document::external(link))
+    else {
+        return shown;
+    };
+    // Beside the word, not in it: the word's underline and strike would reach the icon and the
+    // tooltip.
+    let color = if change == Change::Deleted {
+        t.mute
+    } else {
+        ctx.link
+    };
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(shown)
+        .when(icon, |d| d.child(icon_word(ctx, color)))
+        .child(address_layer(move |_| Some(address.clone()), t))
+        .into_any_element()
 }
 
 pub fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
@@ -1418,13 +1743,16 @@ pub fn image_file(path: &Path) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Click, EDITABLE, IMAGE, LINE, REM, block_cursor, click, data_lines, formula_drop, hand_at,
-        image_cursor, laid_out, line_height, link_cursor, link_under, node_at, one_line,
+        ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
+        address_under, block_cursor, click, data_lines, formula_drop, hand_at, icon_after,
+        icon_box, image_cursor, laid_out, line_height, link_cursor, link_ranges, link_under,
+        next_word, node_at, one_line, shown_address,
     };
     use crate::config::Config;
-    use crate::document::{Block, Inline, Marks};
+    use crate::diff::{Change, Mark, compare};
+    use crate::document::{Block, Document, Inline, Marks, parse};
     use crate::formats::{Kind, Node, Value};
-    use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, px, rems};
+    use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, point, px, rems};
     use std::collections::HashSet;
     use std::ops::Range;
 
@@ -1510,7 +1838,7 @@ mod tests {
             Inline::Text("the plan".into(), gone),
             Inline::Text(" now.".into(), Marks::default()),
         ];
-        let (text, pieces) = laid_out(&inlines);
+        let (text, pieces, _) = laid_out(&inlines);
         assert_eq!(text, "See the plan now.");
         let links: Vec<_> = pieces
             .into_iter()
@@ -1537,7 +1865,7 @@ mod tests {
             panic!("not a table")
         };
         // A cell is laid out as a paragraph is.
-        let (text, pieces) = laid_out(&rows[1][0]);
+        let (text, pieces, _) = laid_out(&rows[1][0]);
         assert_eq!(text, "see the plan");
         let links: Vec<_> = pieces
             .into_iter()
@@ -1608,6 +1936,263 @@ mod tests {
         assert_eq!(
             link_cursor(false, ctrl()).unwrap_or(block_cursor(false)),
             CursorStyle::Arrow
+        );
+    }
+
+    fn read(source: &str) -> Document {
+        parse(source, "#000000", None)
+    }
+
+    /// The inlines of `source`, one paragraph.
+    fn paragraph(source: &str) -> Vec<Inline> {
+        let Some(Block::Paragraph(inlines)) = read(source).blocks.into_iter().next() else {
+            panic!("not a paragraph: {source}")
+        };
+        inlines
+    }
+
+    fn linked(link: &str) -> Marks {
+        Marks {
+            link: Some(link.into()),
+            ..Marks::default()
+        }
+    }
+
+    #[test]
+    fn an_icon_follows_only_the_links_that_leave_rature() {
+        let inlines = paragraph(
+            "[web](https://x.org), [mail](mailto:a@b.c), [script](javascript:alert(1)), \
+             [note](note.md), [up](../x.md), [here](#heading), [board](file.canvas).\n",
+        );
+        let (text, _, icons) = laid_out(&inlines);
+        let after: Vec<&str> = icons
+            .iter()
+            .map(|(room, _)| text[..room.start].rsplit(' ').next().unwrap())
+            .collect();
+        assert_eq!(after, ["web", "mail", "script"]);
+        let leads: Vec<&str> = icons.iter().map(|(_, link)| &**link).collect();
+        assert_eq!(
+            leads,
+            ["https://x.org", "mailto:a@b.c", "javascript:alert(1)"]
+        );
+        for (room, _) in &icons {
+            assert_eq!(&text[room.clone()], ICON_ROOM);
+        }
+        // The links of the folder, its anchors and its canvases run on as they are written.
+        assert!(text.ends_with(", note, up, here, board."), "{text}");
+    }
+
+    #[test]
+    fn no_icon_follows_a_broken_link() {
+        let gone = Marks {
+            broken: true,
+            ..linked("gone.md")
+        };
+        assert_eq!(icon_after(&gone, None), None);
+        // Only a link to the folder is ever found broken; were one of the web, no icon either.
+        let odd = Marks {
+            broken: true,
+            ..linked("https://x.org")
+        };
+        assert_eq!(icon_after(&odd, None), None);
+        let inlines = [
+            Inline::Text("See ".into(), Marks::default()),
+            Inline::Text("the plan".into(), gone),
+        ];
+        let (text, _, icons) = laid_out(&inlines);
+        assert_eq!(text, "See the plan");
+        assert!(icons.is_empty());
+    }
+
+    #[test]
+    fn the_icon_keeps_to_the_last_word_of_its_link() {
+        let inlines = paragraph("See [the **whole** plan](https://x.org/plan), now.\n");
+        let (text, pieces, icons) = laid_out(&inlines);
+        // One icon for the three pieces of the link, after the last.
+        assert_eq!(icons.len(), 1, "{text}");
+        let (room, link) = &icons[0];
+        assert_eq!(&**link, "https://x.org/plan");
+        assert_eq!(&text[..room.start], "See the whole plan");
+        assert_eq!(&text[room.end..], ", now.");
+        // Its room holds only no-break spaces, which GPUI never breaks a line before: the
+        // icon goes to the next line with the word, never alone.
+        assert!(ICON_ROOM.chars().all(|c| c == '\u{a0}'));
+        assert_eq!(ICON_ROOM.chars().count(), ROOM_SPACES);
+        // The room is no piece of the text: unstyled, the link's underline stops at its text.
+        assert!(
+            pieces
+                .iter()
+                .all(|(range, _)| range.end <= room.start || range.start >= room.end)
+        );
+    }
+
+    #[test]
+    fn two_links_side_by_side_to_one_address_read_as_one() {
+        let (_, _, icons) = laid_out(&paragraph("[a](https://x.org)[b](https://x.org)\n"));
+        assert_eq!(icons.len(), 1);
+        let (text, _, icons) = laid_out(&paragraph("[a](https://x.org)[b](https://y.org)\n"));
+        assert_eq!(icons.len(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_link_cut_into_words_has_its_icon_after_its_last_one() {
+        let web = linked("https://x.org");
+        // The link goes on in the next word: no icon yet.
+        assert_eq!(icon_after(&web, Some(&linked("https://x.org"))), None);
+        let ends = |next: Option<&Marks>| icon_after(&web, next).map(|link| link.to_string());
+        assert_eq!(
+            ends(Some(&Marks::default())).as_deref(),
+            Some("https://x.org")
+        );
+        assert_eq!(
+            ends(Some(&linked("https://y.org"))).as_deref(),
+            Some("https://x.org")
+        );
+        assert_eq!(ends(None).as_deref(), Some("https://x.org"));
+        assert_eq!(icon_after(&linked("note.md"), None), None);
+        assert_eq!(icon_after(&Marks::default(), None), None);
+    }
+
+    #[test]
+    fn a_changed_paragraph_shows_the_icon_after_the_last_word_of_its_link() {
+        let changes = compare(
+            &read("Read [the old plan](https://x.org) now.\n"),
+            &read("Read [the new plan](https://x.org) now.\n"),
+        );
+        let Mark::Changed(Some(words)) = &changes.marks[0] else {
+            panic!("not a word change")
+        };
+        // The words struck stand among the others: each side of the change is read alone.
+        assert!(words.iter().any(|w| w.change == Change::Deleted));
+        let iconed: Vec<&str> = (0..words.len())
+            .filter(|&ix| {
+                icon_after(&words[ix].marks, next_word(words, ix).map(|w| &w.marks)).is_some()
+            })
+            .map(|ix| words[ix].text.as_str())
+            .collect();
+        assert_eq!(iconed, ["plan"]);
+    }
+
+    #[test]
+    fn the_icon_and_the_text_of_a_link_follow_it_and_show_where_it_leads() {
+        let (text, pieces, icons) =
+            laid_out(&paragraph("[web](https://x.org) and [note](note.md)\n"));
+        let links = link_ranges(&pieces, &icons);
+        let ranges: Vec<Range<usize>> = links.iter().map(|(range, _, _)| range.clone()).collect();
+        let room = icons[0].0.clone();
+        for (at, leads, external) in [
+            (1, "https://x.org", true),
+            (room.start + 1, "https://x.org", true),
+            (text.find("note").unwrap(), "note.md", false),
+        ] {
+            let ix = link_under(&ranges, at).expect("a link");
+            assert_eq!(&*links[ix].1, leads);
+            assert_eq!(links[ix].2, external, "{leads}");
+        }
+        assert_eq!(link_under(&ranges, text.find("and").unwrap()), None);
+    }
+
+    #[test]
+    fn the_address_of_a_link_that_leaves_rature_shows_only_while_ctrl_is_held() {
+        let web = Some("https://x.org/plan");
+        assert_eq!(address_tip(web, Modifiers::default()), None);
+        assert_eq!(
+            address_tip(web, ctrl()).as_deref(),
+            Some("https://x.org/plan")
+        );
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(address_tip(web, shift), None);
+        // A link of the folder shows none.
+        assert_eq!(address_tip(None, ctrl()), None);
+    }
+
+    #[test]
+    fn the_address_shows_only_inside_its_layer_and_is_asked_only_with_ctrl() {
+        let asked = std::cell::Cell::new(0);
+        let under = |address: Option<&str>| {
+            asked.set(asked.get() + 1);
+            address.map(std::sync::Arc::<str>::from)
+        };
+        let web = Some("https://x.org/plan");
+        // Without Ctrl, or outside the layer: nothing asked, no tooltip.
+        assert_eq!(
+            address_under(Modifiers::default(), true, || under(web)),
+            None
+        );
+        assert_eq!(address_under(ctrl(), false, || under(web)), None);
+        assert_eq!(asked.get(), 0);
+        // Ctrl held inside it: the address under the pointer, none beside a link.
+        assert_eq!(address_under(ctrl(), true, || under(web)).as_deref(), web);
+        assert_eq!(address_under(ctrl(), true, || under(None)), None);
+        // A move onto another address with Ctrl held changes what is shown: drawn again.
+        let other = address_under(ctrl(), true, || under(Some("https://y.org")));
+        assert_ne!(other, address_under(ctrl(), true, || under(web)));
+    }
+
+    #[test]
+    fn a_long_address_is_cut_in_its_middle_between_two_characters() {
+        let short = "https://x.org/plan";
+        assert_eq!(shown_address(short), short);
+        let full = "a".repeat(ADDRESS_SHOWN);
+        assert_eq!(shown_address(&full), full);
+        let over = "a".repeat(ADDRESS_SHOWN + 1);
+        assert_eq!(shown_address(&over).chars().count(), ADDRESS_SHOWN);
+        let long = format!("https://exemple.fr/{}/fin", "é".repeat(300));
+        let shown = shown_address(&long);
+        assert_eq!(shown.chars().count(), ADDRESS_SHOWN);
+        assert!(shown.starts_with("https://exemple.fr/éé"), "{shown}");
+        assert!(shown.ends_with("éé/fin"), "{shown}");
+        assert_eq!(shown.matches('…').count(), 1);
+        let wide = "🦀".repeat(500);
+        let shown = shown_address(&wide);
+        assert_eq!(shown.chars().count(), ADDRESS_SHOWN);
+        assert!(shown.chars().all(|c| c == '🦀' || c == '…'));
+        // An address of any length is cut as fast: only its ends are read.
+        let huge = format!("https://x.org/{}", "a".repeat(8 << 20));
+        assert_eq!(shown_address(&huge).chars().count(), ADDRESS_SHOWN);
+    }
+
+    #[test]
+    fn an_address_shows_what_would_not_show_as_its_bytes() {
+        // A mark that turns the text right to left would pass `exe.pdf` for `fdp.exe`.
+        assert_eq!(
+            shown_address("https://x.org/\u{202e}fdp.exe"),
+            "https://x.org/%E2%80%AEfdp.exe"
+        );
+        assert_eq!(
+            shown_address("https://x.org/a\u{200b}b"),
+            "https://x.org/a%E2%80%8Bb"
+        );
+        assert_eq!(
+            shown_address("mailto:a@b.c\nBcc: d@e.f"),
+            "mailto:a@b.c%0ABcc: d@e.f"
+        );
+        assert_eq!(shown_address("https://x.org/\u{0}"), "https://x.org/%00");
+        // Anything else is shown as it is written, as text.
+        let written = "https://x.org/<b>é</b>?q=*a*&r=[b](c)";
+        assert_eq!(shown_address(written), written);
+        // Escaped, a long address still keeps to its bound.
+        let hidden = "\u{202e}".repeat(200);
+        assert_eq!(shown_address(&hidden).chars().count(), ADDRESS_SHOWN);
+    }
+
+    #[test]
+    fn the_icon_is_drawn_across_its_room_centred_on_the_line() {
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        // Four spaces 5 px wide, the last starting 15 px after the first, on a 27 px line.
+        let drawn = icon_box(point(px(100.), px(20.)), point(px(115.), px(20.)), px(27.)).unwrap();
+        let (x, y) = (f32::from(drawn.origin.x), f32::from(drawn.origin.y));
+        let (w, h) = (f32::from(drawn.size.width), f32::from(drawn.size.height));
+        assert!(close(w, 15.) && close(h, 15.), "{w} {h}");
+        assert!(x > 100. && x + w < 120., "{x}");
+        assert!(close(y, 26.), "{y}");
+        // A room cut across two lines, in a word longer than the line: no icon.
+        assert_eq!(
+            icon_box(point(px(100.), px(20.)), point(px(0.), px(47.)), px(27.)),
+            None
         );
     }
 

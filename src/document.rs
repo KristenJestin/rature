@@ -568,6 +568,12 @@ pub fn target(link: &str) -> Target {
     }
 }
 
+/// Whether `link` leaves Rature: any scheme, the web's and mail's as the others, whether a click
+/// opens it or not. A file of the folder, an anchor or a canvas is Rature's own.
+pub fn external(link: &str) -> bool {
+    target(link) != Target::Local
+}
+
 /// `%20` and its kin, as a link to a file writes them.
 pub fn decode(path: &str) -> String {
     let bytes = path.as_bytes();
@@ -847,6 +853,36 @@ mod tests {
             "/abs/path.md",
         ] {
             assert_eq!(target(local), Target::Local, "{local}");
+        }
+    }
+
+    #[test]
+    fn links_that_leave_rature_are_told_from_the_others() {
+        // The web and mail, and any other scheme, however a click treats them.
+        for link in [
+            "https://x.org/a?b=c#d",
+            "HTTP://X.ORG",
+            "mailto:a@b.c",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "vscode://file/x",
+            "made-up+scheme.1:anything",
+            " https://x.org ",
+        ] {
+            assert!(external(link), "{link}");
+        }
+        // A file of the folder, an anchor, a canvas: Rature opens them itself.
+        for link in [
+            "note.md",
+            "../x.md",
+            "#heading",
+            "file.canvas",
+            "docs/x y.md#part",
+            "/abs/path.md",
+            "",
+            "1:2.md",
+        ] {
+            assert!(!external(link), "{link}");
         }
     }
 
