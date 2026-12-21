@@ -1572,22 +1572,25 @@ mod tests {
             .map(|(range, _)| &text[range.clone()])
             .collect();
         assert_eq!(shown, "here and\nmore of there");
-        // `mouse_down` follows `link_at` of `source_at`: the cursor asks the same, on the
-        // character the pointer is on (`Ok`) or the nearest one beside the text (`Err`).
+        // Where each character drawn stands in the source, worked out apart from `from_shown`.
+        let source: Vec<usize> = (0..text.len())
+            .filter(|at| !hidden.iter().any(|range| range.contains(at)))
+            .collect();
+        assert_eq!(source.len(), shown.len());
+        // `mouse_down` follows the link at the character drawn under the pointer (`Ok`) or the
+        // nearest one beside the text (`Err`), the end of the text past the last: the cursor
+        // shows the hand over the same.
         for ix in 0..shown.len() + 3 {
+            let under = source.get(ix).copied().unwrap_or(text.len());
+            let pressed = link_at(text, under);
             for found in [Ok(ix), Err(ix)] {
-                let pressed = link_at(text, source_at(text, &hidden, found));
+                assert_eq!(source_at(text, &hidden, found), under, "{found:?}");
                 assert_eq!(
                     over_link(text, &hidden, found),
                     pressed.is_some(),
                     "{found:?}"
                 );
             }
-            // Beside the text, the nearest character counts as if the pointer were on it.
-            assert_eq!(
-                source_at(text, &hidden, Err(ix)),
-                source_at(text, &hidden, Ok(ix))
-            );
         }
         // Left of the first line, which starts with a link: followed, so the hand.
         assert_eq!(
