@@ -292,6 +292,9 @@ pub struct Reader {
     crumbs: Arrival,
     /// The diagrams and code's colours the file shows.
     drawn: Drawn,
+    /// The animations the page no longer shows: GPUI keeps each frame it drew of them until the
+    /// window, at its next frame, is told to let go.
+    retired: Vec<Arc<RenderImage>>,
     /// The link under the last click, followed if Ctrl was held.
     clicked_link: Option<String>,
     /// The last click fell on an image drawn: its block is not edited for it.
@@ -403,6 +406,7 @@ impl Reader {
             page: Arrival::default(),
             crumbs: Arrival::default(),
             drawn: Drawn::default(),
+            retired: Vec::new(),
             clicked_link: None,
             clicked_image: false,
             folded: HashSet::new(),
@@ -850,6 +854,13 @@ impl Reader {
             }
             (_, None) => None,
         };
+        // The same animation read again is the same frames ([`crate::animation`]): kept drawn.
+        let kept = animations(&content);
+        self.retired.extend(
+            animations(&self.content)
+                .into_iter()
+                .filter(|old| !kept.iter().any(|new| Arc::ptr_eq(old, new))),
+        );
         self.content = content;
         self.prints = prints;
         self.relist(cx);
@@ -2838,6 +2849,9 @@ impl Reader {
         };
         div()
             .id(("block", ix))
+            // A click edits it, on a link as anywhere, unless the file is never edited: the link
+            // shows the hand with Ctrl only.
+            .cursor(render::block_cursor(self.editable))
             .child(arrived)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
@@ -2902,6 +2916,8 @@ fn save_folder(cx: &App) -> PathBuf {
 }
 
 impl Host for Reader {
+    const CLICK_EDITS: bool = true;
+
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
     }
@@ -2982,8 +2998,26 @@ fn notice(
     .into_any_element()
 }
 
+/// The animations `content` plays: a page's, or an image's opened on its own.
+fn animations(content: &Content) -> Vec<Arc<RenderImage>> {
+    let mut found = Vec::new();
+    match content {
+        Content::Markdown(doc) => document::animations(&doc.blocks, &mut found),
+        Content::Image(file) => {
+            if let document::Draw::Frames(frames) = &file.draw {
+                found.push(frames.clone());
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for frames in self.retired.drain(..) {
+            window.drop_image(frames).ok();
+        }
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);
@@ -3000,6 +3034,8 @@ impl Render for Reader {
             self.list.remeasure();
         }
         let board = self.board.clone();
+        // `Esc` leaves the pen, rather than clearing the search, while it is on.
+        let pen = board.as_ref().is_some_and(|board| board.read(cx).pen_on());
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
         } else if self.in_rows() {
@@ -3028,10 +3064,10 @@ impl Render for Reader {
                 div()
                     .id("page")
                     .when(!editing, |d| {
-                        d.key_context(if board.is_some() {
-                            "Reader Canvas"
-                        } else {
-                            "Reader"
+                        d.key_context(match (&board, pen) {
+                            (Some(_), true) => "Reader Canvas Pen",
+                            (Some(_), false) => "Reader Canvas",
+                            (None, _) => "Reader",
                         })
                     })
                     .when_some(board, |d, board| {
