@@ -293,7 +293,8 @@ motion = true            # false: nothing animates, everything shows in its fina
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
 to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
-folders folding, fades and slides. Left on, the desktop's wish for reduced motion is followed.
+folders opening and closing, fades and slides. Left on, the desktop's wish for reduced motion is
+followed.
 
 `theme = "desktop"` follows Omarchy's current theme as it changes; elsewhere, or with a theme
 Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
