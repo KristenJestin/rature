@@ -1,0 +1,523 @@
+//! Obsidian's wikilinks and embeds, free of GPUI. `[[note]]`, `[[note|text]]`,
+//! `[[note#Heading]]`, `[[note#Heading|text]]` and `[[#Heading]]` link; the same with a `!`
+//! before them, `![[file]]`, embed the file in the page. They are found in a paragraph's text
+//! ([`pieces`]), and the file they name is found as Obsidian finds it ([`Finder`]): a path from
+//! the note's folder, then from the vault's root, `.md` added when it is left out; else the
+//! nearest file of that name in the folder shown.
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::canvas;
+
+/// A wikilink or an embed, as written between `[[` and `]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wiki {
+    /// `![[...]]`: the file is shown in the page rather than linked to.
+    pub embed: bool,
+    /// The file, as written before any `#` or `|`: empty for a heading of the same note.
+    pub file: String,
+    /// What follows the first `#`, before any `|`: a heading (`Heading`, `A#B`), or a block
+    /// (`^id`).
+    pub subpath: Option<String>,
+    /// What follows the first `|`: the text shown in place of the target, or an image's size.
+    pub label: Option<String>,
+}
+
+impl Wiki {
+    /// What it reads from `inner`, the text between `[[` and `]]`: none when it names nothing,
+    /// or holds what a target cannot (a line break, a bracket).
+    pub fn read(inner: &str, embed: bool) -> Option<Self> {
+        if inner.contains(['\n', '\r', '[', ']']) {
+            return None;
+        }
+        let (target, label) = match inner.split_once('|') {
+            Some((target, label)) => (target, Some(label)),
+            None => (inner, None),
+        };
+        let (file, subpath) = match target.split_once('#') {
+            Some((file, subpath)) => (file, Some(subpath)),
+            None => (target, None),
+        };
+        let some = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let (file, subpath) = (file.trim().to_string(), some(subpath));
+        if file.is_empty() && subpath.is_none() {
+            return None;
+        }
+        Some(Self {
+            embed,
+            file,
+            subpath,
+            label: some(label),
+        })
+    }
+
+    /// The text a link shows: its own, else its target, a heading after ` > ` as Obsidian shows
+    /// it.
+    pub fn text(&self) -> String {
+        if let Some(label) = &self.label {
+            return label.clone();
+        }
+        let headings = |subpath: &str| {
+            subpath
+                .split('#')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" > ")
+        };
+        match (&self.subpath, self.file.is_empty()) {
+            (Some(subpath), true) => headings(subpath),
+            (Some(subpath), false) => format!("{} > {}", self.file, headings(subpath)),
+            (None, _) => self.file.clone(),
+        }
+    }
+
+    /// The heading a link leads to: the last its subpath names; none for none, or for a block
+    /// (`^id`), which opens the file at its top.
+    pub fn heading(&self) -> Option<&str> {
+        let last = self
+            .subpath
+            .as_deref()?
+            .rsplit('#')
+            .map(str::trim)
+            .find(|s| !s.is_empty())?;
+        (!last.starts_with('^')).then_some(last)
+    }
+
+    /// The alternative text of an embedded image: its label, unless it is Obsidian's size
+    /// (`300`, `300x200`); else the file's name.
+    pub fn alt(&self) -> String {
+        let size = |label: &str| {
+            label
+                .split('x')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        };
+        match &self.label {
+            Some(label) if !size(label) => label.clone(),
+            _ => self.file.clone(),
+        }
+    }
+}
+
+/// A piece of a text: as it is, or a wikilink or an embed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    Text(&'a str),
+    Wiki(Wiki),
+}
+
+/// `text` cut into its wikilinks and embeds and the text between them. A `[[` with no `]]` after
+/// it, or one that names nothing, stays text; of two `[[` before one `]]`, the second opens it.
+pub fn pieces(text: &str) -> Vec<Piece<'_>> {
+    let mut out = Vec::new();
+    // Where the text not yet given out starts, and where the next `[[` is looked for.
+    let (mut start, mut at) = (0, 0);
+    while let Some(found) = text[at..].find("[[") {
+        let open = at + found;
+        let inside = open + 2;
+        let Some(close) = text[inside..].find("]]") else {
+            break;
+        };
+        let inner = &text[inside..inside + close];
+        if let Some(again) = inner.rfind("[[") {
+            at = inside + again;
+            continue;
+        }
+        let embed = open > start && text[..open].ends_with('!');
+        let Some(wiki) = Wiki::read(inner, embed) else {
+            at = inside;
+            continue;
+        };
+        let begin = if embed { open - 1 } else { open };
+        if begin > start {
+            out.push(Piece::Text(&text[start..begin]));
+        }
+        out.push(Piece::Wiki(wiki));
+        start = inside + close + 2;
+        at = start;
+    }
+    if start < text.len() {
+        out.push(Piece::Text(&text[start..]));
+    }
+    out
+}
+
+/// The anchor of a heading named by its text, as the reader names its headings (GitHub's): what
+/// a link to it jumps to.
+pub fn anchor(heading: &str) -> String {
+    heading
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A link to `path`, and to `anchor` in it, as the reader follows a link: the characters a link
+/// reads otherwise (`%`, `#`, and `:` that would read as a scheme) written as `%XX`.
+pub fn link_to(path: &Path, anchor: Option<&str>) -> String {
+    let mut link = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '%' => link.push_str("%25"),
+            '#' => link.push_str("%23"),
+            ':' => link.push_str("%3A"),
+            c => link.push(c),
+        }
+    }
+    if let Some(anchor) = anchor {
+        link.push('#');
+        link.push_str(anchor);
+    }
+    link
+}
+
+/// Finds the file a wikilink names, from a note's folder, as Obsidian does: a path from the
+/// note's folder, then from the vault's root ([`canvas::vault_root`]), each as written, then with
+/// `.md` added when it does not end with it; else the file of that name, or ending with that
+/// path, nearest the note in the folder searched. No path leads out of the widest of the note's
+/// folder, the vault and the folder shown: `..` and a leading `/` are read on the path's text.
+/// Looks on disk, and lists the folder searched the first time a name is looked for: call it off
+/// the main thread.
+pub struct Finder {
+    folder: PathBuf,
+    root: Option<PathBuf>,
+    /// Where a name is looked for: the folder shown when it holds the note, else the vault's
+    /// root, else the note's folder.
+    scope: PathBuf,
+    /// What a path may not lead out of.
+    bound: PathBuf,
+    /// The files of `scope`, listed once ([`crate::picker::list_files`]), by their name in lower
+    /// case.
+    names: OnceCell<HashMap<String, Vec<PathBuf>>>,
+}
+
+impl Finder {
+    /// For a note in `folder`, the folder `shown` beside the reader.
+    pub fn new(folder: &Path, shown: Option<&Path>) -> Self {
+        Self::within(folder, shown, Path::new("/"))
+    }
+
+    /// As [`Finder::new`], the vault looked for no higher than `top`: a test's own folder.
+    pub fn within(folder: &Path, shown: Option<&Path>, top: &Path) -> Self {
+        let folder = clean(folder);
+        let root = canvas::vault_root(&folder, top).map(|root| clean(&root));
+        let shown = shown.map(clean).filter(|shown| folder.starts_with(shown));
+        let scope = shown
+            .clone()
+            .or_else(|| root.clone())
+            .unwrap_or_else(|| folder.clone());
+        // All of them hold the note's folder: the widest holds the others.
+        let bound = [Some(folder.clone()), root.clone(), shown]
+            .into_iter()
+            .flatten()
+            .min_by_key(|path| path.components().count())
+            .unwrap_or_else(|| folder.clone());
+        Self {
+            folder,
+            root,
+            scope,
+            bound,
+            names: OnceCell::new(),
+        }
+    }
+
+    /// The file `file`, a wikilink's, names: by its path, else by its name; none when none is
+    /// found.
+    pub fn find(&self, file: &str) -> Option<PathBuf> {
+        self.find_path(file).or_else(|| {
+            let relative = file.trim().trim_start_matches('/');
+            (!relative.is_empty() && !relative.contains('\0'))
+                .then(|| self.by_name(relative))
+                .flatten()
+        })
+    }
+
+    /// The file `file` names by its path alone, from the note's folder or the vault's root: what
+    /// a canvas's card looks for, which lists no folder for a name.
+    pub fn find_path(&self, file: &str) -> Option<PathBuf> {
+        let file = file.trim();
+        if file.is_empty() || file.contains('\0') {
+            return None;
+        }
+        // A path in the vault, never from the disk's root.
+        let relative = file.trim_start_matches('/');
+        if relative.is_empty() {
+            return None;
+        }
+        let plain = !relative.to_lowercase().ends_with(".md");
+        let bases = std::iter::once(&self.folder).chain(self.root.as_ref());
+        for base in bases {
+            let path = canvas::resolve(base, relative);
+            let md = plain.then(|| with_md(&path));
+            for path in std::iter::once(path).chain(md) {
+                if path.starts_with(&self.bound) && is_file(&path) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// The file of the folder searched whose path ends with `relative`, `.md` optional, in any
+    /// case, nearest the note: fewest folders between them, then the shorter path, then the
+    /// first by name.
+    fn by_name(&self, relative: &str) -> Option<PathBuf> {
+        let wanted: Vec<String> = Path::new(relative)
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let (last, before) = wanted.split_last()?;
+        let names = self.names.get_or_init(|| {
+            let mut names: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path in crate::picker::list_files(&self.scope) {
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy().to_lowercase();
+                    names.entry(name).or_default().push(path);
+                }
+            }
+            names
+        });
+        let named = [last.clone(), format!("{last}.md")];
+        named
+            .iter()
+            .filter_map(|name| names.get(name))
+            .flatten()
+            .filter(|path| {
+                let folders: Vec<String> = path
+                    .parent()
+                    .into_iter()
+                    .flat_map(Path::components)
+                    .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+                    .collect();
+                folders.ends_with(before)
+            })
+            .min_by_key(|path| {
+                let parent = path.parent().unwrap_or(path);
+                (
+                    distance(&self.folder, parent),
+                    path.components().count(),
+                    (*path).clone(),
+                )
+            })
+            .cloned()
+    }
+}
+
+/// `path` absolute, its `.` and `..` worked out on its text.
+fn clean(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    canvas::resolve(&absolute, "")
+}
+
+fn with_md(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".md");
+    PathBuf::from(name)
+}
+
+/// Whether something that is not a folder is at `path`: a pipe or a device too, which an embed
+/// then says it does not read.
+fn is_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| !meta.is_dir())
+}
+
+/// How many folders lie between `a` and `b`: up from one to what they share, then down.
+fn distance(a: &Path, b: &Path) -> usize {
+    let (a, b): (Vec<_>, Vec<_>) = (a.components().collect(), b.components().collect());
+    let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    (a.len() - shared) + (b.len() - shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wiki(file: &str, subpath: Option<&str>, label: Option<&str>, embed: bool) -> Piece<'static> {
+        Piece::Wiki(Wiki {
+            embed,
+            file: file.into(),
+            subpath: subpath.map(String::from),
+            label: label.map(String::from),
+        })
+    }
+
+    #[test]
+    fn each_form_of_wikilink_is_read_from_the_text_around_it() {
+        assert_eq!(
+            pieces("See [[note]], [[note|the note]] and [[note#Beds]]."),
+            [
+                Piece::Text("See "),
+                wiki("note", None, None, false),
+                Piece::Text(", "),
+                wiki("note", None, Some("the note"), false),
+                Piece::Text(" and "),
+                wiki("note", Some("Beds"), None, false),
+                Piece::Text("."),
+            ]
+        );
+        assert_eq!(
+            pieces("[[plans/note#Beds|beds]][[#Tools]]"),
+            [
+                wiki("plans/note", Some("Beds"), Some("beds"), false),
+                wiki("", Some("Tools"), None, false),
+            ]
+        );
+        // An embed, alone or among text.
+        assert_eq!(
+            pieces("![[board.canvas]]"),
+            [wiki("board.canvas", None, None, true)]
+        );
+        assert_eq!(
+            pieces("a ![[sky.png|300]] b"),
+            [
+                Piece::Text("a "),
+                wiki("sky.png", None, Some("300"), true),
+                Piece::Text(" b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_wikilink_stays_text() {
+        for text in [
+            "[[]]", "[[ | x]]", "[[a\nb]]", "[[open", "a]] b", "[[a]b]]", "[single]",
+        ] {
+            let kept: Vec<Piece> = pieces(text);
+            assert_eq!(kept, [Piece::Text(text)], "{text:?}");
+        }
+        // Of two `[[`, the second opens the link.
+        assert_eq!(
+            pieces("[[a [[b]]"),
+            [Piece::Text("[[a "), wiki("b", None, None, false)]
+        );
+    }
+
+    #[test]
+    fn a_link_shows_its_label_else_its_target_and_heading() {
+        let read = |inner: &str| Wiki::read(inner, false).unwrap();
+        assert_eq!(read("note").text(), "note");
+        assert_eq!(read("note|Our plan").text(), "Our plan");
+        assert_eq!(read("note#Beds").text(), "note > Beds");
+        assert_eq!(read("note#Garden#Beds").text(), "note > Garden > Beds");
+        assert_eq!(read("#Beds").text(), "Beds");
+        assert_eq!(read("note#Garden#Beds").heading(), Some("Beds"));
+        assert_eq!(read("note#^a1b2").heading(), None);
+        assert_eq!(read("note").heading(), None);
+        assert_eq!(anchor("What's next?"), "whats-next");
+        let image = |inner: &str| Wiki::read(inner, true).unwrap().alt();
+        assert_eq!(image("sky.png|300"), "sky.png");
+        assert_eq!(image("sky.png|300x200"), "sky.png");
+        assert_eq!(image("sky.png|The sky"), "The sky");
+    }
+
+    #[test]
+    fn a_link_is_written_so_that_the_reader_follows_it_to_its_file() {
+        let link = link_to(Path::new("/v/50% done#2:a.md"), Some("beds"));
+        assert_eq!(link, "/v/50%25 done%232%3Aa.md#beds");
+        let (file, anchor) = link.split_once('#').unwrap();
+        assert_eq!(crate::document::decode(file), "/v/50% done#2:a.md");
+        assert_eq!(anchor, "beds");
+        assert_eq!(
+            crate::document::target(&link),
+            crate::document::Target::Local
+        );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let top = std::env::temp_dir().join(format!("rature-wiki-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        top
+    }
+
+    fn write(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "# A\n").unwrap();
+    }
+
+    #[test]
+    fn a_wikilink_finds_its_file_from_the_note_then_the_vault_then_by_name() {
+        let top = scratch("find");
+        let vault = top.join("v");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        let notes = vault.join("notes");
+        for file in [
+            "notes/beside.md",
+            "notes/board.canvas",
+            "plans/root.md",
+            "plans/v1.2.md",
+            "far/deep/named.md",
+            "notes/sub/named.md",
+            "elsewhere/twice.md",
+            "notes/twice.md",
+        ] {
+            write(&vault.join(file));
+        }
+        let finder = Finder::within(&notes, Some(&vault), &top);
+        // From the note's folder, `.md` optional, another extension as written.
+        assert_eq!(finder.find("beside"), Some(notes.join("beside.md")));
+        assert_eq!(finder.find("beside.md"), Some(notes.join("beside.md")));
+        assert_eq!(
+            finder.find("board.canvas"),
+            Some(notes.join("board.canvas"))
+        );
+        // From the vault's root; a dot in the name is not an extension.
+        assert_eq!(finder.find("plans/root"), Some(vault.join("plans/root.md")));
+        assert_eq!(
+            finder.find("/plans/root"),
+            Some(vault.join("plans/root.md"))
+        );
+        assert_eq!(finder.find("plans/v1.2"), Some(vault.join("plans/v1.2.md")));
+        // By name, the nearest; by the end of its path; in any case.
+        assert_eq!(finder.find("named"), Some(notes.join("sub/named.md")));
+        assert_eq!(
+            finder.find("deep/named"),
+            Some(vault.join("far/deep/named.md"))
+        );
+        assert_eq!(finder.find("ROOT"), Some(vault.join("plans/root.md")));
+        assert_eq!(finder.find("twice"), Some(notes.join("twice.md")));
+        // Not found: none.
+        assert_eq!(finder.find("nowhere"), None);
+        assert_eq!(finder.find("plans"), None, "a folder is no note");
+        // Nothing out of the vault, by `..` or from the disk's root.
+        write(&top.join("outside.md"));
+        assert_eq!(finder.find("../../outside"), None);
+        assert_eq!(finder.find("../outside"), None);
+        assert_eq!(finder.find("/etc/hostname"), None);
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn outside_a_vault_a_name_is_looked_for_in_the_folder_shown() {
+        let top = scratch("shown");
+        let shown = top.join("project");
+        let notes = shown.join("docs/notes");
+        write(&notes.join("a.md"));
+        write(&shown.join("specs/plan.md"));
+        let finder = Finder::within(&notes, Some(&shown), &top);
+        assert_eq!(finder.find("plan"), Some(shown.join("specs/plan.md")));
+        // A path up from the note, inside the folder shown.
+        assert_eq!(
+            finder.find("../../specs/plan"),
+            Some(shown.join("specs/plan.md"))
+        );
+        // Without the folder shown, only the note's own folder.
+        let alone = Finder::within(&notes, None, &top);
+        assert_eq!(alone.find("plan"), None);
+        assert_eq!(alone.find("a"), Some(notes.join("a.md")));
+        // A folder shown that does not hold the note is not searched.
+        let other = Finder::within(&notes, Some(&top.join("other")), &top);
+        assert_eq!(other.find("plan"), None);
+        std::fs::remove_dir_all(top).unwrap();
+    }
+}

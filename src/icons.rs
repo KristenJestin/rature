@@ -28,6 +28,16 @@ pub const NEW_FOLDER: Icon = Icon::Lucide("folder-plus");
 /// The bar's switch to a file's raw view, and back to the view it is drawn in.
 pub const RAW: Icon = Icon::Lucide("code-xml");
 pub const DRAWN: Icon = Icon::Lucide("eye");
+/// The canvas's toolbar: its tools, then its actions.
+pub const SELECT: Icon = Icon::Lucide("mouse-pointer-2");
+pub const HAND: Icon = Icon::Lucide("hand");
+pub const PEN: Icon = Icon::Lucide("pencil");
+pub const EDGE: Icon = Icon::Lucide("move-up-right");
+pub const TEXT_CARD: Icon = Icon::Lucide("type");
+pub const GROUP: Icon = Icon::Lucide("square-dashed");
+pub const UNDO: Icon = Icon::Lucide("undo-2");
+pub const REDO: Icon = Icon::Lucide("redo-2");
+pub const DUPLICATE: Icon = Icon::Lucide("copy-plus");
 /// After a link that leaves Rature: the kit's arrow out of a box.
 pub const EXTERNAL: Icon = Icon::OpenInEditor;
 
@@ -54,7 +64,16 @@ gpui_kit::assets::icon_assets!(
         LayoutDashboard,
         FolderPlus,
         CodeXml,
-        Eye
+        Eye,
+        MousePointer2,
+        Hand,
+        Pencil,
+        MoveUpRight,
+        Type,
+        SquareDashed,
+        Undo2,
+        Redo2,
+        CopyPlus
     ]
 );
 
@@ -105,6 +124,15 @@ mod tests {
             RAW,
             DRAWN,
             EXTERNAL,
+            SELECT,
+            HAND,
+            PEN,
+            EDGE,
+            TEXT_CARD,
+            GROUP,
+            UNDO,
+            REDO,
+            DUPLICATE,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

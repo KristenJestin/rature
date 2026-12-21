@@ -6,7 +6,9 @@
 //! Cards are selected, moved, resized, nudged and deleted on it, each change an operation of
 //! [`crate::canvas_ops`] done on a [`Board`] and written by it, off the window's thread. A double
 //! click on empty space makes a text card there; a text card's Markdown is typed whole in a
-//! [`LiveBlock`], written 800 ms after the last key.
+//! [`LiveBlock`], written 800 ms after the last key. `w` gives the cards or the edge selected an
+//! outline style of their own, drawn and clean in turn ([`sketch::Style::toggled`]); `Shift-w`
+//! gives them back to the canvas's, their own removed.
 //!
 //! An edge is drawn from a handle at the middle of a side of the card under the pointer onto
 //! another card, both sides kept. A click selects an edge: its tools give it a colour of the
@@ -14,22 +16,45 @@
 //! deletes it; each change an operation, undone by `Ctrl-z`.
 //!
 //! What changed since the canvas was last read is drawn on it as [`crate::canvas_changes`] has
-//! it: the cards' colours, the ghosts of what was deleted or moved, the cards that rise.
+//! it: the cards' colours, the ghosts of what was deleted or moved, the cards that rise. The
+//! cards an outside write added or changed are lit a moment, whatever the change marks; with `f`
+//! the camera follows them, unless the user just moved it. Cards asked for from the command line
+//! (`rature FILE --show IDS`) are framed, the camera moving there.
 //!
 //! A file card shows its file as [`crate::canvas_files`] reads it, off the main thread: a
 //! Markdown file's heading, or its icon and name; in red when it is not there. The folders of
 //! those files are watched, and a file read again when it changes. A link card shows its
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
-//! back returning to the board; the address by the desktop, as a link of a page is.
+//! back returning to the board; the address by the desktop, as a link of a page is. A Ctrl-click
+//! on a link or an image of a file card's preview follows it, as on a text card's: the pointer
+//! turns to a hand over one only while Ctrl is held ([`render::link_pressed`]).
 //!
-//! A file card whose file is a png, a jpeg or an SVG shows the image, contained in the card and
-//! centred: a png or a jpeg decoded by GPUI off the main thread as the reader's images are; an
-//! SVG drawn off the main thread at the size it is seen at once the board rests, so that it
-//! stays sharp, a tinted box until it is. In the light versions, a tinted box. A group's `background` covers it. An image dropped onto
-//! the board from outside the window makes a file card where it was dropped, as wide as
-//! [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it.
+//! With the pen on (`p`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
+//! stroke is selected, moved and deleted as a card is.
+//!
+//! The toolbar at the board's foot ([`crate::canvas_toolbar`]) chooses what a press does: the
+//! selection, the hand, the pen, an edge dragged from a card, a text card, an image put down at
+//! the middle of the view, a group framed by a drag; and undoes, redoes or deletes. `Esc` gives
+//! the selection back.
+//!
+//! A file card whose file is a png, a jpeg, a gif, a webp or an SVG shows the image, contained in
+//! the card and centred, from the bytes read and checked as a page's images are, never from its
+//! path: a png or a jpeg decoded by GPUI off the main thread as the reader's images are; an SVG
+//! drawn off the main thread at the size it is seen at once the board rests, so that it stays
+//! sharp, a tinted box until it is; an animated gif or webp, as an animated image of a Markdown
+//! card, played from its frames decoded off the main thread, by a view of its own, only while it
+//! is in sight and large enough to be seen ([`crate::canvas_animation`]). In the light versions,
+//! a tinted box. A group's `background` covers it, from its bytes likewise. An image dropped
+//! onto the board from outside the window, or dragged from the tree, makes a file card where it
+//! was dropped, as wide as [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any
+//! other file dragged from the tree, a file card of Obsidian's size.
+//!
+//! An image card's caption ([`crate::canvas_caption`]) is drawn under it, close up, in the card's
+//! ink; a press on its text is a press on its card, beside it on what lies there. `Enter` on the
+//! image card selected alone, or a double click on its caption, types it in a [`LiveBlock`] of one
+//! line, which `Enter` ends. Typed blank, it is removed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,25 +62,36 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_design_system::color::mix;
+use gpui_design_system::color::{contrast, mix, readable};
+use gpui_design_system::motion::{Motion, PRESS};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Icon, Palette, icon, palette, toast};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use futures::StreamExt as _;
+use futures::{SinkExt as _, StreamExt as _};
 
 use crate::canvas::{self as model, Canvas, Color, Edge, End, Node, NodeKind, Problem, Rect};
+use crate::canvas_animation::{self as playing, Key, Playable, Players};
 use crate::canvas_board::{self, Board, Saved, Written};
-use crate::canvas_changes::{self, BoardChanges, OnBoard};
+use crate::canvas_caption::{self, Spot};
+use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
+use crate::canvas_find::Find;
+use crate::canvas_grid as grid;
+use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
-use crate::config::Config;
+use crate::canvas_pen::{self, Drawing, Ink, Pen};
+use crate::canvas_sketch::{self as sketch, Style};
+use crate::canvas_text::{self, Summary};
+use crate::canvas_toolbar::{self as toolbar, Act, Can, Press, Tool, Tools};
+use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
+use crate::tree::TreeFile;
 use crate::{formats, icons, timing, watch};
 
 /// The closest and the furthest the camera goes.
@@ -65,10 +101,16 @@ pub const MAX_ZOOM: f32 = 4.;
 pub const STEP: f32 = 1.1;
 /// From this zoom up, a card shows its whole Markdown.
 const FULL: f32 = 0.5;
-/// From this zoom up to `FULL`, a box and its title; below it, rectangles only.
+/// From this zoom up to `FULL`, a box and its summary; below it, rectangles only.
 const LIGHT: f32 = 0.2;
-/// The light version's titles, on screen, whatever the zoom.
-const TITLE: f32 = 13.;
+/// How round a card's and a group's corners are, in the canvas's pixels: as round on screen as
+/// the zoom makes them, at every detail.
+pub(crate) const CARD_RADIUS: f32 = 8.;
+const GROUP_RADIUS: f32 = 6.;
+/// How dim the soft lines a card's text is drawn as below a legible size are, against its ink.
+const SOFT_INK: f32 = 0.3;
+/// How thick a soft line is, against its line.
+const SOFT_LINE: f32 = 0.45;
 /// How far beyond the board, on screen, cards are still built: a pan finds them ready.
 const MARGIN: f32 = 200.;
 /// The room left around everything when it is framed.
@@ -87,15 +129,53 @@ const REACH: f32 = 6.;
 const SLOP: f32 = 3.;
 /// The smallest a card is resized to, in the canvas's pixels (unless it was smaller).
 const MIN_SIZE: f32 = 40.;
-/// A nudge, and one with Shift, in the canvas's pixels.
+/// A nudge off the grid (with Ctrl, or no grid), and one with Shift, in the canvas's pixels. On
+/// the grid, a nudge is a step of it, and one with Shift a strong step.
 const NUDGE: f32 = 1.;
 const NUDGE_FAR: f32 = 10.;
+/// How long a card takes to slide to where the grid puts it: the design system's shortest, so
+/// that a card dragged keeps up with the pointer.
+const GLIDE: Duration = PRESS;
+/// The grid's ink, from the board's background toward its muted text: a step, a strong one.
+const GRID_INK: f32 = 0.22;
+const GRID_STRONG_INK: f32 = 0.4;
+/// The contrast the outline of a card with no colour of its own reaches against the board:
+/// WCAG's for the parts of an interface (non-text contrast, 1.4.11).
+const OUTLINE_CONTRAST: f32 = 3.;
 /// What an arrow pans with nothing selected, on screen: a line of the reader.
 const PAN_LINE: f32 = 64.;
 /// How long nudges rest before they are written, as the reader's autosave.
 const NUDGE_REST: Duration = Duration::from_millis(800);
 /// How long before a write kept from the canvas by another process is tried again.
 const RETRY: Duration = Duration::from_secs(1);
+/// How long the camera takes to move to cards it is asked to show, or follows.
+const FLIGHT: Duration = Duration::from_millis(420);
+/// How long after the user last moved the camera an outside write leaves it where they put it,
+/// following on.
+const FOLLOW_REST: Duration = Duration::from_secs(4);
+/// How far a fresh card's light stands out of it, on screen.
+const HALO: f32 = 3.;
+/// The bytes the images of a canvas embedded in a page take, all together: a page draws
+/// [`crate::embed::MOST_BOARDS`] of them at most, which take no more than a board's own room.
+const EMBEDDED_ROOM: u64 = document::IMAGES_MOST / crate::embed::MOST_BOARDS as u64;
+/// How high a canvas embedded in a page is, at zoom 1: as high as its cards are for the page's
+/// width, within these.
+const EMBEDDED_LOWEST: f32 = 160.;
+const EMBEDDED_HIGHEST: f32 = 420.;
+
+/// How high a canvas embedded in a page is drawn, at zoom 1, in a column `column` wide: as its
+/// cards are, `all`, within [`EMBEDDED_LOWEST`] and [`EMBEDDED_HIGHEST`]; the lowest for a canvas
+/// with nothing on it, or of no size.
+pub fn embedded_height(all: Option<Area>, column: f32) -> f32 {
+    let aspect = all
+        .filter(|all| all.width > 0. && all.height.is_finite() && all.width.is_finite())
+        .map_or(0., |all| all.height / all.width);
+    let height = column * aspect;
+    if !height.is_finite() {
+        return EMBEDDED_LOWEST;
+    }
+    height.clamp(EMBEDDED_LOWEST, EMBEDDED_HIGHEST)
+}
 
 actions!(
     canvas,
@@ -108,16 +188,53 @@ actions!(
         NudgeRightFar,
         NudgeUpFar,
         NudgeDownFar,
+        FreeLeft,
+        FreeRight,
+        FreeUp,
+        FreeDown,
+        FreeLeftFar,
+        FreeRightFar,
+        FreeUpFar,
+        FreeDownFar,
         DeleteSelection,
         Undo,
         Redo,
+        /// The camera follows the cards outside writes add or change, or no more.
+        ToggleFollow,
+        /// The cards or the edge selected drawn by hand or ruled, in turn.
+        ToggleStyle,
+        /// The cards or the edge selected drawn as the canvas is.
+        ResetStyle,
+        /// The minimap shown, or hidden.
+        ToggleMinimap,
+        /// The pen on, or off.
+        TogglePen,
+        /// The selection chosen again, from any other tool of the bar.
+        LeaveTool,
     ]
 );
 
 /// The board's keys, in the reader's `Canvas` context; [`on_keys`] takes them.
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(keys());
+    cx.bind_keys(card_keys());
+}
+
+/// The keys around a card's text, an edge's label or an image card's caption being typed, inside
+/// the reader's page.
+fn card_keys() -> Vec<KeyBinding> {
+    let card = Some("CanvasCard");
+    vec![
+        KeyBinding::new("escape", StopTyping, card),
+        KeyBinding::new("ctrl-enter", StopTyping, card),
+        KeyBinding::new("ctrl-s", WriteCard, card),
+    ]
+}
+
+/// The board's own keys, in the reader's `Canvas` context.
+pub fn keys() -> Vec<KeyBinding> {
     let at = Some("Canvas");
-    cx.bind_keys([
+    vec![
         KeyBinding::new("left", NudgeLeft, at),
         KeyBinding::new("right", NudgeRight, at),
         KeyBinding::new("up", NudgeUp, at),
@@ -126,18 +243,30 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", NudgeRightFar, at),
         KeyBinding::new("shift-up", NudgeUpFar, at),
         KeyBinding::new("shift-down", NudgeDownFar, at),
+        // Off the grid with Ctrl: Alt, which frees a drag, goes back and forward with the arrows.
+        KeyBinding::new("ctrl-left", FreeLeft, at),
+        KeyBinding::new("ctrl-right", FreeRight, at),
+        KeyBinding::new("ctrl-up", FreeUp, at),
+        KeyBinding::new("ctrl-down", FreeDown, at),
+        KeyBinding::new("ctrl-shift-left", FreeLeftFar, at),
+        KeyBinding::new("ctrl-shift-right", FreeRightFar, at),
+        KeyBinding::new("ctrl-shift-up", FreeUpFar, at),
+        KeyBinding::new("ctrl-shift-down", FreeDownFar, at),
         KeyBinding::new("delete", DeleteSelection, at),
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
         KeyBinding::new("enter", EditCard, at),
-    ]);
-    // Around a card's text being typed, inside the reader's page.
-    let card = Some("CanvasCard");
-    cx.bind_keys([
-        KeyBinding::new("escape", StopTyping, card),
-        KeyBinding::new("ctrl-enter", StopTyping, card),
-        KeyBinding::new("ctrl-s", WriteCard, card),
-    ]);
+        // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
+        KeyBinding::new("f", ToggleFollow, at),
+        KeyBinding::new("w", ToggleStyle, at),
+        KeyBinding::new("shift-w", ResetStyle, at),
+        // In place of the workspace's `o`, the outline, which a canvas has none of.
+        KeyBinding::new("o", ToggleMinimap, at),
+        KeyBinding::new("p", TogglePen, at),
+        // In place of the reader's, which clears its search, while a tool other than the
+        // selection is chosen.
+        KeyBinding::new("escape", LeaveTool, Some("Canvas && Tool")),
+    ]
 }
 
 actions!(
@@ -156,27 +285,58 @@ actions!(
 pub fn on_keys<E: InteractiveElement>(element: E, board: &Entity<CanvasView>) -> E {
     fn nudge<A: Action>(
         board: &Entity<CanvasView>,
-        dx: f32,
-        dy: f32,
+        (dx, dy): (i32, i32),
+        far: bool,
+        free: bool,
     ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
         let board = board.clone();
-        move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, cx))
+        move |_, _, cx| board.update(cx, |board, cx| board.nudge(dx, dy, far, free, cx))
     }
     let (deleted, undone, redone) = (board.clone(), board.clone(), board.clone());
+    let (alt, followed, mapped) = (board.clone(), board.clone(), board.clone());
+    let (toggled, reset) = (board.clone(), board.clone());
+    let (pen, select) = (board.clone(), board.clone());
+    let (left, right, up, down) = ((-1, 0), (1, 0), (0, -1), (0, 1));
     element
-        .on_action(nudge::<NudgeLeft>(board, -NUDGE, 0.))
-        .on_action(nudge::<NudgeRight>(board, NUDGE, 0.))
-        .on_action(nudge::<NudgeUp>(board, 0., -NUDGE))
-        .on_action(nudge::<NudgeDown>(board, 0., NUDGE))
-        .on_action(nudge::<NudgeLeftFar>(board, -NUDGE_FAR, 0.))
-        .on_action(nudge::<NudgeRightFar>(board, NUDGE_FAR, 0.))
-        .on_action(nudge::<NudgeUpFar>(board, 0., -NUDGE_FAR))
-        .on_action(nudge::<NudgeDownFar>(board, 0., NUDGE_FAR))
+        .on_action(nudge::<NudgeLeft>(board, left, false, false))
+        .on_action(nudge::<NudgeRight>(board, right, false, false))
+        .on_action(nudge::<NudgeUp>(board, up, false, false))
+        .on_action(nudge::<NudgeDown>(board, down, false, false))
+        .on_action(nudge::<NudgeLeftFar>(board, left, true, false))
+        .on_action(nudge::<NudgeRightFar>(board, right, true, false))
+        .on_action(nudge::<NudgeUpFar>(board, up, true, false))
+        .on_action(nudge::<NudgeDownFar>(board, down, true, false))
+        .on_action(nudge::<FreeLeft>(board, left, false, true))
+        .on_action(nudge::<FreeRight>(board, right, false, true))
+        .on_action(nudge::<FreeUp>(board, up, false, true))
+        .on_action(nudge::<FreeDown>(board, down, false, true))
+        .on_action(nudge::<FreeLeftFar>(board, left, true, true))
+        .on_action(nudge::<FreeRightFar>(board, right, true, true))
+        .on_action(nudge::<FreeUpFar>(board, up, true, true))
+        .on_action(nudge::<FreeDownFar>(board, down, true, true))
+        // Alt pressed or let go while a card is held, the pointer still: it snaps, or not, at once.
+        .on_modifiers_changed(move |event, _, cx| {
+            alt.update(cx, |board, cx| board.hold_alt(event.modifiers.alt, cx))
+        })
         .on_action(move |_: &DeleteSelection, _, cx| {
             deleted.update(cx, |board, cx| board.delete(cx))
         })
         .on_action(move |_: &Undo, _, cx| undone.update(cx, |board, cx| board.undo(false, cx)))
         .on_action(move |_: &Redo, _, cx| redone.update(cx, |board, cx| board.undo(true, cx)))
+        .on_action(move |_: &ToggleFollow, _, cx| {
+            followed.update(cx, |board, cx| board.toggle_follow(cx))
+        })
+        .on_action(move |_: &ToggleStyle, _, cx| {
+            toggled.update(cx, |board, cx| board.style_selection(Restyle::Toggle, cx))
+        })
+        .on_action(move |_: &ResetStyle, _, cx| {
+            reset.update(cx, |board, cx| board.style_selection(Restyle::Reset, cx))
+        })
+        .on_action(move |_: &ToggleMinimap, _, cx| {
+            mapped.update(cx, |board, cx| board.toggle_minimap(cx))
+        })
+        .on_action(move |_: &TogglePen, _, cx| pen.update(cx, |board, cx| board.toggle_pen(cx)))
+        .on_action(move |_: &LeaveTool, _, cx| select.update(cx, |board, cx| board.leave_tool(cx)))
         .on_action(on_edit_card(board))
 }
 
@@ -242,6 +402,49 @@ impl Camera {
             framed
         } else {
             Self::origin(width, height)
+        }
+    }
+
+    /// Where the camera goes to show `area` on a board `width` by `height`: nowhere when it is
+    /// in sight already, with some room around; else at the same zoom, centred on it, when it
+    /// fits; else framing it.
+    pub fn toward(self, area: Area, width: f32, height: f32) -> Self {
+        let room = ROOM / self.zoom;
+        let seen = self.seen(width, height, 0.);
+        let with_room = Area {
+            x: area.x - room,
+            y: area.y - room,
+            width: area.width + 2. * room,
+            height: area.height + 2. * room,
+        };
+        let inside = seen.x <= with_room.x
+            && seen.y <= with_room.y
+            && with_room.x + with_room.width <= seen.x + seen.width
+            && with_room.y + with_room.height <= seen.y + seen.height;
+        if inside {
+            return self;
+        }
+        if with_room.width > seen.width || with_room.height > seen.height {
+            return Self::framing(area, width, height);
+        }
+        Self {
+            x: area.x + area.width / 2. - width / (2. * self.zoom),
+            y: area.y + area.height / 2. - height / (2. * self.zoom),
+            ..self
+        }
+    }
+
+    /// On the way from `self` (`t` 0) to `to` (`t` 1), on a board `width` by `height`: the
+    /// point at its middle going straight from one's to the other's, the zoom by equal ratios.
+    pub fn between(self, to: Self, t: f32, width: f32, height: f32) -> Self {
+        let (ax, ay) = self.to_canvas(width / 2., height / 2.);
+        let (bx, by) = to.to_canvas(width / 2., height / 2.);
+        let zoom = self.zoom * (to.zoom / self.zoom).powf(t);
+        let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t);
+        Self {
+            x: x - width / (2. * zoom),
+            y: y - height / (2. * zoom),
+            zoom,
         }
     }
 
@@ -317,11 +520,11 @@ impl Camera {
         }
     }
 
-    /// The zoom a card's text is drawn at: its size, `font_size` at zoom 1, rounded to half a
-    /// pixel, so that a gesture does not lay its glyphs out again at each of its sizes.
+    /// The zoom a card's text is drawn at: its size, `font_size` at zoom 1, to half a pixel below
+    /// ([`canvas_text::size`]), so that a gesture does not lay its glyphs out again at each of its
+    /// sizes, and text laid out at this zoom never takes more room than its card.
     pub fn text_zoom(&self, font_size: f32) -> f32 {
-        let size = ((font_size * self.zoom * 2.).round() / 2.).max(0.5);
-        size / font_size
+        canvas_text::size(font_size, self.zoom) / font_size
     }
 
     /// As the state keeps it; `None` for a camera no board could have, never kept: JSON has no
@@ -388,7 +591,7 @@ pub enum CardKind {
 /// What a file card points to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileCard {
-    /// Its `file` found from the canvas's folder; none when the card names no file.
+    /// Its `file` found from the canvas's [`model::CardRoot`]; none when the card names no file.
     pub path: Option<PathBuf>,
     /// Its heading (`#Heading`) or Obsidian's block (`#^id`).
     pub subpath: Option<String>,
@@ -402,13 +605,19 @@ pub struct Card {
     pub id: String,
     pub area: Area,
     pub tint: Option<Tint>,
+    /// Its own outline's style, when it chooses one.
+    pub style: Option<Style>,
     pub kind: CardKind,
-    /// What the light version shows: a text's first heading, else its first line; a group's
-    /// label, a file's path, a link's address.
+    /// What the light version shows: a text's summary, its first block as the parser read it
+    /// ([`canvas_text::summary`]); a group's label, a file's path, a link's address.
     pub title: String,
-    /// A group's background image, found from the canvas's folder, drawn to cover it: with
-    /// `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
+    /// The heading level of a text's summary, when its first block is a heading.
+    pub level: Option<u8>,
+    /// A group's background image, found from the canvas's [`model::CardRoot`], drawn to cover
+    /// it: with `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
     pub background: Option<PathBuf>,
+    /// The line a file card's caption draws under its image ([`canvas_caption::shown`]).
+    pub caption: Option<String>,
 }
 
 /// A canvas file, read off the main thread and ready to draw.
@@ -423,6 +632,11 @@ pub struct CanvasFile {
     pub all: Option<Area>,
     /// The edges between two cards that have a place and a size, in the canvas's order.
     pub edges: Vec<EdgeLine>,
+    /// What its file cards' paths start from: the vault's root, else the canvas's folder; none
+    /// without a folder.
+    pub root: Option<model::CardRoot>,
+    /// The pen's strokes, in the order they were drawn, their outlines worked out.
+    pub strokes: Vec<Ink>,
 }
 
 /// An edge between two cards, as the board draws it.
@@ -435,11 +649,14 @@ pub struct EdgeLine {
     pub line: Line,
     pub tint: Option<Tint>,
     pub label: Option<String>,
+    /// Its own line's style, when it chooses one.
+    pub style: Option<Style>,
 }
 
 impl CanvasFile {
     /// Reads the text of a `.canvas` file, each text card's Markdown parsed, its formulas drawn in
-    /// `ink` and its links checked from `folder`, the canvas's own. `None` when it is not JSON:
+    /// `ink` and its links checked from `folder`, the canvas's own, from which its file cards'
+    /// root is looked for on disk. `None` when it is not JSON:
     /// it is shown as code then. A canvas otherwise wrong (a duplicate id, an edge to nowhere)
     /// is shown as far as it could be read. Slow on a large canvas: call it off the main thread.
     pub fn read(text: &str, ink: &str, folder: Option<&Path>) -> Option<Self> {
@@ -451,12 +668,21 @@ impl CanvasFile {
         {
             return None;
         }
+        let mut root = folder.map(model::CardRoot::new);
+        // Looked for on disk here, off the main thread: the board then knows where each is.
+        if let Some(root) = &mut root {
+            for node in canvas.nodes() {
+                for file in [node.file(), node.background()].into_iter().flatten() {
+                    root.find(file);
+                }
+            }
+        }
         let mut cards: Vec<Card> = canvas
             .nodes()
             .iter()
             .enumerate()
             .filter_map(|(index, node)| {
-                card(index, node, folder, |text| {
+                card(index, node, root.as_ref(), |text| {
                     document::parse(text, ink, folder)
                 })
             })
@@ -464,17 +690,21 @@ impl CanvasFile {
         // Stable: each kind keeps the canvas's order.
         cards.sort_by_key(|card| !matches!(card.kind, CardKind::Group));
         let edges = lines(&canvas, &node_rects(&canvas));
+        let strokes = canvas_pen::inks(&canvas, &[]);
         // The curves too: one may bulge out of its cards.
         let all = cards
             .iter()
             .map(|card| card.area)
             .chain(edges.iter().map(|edge| area(edge.line.extent())))
+            .chain(strokes.iter().map(Ink::area))
             .reduce(Area::union);
         Some(Self {
             canvas: Arc::new(canvas),
             cards,
             all,
             edges,
+            root,
+            strokes,
         })
     }
 
@@ -559,23 +789,30 @@ fn node_rects(canvas: &Canvas) -> HashMap<&str, edges::Rect> {
 }
 
 /// The edges of `canvas` between two nodes of `rects`, the place and size of each by id, their
-/// geometry worked out once.
+/// geometry worked out once: those sharing a side of a card fan out from it together.
 fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
-    canvas
+    let anchor = |card, side, end| {
+        Some(edges::Anchor {
+            card,
+            rect: *rects.get(card)?,
+            side: edges::Side::of(side),
+            arrow: end == End::Arrow,
+        })
+    };
+    let tied: Vec<_> = canvas
         .edges()
         .iter()
         .enumerate()
         .filter_map(|(index, edge)| {
-            let from = *rects.get(edge.source_node()?)?;
-            let to = *rects.get(edge.target_node()?)?;
-            let line = Line::new(
-                from,
-                edges::Side::of(edge.source_side()),
-                to,
-                edges::Side::of(edge.target_side()),
-                edge.source_end() == End::Arrow,
-                edge.target_end() == End::Arrow,
-            );
+            let from = anchor(edge.source_node()?, edge.source_side(), edge.source_end())?;
+            let to = anchor(edge.target_node()?, edge.target_side(), edge.target_end())?;
+            Some((index, edge, (from, to)))
+        })
+        .collect();
+    let ends: Vec<_> = tied.iter().map(|(_, _, ends)| *ends).collect();
+    tied.into_iter()
+        .zip(edges::fan(&ends))
+        .map(|((index, edge, _), line)| {
             let tint = match edge.color() {
                 Some(Color::Preset(n)) => Some(Tint::Preset(n)),
                 Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
@@ -585,23 +822,25 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
                 .label()
                 .filter(|label| !label.trim().is_empty())
                 .map(str::to_string);
-            Some(EdgeLine {
+            EdgeLine {
                 index,
                 id: edge.id().unwrap_or_default().to_string(),
                 line,
                 tint,
                 label,
-            })
+                style: Style::of(edge.style()),
+            }
         })
         .collect()
 }
 
 /// The card of the node at `index` of the canvas, a text's Markdown read by `parse`, a file's
-/// path found from `folder`, the canvas's; `None` for a node without a place and a size.
+/// path where `root`, the canvas's, found it, nothing looked for on disk; `None` for a node
+/// without a place and a size.
 fn card(
     index: usize,
     node: &Node,
-    folder: Option<&Path>,
+    root: Option<&model::CardRoot>,
     parse: impl FnOnce(&str) -> Document,
 ) -> Option<Card> {
     let area = board_area(node.rect()?)?;
@@ -611,18 +850,19 @@ fn card(
         Some(Color::Other(_)) | None => None,
     };
     let named = |name: Option<&str>| name.unwrap_or_default().to_string();
+    let mut level = None;
     let (kind, title) = match node.kind() {
         Some(NodeKind::Text) => {
-            let text = node.text().unwrap_or_default();
-            let doc = parse(text);
-            let title = title(&doc, text);
-            (CardKind::Text(Arc::new(doc)), title)
+            let doc = parse(node.text().unwrap_or_default());
+            let summary = canvas_text::summary(&doc);
+            level = summary.level;
+            (CardKind::Text(Arc::new(doc)), summary.text)
         }
         Some(NodeKind::Group) => (CardKind::Group, named(node.label())),
         Some(NodeKind::File) => {
             let file = node.file().filter(|file| !file.trim().is_empty());
             let subpath = node.subpath().filter(|s| !s.trim().is_empty());
-            let path = file.map(|file| model::resolve(folder.unwrap_or(Path::new("")), file));
+            let path = file.map(|file| found(root, file));
             // The path as the canvas writes it: two files of one name stay apart.
             let title = format!(
                 "{}{}",
@@ -641,7 +881,13 @@ fn card(
     };
     let background = match (&kind, node.background(), node.background_style()) {
         (CardKind::Group, Some(image), None | Some("cover")) if !image.trim().is_empty() => {
-            Some(model::resolve(folder.unwrap_or(Path::new("")), image))
+            Some(found(root, image))
+        }
+        _ => None,
+    };
+    let caption = match &kind {
+        CardKind::File(_) if canvas_caption::takes(node) => {
+            node.caption().and_then(canvas_caption::shown)
         }
         _ => None,
     };
@@ -650,10 +896,22 @@ fn card(
         id: node.id().unwrap_or_default().to_string(),
         area,
         tint,
+        style: Style::of(node.style()),
         kind,
         title,
+        level,
         background,
+        caption,
     })
+}
+
+/// The file a card names `file`, where `root` found it ([`model::CardRoot::known`]); from the
+/// current folder without one.
+fn found(root: Option<&model::CardRoot>, file: &str) -> PathBuf {
+    match root {
+        Some(root) => root.known(file),
+        None => model::resolve(Path::new(""), file),
+    }
 }
 
 /// A node's place and size as the board draws them: `None` when one of them, or its far side,
@@ -671,21 +929,6 @@ pub(crate) fn board_area(rect: Rect) -> Option<Area> {
         .iter()
         .all(|v| v.is_finite())
         .then_some(area)
-}
-
-/// A text card's title: its first heading, else its first line that says something.
-pub(crate) fn title(doc: &Document, text: &str) -> String {
-    if let Some(heading) = doc.headings.first() {
-        return heading.text.clone();
-    }
-    text.lines()
-        .map(|line| {
-            line.trim_start_matches(['#', '>', '-', '*', '+', ' ', '\t'])
-                .trim()
-        })
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// A card's colour in this theme. The theme has a red, a yellow and a green; orange, cyan and
@@ -738,12 +981,102 @@ pub struct CanvasView {
     hovered_card: Option<String>,
     /// The edges' shapes, by their index in the canvas, kept while the file and the zoom stay.
     paths: Rc<RefCell<HashMap<usize, Built>>>,
+    /// How what chooses no style of its own is outlined, as the configuration had it at the last
+    /// frame.
+    style: Style,
+    /// The outline of a card with no colour of its own ([`card_line`]), worked out once a frame
+    /// rather than for each card.
+    line: Hsla,
+    /// The shapes of what is drawn by hand, kept while what they are made from stays.
+    sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
     labels: Labels,
+    /// Where the caption typed in was last drawn, in the window.
+    caption_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where each caption's text, or the field of the one typed, was last drawn, in the window,
+    /// by its card's id, in the order painted: what a press or a hover finds of them.
+    captions_drawn: Captions,
     /// What changed since the canvas was last read, and the cards rising into place.
     changes: OnBoard,
     /// The files the file cards show.
     files: Files,
+    /// Alt is held: what the pointer holds goes where it has it, off the grid.
+    free: bool,
+    /// Where the pointer last was while it held something, in the window.
+    pointer: Option<Point<Pixels>>,
+    /// The cards sliding to where the grid puts them, by id.
+    glides: HashMap<String, Glide>,
+    /// The camera moves to the cards outside writes add or change (`f`); off at first.
+    follow: bool,
+    /// When the user last moved the camera: following waits a while after it.
+    touched: Option<Instant>,
+    /// The camera on its way to cards it was asked to show, or follows.
+    flight: Option<Flight>,
+    /// Cards asked to be shown before the board was laid out, or read: framed once they are.
+    showing: Option<Vec<String>>,
+    /// The comparisons of the file read again for its fresh cards, asked for off the main thread;
+    /// the last of them when the changes were last read: those asked for before light nothing.
+    fresh_asked: u64,
+    fresh_forgotten: u64,
+    /// The newest comparison that found cards and was put in place: an older one's result,
+    /// arriving after it, does not move the camera.
+    fresh_followed: u64,
+    /// The minimap: shown or not, held by the pointer.
+    minimap: Minimap,
+    /// The cards the reader's search finds, while it is on.
+    find: Find,
+    /// The pen (`p`): on or off, its colour, its strokes' paths.
+    pen: Pen,
+    /// Drawn in a page that embeds the canvas ([`CanvasView::embedded`]): read only, framed whole.
+    embedded: bool,
+    /// The tool of the bar chosen: the pen is on while it is the pen.
+    tools: Tools,
+    /// The animated images the cards in sight play, a view each.
+    players: Players,
+}
+
+/// The camera moving from where it was to where it goes.
+struct Flight {
+    from: Camera,
+    to: Camera,
+    /// How far it went, 0 to 1.
+    gone: Motion,
+}
+
+impl Flight {
+    fn at(&self, now: Instant, width: f32, height: f32) -> Camera {
+        if !self.gone.is_running(now) {
+            return self.to;
+        }
+        self.from
+            .between(self.to, self.gone.value(now), width, height)
+    }
+}
+
+/// A card sliding from where it was drawn to where the grid puts it.
+struct Glide {
+    from: Area,
+    to: Area,
+    /// How far it went, 0 to 1.
+    gone: Motion,
+}
+
+impl Glide {
+    fn at(&self, now: Instant) -> Area {
+        // From a place met mid-glide, `from + (to - from) * 1.0` may miss `to` by a hair, and a
+        // card left off the grid by it would swallow the next arrow's step.
+        if !self.gone.is_running(now) {
+            return self.to;
+        }
+        let t = self.gone.value(now);
+        let between = |from: f32, to: f32| from + (to - from) * t;
+        Area {
+            x: between(self.from.x, self.to.x),
+            y: between(self.from.y, self.to.y),
+            width: between(self.from.width, self.to.width),
+            height: between(self.from.height, self.to.height),
+        }
+    }
 }
 
 /// The files the file cards show, by path, and the watch on their folders.
@@ -755,9 +1088,13 @@ struct Files {
     sharp: HashMap<PathBuf, Sharp>,
     /// Drawings replaced: let go of by the window at its next frame, their textures with them.
     retired: Vec<Arc<RenderImage>>,
-    /// The pngs and jpegs handed to GPUI by their path, which it keeps decoded: let go of when
-    /// they change or no card shows them any more.
-    loaded: HashSet<PathBuf>,
+    /// The images handed to GPUI for the pngs and jpegs of the cards and the groups'
+    /// backgrounds, by path: their bytes, which it keeps decoded. Let go of when their file is
+    /// read again or no card shows it any more.
+    loaded: HashMap<PathBuf, Arc<Image>>,
+    /// Images let go of, whose decodings and textures GPUI drops at the next frame, where the
+    /// window is known ([`Files::let_go`]).
+    forgotten: Vec<Arc<Image>>,
     /// Lets go of the SVGs' drawings when the board is let go.
     release: Option<Subscription>,
     /// The reads asked for: a read's result is put in place only when no read of its file was
@@ -805,11 +1142,199 @@ struct Shown {
     asked: u64,
 }
 
+impl Files {
+    /// What the file card `file` shows of its file, once read.
+    fn preview(&self, file: &FileCard) -> Option<&Preview> {
+        let shown = self.previews.get(file.path.as_ref()?)?;
+        shown.preview.as_ref()
+    }
+
+    /// The image the file card `file` draws, as its file was read and checked.
+    fn card_image(&self, file: &FileCard) -> Option<(Picture, &Arc<Image>)> {
+        drawn(self.preview(file))
+    }
+
+    /// The frames the image card `file` plays, when its image is an animation.
+    fn card_frames(&self, file: &FileCard) -> Option<&Arc<RenderImage>> {
+        played(self.preview(file))
+    }
+
+    /// A group's background image, when it can be drawn: only an image read and checked as one,
+    /// as a file card's, never the path as the canvas has it (`/dev/zero`).
+    fn background(&self, card: &Card) -> Option<&Arc<Image>> {
+        let shown = self.previews.get(card.background.as_deref()?)?;
+        drawn(shown.preview.as_ref()).map(|(_, image)| image)
+    }
+
+    /// Marks `paths` as asked for by a new read, whose number it returns: what a read asked for
+    /// before brings is then not put in place.
+    fn ask(&mut self, paths: &[PathBuf]) -> u64 {
+        self.asked += 1;
+        let asked = self.asked;
+        for path in paths {
+            self.previews
+                .entry(path.clone())
+                .or_insert(Shown {
+                    preview: None,
+                    asked,
+                })
+                .asked = asked;
+        }
+        asked
+    }
+
+    /// Files read for the reads `asked`, each put in place unless it was asked for again since;
+    /// what GPUI had of it before is let go of, unless its bytes are the same. An image that
+    /// would take the images held past `most` bytes ([`document::IMAGES_MOST`]) is refused, as a
+    /// page's is: each is held whole for as long as a card shows it. Whether any was put.
+    fn put(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>, most: u64) -> bool {
+        let mut put = false;
+        for (path, mut preview) in read {
+            let Some(shown) = self
+                .previews
+                .get(&path)
+                .filter(|shown| shown.asked == asked)
+            else {
+                continue;
+            };
+            let old = drawn(shown.preview.as_ref()).map(|(_, image)| image.id());
+            if let Preview::Image(..) = &preview
+                && let Some(why) = self.past_room(&path, room_taken(Some(&preview)), 0, most)
+            {
+                preview = Preview::Unread(why);
+            }
+            let new = drawn(Some(&preview)).map(|(_, image)| image.id());
+            if let Some(shown) = self.previews.get_mut(&path) {
+                shown.preview = Some(preview);
+            }
+            put = true;
+            // The same bytes are the same image to GPUI, decoded or drawn already.
+            if old.is_none() || old != new {
+                self.forget(&path);
+            }
+        }
+        put
+    }
+
+    /// Why an image read at `path`, taking `taken` bytes ([`room_taken`]), is not held, when the
+    /// images held, `more` bytes besides, would take with it more than `most` bytes, as they were
+    /// read from their files, an animation's frames as they were decoded.
+    fn past_room(&self, path: &Path, taken: u64, more: u64, most: u64) -> Option<String> {
+        let all = self.held(path) + more + taken;
+        (all > most).then(|| {
+            format!(
+                "It is not drawn: the images of this canvas take more than {} MiB.",
+                most / (1024 * 1024)
+            )
+        })
+    }
+
+    /// Why an image taking `taken` bytes ([`room_taken`]), dropped onto the board for a card of
+    /// the file at `path`, is not held, when it is not: `counted` are the files of the images of
+    /// the same drop let in before it, `more` what they take besides the images the board holds.
+    /// An image the board shows already, or dropped twice, takes its room once.
+    fn let_in(
+        &self,
+        path: &Path,
+        taken: u64,
+        counted: &mut HashSet<PathBuf>,
+        more: &mut u64,
+        most: u64,
+    ) -> Option<String> {
+        if counted.contains(path) {
+            return None;
+        }
+        let why = self.past_room(path, taken, *more, most);
+        if why.is_none() {
+            let shown = self
+                .previews
+                .get(path)
+                .and_then(|shown| drawn(shown.preview.as_ref()))
+                .is_some();
+            // Shown, its room is counted among the images held.
+            if !shown {
+                *more += taken;
+            }
+            counted.insert(path.to_path_buf());
+        }
+        why
+    }
+
+    /// The bytes of the images read and held for their cards, but the one at `path`'s: an
+    /// animation's frames as they were decoded.
+    fn held(&self, path: &Path) -> u64 {
+        self.previews
+            .iter()
+            .filter(|(at, _)| at.as_path() != path)
+            .map(|(_, shown)| room_taken(shown.preview.as_ref()))
+            .sum()
+    }
+
+    /// The files read that the watch on their folders says changed (`paths`): to be read and
+    /// checked again, what they show drawn until then.
+    fn touched(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        self.previews
+            .keys()
+            .filter(|path| paths.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// `image`, the bytes of the file at `path`, handed to GPUI: kept to be let go of later. One
+    /// of other bytes it replaces is let go of now.
+    fn load(&mut self, path: PathBuf, image: &Arc<Image>) {
+        if let Some(old) = self.loaded.insert(path, image.clone())
+            && old.id() != image.id()
+        {
+            self.forgotten.push(old);
+        }
+    }
+
+    /// Lets go of what GPUI has of the image at `path`: the bytes it decoded, and an SVG's
+    /// drawing, at the next frame.
+    fn forget(&mut self, path: &Path) {
+        if let Some(image) = self.loaded.remove(path) {
+            self.forgotten.push(image);
+        }
+        if let Some((_, image)) = self.sharp.remove(path).and_then(|sharp| sharp.drawn) {
+            self.retired.push(image);
+        }
+    }
+
+    /// The images let go of that no other file still hands GPUI: two files of the same bytes
+    /// are one image to it, which the one still shown keeps. An image a Markdown card or the
+    /// reader draws from the same bytes is not known here: GPUI decodes it again as it paints
+    /// it.
+    fn letting_go(&mut self) -> Vec<Arc<Image>> {
+        let kept: HashSet<u64> = self.loaded.values().map(|image| image.id()).collect();
+        let mut gone = HashSet::new();
+        self.forgotten
+            .drain(..)
+            .filter(|image| !kept.contains(&image.id()) && gone.insert(image.id()))
+            .collect()
+    }
+
+    /// Has `window` let go of what was let go of: the images' decodings, and their textures.
+    fn let_go(&mut self, window: &mut Window, cx: &mut App) {
+        for image in self.letting_go() {
+            // GPUI drops a texture only when given the decoding it was made from.
+            if let Some(decoded) = image.clone().get_render_image(window, cx) {
+                window.drop_image(decoded).ok();
+            }
+            image.remove_asset(cx);
+        }
+        for image in self.retired.drain(..) {
+            window.drop_image(image).ok();
+        }
+    }
+}
+
 /// The selection, what the pointer holds, and the canvas as it is edited.
 struct Edits {
     /// The canvas's file.
     path: PathBuf,
-    /// The cards selected, by id, in the order they were.
+    /// The cards selected, by id, in the order they were, and the pen's strokes: they share
+    /// their ids.
     selected: Vec<String>,
     /// The edge selected, by id: never with cards.
     edge: Option<String>,
@@ -832,11 +1357,22 @@ struct Edits {
     typing: Option<Typing>,
 }
 
-/// A text card whose Markdown is typed whole, where it is read.
+/// What is typed in a field, where it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typed {
+    /// A text card's Markdown, whole.
+    Text,
+    /// An edge's label.
+    Label,
+    /// An image card's caption.
+    Caption,
+}
+
+/// A text card whose Markdown is typed whole, an edge's label or an image card's caption.
 struct Typing {
     /// The card's id, or the edge's when its label is typed.
     id: String,
-    label: bool,
+    what: Typed,
     field: Entity<LiveBlock>,
     /// How many actions undo held before: those done since are one once it ends.
     mark: usize,
@@ -851,13 +1387,19 @@ struct Typing {
 
 /// What the pointer holds.
 enum Held {
-    /// Cards, from where they were when pressed, moved by `by` in the canvas's pixels.
+    /// Cards, from where they were when pressed, moved by `by` in the canvas's pixels; `anchor`
+    /// the top left corner of the card pressed, which the grid takes. The pen's strokes held
+    /// with them, from their places.
     Moving {
         from: Point<Pixels>,
         start: Vec<(String, Area)>,
+        strokes: Vec<(String, (f64, f64))>,
+        anchor: (f32, f32),
         by: (f32, f32),
         going: bool,
     },
+    /// A stroke being drawn with the pen.
+    Drawing(Drawing),
     /// A card by a corner, its area `now`.
     Resizing {
         from: Point<Pixels>,
@@ -872,6 +1414,12 @@ enum Held {
         from: Point<Pixels>,
         id: String,
         side: edges::Side,
+        at: Point<Pixels>,
+        going: bool,
+    },
+    /// A group being framed with its tool, from `from` to `at` in the window.
+    Framing {
+        from: Point<Pixels>,
         at: Point<Pixels>,
         going: bool,
     },
@@ -925,12 +1473,57 @@ impl CanvasView {
             hovered: None,
             hovered_card: None,
             paths: Rc::default(),
+            style: Style::Clean,
+            line: card_line(&palette(cx)),
+            sketches: Rc::default(),
             labels: Rc::default(),
+            caption_drawn: Rc::default(),
+            captions_drawn: Rc::default(),
             changes: OnBoard::new(cx.background_executor().now()),
             files: Files::default(),
+            free: false,
+            pointer: None,
+            glides: HashMap::new(),
+            follow: false,
+            touched: None,
+            flight: None,
+            showing: None,
+            fresh_asked: 0,
+            fresh_forgotten: 0,
+            fresh_followed: 0,
+            minimap: Minimap::default(),
+            find: Find::default(),
+            pen: Pen::default(),
+            embedded: false,
+            tools: Tools::default(),
+            players: Players::default(),
         };
         view.set_file(file, cx);
         view
+    }
+
+    /// The canvas at `path` as a page that embeds it draws it: read only, its cards, edges,
+    /// groups and strokes drawn as the board draws them, the whole canvas framed in the board's
+    /// bounds and framed again as they or the file change. Nothing moves the camera, nothing
+    /// edits it: what holds it opens the canvas on a click.
+    pub fn embedded(
+        file: Arc<CanvasFile>,
+        path: PathBuf,
+        reader: WeakEntity<Reader>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(file, None, path, reader, cx);
+        view.embedded = true;
+        view
+    }
+
+    /// The camera framing the whole canvas within `bounds`, as an embedded board shows it.
+    fn framed(&self, bounds: Bounds<Pixels>) -> Camera {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        match self.file.all {
+            Some(all) => Camera::framing(all, width, height),
+            None => Camera::origin(width, height),
+        }
     }
 
     /// The canvas read again: the camera stays where it is. What is not written yet is replayed
@@ -938,18 +1531,257 @@ impl CanvasView {
     pub fn set_file(&mut self, file: Arc<CanvasFile>, cx: &mut Context<Self>) {
         self.paths.borrow_mut().clear();
         self.labels.borrow_mut().clear();
+        self.captions_drawn.borrow_mut().clear();
         self.hovered = None;
         // With change marks off, or without motion, a card another program added is simply
         // there.
-        if cx.global::<Config>().changes && !cx.reduce_motion() {
-            let now = cx.background_executor().now();
+        let now = cx.background_executor().now();
+        if cx.global::<Config>().changes && !cx.reduce_motion() && !self.embedded {
             self.changes.arrived(&self.file, &file, now);
         }
-        self.file = file;
-        self.read_again(cx);
+        let read = Arc::clone(&self.file.canvas);
+        let was = std::mem::replace(&mut self.file, file);
+        // Read off the main thread, its outlines all worked out anew: a stroke as it was keeps
+        // its path all the same.
+        self.pen.forget(&was.strokes, &self.file.strokes);
+        self.find.refresh(&self.file.cards);
+        let (before, after) = self.read_again(read, cx);
+        if self.embedded {
+            self.camera = self.bounds.map(|bounds| self.framed(bounds));
+        } else {
+            self.compare_fresh(before, after, cx);
+        }
+        // Asked for before the file held them: framed now, or never.
+        if let Some(bounds) = self.bounds
+            && let Some(ids) = self.showing.take()
+            && let Some(area) = self.cards_area(&ids)
+        {
+            // Held there as `show_cards` holds it.
+            self.touched = Some(now);
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            self.fly(Camera::framing(area, width, height), now, cx);
+        }
+        self.keep_glides();
         self.want_files(cx);
         self.fill_drawn(cx);
         cx.notify();
+    }
+
+    /// Frames the cards `ids`, the camera moving there; once the board is laid out when it is
+    /// not yet, and once the file is read again when it does not hold them yet (asked for from
+    /// the command line just after they were written). Asked for, the camera stays there: an
+    /// outside write does not take it away at once.
+    pub fn show_cards(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let (Some(bounds), Some(area)) = (self.bounds, self.cards_area(&ids)) else {
+            self.showing = Some(ids);
+            return;
+        };
+        let now = cx.background_executor().now();
+        self.touched = Some(now);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(Camera::framing(area, width, height), now, cx);
+    }
+
+    /// `f`: the camera follows the cards outside writes add or change, or no more.
+    pub fn toggle_follow(&mut self, cx: &mut Context<Self>) {
+        self.follow = !self.follow;
+        let said = if self.follow {
+            "Following the changes written from outside"
+        } else {
+            "No longer following the changes written from outside"
+        };
+        let reader = self.reader.clone();
+        cx.defer(move |cx| {
+            reader.update(cx, |reader, cx| reader.say(said, cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// `p`: the pen on, or off, the bar showing it ([`Tools::toggle_pen`]).
+    pub fn toggle_pen(&mut self, cx: &mut Context<Self>) {
+        if !self.pen.on && self.edits.held.is_some() {
+            return;
+        }
+        let mut tools = self.tools;
+        tools.toggle_pen();
+        self.set_tools(tools, cx);
+    }
+
+    /// `Esc`: the selection chosen again, from the pen or any other tool of the bar.
+    pub fn leave_tool(&mut self, cx: &mut Context<Self>) {
+        let mut tools = self.tools;
+        tools.leave();
+        self.set_tools(tools, cx);
+    }
+
+    /// Whether a tool other than the selection is chosen: the page's keys know it, `Esc`
+    /// leaving it.
+    pub fn tool_on(&self) -> bool {
+        self.tools.chosen() != Tool::Select
+    }
+
+    /// The tools as `tools` has them. The pen taken, what was selected is let go: a drag draws
+    /// now. A tool left, what it was drawing is let go of, not written.
+    fn set_tools(&mut self, tools: Tools, cx: &mut Context<Self>) {
+        let (was, now) = (self.tools.chosen(), tools.chosen());
+        self.tools = tools;
+        if was == now {
+            return;
+        }
+        self.pen.on = now == Tool::Pen;
+        if self.pen.on {
+            self.edits.selected.clear();
+            self.edits.edge = None;
+        }
+        let drawn = match &self.edits.held {
+            Some(Held::Drawing(_) | Held::Framing { .. }) => true,
+            Some(Held::Linking { .. }) => was == Tool::Link,
+            _ => false,
+        };
+        if drawn {
+            self.edits.held = None;
+        }
+        self.hovered_card = None;
+        cx.notify();
+    }
+
+    /// The pen draws in the preset `color` from now on, or in the text's colour.
+    pub(crate) fn pen_color(&mut self, color: Option<u8>, cx: &mut Context<Self>) {
+        self.pen.color = color;
+        cx.notify();
+    }
+
+    /// The pen's strokes in the canvas's area `seen`, each in its change's colour or its own, and
+    /// the one being drawn, in the pen's.
+    fn strokes_layer(&self, seen: &Area, camera: Camera, p: &Palette) -> Option<AnyElement> {
+        let changes = self.changes.changes();
+        let shown: Vec<(Ink, Hsla)> = (self.file.strokes.iter())
+            .filter(|ink| ink.area().meets(seen))
+            .map(|ink| {
+                let changed = changes.and_then(|c| c.stroke_color(&ink.id, p));
+                (ink.clone(), canvas_pen::color(ink, changed, p))
+            })
+            .collect();
+        let drawn = match &self.edits.held {
+            Some(Held::Drawing(drawing)) => {
+                let color = self.pen.color.map_or(p.text, |n| tint(p, Tint::Preset(n)));
+                Some((drawing.points.clone(), color))
+            }
+            _ => None,
+        };
+        self.pen.layer(shown, drawn, camera)
+    }
+
+    /// A press with the pen on: a stroke starts there, ending whatever card was typed in.
+    fn press_pen(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return;
+        };
+        if self.typing() {
+            self.stop_typing(cx);
+        }
+        self.edits.click = None;
+        self.pointer = None;
+        let (x, y) = local(event.position, bounds);
+        let (x, y) = camera.to_canvas(x, y);
+        let mut drawing = Drawing::default();
+        drawing.to(x, y);
+        self.edits.held = Some(Held::Drawing(drawing));
+        cx.notify();
+    }
+
+    /// The changes are read: no card is fresh any more.
+    pub fn forget_fresh(&mut self, cx: &mut Context<Self>) {
+        self.changes.forget_fresh();
+        self.fresh_forgotten = self.fresh_asked;
+        cx.notify();
+    }
+
+    /// The cards an outside write added or changed, from what the board showed `before` the
+    /// file was read again to what it shows `after`: compared off the main thread, then lit. Each
+    /// comparison lights its cards, one overtaken by a newer too, since the newer one starts from
+    /// a board that has them already; only the newest that found cards moves the camera, a newer
+    /// one that found none never keeping it from them.
+    fn compare_fresh(&mut self, before: Replayed, after: Replayed, cx: &mut Context<Self>) {
+        // The board just shown, from the file it was read from: nothing can be fresh.
+        if Arc::ptr_eq(&before.read, &after.read) && before.ops == after.ops {
+            return;
+        }
+        self.fresh_asked += 1;
+        let asked = self.fresh_asked;
+        let work = cx
+            .background_executor()
+            .spawn(async move { canvas_changes::fresh(&before, &after) });
+        cx.spawn(async move |this, cx| {
+            let fresh = work.await;
+            this.update(cx, |this, cx| this.freshened(fresh, asked, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The cards `fresh`, from the comparison `asked`, lit, and followed by the camera.
+    fn freshened(&mut self, fresh: Vec<String>, asked: u64, cx: &mut Context<Self>) {
+        if fresh.is_empty() || asked <= self.fresh_forgotten {
+            return;
+        }
+        let now = cx.background_executor().now();
+        self.changes.freshen(&fresh, now);
+        if asked > self.fresh_followed {
+            self.fresh_followed = asked;
+            self.follow_to(&fresh, now, cx);
+        }
+        cx.notify();
+    }
+
+    /// The cards `ids`, fresh from an outside write at `now`, brought into sight when the
+    /// camera follows them and the user has not moved it for [`FOLLOW_REST`], nor holds it.
+    fn follow_to(&mut self, ids: &[String], now: Instant, cx: &mut Context<Self>) {
+        let rested = self
+            .touched
+            .is_none_or(|at| now.saturating_duration_since(at) >= FOLLOW_REST);
+        let held = self.edits.held.is_some() || self.panning.is_some();
+        if !self.follow || !rested || held {
+            return;
+        }
+        let (Some(camera), Some(bounds), Some(area)) =
+            (self.camera, self.bounds, self.cards_area(ids))
+        else {
+            return;
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(camera.toward(area, width, height), now, cx);
+    }
+
+    /// Where the cards `ids` the board has are, together; `None` when it has none of them.
+    fn cards_area(&self, ids: &[String]) -> Option<Area> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.file
+            .cards
+            .iter()
+            .filter(|card| !card.id.is_empty() && ids.contains(card.id.as_str()))
+            .map(|card| card.area)
+            .reduce(Area::union)
+    }
+
+    /// The camera moves to `to` from where it is, at once without motion.
+    fn fly(&mut self, to: Camera, now: Instant, cx: &mut Context<Self>) {
+        let from = self.camera.unwrap_or(to);
+        if cx.reduce_motion() || from == to {
+            self.flight = None;
+            self.camera = Some(to);
+        } else {
+            let mut gone = Motion::settled(0.);
+            gone.play(0., 1., Duration::ZERO, FLIGHT, now, false);
+            self.flight = Some(Flight { from, to, gone });
+        }
+        cx.notify();
+    }
+
+    /// The user moved the camera: a flight stops where it is, and following waits.
+    fn touch(&mut self, cx: &Context<Self>) {
+        self.touched = Some(cx.background_executor().now());
+        self.flight = None;
     }
 
     /// What changed since the canvas was last read, worked out off the main thread.
@@ -964,12 +1796,13 @@ impl CanvasView {
         let Some(bounds) = self.bounds else {
             return false;
         };
-        let Some(stop) = self.changes.step(forward) else {
+        let Some(stop) = self.changes.step(forward, &self.file.cards) else {
             return false;
         };
+        let now = cx.background_executor().now();
+        self.touch(cx);
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        self.camera = Some(Camera::framing(stop, width, height));
-        cx.notify();
+        self.fly(Camera::framing(stop, width, height), now, cx);
         true
     }
 
@@ -1019,6 +1852,7 @@ impl CanvasView {
                 f32::from(bounds.size.height) / 2.,
             )
         };
+        self.touch(cx);
         self.camera = Some(match factor {
             Some(factor) => camera.zoomed(factor, at),
             None => camera.zoomed_to(1., at),
@@ -1029,6 +1863,7 @@ impl CanvasView {
     /// Moves the canvas by (`dx`, `dy`) on screen, as a drag would.
     pub fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
         if let Some(camera) = self.camera {
+            self.touch(cx);
             self.camera = Some(camera.panned(dx, dy));
             cx.notify();
         }
@@ -1048,13 +1883,31 @@ impl CanvasView {
 
     /// The board laid out at `bounds`: framed the first time, unless a camera was kept. Whether
     /// it moved or changed size, and has to be drawn again.
-    fn laid_out(&mut self, bounds: Bounds<Pixels>) -> bool {
+    fn laid_out(&mut self, bounds: Bounds<Pixels>, now: Instant) -> bool {
         if self.bounds == Some(bounds) {
             return false;
         }
+        let resized = self.bounds.is_none_or(|was| was.size != bounds.size);
         self.bounds = Some(bounds);
+        // Embedded, moved with the page as it scrolls: what is drawn moves with it, and only a
+        // new size frames it anew.
+        if self.embedded {
+            if resized {
+                self.camera = Some(self.framed(bounds));
+            }
+            return resized;
+        }
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        // Cards asked to be shown before: framed at once, there being nothing to move from.
+        let shown = self.showing.as_deref().and_then(|ids| self.cards_area(ids));
+        if let Some(area) = shown {
+            self.showing = None;
+            self.flight = None;
+            // Asked for: an outside write does not take the camera away at once.
+            self.touched = Some(now);
+            self.camera = Some(Camera::framing(area, width, height));
+        }
         if self.camera.is_none() {
-            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
             self.camera = Some(match self.file.all {
                 Some(all) => Camera::framing(all, width, height),
                 None => Camera::origin(width, height),
@@ -1064,9 +1917,19 @@ impl CanvasView {
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.press_typing(event, window, cx) {
+        // Asked at every press, so that a later one is never taken for this one.
+        let on_link = render::link_pressed(event.position);
+        if self.pen.on && !self.space {
+            self.press_pen(event, cx);
             return;
         }
+        if !self.space && self.press_tool(event, window, cx) {
+            return;
+        }
+        if self.press_typing(event, on_link, window, cx) {
+            return;
+        }
+        self.pointer = None;
         if self.space || self.press_selection(event, cx) {
             self.panning = Some(event.position);
             cx.notify();
@@ -1090,6 +1953,7 @@ impl CanvasView {
             return;
         }
         if event.pressed_button == Some(MouseButton::Left) {
+            self.free = event.modifiers.alt;
             self.drag(event.position, cx);
         } else {
             self.release(cx);
@@ -1109,6 +1973,7 @@ impl CanvasView {
             return;
         };
         cx.stop_propagation();
+        self.touch(cx);
         if event.modifiers.control {
             let steps = match event.delta {
                 ScrollDelta::Lines(lines) => lines.y / NOTCH,
@@ -1134,6 +1999,7 @@ impl CanvasView {
             return;
         };
         let at = local(event.position, bounds);
+        self.touch(cx);
         self.camera = Some(camera.zoomed(1. + event.delta, at));
         self.gesture(cx);
         cx.notify();
@@ -1153,53 +2019,70 @@ impl CanvasView {
         }));
     }
 
-    /// A card at its whole Markdown, or a group, at the camera's zoom.
-    fn full_card(&self, ctx: &Ctx<Self>, card: &Card, camera: Camera, p: &Palette) -> AnyElement {
+    /// A card at its whole Markdown, or a group, its label at `label` from its top in the
+    /// canvas's pixels ([`canvas_text::label_rows`]), at the camera's zoom.
+    fn full_card(
+        &self,
+        ctx: &Ctx<Self>,
+        card: &Card,
+        camera: Camera,
+        p: &Palette,
+        label: Option<f32>,
+    ) -> AnyElement {
         let (area, shown) = self.changes.risen(&card.id, camera.on_screen(card.area));
         let color = card.tint.map(|t| tint(p, t));
         let marks = self.changes.changes();
         let changed = marks.and_then(|c| c.card_colors(&card.id, p));
         let zoom = camera.zoom;
-        let frame = placed(div().id(("card", card.index)), area)
-            .opacity(shown)
-            .rounded(px(8. * zoom))
-            .border(px(edge_width(zoom, changed.is_some())));
-        let border = changed.map_or(color.unwrap_or(p.line2), |(border, _)| border);
+        let width = |zoom: f32| edge_width(zoom, changed.is_some());
+        let frame = placed(div().id(("card", card.index)), area).opacity(shown);
+        let border = changed.map_or(color.unwrap_or(self.line), |(border, _)| border);
         let background = |own: Hsla| changed.and_then(|(_, bg)| bg).unwrap_or(own);
+        let sketch = self.by_hand(card.style).then(|| {
+            let line = |zoom: f32| match card.kind {
+                CardKind::Group => GROUP_LINE,
+                _ => width(zoom),
+            };
+            CardSketch::new(&card.id, card.area, zoom, line, false)
+        });
+        let dress = |frame: Stateful<Div>, border: Hsla, fill: Hsla| {
+            let look = Look {
+                border,
+                fill,
+                width: width(zoom),
+                radius: corner(card, zoom),
+            };
+            dressed(
+                frame,
+                look,
+                sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
+            )
+        };
         match &card.kind {
             CardKind::Group => group(
                 card,
                 area,
                 changed.map(|(border, _)| border).or(color),
-                px(TITLE.max(f32::from(ctx.size(1.)))),
-                self.group_background(card),
+                (ctx.size(1.), label),
+                zoom,
+                self.files.background(card),
+                sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
+                self.line,
                 p,
             ),
-            CardKind::Text(doc) => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .child(render::scaled(
-                    ctx.zoom,
-                    div()
-                        .size_full()
-                        .px_5()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_size(ctx.size(1.))
-                        .line_height(ctx.line_height(render::LINE))
-                        .map(|body| self.card_text(ctx, card, doc, body)),
-                ))
-                .on_click(ctx.cx.listener(|this, event: &ClickEvent, window, cx| {
-                    if let Some(link) = this.clicked_link.take()
-                        && event.modifiers().secondary()
-                    {
-                        this.follow(&link, window, cx);
-                    }
-                }))
-                .into_any_element(),
+            CardKind::Text(_) => {
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                frame
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
+                    ))
+                    .on_click(ctx.cx.listener(Self::click_markdown))
+                    .children(outline)
+                    .into_any_element()
+            }
             CardKind::File(file) => {
                 let broken = self.broken(card);
                 // Red as a broken link, unless what changed says more.
@@ -1207,69 +2090,96 @@ impl CanvasView {
                     (true, None) => p.fail,
                     _ => border,
                 };
-                let frame = frame
-                    .overflow_hidden()
-                    .border_color(border)
-                    .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))));
-                if let (false, Some(Preview::Image(picture)), Some(path)) =
-                    (broken, self.preview(file), &file.path)
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                if let (false, Some((picture, image)), Some(path)) =
+                    (broken, self.files.card_image(file), &file.path)
                 {
-                    let at = image_box(area, edge_width(zoom, changed.is_some()), *picture);
+                    // Drawn by hand, the card has no border to keep clear.
+                    let inside = if sketch.is_some() { 0. } else { width(zoom) };
+                    let at = image_box(area, inside, picture);
+                    // An animation by its view, or its first frame when it has none.
+                    let played = self.files.card_frames(file).map(|frames| {
+                        let key = Key {
+                            card: card.index,
+                            frames: frames.id.0,
+                            nth: 0,
+                        };
+                        (self.players.view(key))
+                            .unwrap_or_else(|| img(frames.clone()).size_full().into_any_element())
+                    });
                     return frame
-                        .child(self.image(path, *picture, at, p))
+                        .child(self.image(path, picture, image, played, at, p))
+                        .children(outline)
                         .into_any_element();
                 }
                 frame
-                    .child(render::scaled(
-                        ctx.zoom,
-                        div()
-                            .size_full()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_size(ctx.size(1.))
-                            .line_height(ctx.line_height(render::LINE))
-                            .children(self.file_body(ctx, card, file, broken, p)),
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, broken),
                     ))
-                    .on_click(ctx.cx.listener(|this, _: &ClickEvent, _, _| {
-                        // A link of the preview is not followed: the card opens its file.
-                        this.clicked_link = None;
-                    }))
+                    // The press opened the file, unless it fell on a link with Ctrl held.
+                    .on_click(ctx.cx.listener(Self::click_markdown))
+                    .children(outline)
                     .into_any_element()
             }
-            CardKind::Link => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .p(px(16. * zoom))
-                .flex()
-                .flex_col()
-                .gap(px(8. * zoom))
-                .text_size(ctx.size(1.))
-                .line_height(ctx.line_height(render::LINE))
+            CardKind::Link | CardKind::Other => {
+                let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
+                let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
+                frame
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
+                    ))
+                    .children(outline)
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// What a card shows inside its body ([`card_body`]), the one way the board draws a card's
+    /// text, at every detail but the rectangles, on the board as on a canvas embedded in a page:
+    /// `whole`, a text card's Markdown and a file card's name and preview; else a text card's
+    /// summary ([`summary`]) and a file card's name. A link card shows its site and address, a
+    /// node of a type the board does not know its type's name. Where it is not whole, below a
+    /// legible size, soft lines stand for its words. `broken`: a file card whose file is not
+    /// there.
+    fn body_of(&self, ctx: &Ctx<Self>, card: &Card, whole: bool, broken: bool) -> Div {
+        let (body, p) = (div(), ctx.theme);
+        let ink = if broken { p.fail } else { p.text };
+        let legible = whole || f32::from(ctx.size(1.)) >= canvas_text::LEGIBLE;
+        match &card.kind {
+            CardKind::Text(doc) if whole => self.card_text(ctx, card, doc, body),
+            CardKind::Text(_) => body.child(summary(ctx, card.area, &card.title, card.level, ink)),
+            _ if !legible => body.child(soft(ctx, card.area, &card.title, None, ink)),
+            CardKind::File(file) if whole => {
+                body.children(self.file_body(ctx, card, file, broken, p))
+            }
+            CardKind::File(file) => body.child(self.file_name(ctx, card, file, broken, p)),
+            CardKind::Link => body
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6. * zoom))
+                        .gap_2()
                         .text_size(ctx.size(0.85))
                         .text_color(p.mute)
                         .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
                         .child(link_host(&card.title)),
                 )
-                .child(div().text_color(ctx.link).child(card.title.clone()))
-                .into_any_element(),
-            CardKind::Other => frame
-                .overflow_hidden()
-                .border_color(border)
-                .bg(background(color.map_or(p.card, |c| mix(p.card, c, 0.1))))
-                .p(px(16. * zoom))
-                .text_size(ctx.size(1.))
-                .text_color(p.mute)
-                .child(card.title.clone())
-                .into_any_element(),
+                .child(div().text_color(ctx.link).child(card.title.clone())),
+            CardKind::Group | CardKind::Other => body.text_color(p.mute).child(card.title.clone()),
+        }
+    }
+
+    /// A click on a card's Markdown, a text card's or a file card's preview: the link or image
+    /// it fell on followed with Ctrl held ([`followed`]); a plain click on one follows nothing,
+    /// the press having selected the card.
+    fn click_markdown(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = followed(self.clicked_link.take(), event.modifiers()) {
+            self.follow(&link, window, cx);
         }
     }
 
@@ -1290,30 +2200,7 @@ impl CanvasView {
             }
             _ => None,
         };
-        let missing_heading = section.as_ref().is_some_and(|(_, s)| s.missing);
-        let kind = file.path.as_deref().map_or(Icon::File, formats::file_icon);
-        let ink = if broken { p.fail } else { p.mute };
-        let name = match (broken, missing_heading) {
-            (true, _) => format!("{}: not found", card.title),
-            (false, true) => format!("{}: no such heading, all of it shown", card.title),
-            _ => card.title.clone(),
-        };
-        let mut out = vec![
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(ctx.size(0.85))
-                .text_color(ink)
-                .when(missing_heading && !broken, |d| d.text_color(p.wait))
-                .child(
-                    icon(if broken { Icon::Warning } else { kind })
-                        .size(ctx.size(0.9))
-                        .text_color(ink),
-                )
-                .child(name)
-                .into_any_element(),
-        ];
+        let mut out = vec![self.file_name(ctx, card, file, broken, p)];
         let said = |text: String| div().text_color(p.mute).child(text).into_any_element();
         match (preview, section) {
             (_, Some((doc, section))) => out.extend(
@@ -1328,111 +2215,170 @@ impl CanvasView {
             (None, _) if file.path.is_none() => out.push(said("This card names no file.".into())),
             (Some(Preview::Folder), _) => out.push(said("A folder, not a file.".into())),
             (Some(Preview::Unread(why)), _) => out.push(said(why.clone())),
-            (Some(Preview::Other | Preview::Markdown(_) | Preview::Image(_)), _) | (None, _) => {}
+            (Some(Preview::Other | Preview::Markdown(_) | Preview::Image(..)), _) | (None, _) => {}
         }
         out
     }
 
-    /// A card as a coloured box and its title, at a fixed size on screen; in red when it is a
-    /// file card whose file is not there (`broken`); an `image` as a tinted box alone.
+    /// A file card's first line, at every detail but the rectangles: its file's name, and why it
+    /// shows nothing more when its file is not there or has no such heading.
+    fn file_name(
+        &self,
+        ctx: &Ctx<Self>,
+        card: &Card,
+        file: &FileCard,
+        broken: bool,
+        p: &Palette,
+    ) -> AnyElement {
+        let missing_heading = match self.preview(file) {
+            Some(Preview::Markdown(doc)) => {
+                canvas_files::section(doc, file.subpath.as_deref()).missing
+            }
+            _ => false,
+        };
+        let kind = file.path.as_deref().map_or(Icon::File, formats::file_icon);
+        let ink = if broken { p.fail } else { p.mute };
+        let name = match (broken, missing_heading) {
+            (true, _) => format!("{}: not found", card.title),
+            (false, true) => format!("{}: no such heading, all of it shown", card.title),
+            _ => card.title.clone(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(ctx.size(0.85))
+            .text_color(ink)
+            .when(missing_heading && !broken, |d| d.text_color(p.wait))
+            .child(
+                icon(if broken { Icon::Warning } else { kind })
+                    .size(ctx.size(0.9))
+                    .text_color(ink),
+            )
+            .child(name)
+            .into_any_element()
+    }
+
+    /// A card as a coloured box and its summary ([`CanvasView::body_of`]), its text at the
+    /// board's scale as at the full detail; in red when it is a file card whose file is not
+    /// there; an image as a tinted box alone. A group with its label at `label` from its top.
     fn light_card(
+        &self,
+        ctx: &Ctx<Self>,
         card: &Card,
         camera: Camera,
         p: &Palette,
-        changes: &OnBoard,
-        broken: bool,
-        image: bool,
+        label: Option<f32>,
     ) -> AnyElement {
+        let (broken, image) = (self.broken(card), self.is_image(card));
+        let changes = &self.changes;
         let (area, shown) = changes.risen(&card.id, camera.on_screen(card.area));
         let color = card.tint.map(|t| tint(p, t));
         let changed = changes.changes().and_then(|c| c.card_colors(&card.id, p));
+        // As wide on screen as at the full detail.
+        let width = |zoom: f32| edge_width(zoom, changed.is_some());
+        let line = |zoom: f32| match card.kind {
+            CardKind::Group => GROUP_LINE,
+            _ => width(zoom),
+        };
+        let sketch = (self.by_hand(card.style))
+            .then(|| CardSketch::new(&card.id, card.area, camera.zoom, line, false));
+        let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
-            return group(card, area, color, px(TITLE), None, p);
+            let label = (ctx.size(1.), label);
+            return group(
+                card,
+                area,
+                color,
+                label,
+                camera.zoom,
+                None,
+                sketch,
+                self.line,
+                p,
+            );
         }
-        placed(div().id(("card", card.index)), area)
-            .opacity(shown)
-            .overflow_hidden()
-            .rounded(px(4.))
-            .border(px(if changed.is_some() { 2. } else { 1. }))
-            .border_color(changed.map_or(
+        let look = Look {
+            border: changed.map_or(
                 if broken {
                     p.fail
                 } else {
-                    color.unwrap_or(p.line2)
+                    color.unwrap_or(self.line)
                 },
                 |(border, _)| border,
-            ))
-            .bg(changed
+            ),
+            fill: changed
                 .and_then(|(_, bg)| bg)
                 .unwrap_or(match (image, color) {
                     (true, None) => image_tint(p),
                     (true, Some(c)) => mix(p.card, c, 0.45),
                     (false, None) => p.card2,
                     (false, Some(c)) => mix(p.card, c, 0.3),
-                }))
-            .p(px(6.))
-            .text_size(px(TITLE))
-            .line_height(px(TITLE * 1.3))
+                }),
+            width: width(camera.zoom),
+            radius: corner(card, camera.zoom),
+        };
+        let frame = placed(div().id(("card", card.index)), area)
+            .opacity(shown)
+            .overflow_hidden();
+        let (frame, outline) = dressed(frame, look, sketch);
+        let text = (!image).then(|| self.body_of(ctx, card, false, broken));
+        frame
             .text_color(if broken { p.fail } else { p.text })
-            .when(!image, |d| d.child(card.title.clone()))
+            .children(text.map(|text| card_body(ctx, card.area, text)))
+            .children(outline)
             .into_any_element()
     }
 
-    /// Every card as a rectangle, in one element; outlined in red when it is `broken`, an
-    /// `image` tinted as in the light version.
-    fn rects(
-        cards: &[&Card],
-        camera: Camera,
-        p: &Palette,
-        changes: Option<&BoardChanges>,
-        broken: impl Fn(&Card) -> bool,
-        image: impl Fn(&Card) -> bool,
-    ) -> AnyElement {
-        let quads: Vec<(Area, Hsla, Hsla)> = cards
+    /// Every card as a rectangle, in one element; outlined in red when it is broken, an image
+    /// tinted as in the light version; drawn by hand when its style says so.
+    fn rects(&self, cards: &[&Card], camera: Camera, p: &Palette) -> AnyElement {
+        let changes = self.changes.changes();
+        let zoom = camera.zoom;
+        let quads: Vec<(Area, Look, Option<CardSketch>)> = cards
             .iter()
             .map(|card| {
-                let color = card.tint.map(|t| tint(p, t));
-                let area = camera.on_screen(card.area);
-                if let Some((border, bg)) = changes.and_then(|c| c.card_colors(&card.id, p)) {
-                    return (area, bg.unwrap_or(p.card2), border);
-                }
-                match card.kind {
-                    CardKind::Group => (
-                        area,
-                        color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
-                        color.map_or(p.line2, |c| c.opacity(0.6)),
-                    ),
-                    _ if broken(card) => {
-                        (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
-                    }
-                    _ if image(card) => (
-                        area,
-                        color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
-                        color.unwrap_or(p.line2),
-                    ),
-                    _ => (
-                        area,
-                        color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
-                        color.unwrap_or(p.line2),
-                    ),
-                }
+                let sketch = (self.by_hand(card.style))
+                    .then(|| CardSketch::new(&card.id, card.area, zoom, |_| 1., false));
+                let (area, fill, border) = self.rect(card, camera, p, changes);
+                // Outlined and rounded as at every other detail.
+                let changed = changes.and_then(|c| c.card_colors(&card.id, p)).is_some();
+                let width = match card.kind {
+                    CardKind::Group => GROUP_LINE,
+                    _ => edge_width(zoom, changed),
+                };
+                let radius = corner(card, zoom);
+                let look = Look {
+                    border,
+                    fill,
+                    width,
+                    radius,
+                };
+                (area, look, sketch)
             })
             .collect();
+        let sketches = self.sketches.clone();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                for (area, background, border) in quads {
+                for (area, look, sketch) in quads {
+                    let origin = bounds.origin + point(px(area.x), px(area.y));
+                    if let Some(sketch) = sketch {
+                        sketch.paint(&sketches, Part::Fill, origin, look.fill, window);
+                        sketch.paint(&sketches, Part::Stroke, origin, look.border, window);
+                        continue;
+                    }
                     let at = Bounds::new(
-                        bounds.origin + point(px(area.x), px(area.y)),
+                        origin,
                         size(px(area.width.max(1.)), px(area.height.max(1.))),
                     );
                     window.paint_quad(quad(
                         at,
-                        px(2.),
-                        background,
-                        px(1.),
-                        border,
+                        px(look.radius),
+                        look.fill,
+                        px(look.width),
+                        look.border,
                         BorderStyle::Solid,
                     ));
                 }
@@ -1442,21 +2388,109 @@ impl CanvasView {
         .size_full()
         .into_any_element()
     }
+
+    /// A card as a rectangle: where it is on screen, its background and its border.
+    fn rect(
+        &self,
+        card: &Card,
+        camera: Camera,
+        p: &Palette,
+        changes: Option<&BoardChanges>,
+    ) -> (Area, Hsla, Hsla) {
+        let color = card.tint.map(|t| tint(p, t));
+        let area = camera.on_screen(card.area);
+        if let Some((border, bg)) = changes.and_then(|c| c.card_colors(&card.id, p)) {
+            return (area, bg.unwrap_or(p.card2), border);
+        }
+        match card.kind {
+            CardKind::Group => (
+                area,
+                color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
+                color.map_or(self.line, |c| c.opacity(0.6)),
+            ),
+            _ if self.broken(card) => {
+                (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
+            }
+            _ if self.is_image(card) => (
+                area,
+                color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
+                color.unwrap_or(self.line),
+            ),
+            _ => (
+                area,
+                color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
+                color.unwrap_or(self.line),
+            ),
+        }
+    }
+
+    /// Whether what chooses `own` style, or none, is drawn by hand.
+    fn by_hand(&self, own: Option<Style>) -> bool {
+        own.unwrap_or(self.style) == Style::Draw
+    }
+
+    /// The light of the cards among `shown` an outside write just added or changed, fading out
+    /// (lit all along when `still`), whatever the change marks: a border standing out of each,
+    /// a card but a group tinted inside it.
+    fn fresh_layer(
+        &self,
+        shown: &[&Card],
+        camera: Camera,
+        now: Instant,
+        still: bool,
+        p: &Palette,
+    ) -> Option<AnyElement> {
+        let lit: Vec<(Area, f32, bool)> = shown
+            .iter()
+            .filter_map(|card| {
+                let glow = self.changes.glow(&card.id, now, still)?;
+                let group = matches!(card.kind, CardKind::Group);
+                Some((camera.on_screen(card.area), glow, group))
+            })
+            .collect();
+        if lit.is_empty() {
+            return None;
+        }
+        let (ink, zoom) = (p.wait, camera.zoom);
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                for (area, glow, group) in lit {
+                    let at = Bounds::new(
+                        bounds.origin + point(px(area.x - HALO), px(area.y - HALO)),
+                        size(px(area.width + 2. * HALO), px(area.height + 2. * HALO)),
+                    );
+                    let fill = if group {
+                        ink.opacity(0.)
+                    } else {
+                        ink.opacity(0.14 * glow)
+                    };
+                    window.paint_quad(quad(
+                        at,
+                        px(CARD_RADIUS * zoom + HALO),
+                        fill,
+                        px(HALO),
+                        ink.opacity(glow),
+                        BorderStyle::Solid,
+                    ));
+                }
+            },
+        );
+        Some(layer.absolute().size_full().into_any_element())
+    }
 }
 
 /// The selection, and what is done to the cards: pressed, dragged, let go, keys, writes.
 impl CanvasView {
-    /// How high a group's label stands above it on screen, at the detail drawn.
+    /// How high a group's label stands above it on screen, at the detail drawn: its line at the
+    /// board's scale, none where labels are not drawn.
     fn label_line(&self, camera: Camera, cx: &App) -> f32 {
-        let size = match Detail::at(camera.zoom, self.gesturing) {
-            Detail::Full => {
-                let font = cx.global::<Config>().font_size;
-                TITLE.max(font * camera.text_zoom(font))
-            }
-            Detail::Light => TITLE,
-            Detail::Rects => return 0.,
-        };
-        size * 1.4
+        let font = cx.global::<Config>().font_size;
+        match Detail::at(camera.zoom, self.gesturing) {
+            Detail::Rects => 0.,
+            _ if !canvas_text::legible(font, camera.zoom) => 0.,
+            _ => canvas_text::LABEL_LINE * font * camera.text_zoom(font),
+        }
     }
 
     /// A press, Space not held: an edge starts from a side's handle, a handle or cards are held,
@@ -1485,15 +2519,46 @@ impl CanvasView {
             cx.notify();
             return false;
         }
-        // Found only where no card is: on empty space or a group's background.
+        let hit = hit(&self.file.cards, camera, label, self.edits.alone(), x, y);
+        // Drawn above the cards and their captions: a press near a stroke's line takes it, as one
+        // on a card would.
+        if let Some(id) = self.stroke_at(camera, &hit, x, y) {
+            let edits = &mut self.edits;
+            edits.edge = None;
+            if shift {
+                match edits.selected.iter().position(|s| *s == id) {
+                    Some(index) => {
+                        edits.selected.remove(index);
+                        cx.notify();
+                        return false;
+                    }
+                    None => edits.selected.push(id.clone()),
+                }
+            } else if edits.selected.contains(&id) {
+                // A drag moves the whole selection; a click selects this stroke alone.
+                edits.click = Some(Click {
+                    at,
+                    pick: Pick::Only(id.clone()),
+                });
+            } else {
+                edits.selected = vec![id.clone()];
+            }
+            self.hold_selection(at, &id);
+            cx.notify();
+            return false;
+        }
+        // Found only where no card nor caption is: on empty space or a group's background, as
+        // the hover finds it.
         if let Some(id) = self.edge_id_under(at, cx) {
             self.edits.selected.clear();
             self.edits.edge = Some(id);
             cx.notify();
             return false;
         }
+        // A caption is its card's: pressed, it selects or holds that card as the card would.
+        let caption = self.caption_under(at);
         let edits = &mut self.edits;
-        let hit = hit(&self.file.cards, camera, label, edits.alone(), x, y);
+        let hit = with_caption(hit, caption);
         if matches!(hit, Hit::Card(_) | Hit::Handle(..)) {
             edits.edge = None;
         }
@@ -1504,12 +2569,13 @@ impl CanvasView {
         match hit {
             Hit::Handle(id, corner) => {
                 if let Some(card) = self.file.cards.iter().find(|card| card.id == id) {
+                    let start = self.glides.get(&id).map_or(card.area, |glide| glide.to);
                     edits.held = Some(Held::Resizing {
                         from: at,
                         id,
-                        start: card.area,
+                        start,
                         corner,
-                        now: card.area,
+                        now: start,
                         going: false,
                     });
                 }
@@ -1522,26 +2588,26 @@ impl CanvasView {
                         cx.notify();
                         return false;
                     }
-                    edits.selected.push(id);
+                    edits.selected.push(id.clone());
                 } else if edits.selected.contains(&id) {
                     // A drag moves the whole selection; a click selects this card alone.
                     edits.click = Some(Click {
                         at,
-                        pick: Pick::Only(id),
+                        pick: Pick::Only(id.clone()),
                     });
                 } else {
-                    edits.selected = vec![id];
+                    edits.selected = vec![id.clone()];
                 }
-                self.hold_selection(at);
+                self.hold_selection(at, &id);
                 cx.notify();
                 false
             }
             Hit::Group(id) if !shift && edits.selected.contains(&id) => {
                 edits.click = Some(Click {
                     at,
-                    pick: Pick::Only(id),
+                    pick: Pick::Only(id.clone()),
                 });
-                self.hold_selection(at);
+                self.hold_selection(at, &id);
                 false
             }
             Hit::Group(id) => {
@@ -1558,20 +2624,157 @@ impl CanvasView {
         }
     }
 
-    /// The selection held, with what its groups hold.
-    fn hold_selection(&mut self, at: Point<Pixels>) {
-        let start = carried(&self.file.cards, &self.edits.selected);
-        self.edits.held = (!start.is_empty()).then_some(Held::Moving {
+    /// The stroke a press at the board's point (`x`, `y`) takes, near its line: none on a handle
+    /// of the card selected (`hit`), drawn above the strokes.
+    fn stroke_at(&self, camera: Camera, hit: &Hit, x: f32, y: f32) -> Option<String> {
+        if matches!(hit, Hit::Handle(..)) {
+            return None;
+        }
+        let (on_x, on_y) = camera.to_canvas(x, y);
+        canvas_pen::ink_at(&self.file.strokes, on_x, on_y, HOVER / camera.zoom)
+            .map(|ink| ink.id.clone())
+    }
+
+    /// The selection held by the card `pressed`, with what its groups hold, from where they are
+    /// going if they slide.
+    fn hold_selection(&mut self, at: Point<Pixels>, pressed: &str) {
+        let start = self.settled();
+        let strokes = self.held_strokes();
+        let stroke = strokes.iter().find(|(id, _)| id == pressed);
+        let anchor = match stroke {
+            Some((_, (x, y))) => (*x as f32, *y as f32),
+            None => start
+                .iter()
+                .find(|(id, _)| id == pressed)
+                .or(start.first())
+                .map_or((0., 0.), |(_, area)| (area.x, area.y)),
+        };
+        let any = !start.is_empty() || !strokes.is_empty();
+        self.edits.held = any.then_some(Held::Moving {
             from: at,
             start,
+            strokes,
+            anchor,
             by: (0., 0.),
             going: false,
+        });
+    }
+
+    /// The strokes selected, each from its place as the canvas being edited has it.
+    fn held_strokes(&self) -> Vec<(String, (f64, f64))> {
+        let disk = self.file.canvas.clone();
+        let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
+        self.edits
+            .selected
+            .iter()
+            .filter_map(|id| Some((id.clone(), canvas.stroke(id)?.place()?)))
+            .collect()
+    }
+
+    /// Whether what is moved now snaps to the grid: there is one, and Alt is not held.
+    fn snaps(&self, cx: &App) -> bool {
+        !self.free && cx.global::<Config>().canvas_grid != Grid::None
+    }
+
+    /// Alt pressed or let go: what the pointer holds goes on or off the grid where it is.
+    pub fn hold_alt(&mut self, alt: bool, cx: &mut Context<Self>) {
+        if self.free == alt {
+            return;
+        }
+        self.free = alt;
+        if self.edits.held.is_some()
+            && let Some(at) = self.pointer
+        {
+            self.drag_held(at, cx);
+        }
+    }
+
+    /// The cards the selection carries, each where it is going: a card sliding is taken where
+    /// its slide ends, and a group holds what lies inside it there, not where it is drawn now.
+    fn settled(&self) -> Vec<(String, Area)> {
+        carried_at(&self.file.cards, &self.edits.selected, |card| {
+            self.glides
+                .get(&card.id)
+                .map_or(card.area, |glide| glide.to)
+        })
+    }
+
+    /// Where the cards `ids` are drawn now.
+    fn drawn_at(&self, ids: &[String]) -> Vec<(String, Area)> {
+        self.file
+            .cards
+            .iter()
+            .filter(|card| !card.id.is_empty() && ids.contains(&card.id))
+            .map(|card| (card.id.clone(), card.area))
+            .collect()
+    }
+
+    /// The cards that were drawn at `shown` slide from there to where the board has them now; a
+    /// card already sliding there goes on. Without motion, they are there at once.
+    fn glide(&mut self, shown: &[(String, Area)], cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let reduce = cx.reduce_motion();
+        for (id, from) in shown {
+            let Some(to) = self.file.cards.iter().find(|card| card.id == *id) else {
+                continue;
+            };
+            let to = to.area;
+            if self.glides.get(id).is_some_and(|glide| glide.to == to) {
+                continue;
+            }
+            if reduce || *from == to {
+                self.glides.remove(id);
+                continue;
+            }
+            let mut gone = Motion::settled(0.);
+            gone.play(0., 1., Duration::ZERO, GLIDE, now, false);
+            let glide = Glide {
+                from: *from,
+                to,
+                gone,
+            };
+            self.glides.insert(id.clone(), glide);
+        }
+        self.slide(now);
+        cx.notify();
+    }
+
+    /// The cards sliding put where they are at `now`, those arrived let go. Whether any still
+    /// slides, and the board is drawn again.
+    fn slide(&mut self, now: Instant) -> bool {
+        if self.glides.is_empty() {
+            return false;
+        }
+        let glides = &self.glides;
+        let file = Arc::make_mut(&mut self.file);
+        for card in &mut file.cards {
+            if let Some(glide) = glides.get(&card.id) {
+                card.area = glide.at(now);
+            }
+        }
+        self.glides.retain(|_, glide| glide.gone.is_running(now));
+        self.relay_edges();
+        !self.glides.is_empty()
+    }
+
+    /// The slides whose card is no longer going where they take it let go: the canvas moved it
+    /// meanwhile.
+    fn keep_glides(&mut self) {
+        let cards = &self.file.cards;
+        self.glides.retain(|id, glide| {
+            cards
+                .iter()
+                .any(|card| card.id == *id && card.area == glide.to)
         });
     }
 
     /// The pointer moved while pressed: past [`SLOP`], no more a click, and what it holds goes
     /// with it.
     fn drag_held(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let snaps = self.snaps(cx);
+        if self.edits.held.is_some() {
+            self.pointer = Some(position);
+        }
         let edits = &mut self.edits;
         if let Some(click) = &edits.click
             && far(position - click.at)
@@ -1581,13 +2784,28 @@ impl CanvasView {
         let Some(camera) = self.camera else {
             return;
         };
+        if let Some(Held::Drawing(drawing)) = &mut edits.held {
+            if let Some(bounds) = self.bounds {
+                let (x, y) = local(position, bounds);
+                let (x, y) = camera.to_canvas(x, y);
+                drawing.to(x, y);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(Held::Framing { from, at, going }) = &mut edits.held {
+            *at = position;
+            *going = *going || far(position - *from);
+            cx.notify();
+            return;
+        }
         let (from, going) = match &mut edits.held {
             Some(
                 Held::Moving { from, going, .. }
                 | Held::Resizing { from, going, .. }
                 | Held::Linking { from, going, .. },
             ) => (*from, going),
-            None => return,
+            Some(Held::Drawing(_) | Held::Framing { .. }) | None => return,
         };
         let delta = position - from;
         if !*going && !far(delta) {
@@ -1598,15 +2816,39 @@ impl CanvasView {
             f32::from(delta.x) / camera.zoom,
             f32::from(delta.y) / camera.zoom,
         );
-        match &mut edits.held {
-            Some(Held::Moving { by, .. }) => *by = (dx, dy),
+        let ids: Vec<String> = match &mut edits.held {
+            Some(Held::Moving {
+                by, anchor, start, ..
+            }) => {
+                *by = dragged_by(*anchor, dx, dy, snaps);
+                start.iter().map(|(id, _)| id.clone()).collect()
+            }
             Some(Held::Resizing {
-                start, corner, now, ..
-            }) => *now = resized(*start, *corner, dx, dy),
-            Some(Held::Linking { at, .. }) => *at = position,
-            None => {}
-        }
+                id,
+                start,
+                corner,
+                now,
+                ..
+            }) => {
+                *now = resized(*start, *corner, dx, dy, snaps);
+                vec![id.clone()]
+            }
+            Some(Held::Linking { at, .. }) => {
+                *at = position;
+                Vec::new()
+            }
+            Some(Held::Drawing(_) | Held::Framing { .. }) | None => Vec::new(),
+        };
+        let shown = self.drawn_at(&ids);
         self.show_held();
+        if snaps {
+            // From step to step of the grid, the cards slide rather than jump.
+            self.glide(&shown, cx);
+        } else {
+            for id in &ids {
+                self.glides.remove(id);
+            }
+        }
         cx.notify();
     }
 
@@ -1627,7 +2869,7 @@ impl CanvasView {
             edits.edge = None;
             cx.notify();
         }
-        let to: Vec<(String, Area)> = match edits.held.take() {
+        let (to, strokes): (Vec<(String, Area)>, Places) = match edits.held.take() {
             Some(Held::Linking {
                 id,
                 side,
@@ -1635,27 +2877,63 @@ impl CanvasView {
                 going: true,
                 ..
             }) => {
-                self.link(&id, side, at, cx);
+                if self.link(&id, side, at, cx) {
+                    self.made(cx);
+                }
+                return;
+            }
+            Some(Held::Framing {
+                from,
+                at,
+                going: true,
+            }) => {
+                self.frame_group(from, at, cx);
+                return;
+            }
+            Some(Held::Drawing(drawing)) => {
+                let color = self.pen.color;
+                let drawn = self.edit(
+                    |canvas| {
+                        let stroke = drawing.stroke(canvas, color);
+                        stroke.map(Op::add_stroke).into_iter().collect()
+                    },
+                    cx,
+                );
+                if drawn {
+                    self.save(cx);
+                }
                 return;
             }
             Some(Held::Moving {
                 start,
+                strokes,
                 by,
                 going: true,
                 ..
-            }) => start
-                .into_iter()
-                .map(|(id, area)| (id, moved(area, by.0, by.1)))
-                .collect(),
+            }) => (
+                start
+                    .into_iter()
+                    .map(|(id, area)| (id, moved(area, by.0, by.1)))
+                    .collect(),
+                strokes
+                    .into_iter()
+                    .map(|(id, place)| (id, stroke_moved(place, by)))
+                    .collect(),
+            ),
             Some(Held::Resizing {
                 id,
                 now,
                 going: true,
                 ..
-            }) => vec![(id, now)],
+            }) => (vec![(id, now)], Vec::new()),
             _ => return,
         };
-        if self.edit(|canvas| placing(canvas, &to), cx) {
+        let placed = |canvas: &Canvas| {
+            let mut ops = placing(canvas, &to);
+            ops.extend(stroke_placing(canvas, &strokes));
+            ops
+        };
+        if self.edit(placed, cx) {
             self.save(cx);
         }
     }
@@ -1666,7 +2944,18 @@ impl CanvasView {
                 Corner::TopLeft | Corner::BottomRight => CursorStyle::ResizeUpLeftDownRight,
                 Corner::TopRight | Corner::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
             }),
-            Some(Held::Linking { .. }) => Some(CursorStyle::Crosshair),
+            Some(Held::Linking { .. } | Held::Drawing(_) | Held::Framing { .. }) => {
+                Some(CursorStyle::Crosshair)
+            }
+            // The pen's, or a tool's that makes something: where it will start.
+            _ if !self.space
+                && matches!(
+                    self.tools.chosen(),
+                    Tool::Pen | Tool::Link | Tool::Text | Tool::Group
+                ) =>
+            {
+                Some(CursorStyle::Crosshair)
+            }
             _ => None,
         }
     }
@@ -1680,12 +2969,18 @@ impl CanvasView {
         }
         // The theme's accent, or its blue when the accent is grey: as links are.
         let accent = crate::kit::link(p);
-        let outlines: Vec<Area> = self
+        // A stroke's ring as round as it always was; a card's as its corners are.
+        let strokes = (self.file.strokes.iter())
+            .filter(|ink| !ink.id.is_empty() && selected.contains(&ink.id))
+            .map(|ink| (ink.area(), 2.));
+        let outlines: Vec<(Area, f32)> = self
             .file
             .cards
             .iter()
             .filter(|card| selected.contains(&card.id))
-            .map(|card| camera.on_screen(card.area))
+            .map(|card| (card.area, corner(card, camera.zoom)))
+            .chain(strokes)
+            .map(|(area, radius)| (camera.on_screen(area), radius))
             .collect();
         let handles: Vec<Area> = self
             .edits
@@ -1705,16 +3000,17 @@ impl CanvasView {
                         size(px(area.width), px(area.height)),
                     )
                 };
-                for area in outlines {
+                for (area, radius) in outlines {
                     let around = Area {
                         x: area.x - 2.,
                         y: area.y - 2.,
                         width: area.width + 4.,
                         height: area.height + 4.,
                     };
+                    // Two pixels out of the card: its corners' radius two more.
                     window.paint_quad(quad(
                         at(around),
-                        px(4.),
+                        px(radius + 2.),
                         clear,
                         px(2.),
                         accent,
@@ -1738,24 +3034,60 @@ impl CanvasView {
         Some(element.into_any_element())
     }
 
-    /// An arrow: the selection nudged by (`dx`, `dy`), written once the keys rest; with nothing
-    /// selected, the board pans a line.
-    fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+    /// An arrow, toward (`dx`, `dy`), each -1, 0 or 1: the selection nudged, written once the
+    /// keys rest; with nothing selected, the board pans a line. On the grid, unless `free`, the
+    /// first card selected goes to the next line of the grid that way, or five lines further
+    /// when `far`; off it, by [`NUDGE`] or [`NUDGE_FAR`]. The cards slide there.
+    fn nudge(&mut self, dx: i32, dy: i32, far: bool, free: bool, cx: &mut Context<Self>) {
         if self.edits.selected.is_empty() {
-            let pan = |d: f32| if d == 0. { 0. } else { -d.signum() * PAN_LINE };
+            let pan = |d: i32| -(d.signum() as f32) * PAN_LINE;
             self.pan_by(pan(dx), pan(dy), cx);
             return;
         }
         if self.edits.held.is_some() {
             return;
         }
-        let to: Vec<(String, Area)> = carried(&self.file.cards, &self.edits.selected)
+        let held = self.settled();
+        let strokes = self.held_strokes();
+        let first = self.edits.selected[0].as_str();
+        // A stroke goes on the grid by its place, as a card by its corner.
+        let place = |(_, (x, y)): &(String, (f64, f64))| Area {
+            x: *x as f32,
+            y: *y as f32,
+            width: 0.,
+            height: 0.,
+        };
+        let Some(anchor) = held
+            .iter()
+            .find(|(id, _)| id == first)
+            .map(|(_, area)| *area)
+            .or_else(|| strokes.iter().find(|(id, _)| id == first).map(place))
+            .or_else(|| held.first().map(|(_, area)| *area))
+            .or_else(|| strokes.first().map(place))
+        else {
+            return;
+        };
+        let snaps = !free && cx.global::<Config>().canvas_grid != Grid::None;
+        let (dx, dy) = nudged(anchor, dx, dy, far, snaps);
+        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        let shown = self.drawn_at(&ids);
+        let to: Vec<(String, Area)> = held
             .into_iter()
             .map(|(id, area)| (id, moved(area, dx, dy)))
             .collect();
-        if self.edit(|canvas| placing(canvas, &to), cx) {
+        let strokes: Vec<(String, (f64, f64))> = strokes
+            .into_iter()
+            .map(|(id, place)| (id, stroke_moved(place, (dx, dy))))
+            .collect();
+        let placed = |canvas: &Canvas| {
+            let mut ops = placing(canvas, &to);
+            ops.extend(stroke_placing(canvas, &strokes));
+            ops
+        };
+        if self.edit(placed, cx) {
             self.save_later(NUDGE_REST, cx);
         }
+        self.glide(&shown, cx);
     }
 
     /// `Delete`: the edge selected deleted, or the cards selected with their edges; written.
@@ -1799,20 +3131,43 @@ impl CanvasView {
         }
     }
 
+    /// `w` or `Shift-w`: the cards or the edge selected styled as [`press_style`] does, written.
+    fn style_selection(&mut self, what: Restyle, cx: &mut Context<Self>) {
+        if self.edits.held.is_some() {
+            return;
+        }
+        if self.edits.selected.is_empty() && self.edits.edge.is_none() {
+            return;
+        }
+        self.open_board(cx);
+        let configured = self.style;
+        let edits = &mut self.edits;
+        let done = match &mut edits.board {
+            Some(board) => press_style(
+                board,
+                &edits.selected,
+                edits.edge.as_deref(),
+                configured,
+                what,
+            ),
+            None => false,
+        };
+        self.show_board();
+        cx.notify();
+        if done {
+            self.save(cx);
+        }
+    }
+
     /// Does the operations `make` makes against the canvas being edited, as one action. False
     /// when there were none.
     fn edit(&mut self, make: impl FnOnce(&Canvas) -> Vec<Op>, cx: &mut Context<Self>) -> bool {
         self.open_board(cx);
         let mut done = false;
         if let Some(board) = &mut self.edits.board {
-            let mut ops = make(board.canvas());
+            let ops = make(board.canvas());
             done = !ops.is_empty();
-            // One operation alone may join the one before it: nudges one after the other.
-            match ops.len() {
-                0 => {}
-                1 => board.edit(ops.remove(0)),
-                _ => board.edit_all(ops),
-            }
+            act(board, ops, true);
         }
         self.show_board();
         cx.notify();
@@ -1834,30 +3189,38 @@ impl CanvasView {
         }
     }
 
-    /// The file read again: what is not written yet replayed on it.
-    fn read_again(&mut self, cx: &mut Context<Self>) {
+    /// The file read again, where it was `read` before: what is not written yet replayed on it.
+    /// What the board showed before and shows now, for [`canvas_changes::fresh`].
+    fn read_again(&mut self, read: Arc<Canvas>, cx: &mut Context<Self>) -> (Replayed, Replayed) {
+        let disk = Arc::clone(&self.file.canvas);
         let Some(board) = &mut self.edits.board else {
             self.show_held();
-            return;
+            return (Replayed::read(read), Replayed::read(disk));
         };
-        board.refreshed((*self.file.canvas).clone());
+        let shown = read_into(board, read, disk);
         self.show_board();
         self.show_texts(cx);
         self.sync_typing(cx);
         if std::mem::take(&mut self.edits.stalled) {
             self.save(cx);
         }
+        shown
     }
 
     /// The cards where the canvas being edited has them (the file's, before any edit), those it
-    /// no longer has left out; the cards held where the pointer has them.
+    /// no longer has left out, with their captions; the cards held where the pointer has them.
     fn show_board(&mut self) {
         let disk = self.file.canvas.clone();
         let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
         let mut areas: HashMap<&str, Area> = HashMap::new();
+        let mut captions: HashMap<&str, &str> = HashMap::new();
         for node in canvas.nodes() {
             if let (Some(id), Some(area)) = (node.id(), node.rect().and_then(board_area)) {
                 areas.entry(id).or_insert(area);
+            }
+            let caption = node.caption().filter(|_| canvas_caption::takes(node));
+            if let (Some(id), Some(caption)) = (node.id(), caption) {
+                captions.entry(id).or_insert(caption);
             }
         }
         let changes: Vec<(usize, Option<Area>)> = self
@@ -1888,7 +3251,31 @@ impl CanvasView {
                 !gone.contains(&(index - 1))
             });
         }
+        let captioned: Vec<(usize, Option<String>)> = self
+            .file
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| !card.id.is_empty() && matches!(card.kind, CardKind::File(_)))
+            .filter_map(|(index, card)| {
+                let caption = captions.get(card.id.as_str()).copied();
+                let now = caption.and_then(canvas_caption::shown);
+                (now != card.caption).then_some((index, now))
+            })
+            .collect();
+        if !captioned.is_empty() {
+            let file = Arc::make_mut(&mut self.file);
+            for (index, caption) in captioned {
+                file.cards[index].caption = caption;
+            }
+        }
+        let strokes = canvas_pen::inks(canvas, &self.file.strokes);
+        if strokes != self.file.strokes {
+            self.pen.forget(&self.file.strokes, &strokes);
+            Arc::make_mut(&mut self.file).strokes = strokes;
+        }
         self.show_held();
+        self.keep_glides();
         self.relay_edges();
     }
 
@@ -1912,10 +3299,27 @@ impl CanvasView {
             }) => vec![(id.as_str(), *now)],
             _ => return,
         };
+        let strokes: Vec<(&str, (f64, f64))> = match &self.edits.held {
+            Some(Held::Moving {
+                strokes,
+                by,
+                going: true,
+                ..
+            }) => strokes
+                .iter()
+                .map(|(id, place)| (id.as_str(), stroke_moved(*place, *by)))
+                .collect(),
+            _ => Vec::new(),
+        };
         let file = Arc::make_mut(&mut self.file);
         for (id, area) in areas {
             if let Some(card) = file.cards.iter_mut().find(|card| card.id == id) {
                 card.area = area;
+            }
+        }
+        for (id, (x, y)) in strokes {
+            if let Some(ink) = file.strokes.iter_mut().find(|ink| ink.id == id) {
+                (ink.x, ink.y) = (x, y);
             }
         }
         self.relay_edges();
@@ -2084,10 +3488,36 @@ impl Edits {
     }
 }
 
+/// Does `ops` on `board` as one action. With `joins`, one operation alone may join the one
+/// before it: nudges one after the other.
+fn act(board: &mut Board, mut ops: Vec<Op>, joins: bool) {
+    match ops.len() {
+        0 => {}
+        1 if joins => board.edit(ops.remove(0)),
+        _ => board.edit_all(ops),
+    }
+}
+
 /// What is not written yet of `board`, written now on this thread; `None` when there was
 /// nothing to write.
 fn write_now(board: &mut Board) -> Option<io::Result<Saved>> {
     (!board.pending().is_empty()).then(|| board.save())
+}
+
+/// The file `disk` read again by `board`, which last read `read`: what it showed before, `read`
+/// with its own operations since; what it shows now, `disk` with those not written yet. Never
+/// the text a write of its own took back, which may hold another program's change already.
+fn read_into(board: &mut Board, read: Arc<Canvas>, disk: Arc<Canvas>) -> (Replayed, Replayed) {
+    let before = Replayed {
+        read,
+        ops: board.since_read().to_vec(),
+    };
+    board.refreshed((*disk).clone());
+    let after = Replayed {
+        read: disk,
+        ops: board.pending().to_vec(),
+    };
+    (before, after)
 }
 
 /// What a write made as the board is left says when it could not write: what was not written
@@ -2152,10 +3582,13 @@ impl CanvasView {
     /// A press while a card is typed in, or a double click; true when it is taken. In the card
     /// typed in, its field takes it; anywhere else the typing ends first. A double click on a
     /// text card types in it, the caret where it was; on empty space or a group's background, it
-    /// makes a text card there.
+    /// makes a text card there. On a stroke, the press is the selection's, as its single click.
+    /// A double click or a Ctrl-click opens a file or link card, unless the Ctrl-press fell on a
+    /// link or an image of its preview (`on_link`): the click follows that.
     fn press_typing(
         &mut self,
         event: &MouseDownEvent,
+        on_link: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -2167,26 +3600,44 @@ impl CanvasView {
         }
         let (x, y) = local(event.position, bounds);
         let label = self.label_line(camera, cx);
-        let hit = hit(&self.file.cards, camera, label, self.edits.alone(), x, y);
+        let caption = self.caption_under(event.position);
+        let hit = with_caption(
+            hit(&self.file.cards, camera, label, self.edits.alone(), x, y),
+            caption.clone(),
+        );
         if let Some(typing) = &self.edits.typing {
-            let inside = if typing.label {
-                self.label_bounds(&typing.id)
-                    .is_some_and(|at| at.contains(&event.position))
-            } else {
-                hit == Hit::Card(typing.id.clone())
+            let inside = match typing.what {
+                Typed::Label => self
+                    .label_bounds(&typing.id)
+                    .is_some_and(|at| at.contains(&event.position)),
+                Typed::Caption => {
+                    (self.caption_drawn.get()).is_some_and(|at| at.contains(&event.position))
+                }
+                Typed::Text => hit == Hit::Card(typing.id.clone()),
             };
             if inside {
                 return true;
             }
             self.stop_typing(cx);
         }
-        // A file or link card opens, rather than being typed in or selected.
+        // A stroke lies above the cards and their captions: a press on it selects it, whatever
+        // card or caption is under it.
+        if self.stroke_at(camera, &hit, x, y).is_some() {
+            return false;
+        }
         let double = event.click_count == 2 && !event.modifiers.modified();
+        // A caption lies above the cards: its own, typed, rather than one below it opened.
+        if double && let Some(id) = caption {
+            self.type_caption(id, Caret::At(event.position), window, cx);
+            window.prevent_default();
+            return true;
+        }
+        // A file or link card opens, rather than being typed in or selected.
         let control = event.click_count == 1
             && event.modifiers.secondary()
             && !event.modifiers.shift
             && !event.modifiers.alt;
-        if (double || control)
+        if opens_card(double, control, on_link)
             && let Hit::Card(id) = &hit
             && self.open_card(id, window, cx)
         {
@@ -2224,21 +3675,28 @@ impl CanvasView {
             .any(|card| card.id == id && matches!(card.kind, CardKind::Text(_)))
     }
 
-    /// Enter: the label of the edge selected, or the text card selected alone, is typed in, the
-    /// caret at its end.
+    /// Whether `card` is a file card that shows its image: the one a caption is drawn under.
+    fn shows_image(&self, card: &Card) -> bool {
+        !self.broken(card) && self.is_image(card)
+    }
+
+    /// Enter: the label of the edge selected, the text card selected alone, or the caption of the
+    /// image card selected alone, is typed in, the caret at its end ([`typed_on_enter`]).
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edits.held.is_some() || self.typing() {
             return;
         }
-        if let Some(id) = self.edits.edge.clone() {
-            self.type_label(id, Caret::End, window, cx);
-            return;
-        }
-        let Some(id) = self.edits.alone().map(str::to_string) else {
-            return;
-        };
-        if self.is_text(&id) {
-            self.type_in(id, Caret::End, window, cx);
+        let typed = typed_on_enter(
+            &self.file.cards,
+            self.edits.edge.as_deref(),
+            self.edits.alone(),
+            |card| self.shows_image(card),
+        );
+        match typed {
+            Some((Typed::Label, id)) => self.type_label(id, Caret::End, window, cx),
+            Some((Typed::Text, id)) => self.type_in(id, Caret::End, window, cx),
+            Some((Typed::Caption, id)) => self.type_caption(id, Caret::End, window, cx),
+            None => {}
         }
     }
 
@@ -2252,7 +3710,7 @@ impl CanvasView {
             return;
         };
         let (text, mark) = (text.to_string(), board.actions());
-        self.start_typing(id, text, caret, false, mark, window, cx);
+        self.start_typing(id, text, caret, Typed::Text, mark, window, cx);
     }
 
     /// The label of the edge `id` typed in, as the canvas being edited has it: empty when it has
@@ -2275,7 +3733,37 @@ impl CanvasView {
             edge.label().unwrap_or_default().to_string(),
             board.actions(),
         );
-        self.start_typing(id, text, caret, true, mark, window, cx);
+        self.start_typing(id, text, caret, Typed::Label, mark, window, cx);
+    }
+
+    /// The caption of the image card `id` typed in, as the canvas being edited has it: empty when
+    /// it has none, the caption made by the first key. One far too long to type is left as it is,
+    /// and said ([`canvas_caption::typable`]).
+    fn type_caption(
+        &mut self,
+        id: String,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_board(cx);
+        let Some(board) = &self.edits.board else {
+            return;
+        };
+        let Some(node) = board.canvas().node(&id) else {
+            return;
+        };
+        let caption = node.caption().unwrap_or_default();
+        if !canvas_caption::typable(caption) {
+            let said = format!(
+                "This caption is too long to type here ({} bytes): change it with `rature canvas edit`",
+                caption.len()
+            );
+            toast(Toast::failure(said), cx);
+            return;
+        }
+        let (text, mark) = (caption.to_string(), board.actions());
+        self.start_typing(id, text, caret, Typed::Caption, mark, window, cx);
     }
 
     /// A text card made at the canvas's point (`x`, `y`), empty, and typed in: written once the
@@ -2293,17 +3781,25 @@ impl CanvasView {
         }
         self.show_texts(cx);
         self.save_later(TYPING_REST, cx);
-        self.start_typing(id, String::new(), Caret::Start, false, mark, window, cx);
+        self.start_typing(
+            id,
+            String::new(),
+            Caret::Start,
+            Typed::Text,
+            mark,
+            window,
+            cx,
+        );
     }
 
-    /// The text of the card `id`, or the label of the edge `id`, typed in a field.
+    /// The text or the caption of the card `id`, or the label of the edge `id`, typed in a field.
     #[allow(clippy::too_many_arguments)]
     fn start_typing(
         &mut self,
         id: String,
         text: String,
         caret: Caret,
-        label: bool,
+        what: Typed,
         mark: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2321,7 +3817,15 @@ impl CanvasView {
             .unwrap_or_default();
         let links = Rc::new(Links::new(folder.to_path_buf(), anchors));
         let shown = text.clone();
-        let field = cx.new(|cx| LiveBlock::new(text, caret, links, window, cx));
+        let field = cx.new(|cx| {
+            let field = LiveBlock::new(text, caret, links, window, cx);
+            match what {
+                // Bounded as the caption it opens on ([`canvas_caption::typable`]): a long paste
+                // would be laid out whole at every frame.
+                Typed::Caption => field.single_line().at_most(canvas_caption::LOOKED),
+                Typed::Text | Typed::Label => field,
+            }
+        });
         let events = cx.subscribe_in(
             &field,
             window,
@@ -2329,10 +3833,11 @@ impl CanvasView {
                 LiveEvent::Change => this.typed(cx),
                 LiveEvent::Blur => this.stop_typing(cx),
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
+                // Enter in a caption's field, the one of a single line: it is done.
+                LiveEvent::Break(_) => this.stop_typing(cx),
                 // Typed whole: nothing past its edges, no line of an owner to break or join, no
                 // note around it (Ctrl-a selects the card's text).
                 LiveEvent::Leave(_)
-                | LiveEvent::Break(_)
                 | LiveEvent::Join
                 | LiveEvent::SelectNote
                 | LiveEvent::Note(_)
@@ -2342,7 +3847,7 @@ impl CanvasView {
         let before = window.focused(cx);
         let focus = field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
-        if label {
+        if what == Typed::Label {
             self.edits.selected.clear();
             self.edits.edge = Some(id.clone());
         } else {
@@ -2351,7 +3856,7 @@ impl CanvasView {
         }
         self.edits.typing = Some(Typing {
             id,
-            label,
+            what,
             field,
             mark,
             shown,
@@ -2370,19 +3875,25 @@ impl CanvasView {
             return;
         };
         let (id, text) = (typing.id.clone(), typing.field.read(cx).value().to_string());
-        let (label, shown) = (typing.label, typing.shown.clone());
+        let (what, shown) = (typing.what, typing.shown.clone());
         let make = |canvas: &Canvas| {
-            let (ops, now) = match label {
-                true => (
+            let (ops, now) = match what {
+                Typed::Label => (
                     labelling(canvas, &id, &text),
                     find_edge(canvas, &id).and_then(Edge::label),
                 ),
-                false => (
+                Typed::Caption => (
+                    canvas_caption::set(canvas, &id, &text)
+                        .into_iter()
+                        .collect(),
+                    canvas.node(&id).and_then(Node::caption),
+                ),
+                Typed::Text => (
                     typing_ops(canvas, &id, &text),
                     canvas.node(&id).and_then(Node::text),
                 ),
             };
-            rebased(ops, now.unwrap_or_default(), &shown, label)
+            rebased(ops, now.unwrap_or_default(), &shown, what)
         };
         let done = self.edit(make, cx);
         if let Some(typing) = &mut self.edits.typing {
@@ -2448,17 +3959,22 @@ impl CanvasView {
         let (Some(typing), Some(board)) = (&self.edits.typing, &self.edits.board) else {
             return;
         };
-        let (text, waits) = if typing.label {
-            let edge = find_edge(board.canvas(), &typing.id);
-            (
-                edge.map(|edge| edge.label().unwrap_or_default()),
-                label_waits(board.pending(), &typing.id),
-            )
-        } else {
-            (
+        let (text, waits) = match typing.what {
+            Typed::Label => {
+                let edge = find_edge(board.canvas(), &typing.id);
+                (
+                    edge.map(|edge| edge.label().unwrap_or_default()),
+                    label_waits(board.pending(), &typing.id),
+                )
+            }
+            Typed::Caption => (
+                (board.canvas().node(&typing.id)).map(|node| node.caption().unwrap_or_default()),
+                caption_waits(board.pending(), &typing.id),
+            ),
+            Typed::Text => (
                 board.canvas().node(&typing.id).and_then(Node::text),
                 text_waits(board.pending(), &typing.id),
-            )
+            ),
         };
         let field = typing.field.clone();
         match text.map(str::to_string) {
@@ -2488,10 +4004,10 @@ impl CanvasView {
             .edits
             .typing
             .as_ref()
-            .filter(|typing| !typing.label)
+            .filter(|typing| typing.what == Typed::Text)
             .map(|typing| typing.id.as_str());
         let (mut added, mut read) = (Vec::new(), Vec::new());
-        let folder = self.edits.path.parent();
+        let root = self.file.root.clone();
         for (index, node) in board.canvas().nodes().iter().enumerate() {
             let Some(id) = node.id() else {
                 continue;
@@ -2504,7 +4020,9 @@ impl CanvasView {
                 }) => doc.source != text,
                 Some(_) => false,
                 // Shown empty until it is read.
-                None => match card(index, node, folder, |_| document::parse("", "", None)) {
+                None => match card(index, node, root.as_ref(), |_| {
+                    document::parse("", "", None)
+                }) {
                     Some(new) => {
                         let text = matches!(new.kind, CardKind::Text(_));
                         added.push(new);
@@ -2551,8 +4069,8 @@ impl CanvasView {
             read.into_iter()
                 .map(|(id, text)| {
                     let doc = document::parse(&text, &ink, folder.as_deref());
-                    let title = title(&doc, &text);
-                    (id, Arc::new(doc), title)
+                    let summary = canvas_text::summary(&doc);
+                    (id, Arc::new(doc), summary)
                 })
                 .collect::<Vec<_>>()
         });
@@ -2565,10 +4083,10 @@ impl CanvasView {
 
     /// Markdown read off the window's thread, put on its cards unless their text changed again
     /// meanwhile.
-    fn texts_read(&mut self, read: Vec<(String, Arc<Document>, String)>, cx: &mut Context<Self>) {
+    fn texts_read(&mut self, read: Vec<(String, Arc<Document>, Summary)>, cx: &mut Context<Self>) {
         let disk = self.file.canvas.clone();
         let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
-        let now: Vec<(String, Arc<Document>, String)> = read
+        let now: Vec<(String, Arc<Document>, Summary)> = read
             .into_iter()
             .filter(|(id, doc, _)| canvas.node(id).and_then(Node::text) == Some(&doc.source))
             .collect();
@@ -2576,10 +4094,11 @@ impl CanvasView {
             return;
         }
         let file = Arc::make_mut(&mut self.file);
-        for (id, doc, title) in now {
+        for (id, doc, summary) in now {
             if let Some(card) = file.cards.iter_mut().find(|card| card.id == id) {
                 card.kind = CardKind::Text(doc);
-                card.title = title;
+                card.title = summary.text;
+                card.level = summary.level;
             }
         }
         cx.notify();
@@ -2589,13 +4108,13 @@ impl CanvasView {
         self.edits
             .typing
             .as_ref()
-            .is_some_and(|typing| !typing.label && typing.id == card.id)
+            .is_some_and(|typing| typing.what == Typed::Text && typing.id == card.id)
     }
 
     /// A text card's body: its Markdown read, or the field it is typed in.
     fn card_text(&self, ctx: &Ctx<Self>, card: &Card, doc: &Arc<Document>, body: Div) -> Div {
         match &self.edits.typing {
-            Some(typing) if !typing.label && typing.id == card.id => body
+            Some(typing) if typing.what == Typed::Text && typing.id == card.id => body
                 .key_context("CanvasCard")
                 .on_action(
                     ctx.cx
@@ -2628,14 +4147,210 @@ impl CanvasView {
         config: &Config,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let typing = self.edits.typing.as_ref().filter(|typing| !typing.label)?;
+        let typing = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Text)?;
         if detail == Detail::Full {
             return None;
         }
         let card = self.file.cards.iter().find(|card| card.id == typing.id)?;
         let zoom = camera.text_zoom(config.font_size);
         let ctx = Ctx::new(p, config, zoom, &self.drawn, None, cx);
-        Some(self.full_card(&ctx, card, camera, p))
+        Some(self.full_card(&ctx, card, camera, p, None))
+    }
+
+    /// How large a caption's text is on screen, and how high its line, at the board's text
+    /// size `font`.
+    fn caption_size(camera: Camera, font: f32) -> (f32, f32) {
+        let size = font * camera.text_zoom(font) * canvas_caption::SIZE;
+        (size, size * 1.4)
+    }
+
+    /// The image card whose caption was last drawn at `position`, in the window: where its text
+    /// is, or its field ([`caption_at`]).
+    fn caption_under(&self, position: Point<Pixels>) -> Option<String> {
+        let drawn = self.captions_drawn.borrow();
+        caption_at(&drawn, f32::from(position.x), f32::from(position.y))
+    }
+
+    /// The captions under the image cards `shown`, at the full detail only, in their cards' ink,
+    /// cut by GPUI at their width; the one typed in at every detail, as its field, one line high
+    /// and cut at the same width. Where each is drawn goes to [`CanvasView::captions_drawn`].
+    fn captions(
+        &self,
+        shown: &[&Card],
+        camera: Camera,
+        detail: Detail,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.caption_drawn.set(None);
+        self.captions_drawn.borrow_mut().clear();
+        let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Caption);
+        let (size, line) = Self::caption_size(camera, cx.global::<Config>().font_size);
+        let mut out = Vec::new();
+        for card in shown {
+            let field = typed.filter(|typing| typing.id == card.id);
+            if !caption_shown(detail, card.caption.as_deref(), field.is_some()) {
+                continue;
+            }
+            if !self.shows_image(card) {
+                continue;
+            }
+            let (area, opacity) = self.changes.risen(&card.id, camera.on_screen(card.area));
+            let at = caption_spot(area, camera.zoom, line);
+            let ink = card.tint.map_or(p.mute, |t| tint(p, t));
+            let place = div()
+                .absolute()
+                .left(px(at.x))
+                .top(px(at.y))
+                .w(px(at.width))
+                .text_size(px(size))
+                .line_height(px(line))
+                .text_color(ink)
+                .text_center();
+            let (drawn, id) = (self.captions_drawn.clone(), card.id.clone());
+            let element = match field {
+                Some(typing) => {
+                    let typed_at = self.caption_drawn.clone();
+                    // Laid out from its left, as a label's field: its caret is placed so. One
+                    // line, never wrapped, cut at the card's width: a long caption, or one with
+                    // line breaks, lies over no card below; what is past them is kept, unseen.
+                    place
+                        .h(px(line))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_left()
+                        .key_context("CanvasCard")
+                        .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
+                        .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+                        .child(typing.field.clone())
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    typed_at.set(Some(bounds));
+                                    drawn.borrow_mut().push((id, spot(bounds)));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .into_any_element()
+                }
+                // Its text as wide as it is, centred: beside it, the pointer is on what lies
+                // below, a card or an edge.
+                None => place
+                    .h(px(line))
+                    .opacity(opacity)
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .min_w_0()
+                            .max_w(px(at.width))
+                            .h(px(line))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(card.caption.clone().unwrap_or_default())
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| drawn.borrow_mut().push((id, spot(bounds))),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            ),
+                    )
+                    .into_any_element(),
+            };
+            out.push(element);
+        }
+        out
+    }
+}
+
+/// Where the caption of a card at `area` on screen is drawn, `line` high, at `zoom`.
+fn caption_spot(area: Area, zoom: f32, line: f32) -> Spot {
+    let card = Spot {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    };
+    Spot::under(card, zoom, line)
+}
+
+/// Whether a caption is drawn under an image card at `detail`: the card's own (`caption`) close
+/// up only; the one typed in (`typed`), as its field, at every detail, even blank.
+fn caption_shown(detail: Detail, caption: Option<&str>, typed: bool) -> bool {
+    typed || (detail == Detail::Full && caption.is_some())
+}
+
+/// Where captions keep where they were drawn, in the window, by their card's id, in the order
+/// painted.
+type Captions = Rc<RefCell<Vec<(String, Spot)>>>;
+
+/// `bounds` in the window, as a [`Spot`].
+fn spot(bounds: Bounds<Pixels>) -> Spot {
+    Spot {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+/// The card whose caption lies at the window's point (`x`, `y`), from where the captions were
+/// last drawn (`drawn`, in the order painted): the last painted there, the topmost. A caption
+/// lies where its text is drawn, as wide as it, never across its card's whole width; none is
+/// drawn but close up, or the one typed in.
+fn caption_at(drawn: &[(String, Spot)], x: f32, y: f32) -> Option<String> {
+    drawn
+        .iter()
+        .rev()
+        .find(|(_, at)| at.contains(x, y))
+        .map(|(id, _)| id.clone())
+}
+
+/// What a press is on, `caption` (the card whose caption it is on) taken for that card: drawn
+/// above the cards, a caption hides the card below its own. A handle of the card selected alone
+/// stays its handle.
+fn with_caption(hit: Hit, caption: Option<String>) -> Hit {
+    match (hit, caption) {
+        (hit @ Hit::Handle(..), _) | (hit, None) => hit,
+        (_, Some(id)) => Hit::Card(id),
+    }
+}
+
+/// Whether an edge may be found under the pointer on `pointed` ([`with_caption`]): only where
+/// no card, handle nor caption is, on empty space or a group's background. The hover and the
+/// press ask it alike.
+fn finds_edges(pointed: &Hit) -> bool {
+    matches!(pointed, Hit::Group(_) | Hit::Empty)
+}
+
+/// What `Enter` types in, nothing held nor typed: the label of the edge selected (`edge`), else
+/// the text of the card selected alone (`alone`), or its caption when it is a file card that
+/// `shows_image` says shows its image; nothing on any other card.
+fn typed_on_enter(
+    cards: &[Card],
+    edge: Option<&str>,
+    alone: Option<&str>,
+    shows_image: impl Fn(&Card) -> bool,
+) -> Option<(Typed, String)> {
+    if let Some(id) = edge {
+        return Some((Typed::Label, id.to_string()));
+    }
+    let card = cards.iter().find(|card| Some(card.id.as_str()) == alone)?;
+    match card.kind {
+        CardKind::Text(_) => Some((Typed::Text, card.id.clone())),
+        CardKind::File(_) if shows_image(card) => Some((Typed::Caption, card.id.clone())),
+        _ => None,
     }
 }
 
@@ -2661,14 +4376,16 @@ fn typing_ops(canvas: &Canvas, id: &str, text: &str) -> Vec<Op> {
 /// before the keys: from `shown` when the two differ. A write's conflict left the disk's text
 /// in the canvas while what was typed waited; what is typed next, replayed on it, must not
 /// take it over unsaid.
-fn rebased(mut ops: Vec<Op>, now: &str, shown: &str, label: bool) -> Vec<Op> {
+fn rebased(mut ops: Vec<Op>, now: &str, shown: &str, what: Typed) -> Vec<Op> {
     if now == shown {
         return ops;
     }
-    // As `labelling` gives a label: none when it says nothing.
-    let base = match label {
-        true => (!shown.trim().is_empty()).then(|| shown.into()),
-        false => Some(shown.into()),
+    // As `labelling` gives a label, and `canvas_caption::set` a caption: none when it says
+    // nothing.
+    let base = match what {
+        Typed::Label => (!shown.trim().is_empty()).then(|| shown.into()),
+        Typed::Caption => canvas_caption::stored(shown).map(Into::into),
+        Typed::Text => Some(shown.into()),
     };
     for op in &mut ops {
         if let Op::Set { fields, .. } = op {
@@ -2688,6 +4405,11 @@ fn text_waits(pending: &[Op], id: &str) -> bool {
 /// Whether a label typed for the edge `id` waits in `pending` to be written.
 fn label_waits(pending: &[Op], id: &str) -> bool {
     field_waits(pending, Target::Edge, id, "label")
+}
+
+/// Whether a caption typed for the card `id` waits in `pending` to be written.
+fn caption_waits(pending: &[Op], id: &str) -> bool {
+    field_waits(pending, Target::Node, id, canvas_caption::FIELD)
 }
 
 fn field_waits(pending: &[Op], target: Target, id: &str, key: &str) -> bool {
@@ -2823,7 +4545,13 @@ fn far(delta: Point<Pixels>) -> bool {
 
 /// The cards a drag of the cards `ids` moves, from where they are: them, and what lies wholly
 /// inside a group among them, each once.
+#[cfg(test)]
 fn carried(cards: &[Card], ids: &[String]) -> Vec<(String, Area)> {
+    carried_at(cards, ids, |card| card.area)
+}
+
+/// [`carried`], with each card taken at `at`'s area for it.
+fn carried_at(cards: &[Card], ids: &[String], at: impl Fn(&Card) -> Area) -> Vec<(String, Area)> {
     let within = |inner: Area, outer: Area| {
         inner.x >= outer.x
             && inner.y >= outer.y
@@ -2839,17 +4567,40 @@ fn carried(cards: &[Card], ids: &[String]) -> Vec<(String, Area)> {
         let inside: Vec<&Card> = match card.kind {
             CardKind::Group => cards
                 .iter()
-                .filter(|inner| !inner.id.is_empty() && within(inner.area, card.area))
+                .filter(|inner| !inner.id.is_empty() && within(at(inner), at(card)))
                 .collect(),
             _ => Vec::new(),
         };
         for card in std::iter::once(card).chain(inside) {
             if seen.insert(card.id.as_str()) {
-                held.push((card.id.clone(), card.area));
+                held.push((card.id.clone(), at(card)));
             }
         }
     }
     held
+}
+
+/// How far a drag by (`dx`, `dy`) moves cards held by the card at `anchor`: so that it lands
+/// on the grid when it `snaps` (Alt not held), else as far as the pointer went.
+fn dragged_by(anchor: (f32, f32), dx: f32, dy: f32, snaps: bool) -> (f32, f32) {
+    match snaps {
+        true => grid::snapped_by(anchor, dx, dy),
+        false => (dx, dy),
+    }
+}
+
+/// How far a nudge toward (`dx`, `dy`), each -1, 0 or 1, moves cards whose first is at
+/// `anchor`: on the grid when it `snaps`, to its next line or five lines on when `far`, else
+/// [`NUDGE`] or [`NUDGE_FAR`].
+fn nudged(anchor: Area, dx: i32, dy: i32, far: bool, snaps: bool) -> (f32, f32) {
+    if snaps {
+        let steps = if far { grid::STRONG as i32 } else { 1 };
+        let by = |at: f32, d: i32| grid::stepped(at, d * steps) - at;
+        (by(anchor.x, dx), by(anchor.y, dy))
+    } else {
+        let step = if far { NUDGE_FAR } else { NUDGE };
+        (dx as f32 * step, dy as f32 * step)
+    }
 }
 
 /// `area` moved by (`dx`, `dy`), its place rounded to the pixel as the file keeps it.
@@ -2862,20 +4613,25 @@ fn moved(area: Area, dx: f32, dy: f32) -> Area {
 }
 
 /// `start` resized by its `corner` dragged by (`dx`, `dy`): the opposite corner stays, the
-/// edges dragged rounded to the pixel, never smaller than [`MIN_SIZE`] (or than it was).
-fn resized(start: Area, corner: Corner, dx: f32, dy: f32) -> Area {
+/// edges dragged rounded to the pixel, or put on the grid when it `snaps`, never smaller than
+/// [`MIN_SIZE`] (or than it was).
+fn resized(start: Area, corner: Corner, dx: f32, dy: f32, snaps: bool) -> Area {
     let (least_width, least_height) = (MIN_SIZE.min(start.width), MIN_SIZE.min(start.height));
     let (mut left, mut right) = (start.x, start.x + start.width);
     let (mut top, mut bottom) = (start.y, start.y + start.height);
+    let put = |edge: f32| match snaps {
+        true => grid::on_grid(edge),
+        false => edge.round(),
+    };
     if corner.left() {
-        left = (left + dx).round().min(right - least_width);
+        left = put(left + dx).min(right - least_width);
     } else {
-        right = (right + dx).round().max(left + least_width);
+        right = put(right + dx).max(left + least_width);
     }
     if corner.top() {
-        top = (top + dy).round().min(bottom - least_height);
+        top = put(top + dy).min(bottom - least_height);
     } else {
-        bottom = (bottom + dy).round().max(top + least_height);
+        bottom = put(bottom + dy).max(top + least_height);
     }
     Area {
         x: left,
@@ -2913,14 +4669,29 @@ fn placing(canvas: &Canvas, to: &[(String, Area)]) -> Vec<Op> {
     ops
 }
 
-/// The operations that delete the nodes `ids` of `canvas` with their edges, each made against
-/// the canvas the ones before it leave, as [`Board::edit_all`] wants them: an edge between two
-/// of them is deleted once.
+/// Strokes by id, each with a place.
+type Places = Vec<(String, (f64, f64))>;
+
+/// Where a stroke at `place` goes, moved by `by`: to the pixel, as a card's place is kept.
+fn stroke_moved((x, y): (f64, f64), by: (f32, f32)) -> (f64, f64) {
+    ((x + f64::from(by.0)).round(), (y + f64::from(by.1)).round())
+}
+
+/// The operations that put each stroke of `to` at its place, from where `canvas` has it.
+fn stroke_placing(canvas: &Canvas, to: &[(String, (f64, f64))]) -> Vec<Op> {
+    to.iter()
+        .filter_map(|(id, (x, y))| Op::move_stroke(canvas, id, *x, *y))
+        .collect()
+}
+
+/// The operations that delete the nodes `ids` of `canvas` with their edges, and the strokes
+/// among them, each made against the canvas the ones before it leave, as [`Board::edit_all`]
+/// wants them: an edge between two of them is deleted once.
 fn deleting(canvas: &Canvas, ids: &[String]) -> Vec<Op> {
     let mut left = canvas.clone();
     ids.iter()
         .filter_map(|id| {
-            let op = Op::delete_node(&left, id)?;
+            let op = Op::delete_node(&left, id).or_else(|| Op::delete_stroke(&left, id))?;
             op.apply(&mut left, &mut Report::default());
             Some(op)
         })
@@ -2936,6 +4707,100 @@ fn edge_width(zoom: f32, changed: bool) -> f32 {
     }
 }
 
+/// The grid, below everything else, painted in one element: the levels [`grid::levels`] draws
+/// at the camera's zoom, as dots where their lines cross or as lines, each a pixel wide on
+/// screen whatever the zoom; a fine dot or line under a strong one is left to it.
+fn grid_layer(camera: Camera, kind: Grid, p: &Palette, line: Hsla) -> Option<AnyElement> {
+    let levels = grid::levels(camera.zoom);
+    if kind == Grid::None || levels.is_empty() {
+        return None;
+    }
+    let bg = p.bg;
+    let (fine, strong) = grid_inks(p, line);
+    let element = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let (left, top) = camera.to_canvas(0., 0.);
+            let (right, bottom) = camera.to_canvas(width, height);
+            let scale = window.scale_factor();
+            // On the device's pixels: a line between two of them would be drawn blurred.
+            let pixel = |at: f32| (at * scale).round() / scale;
+            let strong_step = grid::STEP * grid::STRONG as f32;
+            for level in &levels {
+                let ink = mix(bg, if level.strong { strong } else { fine }, level.shown);
+                let under_strong = |at: f32| {
+                    !level.strong
+                        && levels.iter().any(|l| l.strong)
+                        && (at / strong_step).round() * strong_step == at
+                };
+                let lines = |from: f32, to: f32| {
+                    let (first, last) = ((from / level.step).ceil(), (to / level.step).floor());
+                    (first as i64..=last as i64).map(|i| i as f32 * level.step)
+                };
+                let to_x = |x: f32| pixel(camera.to_screen(x, 0.).0);
+                let to_y = |y: f32| pixel(camera.to_screen(0., y).1);
+                let at = |x: f32, y: f32, w: f32, h: f32| {
+                    Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)))
+                };
+                match kind {
+                    Grid::Lines => {
+                        let line = 1. / scale.max(1.);
+                        for x in lines(left, right).filter(|x| !under_strong(*x)) {
+                            window.paint_quad(fill(at(to_x(x), 0., line, height), ink));
+                        }
+                        for y in lines(top, bottom).filter(|y| !under_strong(*y)) {
+                            window.paint_quad(fill(at(0., to_y(y), width, line), ink));
+                        }
+                    }
+                    Grid::Dots => {
+                        let dot = if level.strong { 2.5 } else { 1.5 };
+                        let ys: Vec<f32> = lines(top, bottom).collect();
+                        for x in lines(left, right) {
+                            for &y in &ys {
+                                if under_strong(x) && under_strong(y) {
+                                    continue;
+                                }
+                                let (sx, sy) = (to_x(x) - dot / 2., to_y(y) - dot / 2.);
+                                window.paint_quad(
+                                    fill(at(sx, sy, dot, dot), ink).corner_radii(px(dot / 2.)),
+                                );
+                            }
+                        }
+                    }
+                    Grid::None => {}
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    Some(element.into_any_element())
+}
+
+/// The outline of a card, a group or a link with no colour of its own: the theme's strong border,
+/// moved toward the ink until it stands out of the board by [`OUTLINE_CONTRAST`]. An empty card
+/// is told from the board by its outline alone, the fill a step above the board's.
+fn card_line(p: &Palette) -> Hsla {
+    readable(p.line2, p.bg, OUTLINE_CONTRAST)
+}
+
+/// The grid's inks, a step and a strong one: from the board's background toward its muted text,
+/// and halved toward the background while they would stand out of it as much as a card's
+/// outline `line` does, so that a card is never lost among the dots.
+fn grid_inks(p: &Palette, line: Hsla) -> (Hsla, Hsla) {
+    let most = contrast(line, p.bg);
+    let quieter = |share: f32| {
+        std::iter::successors(Some(mix(p.bg, p.mute, share)), |&ink| {
+            Some(mix(p.bg, ink, 0.5))
+        })
+        .take(8)
+        .find(|&ink| contrast(ink, p.bg) < most)
+        .unwrap_or(p.bg)
+    };
+    (quieter(GRID_INK), quieter(GRID_STRONG_INK))
+}
+
 /// `div` set at `area` of the board.
 fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
     div.absolute()
@@ -2945,55 +4810,200 @@ fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
         .h(px(area.height))
 }
 
-/// A group: a tinted background, its `background` image over it when it is drawn, its label
-/// above its top left corner in `label` type.
+/// Where the labels of the groups among `shown` are drawn ([`canvas_text::label_rows`]), by
+/// their card's index, for the board's text size `font`.
+fn label_rows(shown: &[&Card], font: f32) -> HashMap<usize, Option<f32>> {
+    let groups: Vec<&Card> = shown
+        .iter()
+        .copied()
+        .filter(|card| matches!(card.kind, CardKind::Group))
+        .collect();
+    let areas: Vec<Area> = groups.iter().map(|card| card.area).collect();
+    let rows = canvas_text::label_rows(&areas, canvas_text::LABEL_LINE * font);
+    groups.iter().map(|card| card.index).zip(rows).collect()
+}
+
+/// How round `card`'s corners are on screen at `zoom`, at every detail.
+fn corner(card: &Card, zoom: f32) -> f32 {
+    match card.kind {
+        CardKind::Group => GROUP_RADIUS * zoom,
+        _ => CARD_RADIUS * zoom,
+    }
+}
+
+/// A card's body: its text laid out in `area`, the card's in the canvas's pixels, at the text's
+/// zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
+/// the board's text size times the zoom, never a size of its own on screen. Every card's text
+/// goes through it, at every detail: a text card's Markdown or summary, a file card's, a link
+/// card's, a deleted card's ghost; on the board as on a canvas embedded in a page. `inner` is
+/// what it holds.
+pub(crate) fn card_body<H: Host>(ctx: &Ctx<H>, area: Area, inner: Div) -> render::Scaled {
+    let laid = canvas_text::body(area.width, area.height, ctx.zoom);
+    render::scaled(
+        ctx.zoom,
+        inner
+            .w(px(laid.width))
+            .h(px(laid.height))
+            .px_5()
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ctx.size(1.))
+            .line_height(ctx.line_height(render::LINE)),
+    )
+}
+
+/// A card's summary `text` ([`canvas_text::summary`]), at its heading's `level` when it is one,
+/// inside the body of a card at `area` of the canvas: as words while they are legible, the
+/// heading drawn as the card's Markdown draws it; else as soft lines in `ink`.
+pub(crate) fn summary<H: Host>(
+    ctx: &Ctx<H>,
+    area: Area,
+    text: &str,
+    level: Option<u8>,
+    ink: Hsla,
+) -> AnyElement {
+    if f32::from(ctx.size(1.)) < canvas_text::LEGIBLE {
+        return soft(ctx, area, text, level, ink);
+    }
+    let words = div().child(text.to_string());
+    match level {
+        Some(level) => render::heading(ctx, level, words).into_any_element(),
+        None => words.into_any_element(),
+    }
+}
+
+/// `text` as soft lines in `ink`, dimmed, inside the body of a card at `area` of the canvas: one
+/// where each line of its words would be ([`canvas_text::soft_lines`]), worked out in the
+/// canvas's pixels so that they are the same at every zoom, as many as the card holds.
+pub(crate) fn soft<H: Host>(
+    ctx: &Ctx<H>,
+    area: Area,
+    text: &str,
+    level: Option<u8>,
+    ink: Hsla,
+) -> AnyElement {
+    let font = ctx.config.font_size;
+    let scale = level.map_or(1., render::heading_scale);
+    let per_line = canvas_text::per_line(area.width, font, scale);
+    let rows = canvas_text::rows(area.height, font, scale);
+    let lines = canvas_text::soft_lines(text, per_line, rows);
+    let line = canvas_text::LINE * font * scale * ctx.zoom;
+    let (high, ink) = (line * lines.len() as f32, ink.opacity(SOFT_INK));
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let thick = line * SOFT_LINE;
+            for (i, share) in lines.iter().enumerate() {
+                let top = i as f32 * line + (line - thick) / 2.;
+                let at = Bounds::new(
+                    bounds.origin + point(px(0.), px(top)),
+                    size(bounds.size.width * *share, px(thick)),
+                );
+                window.paint_quad(fill(at, ink).corner_radii(px(thick / 2.)));
+            }
+        },
+    )
+    .w_full()
+    .h(px(high))
+    .flex_none()
+    .into_any_element()
+}
+
+/// A group's outline, on screen, drawn by hand: as a clean one's border.
+const GROUP_LINE: f32 = 1.;
+
+/// How a card's box is outlined and filled: its border's colour and width, its background, and
+/// how round its corners are, on screen.
+struct Look {
+    border: Hsla,
+    fill: Hsla,
+    width: f32,
+    radius: f32,
+}
+
+/// A card's box `frame` dressed as `look` has it: by its border and background, or by hand when
+/// `sketch` draws it from the shapes kept with it, its background filled as the box's first
+/// child. The outline drawn by hand, to go last, above what it holds.
+fn dressed<E: Styled + ParentElement>(
+    frame: E,
+    look: Look,
+    sketch: Option<(&CardSketch, &Sketches)>,
+) -> (E, Option<AnyElement>) {
+    match sketch {
+        Some((sketch, sketches)) => (
+            frame.child(sketch.layer(sketches, Part::Fill, look.fill)),
+            Some(sketch.layer(sketches, Part::Stroke, look.border)),
+        ),
+        None => (
+            frame
+                .rounded(px(look.radius))
+                .border(px(look.width))
+                .border_color(look.border)
+                .bg(look.fill),
+            None,
+        ),
+    }
+}
+
+/// A group at `area` on screen, seen at `zoom`: a tinted background, its `background` image over
+/// it when it is drawn, from the bytes read and checked; its label in `label`'s text size, at
+/// the place its line has from the group's top in the canvas's pixels
+/// ([`canvas_text::label_rows`]), cut by "…" at the group's width, drawn only where it has a
+/// place and is legible; outlined in its colour, or `outline` without one, by hand when `sketch`
+/// draws it, from the shapes kept with it.
+#[allow(clippy::too_many_arguments)]
 fn group(
     card: &Card,
     area: Area,
     color: Option<Hsla>,
-    label: Pixels,
-    background: Option<&Path>,
+    (label, row): (Pixels, Option<f32>),
+    zoom: f32,
+    background: Option<&Arc<Image>>,
+    sketch: Option<(&CardSketch, &Sketches)>,
+    outline: Hsla,
     p: &Palette,
 ) -> AnyElement {
-    let line = label * 1.4;
-    let background = background.map(|path| {
-        img(Arc::<Path>::from(path))
+    let line = label * canvas_text::LABEL_LINE;
+    let background = background.map(|image| {
+        img(image.clone())
             .absolute()
             .size_full()
             .object_fit(ObjectFit::Cover)
     });
-    div()
-        .id(("card", card.index))
+    let look = Look {
+        border: color.map_or(outline, |c| c.opacity(0.6)),
+        fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
+        width: GROUP_LINE,
+        radius: GROUP_RADIUS * zoom,
+    };
+    let inside = div()
         .absolute()
-        .left(px(area.x))
-        .top(px(area.y) - line)
-        .w(px(area.width))
-        .h(px(area.height) + line)
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .h(line)
-                .flex_none()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(label)
-                .line_height(line)
-                .text_color(color.unwrap_or(p.mute))
-                .child(card.title.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .relative()
-                .overflow_hidden()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(color.map_or(p.line2, |c| c.opacity(0.6)))
-                .bg(color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)))
-                .children(background),
-        )
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden();
+    let (inside, outline) = dressed(inside, look, sketch);
+    let row = row.filter(|_| f32::from(label) >= canvas_text::LEGIBLE);
+    let title = row.map(|top| {
+        div()
+            .absolute()
+            .left_0()
+            .top(px(top * zoom))
+            .w_full()
+            .h(line)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(label)
+            .line_height(line)
+            .text_color(color.unwrap_or(p.mute))
+            .child(card.title.clone())
+    });
+    placed(div().id(("card", card.index)), area)
+        .child(inside.children(background).children(outline))
+        .children(title)
         .into_any_element()
 }
 
@@ -3012,13 +5022,107 @@ pub fn contained(area: Area, picture: Picture) -> Area {
     }
 }
 
-/// Which image a group's background, at `path`, shows: only one read as an image (`preview`), as
-/// a file card's; never a path GPUI would read whatever it is (`/dev/zero`, a pipe).
-fn background_image<'a>(path: Option<&'a Path>, preview: Option<&Preview>) -> Option<&'a Path> {
+/// The image a file card or a group's background draws of its file, read as `preview`: only the
+/// bytes of one read and checked as an image; never a path GPUI would read whatever it is by
+/// then (`/dev/zero`, a pipe).
+fn drawn(preview: Option<&Preview>) -> Option<(Picture, &Arc<Image>)> {
     match preview {
-        Some(Preview::Image(_)) => path,
+        Some(Preview::Image(picture, image, _)) => Some((*picture, image)),
         _ => None,
     }
+}
+
+/// The frames an image card plays of its file, read as `preview`: an animated gif's or webp's,
+/// decoded from the bytes read and checked.
+fn played(preview: Option<&Preview>) -> Option<&Arc<RenderImage>> {
+    match preview {
+        Some(Preview::Image(_, _, frames)) => frames.as_ref(),
+        _ => None,
+    }
+}
+
+/// What the image read as `preview` takes of the room a canvas's images have: its bytes, and an
+/// animation's frames decoded, which take far more.
+fn room_taken(preview: Option<&Preview>) -> u64 {
+    match preview {
+        Some(Preview::Image(_, image, frames)) => taken_by(image, frames.as_deref()),
+        _ => 0,
+    }
+}
+
+/// What an image of the bytes `image` takes of the room, its animation's `frames` with them.
+fn taken_by(image: &Image, frames: Option<&RenderImage>) -> u64 {
+    image.bytes().len() as u64 + frames.map_or(0, crate::animation::size)
+}
+
+/// The animations the cards `shown` draw at the full detail, their files read into `files`, each
+/// with whether it plays ([`playing::plays`]) on a board `board` wide and high seen by `camera`,
+/// with `motion` or without: an image card's, where its box lies; a Markdown card's, at its own
+/// size no wider than its card, where its card lies (where in the card is known only once it is
+/// laid out).
+fn animations(
+    shown: &[&Card],
+    files: &Files,
+    camera: Camera,
+    board: (f32, f32),
+    motion: bool,
+) -> Vec<Playable> {
+    let mut wanted = Vec::new();
+    for card in shown {
+        let area = camera.on_screen(card.area);
+        let blocks = match &card.kind {
+            CardKind::Text(doc) => &doc.blocks[..],
+            CardKind::File(file) => match files.preview(file) {
+                Some(Preview::Image(picture, _, Some(frames))) => {
+                    let at = image_box(area, edge_width(camera.zoom, false), *picture);
+                    let at = Area {
+                        x: area.x + at.x,
+                        y: area.y + at.y,
+                        ..at
+                    };
+                    wanted.push(Playable {
+                        key: Key {
+                            card: card.index,
+                            frames: frames.id.0,
+                            nth: 0,
+                        },
+                        frames: frames.clone(),
+                        fill: true,
+                        plays: playing::plays(at, (at.width, at.height), board, motion),
+                    });
+                    continue;
+                }
+                Some(Preview::Markdown(doc)) => {
+                    let section = canvas_files::section(doc, file.subpath.as_deref());
+                    &doc.blocks[section.blocks]
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let mut found = Vec::new();
+        document::animations(blocks, &mut found);
+        let mut met: HashMap<usize, usize> = HashMap::new();
+        for frames in found {
+            let nth = met.entry(frames.id.0).or_default();
+            let size = frames.size(0);
+            let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+            let drawn = width.min(area.width);
+            let size = (drawn, drawn * height / width.max(1.));
+            wanted.push(Playable {
+                key: Key {
+                    card: card.index,
+                    frames: frames.id.0,
+                    nth: *nth,
+                },
+                plays: playing::plays(area, size, board, motion),
+                frames,
+                fill: false,
+            });
+            *nth += 1;
+        }
+    }
+    wanted
 }
 
 /// The largest an SVG is drawn, in device pixels, across or down.
@@ -3033,18 +5137,16 @@ fn sharp_size(width: f32, height: f32) -> (u32, u32) {
     (side(width), side(height))
 }
 
-/// The SVG at `path` drawn `width` by `height` device pixels, with GPUI's renderer and fonts;
-/// none when it cannot be read, is refused ([`canvas_files::svg`]), or cannot be drawn. Reads
-/// and draws: call it off the main thread.
+/// The SVG `bytes`, read and checked ([`canvas_files::checked`]), drawn `width` by `height`
+/// device pixels, with GPUI's renderer and fonts; none when it cannot be drawn. Draws: call it
+/// off the main thread.
 fn draw_svg(
     renderer: &SvgRenderer,
-    path: &Path,
+    bytes: &[u8],
     width: u32,
     height: u32,
 ) -> Option<Arc<RenderImage>> {
-    // Checked again as it is now: GPUI's parser reads what an SVG names.
-    let (bytes, ..) = canvas_files::svg(path).ok()?;
-    let svg = renderer.parse_svg(&bytes).ok()?;
+    let svg = renderer.parse_svg(bytes).ok()?;
     let exact = size(
         DevicePixels(i32::try_from(width).ok()?),
         DevicePixels(i32::try_from(height).ok()?),
@@ -3148,11 +5250,236 @@ fn shifted(path: &gpui_kit::Path<Pixels>, by: Point<Pixels>) -> gpui_kit::Path<P
     path
 }
 
+/// `path` scaled by `scale` from its origin, then moved by `by`.
+fn scaled(path: &gpui_kit::Path<Pixels>, scale: f32, by: Point<Pixels>) -> gpui_kit::Path<Pixels> {
+    let mut path = path.clone();
+    let at = |p: Point<Pixels>| point(p.x * scale, p.y * scale) + by;
+    path.bounds = Bounds::new(
+        at(path.bounds.origin),
+        size(
+            path.bounds.size.width * scale,
+            path.bounds.size.height * scale,
+        ),
+    );
+    for vertex in &mut path.vertices {
+        vertex.xy_position = at(vertex.xy_position);
+    }
+    path
+}
+
+/// The hand-drawn shapes the board keeps, by what they are made from.
+pub type Sketches = Rc<RefCell<sketch::Kept<Sketched>>>;
+
+/// What is drawn by hand, tessellated at a step of zoom: a card's background and its outline,
+/// or an edge's arrows and its line.
+pub struct Sketched {
+    fill: Option<gpui_kit::Path<Pixels>>,
+    stroke: Option<gpui_kit::Path<Pixels>>,
+}
+
+impl Sketched {
+    /// `fills` filled, and `strokes` drawn `line` wide, all on screen.
+    fn new<'a>(
+        fills: impl IntoIterator<Item = &'a [sketch::Pt]>,
+        strokes: impl IntoIterator<Item = &'a [sketch::Pt]>,
+        line: f32,
+    ) -> Self {
+        let at = |&(x, y): &sketch::Pt| point(px(x), px(y));
+        let (mut fill, mut filled) = (PathBuilder::fill(), false);
+        for shape in fills.into_iter().filter(|shape| shape.len() > 2) {
+            fill.add_polygon(&shape.iter().map(at).collect::<Vec<_>>(), true);
+            filled = true;
+        }
+        let (mut stroke, mut stroked) = (PathBuilder::stroke(px(line)), false);
+        for points in strokes {
+            if let [first, rest @ ..] = points
+                && !rest.is_empty()
+            {
+                stroke.move_to(at(first));
+                for p in rest {
+                    stroke.line_to(at(p));
+                }
+                stroked = true;
+            }
+        }
+        Self {
+            fill: filled.then(|| fill.build().ok()).flatten(),
+            stroke: stroked.then(|| stroke.build().ok()).flatten(),
+        }
+    }
+
+    fn part(&self, part: Part) -> Option<&gpui_kit::Path<Pixels>> {
+        match part {
+            Part::Fill => self.fill.as_ref(),
+            Part::Stroke => self.stroke.as_ref(),
+        }
+    }
+}
+
+/// A part of what is drawn by hand: a card's background, below what it holds, or its outline,
+/// above it.
+#[derive(Clone, Copy)]
+pub enum Part {
+    Fill,
+    Stroke,
+}
+
+/// A card, a group or a place a card left, drawn by hand: what its shapes are kept by, and what
+/// they are made from.
+#[derive(Clone)]
+pub struct CardSketch {
+    key: sketch::Key,
+    id: String,
+    /// Its size, in the canvas's pixels.
+    width: f32,
+    height: f32,
+    /// The zoom it is built at: the step nearest the camera's.
+    built: f32,
+    /// Its line on screen, at that zoom.
+    line: f32,
+    /// From the zoom it is built at to the camera's.
+    scale: f32,
+    /// A place a card left: its outline dashed, nothing filled.
+    dashed: bool,
+}
+
+/// A place's dash, and the gap after it, on screen at zoom 1.
+const DASH: f32 = 8.;
+const DASH_GAP: f32 = 6.;
+
+impl CardSketch {
+    /// The card `id` at `area` of the canvas, seen at `zoom`, its line as wide on screen as
+    /// `line` has it at a zoom; `dashed` for a place a card left.
+    pub fn new(id: &str, area: Area, zoom: f32, line: impl Fn(f32) -> f32, dashed: bool) -> Self {
+        let step = sketch::step(zoom);
+        let built = sketch::stepped(step);
+        let width = line(built);
+        let key = sketch::Key::card(id, area.width, area.height, width, step);
+        Self {
+            key: if dashed { key.dashed() } else { key },
+            id: id.to_string(),
+            width: area.width,
+            height: area.height,
+            built,
+            line: width,
+            scale: zoom / built,
+            dashed,
+        }
+    }
+
+    fn shapes(&self) -> Sketched {
+        let outline = sketch::card(&self.id, self.width, self.height, self.built, self.line);
+        if self.dashed {
+            let (dash, gap) = ((DASH * self.built).max(3.), (DASH_GAP * self.built).max(2.));
+            let dashes: Vec<Vec<sketch::Pt>> = outline
+                .strokes
+                .iter()
+                .flat_map(|stroke| sketch::dashes(stroke, dash, gap))
+                .collect();
+            let nothing = std::iter::empty::<&[sketch::Pt]>();
+            return Sketched::new(nothing, dashes.iter().map(Vec::as_slice), self.line);
+        }
+        Sketched::new(
+            [outline.fill.as_slice()],
+            outline.strokes.iter().map(Vec::as_slice),
+            self.line,
+        )
+    }
+
+    /// Its `part` painted in `color`, the card's top left corner at `origin` on screen.
+    pub fn paint(
+        &self,
+        sketches: &Sketches,
+        part: Part,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let mut kept = sketches.borrow_mut();
+        let shapes = kept.get(&self.key, || self.shapes());
+        if let Some(path) = shapes.part(part) {
+            window.paint_path(scaled(path, self.scale, origin), color);
+        }
+    }
+
+    /// Its `part` in `color`, as an element over the whole of the card's box it goes in: its
+    /// fill as the box's first child, below what it holds, its outline as its last.
+    pub fn layer(&self, sketches: &Sketches, part: Part, color: Hsla) -> AnyElement {
+        let (this, sketches) = (self.clone(), sketches.clone());
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                this.paint(&sketches, part, bounds.origin, color, window);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+}
+
+/// An edge drawn by hand: what its shapes are kept by, and what they are made from.
+pub struct EdgeSketch {
+    key: sketch::Key,
+    id: String,
+    curve: [edges::Point; 4],
+    arrows: Vec<[edges::Point; 3]>,
+    built: f32,
+    line: f32,
+    scale: f32,
+}
+
+impl EdgeSketch {
+    /// The edge `id` along `line`, seen at `zoom`, as wide on screen as `width` has it at a
+    /// zoom.
+    pub fn new(id: &str, line: &Line, zoom: f32, width: impl Fn(f32) -> f32) -> Self {
+        let step = sketch::step(zoom);
+        let built = sketch::stepped(step);
+        let (curve, wide) = (curve(line), width(built));
+        let arrows: Vec<[edges::Point; 3]> =
+            line.from_arrow.into_iter().chain(line.to_arrow).collect();
+        Self {
+            key: sketch::Key::edge(id, &curve, &arrows, wide, step),
+            id: id.to_string(),
+            curve,
+            arrows,
+            built,
+            line: wide,
+            scale: zoom / built,
+        }
+    }
+
+    /// Painted in `color`, the canvas's origin at `origin` on screen.
+    pub fn paint(
+        &self,
+        sketches: &Sketches,
+        origin: Point<Pixels>,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let mut kept = sketches.borrow_mut();
+        let shapes = kept.get(&self.key, || {
+            let lines = sketch::edge(&self.id, self.curve, &self.arrows, self.built, self.line);
+            Sketched::new(
+                lines.arrows.iter().map(|arrow| arrow.as_slice()),
+                [lines.stroke.as_slice()],
+                self.line,
+            )
+        });
+        for path in [&shapes.stroke, &shapes.fill].into_iter().flatten() {
+            window.paint_path(scaled(path, self.scale, origin), color);
+        }
+    }
+}
+
 /// The edges: painted below the cards, their labels, the one under the pointer.
 impl CanvasView {
     /// The edges in the canvas's area `seen` added to `board`, below the cards it gets next:
-    /// their curves and arrows in one element, then their labels at the full detail only, each
-    /// with text `font_size` at zoom 1. The hovered edge is highlighted.
+    /// their curves and arrows in one element, then their labels at the board's scale while they
+    /// are legible ([`canvas_text::legible`]), each with text `font_size` at zoom 1. The hovered
+    /// edge is highlighted.
     #[allow(clippy::too_many_arguments)]
     fn edges(
         &self,
@@ -3187,9 +5514,11 @@ impl CanvasView {
             })
             .collect();
         self.labels.borrow_mut().clear();
-        // The label typed is drawn at every detail, the others at the full one only.
-        let typed = self.edits.typing.as_ref().filter(|typing| typing.label);
+        // The label typed is drawn at every detail, the others at the board's scale while they
+        // are legible.
+        let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Label);
         let size = px(camera.text_zoom(font_size) * font_size);
+        let legible = detail != Detail::Rects && canvas_text::legible(font_size, camera.zoom);
         let labels: Vec<AnyElement> = shown
             .iter()
             .filter_map(|&(i, _, _)| {
@@ -3213,7 +5542,7 @@ impl CanvasView {
                         drawn,
                     ));
                 }
-                if detail != Detail::Full {
+                if !legible {
                     return None;
                 }
                 let text = edge.label.clone()?.into_any_element();
@@ -3225,6 +5554,7 @@ impl CanvasView {
             self.paths.clone(),
             cx.entity().downgrade(),
         );
+        let (sketches, style) = (self.sketches.clone(), self.style);
         let zoom = camera.zoom;
         let layer = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -3233,6 +5563,12 @@ impl CanvasView {
                 let mut paths = paths.borrow_mut();
                 for (i, color, width) in shown {
                     let edge = &file.edges[i];
+                    if edge.style.unwrap_or(style) == Style::Draw {
+                        let wide = |zoom: f32| (width * zoom).max(1.);
+                        EdgeSketch::new(&edge.id, &edge.line, zoom, wide)
+                            .paint(&sketches, by, color, window);
+                        continue;
+                    }
                     let width = (width * zoom).max(1.);
                     let built = paths
                         .entry(edge.index)
@@ -3282,6 +5618,10 @@ impl CanvasView {
     /// The pointer moved to `position`, `over` the board or not: the edge under it is
     /// highlighted.
     fn hover(&mut self, position: Point<Pixels>, over: bool, cx: &mut Context<Self>) {
+        // Embedded, the board is no more than a picture of the canvas.
+        if self.embedded {
+            return;
+        }
         let hovered = if over {
             self.edge_under(position, cx)
         } else {
@@ -3296,12 +5636,14 @@ impl CanvasView {
     }
 
     /// The card under `position`, or one of whose side's handles it is on: the card whose
-    /// handles show. None while the pointer pans or holds something.
+    /// handles show. None while the pointer pans or holds something, or with a tool of the bar
+    /// other than the selection.
     fn card_under(&self, position: Point<Pixels>, cx: &App) -> Option<String> {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return None;
         };
         if self.space
+            || self.tool_on()
             || self.panning.is_some()
             || self.edits.held.is_some()
             || !bounds.contains(&position)
@@ -3315,7 +5657,9 @@ impl CanvasView {
             return Some(id);
         }
         let label = self.label_line(camera, cx);
-        match hit(cards, camera, label, self.edits.alone(), x, y) {
+        // A caption is its card's, as a press finds it.
+        let caption = self.caption_under(position);
+        match with_caption(hit(cards, camera, label, self.edits.alone(), x, y), caption) {
             Hit::Handle(id, _) | Hit::Card(id) => Some(id),
             // Where no card is, the outer half of a handle of one.
             Hit::Group(id) => handle_beside(cards, camera, x, y).or(Some(id)),
@@ -3338,16 +5682,22 @@ impl CanvasView {
 
     /// An edge drawn from the side `side` of the card `from` let go at `at`, in the window: made
     /// to the side of the card there nearest the pointer, selected and written. Let go on empty
-    /// space, or on the card it starts from, nothing.
-    fn link(&mut self, from: &str, side: edges::Side, at: Point<Pixels>, cx: &mut Context<Self>) {
+    /// space, or on the card it starts from, nothing. Whether it was made.
+    fn link(
+        &mut self,
+        from: &str,
+        side: edges::Side,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         cx.notify();
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
-            return;
+            return false;
         };
         let (x, y) = local(at, bounds);
         let label = self.label_line(camera, cx);
         let Some((to, to_side)) = target(&self.file.cards, camera, label, from, x, y) else {
-            return;
+            return false;
         };
         let mut made = None;
         let done = self.edit(
@@ -3365,6 +5715,7 @@ impl CanvasView {
             self.edits.edge = made;
             self.save(cx);
         }
+        done
     }
 
     /// The edge selected given a colour of the presets (`1` to `6`), or none; written.
@@ -3387,8 +5738,9 @@ impl CanvasView {
         }
     }
 
-    /// The edge within `HOVER` of `position` on screen, unless a card, a handle or a group's
-    /// label is there, as a press finds them: they come first, and hide the edges below them.
+    /// The edge within `HOVER` of `position` on screen, unless a card, a handle, a group's label
+    /// or a caption is there, as a press finds them: they come first, and hide the edges below
+    /// them ([`finds_edges`]).
     fn edge_under(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return None;
@@ -3398,9 +5750,12 @@ impl CanvasView {
         }
         let (x, y) = local(position, bounds);
         let label = self.label_line(camera, cx);
-        match hit(&self.file.cards, camera, label, self.edits.alone(), x, y) {
-            Hit::Handle(..) | Hit::Card(_) => return None,
-            Hit::Group(_) | Hit::Empty => {}
+        let pointed = with_caption(
+            hit(&self.file.cards, camera, label, self.edits.alone(), x, y),
+            self.caption_under(position),
+        );
+        if !finds_edges(&pointed) {
+            return None;
         }
         if link_at(&self.file.cards, camera, self.hovered_card.as_deref(), x, y).is_some() {
             return None;
@@ -3444,8 +5799,11 @@ fn label(
         .items_center()
         .justify_center()
         .child(
+            // Cut at its room: a long label lies over no more than its share of the board.
             div()
                 .max_w(px(width))
+                .max_h(px(height))
+                .overflow_hidden()
                 .px(px(6. * zoom))
                 .py(px(2. * zoom))
                 .rounded(px(4. * zoom))
@@ -3596,6 +5954,70 @@ fn coloring(canvas: &Canvas, id: &str, color: Option<u8>) -> Vec<Op> {
     let color = color.map(|n| n.to_string());
     Op::set_color(canvas, Target::Edge, id, color.as_deref())
         .into_iter()
+        .collect()
+}
+
+/// What a style key does to the cards or the edge selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restyle {
+    /// `w`: each given the style [`Style::toggled`] gives the first of them still there.
+    Toggle,
+    /// `Shift-w`: the canvas's again, the field removed.
+    Reset,
+}
+
+/// A style key pressed on `board`, with the cards `cards` or the edge `edge` selected, on a
+/// canvas drawn `configured`: [`styling`]'s operations done as one action, never joined with the
+/// one before, so that each press is undone on its own, even before a write. False when there
+/// was nothing to do.
+fn press_style(
+    board: &mut Board,
+    cards: &[String],
+    edge: Option<&str>,
+    configured: Style,
+    what: Restyle,
+) -> bool {
+    let ops = styling(board.canvas(), cards, edge, configured, what);
+    let done = !ops.is_empty();
+    act(board, ops, false);
+    done
+}
+
+/// The operations that give the cards `cards`, or the edge `edge`, on a canvas drawn
+/// `configured`, what `what` says of their outline: [`sketch::FIELD`] set to the style
+/// [`Style::toggled`] gives the first of them still there, a value Rature does not know counting
+/// as none and replaced; or removed from those that have it, to leave them to the canvas's.
+/// The pen's strokes among `cards` have no outline: left as they are.
+fn styling(
+    canvas: &Canvas,
+    cards: &[String],
+    edge: Option<&str>,
+    configured: Style,
+    what: Restyle,
+) -> Vec<Op> {
+    let targets: Vec<(Target, &str)> = cards
+        .iter()
+        .map(|id| (Target::Node, id.as_str()))
+        .chain(edge.map(|id| (Target::Edge, id)))
+        .collect();
+    let value = match what {
+        Restyle::Reset => None,
+        Restyle::Toggle => {
+            let own = |&(target, id): &(Target, &str)| match target {
+                Target::Node => canvas.node(id).map(Node::style),
+                Target::Edge => find_edge(canvas, id).map(Edge::style),
+                Target::Stroke => None,
+            };
+            let Some(first) = targets.iter().find_map(own) else {
+                return Vec::new();
+            };
+            let next = Style::toggled(Style::of(first), configured);
+            Some(serde_json::Value::from(next.name()))
+        }
+    };
+    targets
+        .iter()
+        .filter_map(|&(target, id)| Op::set(canvas, target, id, [(sketch::FIELD, value.clone())]))
         .collect()
 }
 
@@ -3775,7 +6197,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let id = self.edits.edge.clone()?;
-        let typing_label = self.edits.typing.as_ref().is_some_and(|t| t.label);
+        let typing_label = (self.edits.typing.as_ref()).is_some_and(|t| t.what == Typed::Label);
         if self.edits.held.is_some() || typing_label {
             return None;
         }
@@ -3794,8 +6216,10 @@ impl CanvasView {
         let (x, y) = camera.to_screen(middle.x, middle.y);
         // Half the label drawn there, at the full detail: its lines and its box's padding.
         let font = cx.global::<Config>().font_size;
-        let above = match (&line.label, Detail::at(camera.zoom, self.gesturing)) {
-            (Some(label), Detail::Full) => {
+        let drawn = Detail::at(camera.zoom, self.gesturing) != Detail::Rects
+            && canvas_text::legible(font, camera.zoom);
+        let above = match &line.label {
+            Some(label) if drawn => {
                 let lines = label.lines().count().max(1) as f32;
                 let size = camera.text_zoom(font) * font;
                 (lines * size * 1.4 + 4. * camera.zoom) / 2.
@@ -3906,8 +6330,7 @@ const TOOLS_ABOVE: f32 = 42.;
 impl CanvasView {
     /// What the file card `file` shows of its file, once read.
     fn preview(&self, file: &FileCard) -> Option<&Preview> {
-        let shown = self.files.previews.get(file.path.as_ref()?)?;
-        shown.preview.as_ref()
+        self.files.preview(file)
     }
 
     /// Whether `card` is a file card that leads nowhere: no file named, or none there.
@@ -3922,15 +6345,24 @@ impl CanvasView {
     /// Whether `card` is a file card that shows an image.
     fn is_image(&self, card: &Card) -> bool {
         match &card.kind {
-            CardKind::File(file) => matches!(self.preview(file), Some(Preview::Image(_))),
+            CardKind::File(file) => self.files.card_image(file).is_some(),
             _ => false,
         }
     }
 
-    /// The image at `path`, drawn at `at` in its card: a png or a jpeg by GPUI as the reader's
-    /// images are; an SVG drawn at its size once the board rests, a tinted box until it is (GPUI
-    /// would draw it at twice its own size, and read the files it names).
-    fn image(&self, path: &Path, picture: Picture, at: Area, p: &Palette) -> AnyElement {
+    /// The image of the file at `path`, its bytes `image` as they were read and checked, drawn at
+    /// `at` in its card: an animation as `played` draws it; a png or a jpeg by GPUI as the
+    /// reader's images are; an SVG drawn at its size once the board rests, a tinted box until it
+    /// is (GPUI would draw it at twice its own size).
+    fn image(
+        &self,
+        path: &Path,
+        picture: Picture,
+        image: &Arc<Image>,
+        played: Option<AnyElement>,
+        at: Area,
+        p: &Palette,
+    ) -> AnyElement {
         let place = |element: Div| {
             element
                 .absolute()
@@ -3939,8 +6371,11 @@ impl CanvasView {
                 .w(px(at.width))
                 .h(px(at.height))
         };
+        if let Some(played) = played {
+            return place(div().child(played)).into_any_element();
+        }
         if !picture.svg {
-            return place(div().child(img(Arc::<Path>::from(path)).size_full())).into_any_element();
+            return place(div().child(img(image.clone()).size_full())).into_any_element();
         }
         match self.files.sharp.get(path).and_then(|s| s.drawn.as_ref()) {
             Some((_, image)) => place(div().child(img(image.clone()).size_full())),
@@ -3960,33 +6395,41 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let scale = window.scale_factor();
-        let mut wanted: HashMap<PathBuf, (u32, u32)> = HashMap::new();
+        let mut wanted: HashMap<PathBuf, (u32, u32, Arc<Image>)> = HashMap::new();
         let mut loaded = Vec::new();
         for card in self.file.cards.iter().filter(|card| card.area.meets(seen)) {
-            if let Some(path) = self.group_background(card) {
-                loaded.push(path.to_path_buf());
+            if let (Some(path), Some(image)) = (&card.background, self.files.background(card)) {
+                loaded.push((path.clone(), image.clone()));
             }
             let CardKind::File(file) = &card.kind else {
                 continue;
             };
-            let (Some(Preview::Image(picture)), Some(path)) = (self.preview(file), &file.path)
+            let (Some((picture, image)), Some(path)) = (self.files.card_image(file), &file.path)
             else {
                 continue;
             };
+            // An animation's bytes are never handed to GPUI: its frames are, by its view.
+            if self.files.card_frames(file).is_some() {
+                continue;
+            }
             if !picture.svg {
-                loaded.push(path.clone());
+                loaded.push((path.clone(), image.clone()));
                 continue;
             }
             let area = camera.on_screen(card.area);
-            let at = image_box(area, edge_width(camera.zoom, false), *picture);
-            let size = sharp_size(at.width * scale, at.height * scale);
-            let most = wanted.entry(path.clone()).or_default();
-            if size.0 > most.0 {
-                *most = size;
+            let at = image_box(area, edge_width(camera.zoom, false), picture);
+            let (width, height) = sharp_size(at.width * scale, at.height * scale);
+            let most = wanted
+                .entry(path.clone())
+                .or_insert_with(|| (0, 0, image.clone()));
+            if width > most.0 {
+                (most.0, most.1) = (width, height);
             }
         }
         let files = &mut self.files;
-        files.loaded.extend(loaded);
+        for (path, image) in loaded {
+            files.load(path, &image);
+        }
         files.sharp.retain(|path, sharp| {
             let kept = wanted.contains_key(path);
             if !kept && let Some((_, image)) = sharp.drawn.take() {
@@ -3994,37 +6437,54 @@ impl CanvasView {
             }
             kept
         });
-        for (path, (width, height)) in wanted {
+        for (path, (width, height, svg)) in wanted {
             let sharp = files.sharp.entry(path.clone()).or_default();
             if !sharp.wants(width) {
                 continue;
             }
             sharp.asked = Some(width);
             let renderer = cx.svg_renderer();
+            let drawn_from = svg.id();
             let work = cx.background_executor().spawn(async move {
-                let image = draw_svg(&renderer, &path, width, height);
+                let image = draw_svg(&renderer, svg.bytes(), width, height);
                 (path, image)
             });
             cx.spawn(async move |this, cx| {
                 let (path, image) = work.await;
-                this.update(cx, |this, cx| this.sharpened(path, width, image, cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    this.sharpened(path, width, drawn_from, image, cx)
+                })
+                .ok();
             })
             .detach();
         }
     }
 
-    /// An SVG drawn `width` wide off the main thread, put in place unless another width was
-    /// asked for meanwhile; one that could not be drawn stays a tinted box, and is not asked
-    /// again (each frame would ask for it, and fail, again).
+    /// An SVG drawn `width` wide off the main thread from the bytes whose id is `drawn_from`, put
+    /// in place unless another width was asked for meanwhile, or its file read again since; one
+    /// that could not be drawn stays a tinted box, and is not asked again (each frame would ask
+    /// for it, and fail, again).
     fn sharpened(
         &mut self,
         path: PathBuf,
         width: u32,
+        drawn_from: u64,
         image: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
         let files = &mut self.files;
+        let now = files
+            .previews
+            .get(&path)
+            .and_then(|shown| drawn(shown.preview.as_ref()))
+            .map(|(_, svg)| svg.id());
+        // Drawn from bytes read before: the drawing of those read since is asked for apart.
+        if now != Some(drawn_from) {
+            if let Some(image) = image {
+                files.retired.push(image);
+            }
+            return;
+        }
         let Some(sharp) = files.sharp.get_mut(&path) else {
             if let Some(image) = image {
                 files.retired.push(image);
@@ -4048,32 +6508,12 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// A group's background image, when it can be drawn: only an image read as one, never the
-    /// path as the canvas has it (`/dev/zero`).
-    fn group_background<'a>(&self, card: &'a Card) -> Option<&'a Path> {
-        let path = card.background.as_deref()?;
-        let shown = self.files.previews.get(path)?;
-        background_image(Some(path), shown.preview.as_ref())
-    }
-
-    /// Lets go of what GPUI keeps of the png or jpeg at `path`, decoded for a card from its
-    /// path: its decoding now, so that it is decoded again the next time it is shown, and its
-    /// texture at the next frame.
-    fn forget_image(files: &mut Files, path: &Path, cx: &mut App) {
-        if !files.loaded.remove(path) {
-            return;
-        }
-        let resource = Resource::from(Arc::<Path>::from(path));
-        if let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(&resource) {
-            files.retired.push(image);
-        }
-        cx.remove_asset::<ImgResourceLoader>(&resource);
-    }
-
     /// The files the file cards show now: those not read yet are read, those no card shows any
     /// more let go, and their folders watched.
     fn want_files(&mut self, cx: &mut Context<Self>) {
-        let wanted: HashSet<PathBuf> = self
+        // In the canvas's order: the images read first are those the room is kept for.
+        let mut wanted: HashSet<PathBuf> = HashSet::new();
+        let ordered: Vec<PathBuf> = self
             .file
             .cards
             .iter()
@@ -4081,27 +6521,24 @@ impl CanvasView {
                 CardKind::File(file) => file.path.clone(),
                 _ => card.background.clone(),
             })
+            .filter(|path| wanted.insert(path.clone()))
             .collect();
         let files = &mut self.files;
         files.previews.retain(|path, _| wanted.contains(path));
         // What no card shows any more is let go of.
         let gone: Vec<PathBuf> = files
             .loaded
-            .iter()
+            .keys()
             .chain(files.sharp.keys())
             .filter(|path| !wanted.contains(*path))
             .cloned()
             .collect();
         for path in &gone {
-            Self::forget_image(files, path, cx);
-            if let Some((_, image)) = files.sharp.remove(path).and_then(|sharp| sharp.drawn) {
-                files.retired.push(image);
-            }
+            files.forget(path);
         }
-        let new: Vec<PathBuf> = wanted
-            .iter()
-            .filter(|path| !files.previews.contains_key(*path))
-            .cloned()
+        let new: Vec<PathBuf> = ordered
+            .into_iter()
+            .filter(|path| !files.previews.contains_key(path))
             .collect();
         if files.watch.is_none() && !wanted.is_empty() {
             files.watch = watch_files(cx);
@@ -4118,77 +6555,53 @@ impl CanvasView {
         self.read_files(new, cx);
     }
 
-    /// Reads `paths` off the main thread, each put in place unless it was asked for again
-    /// meanwhile; what they showed before stays until then.
+    /// Reads `paths` off the main thread, one after the other, each put in place as soon as it
+    /// is read unless it was asked for again meanwhile; what they showed before stays until
+    /// then.
     fn read_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
-        self.files.asked += 1;
-        let asked = self.files.asked;
-        for path in &paths {
-            self.files
-                .previews
-                .entry(path.clone())
-                .or_insert(Shown {
-                    preview: None,
-                    asked,
-                })
-                .asked = asked;
-        }
+        let asked = self.files.ask(&paths);
         let ink = render::ink(cx);
-        let work = cx.background_executor().spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let preview = canvas_files::read(&path, &ink);
-                    (path, preview)
-                })
-                .collect::<Vec<_>>()
-        });
+        let (send, mut read) = futures::channel::mpsc::channel(READ_AHEAD);
+        cx.background_executor()
+            .spawn(read_each(paths, ink, send))
+            .detach();
         cx.spawn(async move |this, cx| {
-            let read = work.await;
-            this.update(cx, |this, cx| this.files_read(asked, read, cx))
-                .ok();
+            while let Some(first) = read.next().await {
+                // What was read meanwhile is put in place in the same frame.
+                let mut batch = vec![first];
+                while let Ok(more) = read.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |this, cx| this.files_read(asked, batch, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
         })
         .detach();
     }
 
     /// Files read off the main thread, for the reads `asked`.
     fn files_read(&mut self, asked: u64, read: Vec<(PathBuf, Preview)>, cx: &mut Context<Self>) {
-        let mut put = false;
-        for (path, preview) in read {
-            if let Some(shown) = self.files.previews.get_mut(&path)
-                && shown.asked == asked
-            {
-                shown.preview = Some(preview);
-                put = true;
-            }
-        }
-        if put {
+        let room = match self.embedded {
+            true => EMBEDDED_ROOM,
+            false => document::IMAGES_MOST,
+        };
+        if self.files.put(asked, read, room) {
             self.fill_drawn(cx);
             cx.notify();
         }
     }
 
-    /// Something changed in the folders of the files: those touched are read again.
+    /// Something changed in the folders of the files: those touched are read and checked again,
+    /// an image then handed to GPUI as its new bytes, an SVG drawn again from them.
     fn files_touched(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let touched: Vec<PathBuf> = self
-            .files
-            .previews
-            .keys()
-            .filter(|path| paths.contains(*path))
-            .cloned()
-            .collect();
-        // GPUI keeps an image decoded by its path: an image changed is decoded again, an SVG
-        // drawn again.
-        let files = &mut self.files;
-        for path in &touched {
-            Self::forget_image(files, path, cx);
-            if let Some((_, image)) = files.sharp.remove(path).and_then(|sharp| sharp.drawn) {
-                files.retired.push(image);
-            }
-        }
+        let touched = self.files.touched(&paths);
         self.read_files(touched, cx);
     }
 
@@ -4259,19 +6672,49 @@ impl CanvasView {
 
 /// Files dropped onto the board: each image a file card.
 impl CanvasView {
-    /// Files dropped from outside the window (the file manager): their sizes read off the main
-    /// thread, then each image a file card where it was dropped; what is not one said.
+    /// Files dropped from outside the window (the file manager): each image a file card where it
+    /// was dropped; what is not one said.
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+        let at = self.pointed(window);
+        self.drop_files(paths.paths(), false, at, cx);
+    }
+
+    /// A file dragged from the tree: an image as one dropped from outside the window is, any
+    /// other file a file card, as Obsidian makes one.
+    fn dropped_from_tree(&mut self, file: &TreeFile, window: &mut Window, cx: &mut Context<Self>) {
+        file.take();
+        let at = self.pointed(window);
+        self.drop_files(std::slice::from_ref(&file.path), true, at, cx);
+    }
+
+    /// The canvas's point under the pointer, once the board is laid out.
+    fn pointed(&self, window: &Window) -> Option<(f32, f32)> {
+        let (camera, bounds) = (self.camera?, self.bounds?);
+        Some(drop_point(camera, bounds, window.mouse_position()))
+    }
+
+    /// `paths` dropped at the canvas's point `at`: the images' sizes read off the main thread,
+    /// then each a file card there; with `any`, each other file a file card too, else said left
+    /// out.
+    fn drop_files(
+        &mut self,
+        paths: &[PathBuf],
+        any: bool,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = at else {
             return;
         };
-        let (x, y) = local(window.mouse_position(), bounds);
-        let at = camera.to_canvas(x, y);
-        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = paths
-            .paths()
+        let (images, mut others): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
-            .partition(|path| formats::is_card_image(path));
+            .partition(|path| model::is_card_image(path));
+        let files = if any {
+            std::mem::take(&mut others)
+        } else {
+            Vec::new()
+        };
         if !others.is_empty() {
             toast(
                 Toast::failure(format!(
@@ -4281,7 +6724,7 @@ impl CanvasView {
                 cx,
             );
         }
-        if images.is_empty() {
+        if images.is_empty() && files.is_empty() {
             return;
         }
         let ink = render::ink(cx);
@@ -4296,41 +6739,62 @@ impl CanvasView {
         });
         cx.spawn(async move |this, cx| {
             let read = work.await;
-            this.update(cx, |this, cx| this.drop_images(at, read, cx))
+            this.update(cx, |this, cx| this.drop_images(at, read, files, cx))
                 .ok();
         })
         .detach();
     }
 
-    /// Images dropped at the canvas's point `at`, read: a file card for each, written at once
-    /// and selected, its path from the canvas's folder; one that is not an image it can show
-    /// said.
+    /// Images dropped at the canvas's point `at`, read, and other `files`: a file card for each,
+    /// written at once and selected, its path named by [`card_name`] from the canvas's
+    /// [`model::CardRoot`]; an image it cannot show said.
     fn drop_images(
         &mut self,
         at: (f32, f32),
         read: Vec<(PathBuf, Preview)>,
+        files: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let folder = std::path::absolute(&self.edits.path)
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf));
+        // From the root the canvas was read with, as Obsidian names it.
+        let root = match self.file.root.as_ref().map(|cards| cards.root.as_path()) {
+            Some(root) if !root.as_os_str().is_empty() => std::path::absolute(root).ok(),
+            _ => std::path::absolute(&self.edits.path)
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+        };
         let (mut images, mut refused, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
+        // The images let in, besides those the board holds, and what they take.
+        let (mut counted, mut more) = (HashSet::new(), 0);
         for (path, preview) in read {
-            let named = folder
-                .as_deref()
-                .and_then(|folder| model::relative(folder, &std::path::absolute(&path).ok()?));
+            let named = card_name(root.as_deref(), &path);
             match (preview, named) {
-                (Preview::Image(picture), Some(named)) => images.push((named, picture)),
+                (Preview::Image(picture, image, frames), Some(named)) => {
+                    // The file as the board will hold it for its card: found as `card` finds it.
+                    let held = found(self.file.root.as_ref(), &named);
+                    let most = document::IMAGES_MOST;
+                    let taken = taken_by(&image, frames.as_deref());
+                    match self
+                        .files
+                        .let_in(&held, taken, &mut counted, &mut more, most)
+                    {
+                        Some(why) => refused.push((path, Some(why))),
+                        None => images.push((named, Some(picture))),
+                    }
+                }
                 // The canvas is JSON: a path that is not UTF-8 cannot be written in it.
-                (Preview::Image(_), None) => unnamed.push(path),
-                _ => refused.push(path),
+                (Preview::Image(..), None) => unnamed.push(path),
+                (Preview::Unread(why), _) => refused.push((path, Some(why))),
+                _ => refused.push((path, None)),
+            }
+        }
+        for path in files {
+            match card_name(root.as_deref(), &path) {
+                Some(named) => images.push((named, None)),
+                None => unnamed.push(path),
             }
         }
         if !refused.is_empty() {
-            toast(
-                Toast::failure(format!("Not an image it can show: {}", names(&refused))),
-                cx,
-            );
+            toast(Toast::failure(refusals(&refused)), cx);
         }
         if !unnamed.is_empty() {
             toast(
@@ -4366,21 +6830,62 @@ impl CanvasView {
     }
 }
 
+/// The canvas's point under the window's `position`, on a board at `bounds` seen by `camera`.
+fn drop_point(camera: Camera, bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
+    let (x, y) = local(position, bounds);
+    camera.to_canvas(x, y)
+}
+
+/// The path a file card dropped onto the canvas names `path` by, from `root`, the canvas's
+/// [`model::CardRoot`] (the vault's root, else the canvas's folder): none without one, or when it
+/// is not UTF-8.
+fn card_name(root: Option<&Path>, path: &Path) -> Option<String> {
+    root.and_then(|root| model::relative(root, &std::path::absolute(path).ok()?))
+}
+
+/// How many files a card shows are read ahead of the board putting them in place.
+const READ_AHEAD: usize = 2;
+
+/// Reads `paths` as their cards show them, one after the other, each sent as soon as it is read:
+/// the first are drawn while the others are read. `send` holds a few at most, waiting for the
+/// board to take them: an image is held whole until then. Ends when the board lets go.
+async fn read_each(
+    paths: Vec<PathBuf>,
+    ink: String,
+    mut send: futures::channel::mpsc::Sender<(PathBuf, Preview)>,
+) {
+    for path in paths {
+        let preview = canvas_files::read(&path, &ink);
+        if send.send((path, preview)).await.is_err() {
+            break;
+        }
+    }
+}
+
 /// The room between two images dropped together, in the canvas's pixels.
 const DROP_GAP: f32 = 40.;
 
-/// The file cards of images dropped at the canvas's point `at`, each named by its path from the
-/// canvas's folder: [`model::IMAGE_CARD_WIDTH`] wide and as high as its image's aspect makes it,
-/// the first centred on the point, the others in a row to its right, their tops in line.
-pub fn dropped_cards(canvas: &Canvas, at: (f32, f32), images: &[(String, Picture)]) -> Vec<Node> {
+/// The file cards of files dropped at the canvas's point `at`, each named by its path from the
+/// canvas's [`model::CardRoot`]: an image's [`model::IMAGE_CARD_WIDTH`] wide and as high as its
+/// aspect makes it, another file's (no picture) of Obsidian's size; the first centred on the
+/// point, the others in a row to its right, their tops in line.
+pub fn dropped_cards(
+    canvas: &Canvas,
+    at: (f32, f32),
+    files: &[(String, Option<Picture>)],
+) -> Vec<Node> {
     let mut x = f64::from(at.0) - model::IMAGE_CARD_WIDTH / 2.;
     let mut top = None;
     let mut taken = HashSet::new();
-    images
+    files
         .iter()
         .map(|(file, picture)| {
-            let (width, height) =
-                model::image_card_size(f64::from(picture.width), f64::from(picture.height));
+            let (width, height) = match picture {
+                Some(picture) => {
+                    model::image_card_size(f64::from(picture.width), f64::from(picture.height))
+                }
+                None => model::default_size(NodeKind::File, None),
+            };
             let y = *top.get_or_insert((f64::from(at.1) - height / 2.).round());
             let rect = Rect {
                 x: x.round(),
@@ -4405,14 +6910,30 @@ pub fn dropped_cards(canvas: &Canvas, at: (f32, f32), images: &[(String, Picture
 fn names(paths: &[PathBuf]) -> String {
     paths
         .iter()
-        .map(|path| {
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|path| name(path))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A file's own name, without its folder.
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// What is said of images dropped that make no card: each named, with why it is not drawn when
+/// that is known (too large, not a regular file...).
+fn refusals(refused: &[(PathBuf, Option<String>)]) -> String {
+    let said: Vec<String> = refused
+        .iter()
+        .map(|(path, why)| match why {
+            Some(why) => format!("{} ({})", name(path), why.trim_end_matches('.')),
+            None => name(path),
+        })
+        .collect();
+    format!("Not an image it can show: {}", said.join(", "))
 }
 
 /// A watch on the folders of a canvas's files, its events read on the board; none when the
@@ -4454,12 +6975,32 @@ fn link_host(url: &str) -> String {
     host.to_string()
 }
 
+/// Whether a press on a file or link card opens it: a double click, or a Ctrl-click that did not
+/// fall on a link or an image of its preview (`on_link`), which the click follows instead.
+fn opens_card(double: bool, control: bool, on_link: bool) -> bool {
+    double || (control && !on_link)
+}
+
+/// What a click on a card's Markdown follows: the link or image it fell on (`clicked`), with
+/// Ctrl held only. Taken at every click, so that one is never followed by a later click.
+fn followed(clicked: Option<String>, modifiers: Modifiers) -> Option<String> {
+    clicked.filter(|_| modifiers.secondary())
+}
+
 impl Host for CanvasView {
+    /// A Markdown card's animated image is not played by GPUI, which would have the whole board
+    /// drawn again at each frame: by its own view instead ([`crate::canvas_animation`]).
+    const PLAYS: bool = false;
+
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Embedded, a click anywhere opens the canvas: the page follows that.
+        if self.embedded {
+            return;
+        }
         let (reader, link) = (self.reader.clone(), link.to_string());
         // The reader may open another file and let this board go: not while it is updated.
         window.defer(cx, move |window, cx| {
@@ -4475,18 +7016,460 @@ impl Host for CanvasView {
     }
 }
 
+/// The minimap ([`minimap`]) and the search of the cards ([`Find`]).
+impl CanvasView {
+    /// `o`: the minimap shown, or hidden, whether the whole board is in sight or not.
+    pub fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        let shown = match (self.camera, self.bounds) {
+            (Some(camera), Some(bounds)) => {
+                let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let seen = camera.seen(width, height, 0.);
+                minimap::shown(self.minimap.asked, self.file.all, seen)
+            }
+            _ => self.minimap.asked.unwrap_or(false),
+        };
+        self.minimap.asked = Some(!shown);
+        self.minimap.held = None;
+        cx.notify();
+    }
+
+    /// The minimap at the board's bottom right corner, when it is shown and the board has room
+    /// for it: a press in it moves the camera there, a drag goes on moving it.
+    fn minimap_layer(
+        &mut self,
+        camera: Camera,
+        bounds: Bounds<Pixels>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let room = width >= minimap::WIDTH + 2. * minimap::INSET
+            && height >= minimap::HEIGHT + 2. * minimap::INSET;
+        let seen = camera.seen(width, height, 0.);
+        if !room || !minimap::shown(self.minimap.asked, self.file.all, seen) {
+            return None;
+        }
+        let map = match self.minimap.held {
+            Some(map) => map,
+            None => {
+                let extent = minimap::extent(self.file.all, seen);
+                minimap::fit(extent, minimap::WIDTH, minimap::HEIGHT)?
+            }
+        };
+        let blocks = self.minimap.blocks(&self.file, p);
+        let painted = minimap::painted(map, blocks, self.find.areas(), seen, p);
+        // While it drags, the pointer is followed wherever it goes, over the board or not.
+        let follow = self.minimap.held.is_some().then(|| {
+            let this = cx.entity().downgrade();
+            let (moved, released) = (this.clone(), this);
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        moved
+                            .update(cx, |this, cx| {
+                                if event.pressed_button == Some(MouseButton::Left) {
+                                    this.drag_minimap(event.position, cx);
+                                } else {
+                                    // Its release was missed.
+                                    this.release_minimap(cx);
+                                }
+                            })
+                            .ok();
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                            released
+                                .update(cx, |this, cx| this.release_minimap(cx))
+                                .ok();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+        });
+        let element = div()
+            .id("minimap")
+            .absolute()
+            .right(px(minimap::INSET))
+            .bottom(px(minimap::INSET))
+            .w(px(minimap::WIDTH))
+            .h(px(minimap::HEIGHT))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .shadow_md()
+            // The board below sees neither the pointer nor its press: no selection, no pan.
+            .occlude()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press_minimap(map, event.position, cx);
+                }),
+            )
+            .child(painted)
+            .children(follow);
+        Some(element.into_any_element())
+    }
+
+    /// The pointer pressed the minimap, drawn by `map`, at `position` in the window: the camera
+    /// goes there at once, and follows the pointer while it drags, the map held as it was.
+    fn press_minimap(&mut self, map: Camera, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.minimap.held = Some(map);
+        self.drag_minimap(position, cx);
+    }
+
+    /// The pointer, holding the minimap, at `position` in the window: the camera centred on the
+    /// canvas's point under it, at its zoom.
+    fn drag_minimap(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(map), Some(camera), Some(bounds)) = (self.minimap.held, self.camera, self.bounds)
+        else {
+            return;
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let at = position - minimap_origin(bounds);
+        let at = (f32::from(at.x), f32::from(at.y));
+        self.touch(cx);
+        self.camera = Some(minimap::pressed(camera, map, at, width, height));
+        cx.notify();
+    }
+
+    fn release_minimap(&mut self, cx: &mut Context<Self>) {
+        if self.minimap.held.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The reader's search looks for `query` now: the cards holding it found, and marked.
+    pub fn search(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.find.set(query, &self.file.cards);
+        cx.notify();
+    }
+
+    /// How many cards the search finds.
+    pub fn found(&self) -> usize {
+        self.find.count()
+    }
+
+    /// Enter in the search's field (`first`): the camera frames the first match, or the last
+    /// when not `forward`; `n` or `Shift-N`: the next match, or the one before, round the end.
+    /// False when nothing is found.
+    pub fn go_to_match(&mut self, first: bool, forward: bool, cx: &mut Context<Self>) -> bool {
+        // Cards moved, made or deleted on the board since it was read: found where they are.
+        self.find.refresh(&self.file.cards);
+        let place = if first {
+            self.find.first(forward)
+        } else {
+            self.find.step(forward)
+        };
+        let Some(area) = place
+            .and_then(|place| self.file.cards.get(place))
+            .map(|card| card.area)
+        else {
+            return false;
+        };
+        cx.notify();
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
+        let now = cx.background_executor().now();
+        // Asked for, as `--show`: an outside write does not take the camera away at once.
+        self.touched = Some(now);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.fly(Camera::framing(area, width, height), now, cx);
+        true
+    }
+
+    /// The cards among `shown` the search finds, outlined while it is on, the one the camera
+    /// went to the stronger; painted over the cards, in one element.
+    fn found_layer(&self, shown: &[&Card], camera: Camera, p: &Palette) -> Option<AnyElement> {
+        self.find.query()?;
+        let marked: Vec<(Area, bool)> = shown
+            .iter()
+            .filter_map(|card| Some((camera.on_screen(card.area), self.find.marks(card)?)))
+            .collect();
+        if marked.is_empty() {
+            return None;
+        }
+        // The note's hits are marked in its yellow.
+        let (ink, zoom, clear) = (p.wait, camera.zoom, hsla(0., 0., 0., 0.));
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                for (area, current) in marked {
+                    let (out, width) = if current { (4., 3.) } else { (2., 1.5) };
+                    let at = Bounds::new(
+                        bounds.origin + point(px(area.x - out), px(area.y - out)),
+                        size(px(area.width + 2. * out), px(area.height + 2. * out)),
+                    );
+                    window.paint_quad(quad(
+                        at,
+                        px(8. * zoom + out),
+                        clear,
+                        px(width),
+                        ink,
+                        BorderStyle::Solid,
+                    ));
+                }
+            },
+        );
+        Some(layer.absolute().size_full().into_any_element())
+    }
+}
+
+/// Where the minimap stands in the window, at the bottom right corner of the board laid out at
+/// `bounds`.
+fn minimap_origin(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    bounds.origin
+        + point(
+            px(width - minimap::INSET - minimap::WIDTH),
+            px(height - minimap::INSET - minimap::HEIGHT),
+        )
+}
+
+/// The toolbar ([`toolbar`]): the tool chosen, its press on the board, its actions.
+impl CanvasView {
+    /// The bar, at the foot of the board laid out at `bounds`, above the minimap when it is
+    /// shown (`mapped`) and the board too narrow for both side by side.
+    fn toolbar(&self, bounds: Bounds<Pixels>, mapped: bool, cx: &mut Context<Self>) -> AnyElement {
+        let edits = &self.edits;
+        let can = Can::new(edits.board.as_ref(), &edits.selected, edits.edge.as_deref());
+        let bottom = toolbar::bottom(f32::from(bounds.size.width), mapped);
+        toolbar::bar(self.tools, can, bottom, cx)
+    }
+
+    /// The frame of the group being drawn, once the pointer went past [`SLOP`].
+    fn framing(&self, p: &Palette) -> Option<AnyElement> {
+        match &self.edits.held {
+            Some(Held::Framing {
+                from,
+                at,
+                going: true,
+            }) => Some(toolbar::frame(*from, *at, crate::kit::link(p))),
+            _ => None,
+        }
+    }
+
+    /// A button of the bar pressed: its tool chosen, the image's file chooser opened; or its
+    /// action done, as its key does. What was typed is written first.
+    pub(crate) fn press_bar(&mut self, press: Press, cx: &mut Context<Self>) {
+        if self.edits.held.is_some() {
+            return;
+        }
+        self.stop_typing(cx);
+        match press {
+            Press::Tool(tool) => {
+                // Its chooser is open already when it is the tool chosen.
+                let pick = tool == Tool::Image && self.tools.chosen() != Tool::Image;
+                let mut tools = self.tools;
+                tools.press(press);
+                self.set_tools(tools, cx);
+                if pick {
+                    self.pick_image(cx);
+                }
+            }
+            Press::Act(Act::Undo) => self.undo(false, cx),
+            Press::Act(Act::Redo) => self.undo(true, cx),
+            Press::Act(Act::Delete) => self.delete(cx),
+            // Not in Rature yet: its button is greyed.
+            Press::Act(Act::Duplicate) => {}
+        }
+    }
+
+    /// What the tool chosen makes was made ([`Tools::made`]).
+    fn made(&mut self, cx: &mut Context<Self>) {
+        let mut tools = self.tools;
+        tools.made();
+        self.set_tools(tools, cx);
+    }
+
+    /// A press on the board, Space not held, with a tool that takes it: the hand pans from
+    /// there, the text tool puts a card down there and types in it, the edge's starts an edge
+    /// from the card pressed, the group's frames a group. False for the selection, the pen and
+    /// the image (the selection's while its chooser is open).
+    fn press_tool(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tool = self.tools.chosen();
+        if matches!(tool, Tool::Select | Tool::Pen | Tool::Image) {
+            return false;
+        }
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return false;
+        };
+        self.stop_typing(cx);
+        // What a press before still held is let go, never written by this one's release.
+        self.edits.click = None;
+        self.edits.held = None;
+        self.pointer = None;
+        let at = event.position;
+        let (x, y) = local(at, bounds);
+        match tool {
+            Tool::Hand => self.panning = Some(at),
+            Tool::Text => {
+                let (x, y) = camera.to_canvas(x, y);
+                self.make_card(x, y, window, cx);
+                if self.typing() {
+                    self.made(cx);
+                }
+                // The page, which holds the keys otherwise, would take them back on this press.
+                window.prevent_default();
+            }
+            Tool::Link => {
+                let label = self.label_line(camera, cx);
+                if let Some((id, side)) = link_from(&self.file.cards, camera, label, x, y) {
+                    self.edits.held = Some(Held::Linking {
+                        from: at,
+                        id,
+                        side,
+                        at,
+                        going: false,
+                    });
+                }
+            }
+            Tool::Group => {
+                self.edits.held = Some(Held::Framing {
+                    from: at,
+                    at,
+                    going: false,
+                });
+            }
+            Tool::Select | Tool::Pen | Tool::Image => {}
+        }
+        cx.notify();
+        true
+    }
+
+    /// A group framed from `from` to `to`, in the window ([`toolbar::framed`]): made under every
+    /// card, selected and written; the selection chosen again.
+    fn frame_group(&mut self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return;
+        };
+        let corner = |at: Point<Pixels>| {
+            let (x, y) = local(at, bounds);
+            camera.to_canvas(x, y)
+        };
+        let (from, to) = (corner(from), corner(to));
+        let mut made = None;
+        let done = self.edit(
+            |canvas| {
+                let op = toolbar::framed(canvas, from, to);
+                if let Some(Op::AddNode { node, .. }) = &op {
+                    made = node.id().map(str::to_string);
+                }
+                op.into_iter().collect()
+            },
+            cx,
+        );
+        if done {
+            self.edits.selected = made.into_iter().collect();
+            self.edits.edge = None;
+            self.show_texts(cx);
+            self.save(cx);
+            self.made(cx);
+        }
+    }
+
+    /// The image tool: the desktop's file chooser (the XDG portal), which the window waits for
+    /// off its thread.
+    fn pick_image(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let (paths, failed) = match chosen.await {
+                Ok(Ok(paths)) => (paths.unwrap_or_default(), None),
+                Ok(Err(error)) => (Vec::new(), Some(error.to_string())),
+                Err(_) => (Vec::new(), None),
+            };
+            this.update(cx, |this, cx| this.image_picked(paths, failed, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The image chosen (`paths`; none when the chooser was closed, or `failed`), put down at
+    /// the middle of the view as one dropped there is, read off the main thread; the selection
+    /// chosen again, unless another tool was meanwhile.
+    fn image_picked(
+        &mut self,
+        paths: Vec<PathBuf>,
+        failed: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tools.chosen() == Tool::Image {
+            self.made(cx);
+        }
+        if let Some(why) = failed {
+            toast(
+                Toast::failure(format!("The file chooser did not open: {why}")),
+                cx,
+            );
+        }
+        let middle = match (self.camera, self.bounds) {
+            (Some(camera), Some(bounds)) => Some(camera.to_canvas(
+                f32::from(bounds.size.width) / 2.,
+                f32::from(bounds.size.height) / 2.,
+            )),
+            _ => None,
+        };
+        self.drop_files(&paths, false, middle, cx);
+    }
+}
+
+/// The card a press with the edge's tool at the board's point (`x`, `y`) draws an edge from (a
+/// card, a group's label or its background), and its side nearest the pointer.
+fn link_from(
+    cards: &[Card],
+    camera: Camera,
+    label: f32,
+    x: f32,
+    y: f32,
+) -> Option<(String, edges::Side)> {
+    let id = match hit(cards, camera, label, None, x, y) {
+        Hit::Card(id) | Hit::Group(id) => id,
+        Hit::Handle(..) | Hit::Empty => return None,
+    };
+    let card = cards.iter().find(|card| card.id == id)?;
+    let (at_x, at_y) = camera.to_canvas(x, y);
+    let side = edges::nearest(edge_rect(card.area), edges::Point::new(at_x, at_y));
+    Some((id, side))
+}
+
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = timing::on().then(Instant::now);
         let p = palette(cx);
         let config = cx.global::<Config>().clone();
+        self.style = config.canvas_style;
+        // Here, where the palette is read: it follows the theme as it fades to another.
+        self.line = card_line(&p);
+        // What the last two frames did not draw by hand is let go.
+        self.sketches.borrow_mut().next_frame();
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
+        let embedded = self.embedded;
         // Where the board is: what the camera frames, and the cards it shows.
         let tracker = canvas(
             move |bounds, window, cx| {
                 let moved = watch
-                    .update(cx, |this, _| this.laid_out(bounds))
+                    .update(cx, |this, cx| {
+                        let now = cx.background_executor().now();
+                        this.laid_out(bounds, now)
+                    })
                     .unwrap_or(false);
                 // A notify while the window draws is lost: gpui-fast marks a window to be drawn
                 // again only between two draws. The next frame asks for it.
@@ -4500,6 +7483,10 @@ impl Render for CanvasView {
             // Listened to at every frame, whatever is held: gpui-fast does not draw between two
             // events, and a tap's press and release come together.
             move |_, _, window, _| {
+                // Embedded, nothing is held, nothing pans.
+                if embedded {
+                    return;
+                }
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         moved
@@ -4522,22 +7509,38 @@ impl Render for CanvasView {
             .size_full()
             .overflow_hidden()
             .bg(p.bg)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-            .on_drop(cx.listener(Self::dropped))
-            .drag_over::<ExternalPaths>({
+            // Embedded, a picture of the canvas: what holds it hears the click, and the wheel
+            // scrolls the page.
+            .when(!embedded, |board| {
                 let tint = mix(p.bg, p.mute, 0.08);
-                move |style, _, _, _| style.bg(tint)
+                board
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
+                    .on_drop(cx.listener(Self::dropped))
+                    .on_drop(cx.listener(Self::dropped_from_tree))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(tint))
+                    .drag_over::<TreeFile>(move |style, _, _, _| style.bg(tint))
+                    .on_scroll_wheel(cx.listener(Self::wheel))
+                    .on_pinch(cx.listener(Self::pinch))
             })
-            .on_scroll_wheel(cx.listener(Self::wheel))
-            .on_pinch(cx.listener(Self::pinch))
             .when(self.panning.is_some(), |d| {
                 d.cursor(CursorStyle::ClosedHand)
             })
-            .when(self.space && self.panning.is_none(), |d| {
-                d.cursor(CursorStyle::OpenHand)
-            })
+            .when(
+                (self.space || self.tools.chosen() == Tool::Hand) && self.panning.is_none(),
+                |d| d.cursor(CursorStyle::OpenHand),
+            )
             .when_some(self.held_cursor(), |d, cursor| d.cursor(cursor))
             .child(tracker);
+        let now = cx.background_executor().now();
+        if let (Some(flight), Some(bounds)) = (&self.flight, self.bounds) {
+            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            self.camera = Some(flight.at(now, width, height));
+            if flight.gone.is_running(now) {
+                window.request_animation_frame();
+            } else {
+                self.flight = None;
+            }
+        }
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return board;
         };
@@ -4547,17 +7550,31 @@ impl Render for CanvasView {
             MARGIN,
         );
         let detail = Detail::at(camera.zoom, self.gesturing);
-        for image in self.files.retired.drain(..) {
-            window.drop_image(image).ok();
+        let minimap = match embedded {
+            true => None,
+            false => self.minimap_layer(camera, bounds, &p, cx),
+        };
+        let mapped = minimap.is_some();
+        if self.slide(cx.background_executor().now()) {
+            window.request_animation_frame();
         }
+        self.files.let_go(window, cx);
+        self.players.let_go(window);
         // Made here, where the window is known: its textures go with the board.
         if self.files.release.is_none() {
-            self.files.release = Some(cx.on_release_in(window, |this, window, _| {
+            self.files.release = Some(cx.on_release_in(window, |this, window, cx| {
+                this.players.clear(window);
                 let files = &mut this.files;
-                let drawn = files.sharp.drain().filter_map(|(_, sharp)| sharp.drawn);
-                for image in drawn.map(|(_, image)| image).chain(files.retired.drain(..)) {
-                    window.drop_image(image).ok();
+                let shown: Vec<PathBuf> = files
+                    .loaded
+                    .keys()
+                    .chain(files.sharp.keys())
+                    .cloned()
+                    .collect();
+                for path in &shown {
+                    files.forget(path);
                 }
+                files.let_go(window, cx);
             }));
         }
         if matches!(detail, Detail::Full) {
@@ -4572,77 +7589,114 @@ impl Render for CanvasView {
         if self.changes.rise(&shown, cx.background_executor().now()) {
             window.request_animation_frame();
         }
+        // Drawn at the full detail only: further out, an image card is a tinted box.
+        let board_size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let wanted = match detail {
+            Detail::Full => {
+                animations(&shown, &self.files, camera, board_size, !cx.reduce_motion())
+            }
+            Detail::Light | Detail::Rects => Vec::new(),
+        };
+        self.players
+            .show(wanted, window, cx, |board: &mut Self| &mut board.players);
+        board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
+        let paths = self.pen.paths();
+        board = board.children(marks.and_then(|m| m.stroke_ghosts(camera, &seen, &p, &paths)));
+        // Every text at the board's scale, at the full detail as at the light one.
+        let text_zoom = camera.text_zoom(config.font_size);
+        let labels = match detail {
+            Detail::Rects => HashMap::new(),
+            Detail::Full | Detail::Light => label_rows(&shown, config.font_size),
+        };
+        let label = |card: &Card| labels.get(&card.index).copied().flatten();
         board = match detail {
             Detail::Full => {
-                let zoom = camera.text_zoom(config.font_size);
-                let ctx = Ctx::new(&p, &config, zoom, &self.drawn, None, cx);
+                let query = self.find.query();
+                let players = &self.players;
+                let play = |frames: &Arc<RenderImage>| players.met(frames);
+                let mut ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, query, cx);
+                ctx.animations = Some(&play);
+                let style = self.style;
                 board
-                    .children(
-                        marks
-                            .into_iter()
-                            .flat_map(|m| m.ghosts(Some(&ctx), camera, &seen, &p)),
-                    )
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts(Some(&ctx), true, camera, &seen, &p, style, &self.sketches)
+                    }))
+                    .children(shown.iter().map(|card| {
+                        // What the card shows of an animation is its own view, met once.
+                        players.enter(card.index);
+                        let drawn = self.full_card(&ctx, card, camera, &p, label(card));
+                        players.leave();
+                        drawn
+                    }))
+            }
+            // The card typed in is drawn whole, after them.
+            Detail::Light => {
+                let ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, None, cx);
+                let style = self.style;
+                board
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts(Some(&ctx), false, camera, &seen, &p, style, &self.sketches)
+                    }))
                     .children(
                         shown
                             .iter()
-                            .map(|card| self.full_card(&ctx, card, camera, &p)),
+                            .filter(|card| !self.is_typed(card))
+                            .map(|card| self.light_card(&ctx, card, camera, &p, label(card))),
                     )
             }
-            // The card typed in is drawn whole, after them.
-            Detail::Light => board
-                .children(
-                    marks
-                        .into_iter()
-                        .flat_map(|m| m.ghosts::<Self>(None, camera, &seen, &p)),
-                )
-                .children(
-                    shown
-                        .iter()
-                        .filter(|card| !self.is_typed(card))
-                        .map(|card| {
-                            let (broken, image) = (self.broken(card), self.is_image(card));
-                            Self::light_card(card, camera, &p, &self.changes, broken, image)
-                        }),
-                ),
             Detail::Rects => {
                 let shown: Vec<&Card> = shown
                     .iter()
                     .copied()
                     .filter(|card| !self.is_typed(card))
                     .collect();
+                let style = self.style;
                 board
-                    .children(
-                        marks
-                            .into_iter()
-                            .flat_map(|m| m.ghosts::<Self>(None, camera, &seen, &p)),
-                    )
-                    .child(Self::rects(
-                        &shown,
-                        camera,
-                        &p,
-                        marks,
-                        |card| self.broken(card),
-                        |card| self.is_image(card),
-                    ))
+                    .children(marks.into_iter().flat_map(|m| {
+                        m.ghosts::<Self>(None, false, camera, &seen, &p, style, &self.sketches)
+                    }))
+                    .child(self.rects(&shown, camera, &p))
             }
         };
-        board = board.children(self.typed_card(detail, camera, &p, &config, cx));
-        board = board.children(self.selection(camera, &p));
-        board = board.children(self.link_layer(camera, &p, cx));
-        board = board.children(self.edge_tools(camera, &p, cx));
+        // Above every card: a caption may lie over the card below its own.
+        board = board.children(self.captions(&shown, camera, detail, &p, cx));
+        // The pen's marks lie on the cards and their captions, as a proofreader's on the page.
+        board = board.children(self.strokes_layer(&seen, camera, &p));
+        // Lit above the cards, so that it shows on any of them.
+        if self.changes.glowing(now) {
+            window.request_animation_frame();
+            board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
+        }
+        // Embedded, nothing is found, typed, selected nor drawn on it, and it has no toolbar.
+        if !embedded {
+            board = board.children(self.found_layer(&shown, camera, &p));
+            board = board.children(self.typed_card(detail, camera, &p, &config, cx));
+            board = board.children(self.selection(camera, &p));
+            board = board.children(self.link_layer(camera, &p, cx));
+            board = board.children(self.edge_tools(camera, &p, cx));
+            board = board.children(self.pen.tools(&p, cx));
+        }
+        board = board.children(minimap);
+        if !embedded {
+            board = board.children(self.framing(&p));
+            board = board.child(self.toolbar(bounds, mapped, cx));
+        }
         if let Some(started) = started {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
+            let sketches = self.sketches.clone();
             // Painted last: the frame's cost on the main thread, its layout included.
             board = board.child(
                 canvas(
                     |_, _, _| (),
                     move |_, (), _, _| {
                         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+                        // This frame's included: it is painted last.
+                        let sketched = sketches.borrow().built();
                         eprintln!(
-                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after",
+                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after; {sketched} shapes drawn by hand built so far",
                             camera.zoom,
                             camera.x,
                             camera.y,
@@ -4664,17 +7718,100 @@ mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
         Area, Camera, CanvasFile, Corner, Detail, HANDLE, Hit, MAX_ZOOM, MIN_SIZE, MIN_ZOOM, ROOM,
-        STEP, Tint, carried, deleting, edge_id, handle_at, handle_beside, hit, moved, placing,
-        rebased, resized, tint, typing_ops,
+        STEP, Tint, Typed, caption_spot, carried, deleting, edge_id, handle_at, handle_beside, hit,
+        moved, placing, rebased, resized, tint, typing_ops,
     };
-    use super::{lost, write_now};
+    use super::{embedded_height, lost, write_now};
     use crate::canvas::Canvas;
     use crate::canvas_board::{Board, Saved};
     use crate::canvas_ops::{Op, Report};
+    use crate::canvas_text;
     use gpui_design_system::Palette;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// `f` follows a canvas's changes and finds a file anywhere else, the keys bound in `main`'s
+    /// order: the board's, then the window's, which win a tie.
+    #[test]
+    fn f_follows_on_a_canvas_and_finds_a_file_elsewhere() {
+        use super::{ToggleFollow, keys};
+        use crate::workspace::{self, FindFile};
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(workspace::keys());
+        let f = [Keystroke::parse("f").unwrap()];
+        let first = |contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&f, &stack);
+            bindings
+                .first()
+                .map(|binding| binding.action().as_any().type_id())
+        };
+        let follow = Some(std::any::TypeId::of::<ToggleFollow>());
+        let find = Some(std::any::TypeId::of::<FindFile>());
+        assert_eq!(first(&["Workspace", "Reader Canvas"]), follow);
+        assert_eq!(first(&["Workspace", "Reader"]), find);
+        assert_eq!(first(&["Workspace", "Tree"]), find);
+    }
+
+    #[test]
+    fn the_camera_flies_straight_to_cards_and_follows_only_what_is_out_of_sight() {
+        let (width, height) = (800., 600.);
+        let from = Camera {
+            x: 0.,
+            y: 0.,
+            zoom: 1.,
+        };
+        let to = Camera {
+            x: 1000.,
+            y: 500.,
+            zoom: 0.25,
+        };
+        let same =
+            |a: Camera, b: Camera| close(a.x, b.x) && close(a.y, b.y) && close(a.zoom, b.zoom);
+        assert!(same(from.between(to, 0., width, height), from));
+        assert!(same(from.between(to, 1., width, height), to));
+        // Halfway: the zoom by equal ratios, the middle halfway between the two middles.
+        let half = from.between(to, 0.5, width, height);
+        assert!(close(half.zoom, 0.5), "{half:?}");
+        let middle = |c: Camera| c.to_canvas(width / 2., height / 2.);
+        let (a, b, m) = (middle(from), middle(to), middle(half));
+        assert!(close(m.0, (a.0 + b.0) / 2.) && close(m.1, (a.1 + b.1) / 2.));
+        // In sight with room around: the camera stays.
+        let seen = Area {
+            x: 100.,
+            y: 100.,
+            width: 200.,
+            height: 100.,
+        };
+        assert_eq!(from.toward(seen, width, height), from);
+        // Out of sight: centred on it, at the same zoom.
+        let away = Area {
+            x: 2000.,
+            y: 1000.,
+            width: 200.,
+            height: 100.,
+        };
+        let moved = from.toward(away, width, height);
+        assert_eq!(moved.zoom, 1.);
+        let (x, y) = middle(moved);
+        assert!(close(x, 2100.) && close(y, 1050.), "{moved:?}");
+        // Too large for the zoom: framed whole.
+        let large = Area {
+            x: 0.,
+            y: 0.,
+            width: 5000.,
+            height: 4000.,
+        };
+        assert_eq!(
+            from.toward(large, width, height),
+            Camera::framing(large, width, height)
+        );
     }
 
     #[test]
@@ -4788,6 +7925,62 @@ mod tests {
     }
 
     #[test]
+    fn a_card_drawn_by_hand_is_built_again_when_resized_never_when_panned() {
+        use super::{CardSketch, edge_width};
+        use crate::canvas_sketch::{Kept, Style};
+        let text = r##"{"nodes":[
+            {"id":"a","type":"text","text":"A","rature-style":"draw","x":0,"y":0,"width":250,"height":140},
+            {"id":"b","type":"text","text":"B","x":400,"y":0,"width":250,"height":140}
+        ],"edges":[{"id":"ab","fromNode":"a","toNode":"b","rature-style":"clean"}]}"##;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        assert_eq!(file.cards[0].style, Some(Style::Draw));
+        assert_eq!(file.cards[1].style, None);
+        assert_eq!(file.edges[0].style, Some(Style::Clean));
+        let card = &file.cards[0];
+        let line = |zoom: f32| edge_width(zoom, false);
+        let key = |area: Area, camera: Camera| {
+            CardSketch::new(&card.id, area, camera.zoom, line, false).key
+        };
+        let mut kept: Kept<u32> = Kept::default();
+        let mut camera = Camera {
+            x: -40.,
+            y: -30.,
+            zoom: 0.8,
+        };
+        kept.get(&key(card.area, camera), || 0);
+        // A pan, frame after frame: nothing new.
+        for _ in 0..10 {
+            camera = camera.panned(37., -12.);
+            kept.next_frame();
+            kept.get(&key(card.area, camera), || 0);
+        }
+        assert_eq!(kept.built(), 1);
+        // Nor a card moved.
+        let moved = Area {
+            x: card.area.x + 90.,
+            ..card.area
+        };
+        kept.get(&key(moved, camera), || 0);
+        assert_eq!(kept.built(), 1);
+        // Resized: built again.
+        let resized = Area {
+            width: card.area.width + 20.,
+            ..card.area
+        };
+        kept.get(&key(resized, camera), || 0);
+        assert_eq!(kept.built(), 2);
+        // Zoomed a step: built again, at the step's zoom, scaled to the camera's.
+        let closer = Camera {
+            zoom: camera.zoom * STEP,
+            ..camera
+        };
+        kept.get(&key(card.area, closer), || 0);
+        assert_eq!(kept.built(), 3);
+        let drawn = CardSketch::new(&card.id, card.area, closer.zoom, line, false);
+        assert!(close(drawn.built * drawn.scale, closer.zoom));
+    }
+
+    #[test]
     fn a_link_cards_header_names_its_site() {
         use super::link_host;
         assert_eq!(link_host("https://example.org/a/b?c#d"), "example.org");
@@ -4796,13 +7989,52 @@ mod tests {
     }
 
     #[test]
-    fn text_is_sized_to_half_a_pixel() {
+    fn text_is_sized_to_half_a_pixel_never_above_the_zoom() {
         let camera = |zoom| Camera { x: 0., y: 0., zoom };
         assert_eq!(camera(1.).text_zoom(16.), 1.);
-        // 16 × 0.77 = 12.32: drawn at 12.5.
-        assert!(close(camera(0.77).text_zoom(16.) * 16., 12.5));
-        assert!(close(camera(0.76).text_zoom(16.) * 16., 12.));
+        // 16 × 0.78 = 12.48: drawn at 12, never more than its card holds.
+        assert!(close(camera(0.78).text_zoom(16.) * 16., 12.));
+        assert!(close(camera(0.79).text_zoom(16.) * 16., 12.5));
         assert!(close(camera(0.6).text_zoom(15.) * 15., 9.));
+    }
+
+    #[test]
+    fn an_embedded_canvas_draws_a_card_as_the_board_does_at_its_zoom() {
+        // Wider than a page's column: framed whole, it is seen from afar.
+        let text = r##"{"nodes":[
+            {"id":"m","type":"text","text":"**Module**\n\ngrille 3 × 3","x":0,"y":0,"width":250,"height":120},
+            {"id":"far","type":"text","text":"Far","x":1400,"y":0,"width":250,"height":120}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        let card = &file.cards[0];
+        // What it shows from afar is its first block as it reads: no mark of its Markdown.
+        assert_eq!(card.title, "Module");
+        assert!(!card.title.contains('*'));
+        let all = file.all.unwrap();
+        let column = 700.;
+        let embedded = Camera::framing(all, column, embedded_height(Some(all), column));
+        assert_eq!(Detail::at(embedded.zoom, false), Detail::Light);
+        let board = Camera {
+            x: 0.,
+            y: 0.,
+            zoom: embedded.zoom,
+        };
+        // Its text at the board's scale, in the same box, the same lines: a picture of the board.
+        let font = 16.;
+        assert_eq!(embedded.text_zoom(font), board.text_zoom(font));
+        let (width, height) = (card.area.width, card.area.height);
+        let laid = |camera: Camera| canvas_text::body(width, height, camera.text_zoom(font));
+        assert_eq!(laid(embedded), laid(board));
+        assert!(laid(embedded).width <= width * embedded.zoom + 1e-3);
+        // Too small to read there: soft lines, none wider than the card, as on the board.
+        assert!(!canvas_text::legible(font, embedded.zoom));
+        let lines = canvas_text::soft_lines(
+            &card.title,
+            canvas_text::per_line(width, font, 1.),
+            canvas_text::rows(height, font, 1.),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines.iter().all(|&share| share > 0. && share <= 1.));
     }
 
     #[test]
@@ -4876,7 +8108,8 @@ mod tests {
         // The group below the rest; the card without a place left out.
         assert_eq!(ids, [1, 0, 2, 3]);
         let titles: Vec<&str> = file.cards.iter().map(|c| c.title.as_str()).collect();
-        assert_eq!(titles, ["Ideas", "Plan", "first item", "notes/a.md"]);
+        // A text's first block as it reads, not the first heading further down.
+        assert_eq!(titles, ["Ideas", "Intro line", "first item", "notes/a.md"]);
         assert_eq!(file.cards[1].tint, Some(Tint::Preset(2)));
         assert_eq!(file.cards[2].tint, Some(Tint::Rgb([255, 0, 0])));
         assert_eq!(
@@ -4928,6 +8161,55 @@ mod tests {
         ));
         assert!(matches!(file.cards[2].kind, CardKind::Link));
         assert_eq!(file.cards[2].title, "https://example.org");
+    }
+
+    #[test]
+    fn in_a_vault_a_file_card_finds_its_file_from_the_vaults_root() {
+        use super::{CardKind, FileCard};
+        let top = std::env::temp_dir().join(format!("rature-view-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let vault = top.join("v");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join("boards")).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"g","type":"group","background":"img/bg.png","x":-50,"y":-50,"width":300,"height":300},
+            {"id":"f","type":"file","file":"notes/a.md","x":0,"y":0,"width":100,"height":100}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&vault.join("boards"))).unwrap();
+        assert_eq!(file.root.as_ref().map(|cards| &cards.root), Some(&vault));
+        let CardKind::File(card) = &file.cards[1].kind else {
+            panic!("not a file card")
+        };
+        assert_eq!(
+            *card,
+            FileCard {
+                path: Some(vault.join("notes/a.md")),
+                subpath: None,
+            }
+        );
+        assert_eq!(file.cards[0].background, Some(vault.join("img/bg.png")));
+        // A file dropped is named from the root, and counted against the images' room under the
+        // path its card then holds, whatever path it was dropped by.
+        let dropped = vault.join("boards/../notes/./a.md");
+        let named = crate::canvas::relative(&vault, &dropped).unwrap();
+        assert_eq!(named, "notes/a.md");
+        assert_eq!(
+            super::found(file.root.as_ref(), &named),
+            vault.join("notes/a.md")
+        );
+        assert_eq!(
+            card.path.as_deref(),
+            Some(vault.join("notes/a.md").as_path())
+        );
+        // A card written from the canvas's folder before: still found there.
+        std::fs::create_dir_all(vault.join("boards/notes")).unwrap();
+        std::fs::write(vault.join("boards/notes/a.md"), "# A").unwrap();
+        let file = CanvasFile::read(text, "#000000", Some(&vault.join("boards"))).unwrap();
+        let CardKind::File(card) = &file.cards[1].kind else {
+            panic!("not a file card")
+        };
+        assert_eq!(card.path, Some(vault.join("boards/notes/a.md")));
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     fn picture(width: f32, height: f32) -> super::Picture {
@@ -5019,16 +8301,15 @@ mod tests {
 
     #[test]
     fn a_groups_background_is_drawn_only_when_read_as_an_image() {
-        use super::background_image;
-        use crate::canvas_files::{Picture, Preview};
-        use std::path::Path;
-        let path = Some(Path::new("/garden/sky.png"));
-        let picture = Preview::Image(Picture {
-            width: 10.,
-            height: 10.,
-            svg: false,
-        });
-        assert_eq!(background_image(path, Some(&picture)), path);
+        use super::drawn;
+        use crate::canvas_files::Preview;
+        use gpui_kit::{Image, ImageFormat};
+        use std::sync::Arc;
+        let image = Arc::new(Image::from_bytes(ImageFormat::Png, png(1, 1)));
+        let read = Preview::Image(picture(10., 10.), image.clone(), None);
+        let (size, bytes) = drawn(Some(&read)).expect("not drawn");
+        assert_eq!(size, picture(10., 10.));
+        assert!(Arc::ptr_eq(bytes, &image));
         // Not read yet, not there, not an image (`/dev/zero`, a pipe, a gif): not drawn, never
         // read by GPUI.
         for preview in [
@@ -5038,9 +8319,353 @@ mod tests {
             Some(Preview::Other),
             Some(Preview::Unread("It is a device".into())),
         ] {
-            assert_eq!(background_image(path, preview.as_ref()), None);
+            assert!(drawn(preview.as_ref()).is_none());
         }
-        assert_eq!(background_image(None, Some(&picture)), None);
+    }
+
+    /// A grey png `width` by `height`.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut encoded = Vec::new();
+        let pixels = vec![0u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
+
+    /// An SVG that names `/dev/zero`: GPUI's parser, drawing it, would read it forever.
+    const ZERO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#;
+
+    /// A canvas in a folder of its own, `sky.png` in it, 2 by 1: a group `g` with it as its
+    /// background, and a file card `f` showing it. The canvas, and the path both name.
+    fn sky_board(name: &str) -> (CanvasFile, std::path::PathBuf) {
+        let folder =
+            std::env::temp_dir().join(format!("rature-board-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("sky.png"), png(2, 1)).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"g","type":"group","background":"sky.png","x":0,"y":0,"width":400,"height":400},
+            {"id":"f","type":"file","file":"sky.png","x":10,"y":10,"width":100,"height":100}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&folder)).unwrap();
+        let background = file.cards[0].background.clone().expect("no background");
+        let super::CardKind::File(card) = &file.cards[1].kind else {
+            panic!("not a file card")
+        };
+        assert_eq!(card.path.as_ref(), Some(&background));
+        (file, background)
+    }
+
+    /// `paths` read as the board reads them, and put in place.
+    fn read_into(files: &mut super::Files, paths: &[std::path::PathBuf]) {
+        let asked = files.ask(paths);
+        let read = paths
+            .iter()
+            .map(|path| (path.clone(), crate::canvas_files::read(path, "#000000")))
+            .collect();
+        assert!(files.put(asked, read, crate::document::IMAGES_MOST));
+    }
+
+    #[test]
+    fn a_groups_background_and_an_image_card_are_drawn_from_the_bytes_read() {
+        use gpui_kit::ImageFormat;
+        use std::sync::Arc;
+        let (file, sky) = sky_board("bytes");
+        let mut files = super::Files::default();
+        read_into(&mut files, std::slice::from_ref(&sky));
+        // Changed after it was read and checked: GPUI is given what was checked, never the path.
+        std::fs::write(&sky, ZERO_SVG).unwrap();
+        let (group, card) = (&file.cards[0], &file.cards[1]);
+        let background = files.background(group).expect("background not drawn");
+        assert_eq!(background.format, ImageFormat::Png);
+        assert_eq!(background.bytes(), png(2, 1).as_slice());
+        let super::CardKind::File(card) = &card.kind else {
+            panic!("not a file card")
+        };
+        let (size, image) = files.card_image(card).expect("card's image not drawn");
+        assert_eq!(size, picture(2., 1.));
+        // Read once for the group and the card: the same bytes.
+        assert!(Arc::ptr_eq(background, image));
+        std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_image_changed_on_disk_is_read_and_checked_again_before_it_is_drawn() {
+        use crate::canvas_files::{self, Preview};
+        use std::sync::Arc;
+        let (file, sky) = sky_board("changed");
+        let (group, card) = (&file.cards[0], &file.cards[1]);
+        let super::CardKind::File(card) = &card.kind else {
+            panic!("not a file card")
+        };
+        let mut files = super::Files::default();
+        read_into(&mut files, std::slice::from_ref(&sky));
+        let before = files.card_image(card).unwrap().1.clone();
+        // Handed to GPUI, as a frame that shows it does.
+        files.load(sky.clone(), &before);
+        std::fs::write(&sky, ZERO_SVG).unwrap();
+        let touched = files.touched(&[sky.clone(), sky.with_file_name("other.png")]);
+        assert_eq!(touched, std::slice::from_ref(&sky));
+        // Until it is read and checked again, what was checked before is drawn.
+        assert!(Arc::ptr_eq(files.card_image(card).unwrap().1, &before));
+        let asked = files.ask(&touched);
+        let again = || vec![(sky.clone(), canvas_files::read(&sky, "#000000"))];
+        // A read asked for before this one is not put in place.
+        let most = crate::document::IMAGES_MOST;
+        assert!(!files.put(asked - 1, again(), most));
+        assert!(Arc::ptr_eq(files.card_image(card).unwrap().1, &before));
+        assert!(files.put(asked, again(), most));
+        // Refused now: drawn neither in the card nor behind the group, said, and what GPUI had
+        // of it let go of.
+        assert!(files.card_image(card).is_none());
+        assert!(files.background(group).is_none());
+        assert!(matches!(
+            files.preview(card),
+            Some(Preview::Unread(why)) if why.contains("names an image outside itself")
+        ));
+        assert!(files.loaded.is_empty());
+        assert!(matches!(files.forgotten.as_slice(), [old] if Arc::ptr_eq(old, &before)));
+        // Another image: its own bytes, checked.
+        std::fs::write(&sky, png(1, 3)).unwrap();
+        let asked = files.ask(&touched);
+        assert!(files.put(asked, again(), most));
+        let (size, image) = files.card_image(card).expect("not drawn again");
+        assert_eq!(size, picture(1., 3.));
+        assert_eq!(image.bytes(), png(1, 3).as_slice());
+        assert_eq!(
+            files.background(group).unwrap().bytes(),
+            png(1, 3).as_slice()
+        );
+        std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_image_replaced_by_other_bytes_lets_go_of_the_old_ones() {
+        use gpui_kit::{Image, ImageFormat};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        let mut files = super::Files::default();
+        let path = PathBuf::from("/garden/sky.png");
+        let old = Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)));
+        let same = Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)));
+        let new = Arc::new(Image::from_bytes(ImageFormat::Png, png(1, 3)));
+        files.load(path.clone(), &old);
+        // The same bytes are the same image to GPUI: nothing to let go of.
+        files.load(path.clone(), &same);
+        assert!(files.forgotten.is_empty());
+        files.load(path.clone(), &new);
+        assert!(matches!(files.forgotten.as_slice(), [gone] if gone.id() == old.id()));
+        files.forget(&path);
+        assert!(files.loaded.is_empty());
+        assert_eq!(files.forgotten.len(), 2);
+    }
+
+    /// A png `width` by `height`, as `read` gives it.
+    fn read_png(width: u32, height: u32) -> crate::canvas_files::Preview {
+        use gpui_kit::{Image, ImageFormat};
+        let image = Image::from_bytes(ImageFormat::Png, png(width, height));
+        crate::canvas_files::Preview::Image(
+            picture(width as f32, height as f32),
+            std::sync::Arc::new(image),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_images_of_a_canvas_past_their_room_are_refused() {
+        use crate::canvas_files::Preview;
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| PathBuf::from(format!("/garden/{name}.png")));
+        // Room for the first two only.
+        let most = (png(2, 1).len() + png(1, 2).len()) as u64;
+        let asked = files.ask(&[a.clone(), b.clone(), c.clone()]);
+        let read = vec![
+            (a.clone(), read_png(2, 1)),
+            (b.clone(), read_png(1, 2)),
+            (c.clone(), read_png(3, 1)),
+        ];
+        assert!(files.put(asked, read, most));
+        let shown = |files: &super::Files, path: &PathBuf| {
+            files.previews[path].preview.clone().expect("not put")
+        };
+        assert!(matches!(shown(&files, &a), Preview::Image(..)));
+        assert!(matches!(shown(&files, &b), Preview::Image(..)));
+        // Not held: said as a page says it, never handed to GPUI.
+        assert!(matches!(
+            shown(&files, &c),
+            Preview::Unread(why) if why.contains("the images of this canvas take more than")
+        ));
+        // Read again, an image takes no more room than it had.
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        assert!(matches!(shown(&files, &a), Preview::Image(..)));
+        // Once a card no longer holds its image, another one has its room.
+        files.previews.remove(&b);
+        let asked = files.ask(std::slice::from_ref(&c));
+        assert!(files.put(asked, vec![(c.clone(), read_png(1, 2))], most));
+        assert!(matches!(shown(&files, &c), Preview::Image(..)));
+    }
+
+    #[test]
+    fn an_animation_takes_its_decoded_frames_from_the_room_of_its_canvas() {
+        use crate::animation::samples::{BLUE, RED, gif};
+        use crate::canvas_files::Preview;
+        let folder =
+            std::env::temp_dir().join(format!("rature-board-animated-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let pump = folder.join("pump.gif");
+        // Two frames of 64 by 48, four bytes a pixel: far more than their file.
+        let bytes = gif(64, 48, &[(RED, 100), (BLUE, 100)]);
+        let decoded = 2 * 64 * 48 * 4;
+        assert!((bytes.len() as u64) < decoded / 2);
+        std::fs::write(&pump, &bytes).unwrap();
+        let put = |most: u64| {
+            let mut files = super::Files::default();
+            let asked = files.ask(std::slice::from_ref(&pump));
+            let read = vec![(pump.clone(), crate::canvas_files::read(&pump, "#000000"))];
+            assert!(files.put(asked, read, most));
+            files.previews[&pump].preview.clone().expect("not put")
+        };
+        let all = bytes.len() as u64 + decoded;
+        assert!(matches!(put(all), Preview::Image(_, _, Some(_))));
+        assert!(matches!(
+            put(all - 1),
+            Preview::Unread(why) if why.contains("the images of this canvas take more than")
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_dropped_takes_its_room_once_beside_those_dropped_with_it() {
+        use gpui_kit::{Image, ImageFormat};
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let [a, b, c] = ["a", "b", "c"].map(|name| PathBuf::from(format!("/garden/{name}.png")));
+        // `a` shown on the board, room for one more of `b`'s size.
+        let most = (png(2, 1).len() + png(1, 2).len()) as u64;
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        let image = |width, height| Image::from_bytes(ImageFormat::Png, png(width, height));
+        let (mut counted, mut more) = (HashSet::new(), 0);
+        let mut let_in = |path: &PathBuf, image: &Image| {
+            let taken = super::taken_by(image, None);
+            files.let_in(path, taken, &mut counted, &mut more, most)
+        };
+        // Shown already, dropped again: its room is the one it has.
+        assert_eq!(let_in(&a, &image(2, 1)), None);
+        assert_eq!(let_in(&b, &image(1, 2)), None);
+        // Named twice in one drop: once.
+        assert_eq!(let_in(&b, &image(1, 2)), None);
+        // Past the room, beside those dropped with it.
+        let why = let_in(&c, &image(1, 1)).expect("room past its end");
+        assert!(
+            why.contains("the images of this canvas take more than"),
+            "{why}"
+        );
+        assert_eq!(more, png(1, 2).len() as u64);
+    }
+
+    #[test]
+    fn an_image_two_files_share_is_let_go_of_once_neither_shows_it() {
+        use std::path::PathBuf;
+        let mut files = super::Files::default();
+        let (a, b) = (
+            PathBuf::from("/garden/a.png"),
+            PathBuf::from("/garden/b.png"),
+        );
+        let most = crate::document::IMAGES_MOST;
+        let asked = files.ask(&[a.clone(), b.clone()]);
+        // The same bytes under two names: one image to GPUI.
+        let read = vec![(a.clone(), read_png(2, 1)), (b.clone(), read_png(2, 1))];
+        assert!(files.put(asked, read, most));
+        for path in [&a, &b] {
+            let image = super::drawn(files.previews[path].preview.as_ref())
+                .unwrap()
+                .1
+                .clone();
+            files.load(path.clone(), &image);
+        }
+        // Read again with the same bytes: what GPUI has of it stays.
+        let asked = files.ask(std::slice::from_ref(&a));
+        assert!(files.put(asked, vec![(a.clone(), read_png(2, 1))], most));
+        assert!(files.loaded.contains_key(&a));
+        assert!(files.letting_go().is_empty());
+        // One file goes: the other still shows the image.
+        files.forget(&a);
+        assert!(files.letting_go().is_empty());
+        assert!(files.forgotten.is_empty());
+        // Both: let go of, once.
+        files.forget(&b);
+        files.forget(&b);
+        assert_eq!(files.letting_go().len(), 1);
+    }
+
+    #[test]
+    fn the_files_are_sent_one_by_one_as_each_is_read_a_few_ahead_at_most() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+        let folder = std::env::temp_dir().join(format!("rature-board-each-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<std::path::PathBuf> = (0..6)
+            .map(|i| {
+                let path = folder.join(format!("{i}.png"));
+                std::fs::write(&path, png(i + 1, 1)).unwrap();
+                path
+            })
+            .collect();
+        let (send, mut read) = futures::channel::mpsc::channel(super::READ_AHEAD);
+        let mut work = std::pin::pin!(super::read_each(paths.clone(), "#000000".into(), send));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Not taken yet: it waits, a few files read ahead, before reading them all.
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+        let mut sent = Vec::new();
+        while let Ok((path, preview)) = read.try_recv() {
+            assert!(matches!(preview, crate::canvas_files::Preview::Image(..)));
+            sent.push(path);
+        }
+        assert!(!sent.is_empty());
+        assert!(sent.len() <= super::READ_AHEAD + 1, "{} ahead", sent.len());
+        assert_eq!(sent, paths[..sent.len()]);
+        // Taken, the others follow, in their order.
+        while work.as_mut().poll(&mut cx).is_pending() {
+            while let Ok((path, _)) = read.try_recv() {
+                sent.push(path);
+            }
+        }
+        while let Ok((path, _)) = read.try_recv() {
+            sent.push(path);
+        }
+        assert_eq!(sent, paths);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_dropped_that_is_not_drawn_is_said_with_why() {
+        let folder = std::env::temp_dir().join(format!("rature-board-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let huge = folder.join("huge.png");
+        let mut bytes = png(2, 1);
+        bytes.resize(crate::formats::LARGEST as usize + 1, 0);
+        std::fs::write(&huge, bytes).unwrap();
+        let crate::canvas_files::Preview::Unread(why) = crate::canvas_files::read(&huge, "#000000")
+        else {
+            panic!("a png larger than 10 MiB read")
+        };
+        let said = super::refusals(&[(huge, Some(why)), (folder.join("notes.png"), None)]);
+        assert!(
+            said.starts_with("Not an image it can show: huge.png ("),
+            "{said}"
+        );
+        assert!(said.contains("too large"), "{said}");
+        assert!(said.ends_with("), notes.png"), "{said}");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -5049,9 +8674,9 @@ mod tests {
         use crate::canvas::{NodeKind, Rect};
         let canvas = Canvas::read(BOARD);
         let images = [
-            ("shots/wide.png".to_string(), picture(1600., 900.)),
-            ("../tall.svg".to_string(), picture(300., 600.)),
-            ("square.jpg".to_string(), picture(64., 64.)),
+            ("shots/wide.png".to_string(), Some(picture(1600., 900.))),
+            ("../tall.svg".to_string(), Some(picture(300., 600.))),
+            ("square.jpg".to_string(), Some(picture(64., 64.))),
         ];
         let nodes = dropped_cards(&canvas, (1000., 500.), &images);
         let rects: Vec<Rect> = nodes.iter().map(|node| node.rect().unwrap()).collect();
@@ -5081,6 +8706,77 @@ mod tests {
     }
 
     #[test]
+    fn a_file_dragged_from_the_tree_is_a_card_centred_where_it_is_dropped() {
+        use super::{card_name, drop_point, dropped_cards};
+        use crate::canvas::{NodeKind, Rect};
+        use gpui_kit::{Bounds, Point, Size, px};
+        use std::path::Path;
+        let canvas = Canvas::read(BOARD);
+        // The board 300 px from the window's left and 40 from its top, seen at half its size.
+        let bounds = Bounds {
+            origin: Point {
+                x: px(300.),
+                y: px(40.),
+            },
+            size: Size {
+                width: px(800.),
+                height: px(600.),
+            },
+        };
+        let camera = Camera {
+            x: -100.,
+            y: -50.,
+            zoom: 0.5,
+        };
+        // The window's point (700, 340) is the board's (400, 300), the canvas's (700, 550).
+        let at = drop_point(
+            camera,
+            bounds,
+            Point {
+                x: px(700.),
+                y: px(340.),
+            },
+        );
+        assert_eq!(at, (700., 550.));
+        // Named from the canvas's folder, as a drop from outside the window is.
+        let folder = Path::new("/garden/boards");
+        let image = card_name(Some(folder), Path::new("/garden/boards/shots/wide.png")).unwrap();
+        let note = card_name(Some(folder), Path::new("/garden/notes/plan.md")).unwrap();
+        assert_eq!(image, "shots/wide.png");
+        assert_eq!(note, "../notes/plan.md");
+        assert_eq!(card_name(None, Path::new("/garden/notes/plan.md")), None);
+        // An image: 400 wide, as high as its aspect, its middle under the pointer.
+        let nodes = dropped_cards(&canvas, at, &[(image, Some(picture(1600., 900.)))]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].rect(),
+            Some(Rect {
+                x: 500.,
+                y: 438.,
+                width: 400.,
+                height: 225.,
+            })
+        );
+        assert_eq!(nodes[0].kind(), Some(NodeKind::File));
+        assert_eq!(nodes[0].file(), Some("shots/wide.png"));
+        // Any other file: a file card of Obsidian's size, its middle under the pointer too.
+        let nodes = dropped_cards(&canvas, at, &[(note, None)]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].rect(),
+            Some(Rect {
+                x: 500.,
+                y: 350.,
+                width: 400.,
+                height: 400.,
+            })
+        );
+        assert_eq!(nodes[0].kind(), Some(NodeKind::File));
+        assert_eq!(nodes[0].file(), Some("../notes/plan.md"));
+        assert!(canvas.node(nodes[0].id().unwrap()).is_none());
+    }
+
+    #[test]
     fn a_groups_background_is_found_from_the_canvass_folder_when_it_covers() {
         use std::path::{Path, PathBuf};
         let text = r##"{"nodes":[
@@ -5105,6 +8801,269 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn a_file_cards_caption_is_read_as_the_line_it_draws_and_no_other_cards() {
+        let text = r#"{"nodes":[
+            {"id":"p","type":"file","file":"harbour.png","rature-caption":" The\nharbour ","x":0,"y":0,"width":400,"height":300},
+            {"id":"q","type":"file","file":"quay.png","rature-caption":7,"x":420,"y":0,"width":400,"height":300},
+            {"id":"r","type":"file","file":"pier.png","rature-caption":" \t","x":840,"y":0,"width":400,"height":300},
+            {"id":"t","type":"text","text":"T","rature-caption":"Not mine","x":0,"y":400,"width":250,"height":60}
+        ],"edges":[]}"#;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        let captions: Vec<(&str, Option<&str>)> = file
+            .cards
+            .iter()
+            .map(|card| (card.id.as_str(), card.caption.as_deref()))
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                ("p", Some("The harbour")),
+                ("q", None),
+                ("r", None),
+                ("t", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caption_lies_under_its_card_on_screen_and_follows_the_zoom() {
+        let camera = Camera {
+            x: -100.,
+            y: -50.,
+            zoom: 0.5,
+        };
+        let card = Area {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 300.,
+        };
+        let on_screen = camera.on_screen(card);
+        let at = caption_spot(on_screen, camera.zoom, 10.);
+        assert_eq!((at.x, at.width, at.height), (50., 200., 10.));
+        assert!(close(
+            at.y,
+            on_screen.y + on_screen.height + crate::canvas_caption::GAP * 0.5
+        ));
+    }
+
+    #[test]
+    fn a_caption_typed_after_a_conflict_starts_from_what_the_field_showed() {
+        let canvas = Canvas::read(
+            r#"{"nodes":[{"id":"p","type":"file","file":"harbour.png","rature-caption":"Theirs","x":0,"y":0,"width":400,"height":300}],"edges":[]}"#,
+        );
+        let typed = crate::canvas_caption::set(&canvas, "p", "Mine, typed");
+        let ops = rebased(
+            typed.into_iter().collect(),
+            "Theirs",
+            "Mine",
+            Typed::Caption,
+        );
+        match ops.as_slice() {
+            [Op::Set { fields, .. }] => {
+                assert_eq!(fields[0].key, "rature-caption");
+                assert_eq!(fields[0].base, Some(serde_json::Value::from("Mine")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A blank field showed no caption: the base is none.
+        let typed = crate::canvas_caption::set(&canvas, "p", "X");
+        let ops = rebased(typed.into_iter().collect(), "Theirs", " ", Typed::Caption);
+        match ops.as_slice() {
+            [Op::Set { fields, .. }] => assert_eq!(fields[0].base, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An image card with a caption, `p`; one without, `q`; a Markdown file's card holding a
+    /// caption, `m`; a text card and a link card, joined by an edge.
+    const CAPTIONS: &str = r#"{"nodes":[
+        {"id":"p","type":"file","file":"harbour.png","rature-caption":"The harbour","x":0,"y":0,"width":400,"height":300},
+        {"id":"q","type":"file","file":"quay.png","x":420,"y":0,"width":400,"height":300},
+        {"id":"m","type":"file","file":"notes.md","rature-caption":"Not drawn","x":840,"y":0,"width":400,"height":300},
+        {"id":"t","type":"text","text":"T","x":0,"y":400,"width":250,"height":60},
+        {"id":"l","type":"link","url":"https://example.org","x":300,"y":400,"width":400,"height":300}
+    ],"edges":[{"id":"e","fromNode":"t","toNode":"l"}]}"#;
+
+    /// Whether a card shows its image, as the board's files would say of [`CAPTIONS`]: `p`
+    /// does; `q`'s file is not there; `m` is no image.
+    fn shows_image(card: &super::Card) -> bool {
+        card.id == "p"
+    }
+
+    #[test]
+    fn a_caption_is_read_for_an_image_card_only() {
+        let file = CanvasFile::read(CAPTIONS, "#000000", None).unwrap();
+        let caption = |id: &str| {
+            let card = file.cards.iter().find(|card| card.id == id).unwrap();
+            card.caption.clone()
+        };
+        assert_eq!(caption("p").as_deref(), Some("The harbour"));
+        assert_eq!(caption("m"), None);
+    }
+
+    #[test]
+    fn enter_types_the_caption_of_the_image_card_selected_alone() {
+        use super::typed_on_enter;
+        let file = CanvasFile::read(CAPTIONS, "#000000", None).unwrap();
+        let enter = |edge: Option<&str>, alone: Option<&str>| {
+            typed_on_enter(&file.cards, edge, alone, shows_image)
+        };
+        assert_eq!(
+            enter(None, Some("p")),
+            Some((Typed::Caption, "p".to_string()))
+        );
+        // An image card without a caption yet: Enter gives it one.
+        let bare = CAPTIONS.replacen(r#","rature-caption":"The harbour""#, "", 1);
+        let file = CanvasFile::read(&bare, "#000000", None).unwrap();
+        assert_eq!(file.cards[0].caption, None);
+        assert_eq!(
+            typed_on_enter(&file.cards, None, Some("p"), shows_image),
+            Some((Typed::Caption, "p".to_string()))
+        );
+        // An image not drawn, a file that is no image, a link: nothing is typed.
+        for id in ["q", "m", "l"] {
+            assert_eq!(enter(None, Some(id)), None, "{id}");
+        }
+        // A text card's text, the edge's label before any card, nothing with nothing selected.
+        assert_eq!(enter(None, Some("t")), Some((Typed::Text, "t".to_string())));
+        assert_eq!(
+            enter(Some("e"), Some("p")),
+            Some((Typed::Label, "e".to_string()))
+        );
+        assert_eq!(enter(None, None), None);
+    }
+
+    /// `Esc` (and `Ctrl-Enter`) ends what is typed in a card's field, a caption's among them,
+    /// and only there; `Enter` on the board starts it.
+    #[test]
+    fn esc_ends_a_caption_typed_and_enter_on_the_board_starts_it() {
+        use super::{EditCard, StopTyping, card_keys, keys};
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        use std::any::TypeId;
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(card_keys());
+        let first = |key: &str, contexts: &[&str]| {
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let input = [Keystroke::parse(key).unwrap()];
+            let (bindings, _) = keymap.bindings_for_input(&input, &stack);
+            bindings
+                .first()
+                .map(|binding| binding.action().as_any().type_id())
+        };
+        let field = ["Workspace", "Reader Canvas", "CanvasCard"];
+        let board = ["Workspace", "Reader Canvas"];
+        let stop = Some(TypeId::of::<StopTyping>());
+        assert_eq!(first("escape", &field), stop);
+        assert_eq!(first("ctrl-enter", &field), stop);
+        assert_eq!(first("escape", &board), None);
+        assert_eq!(first("enter", &board), Some(TypeId::of::<EditCard>()));
+    }
+
+    #[test]
+    fn a_caption_is_drawn_close_up_only_and_its_field_at_every_detail() {
+        use super::caption_shown;
+        let caption = Some("The harbour");
+        assert!(caption_shown(Detail::Full, caption, false));
+        assert!(!caption_shown(Detail::Full, None, false));
+        for detail in [Detail::Light, Detail::Rects] {
+            assert!(!caption_shown(detail, caption, false), "{detail:?}");
+            assert!(caption_shown(detail, None, true), "{detail:?}");
+        }
+        assert!(caption_shown(Detail::Full, None, true));
+        // Close up: from half the size up, never while a gesture zooms.
+        assert_eq!(Detail::at(0.5, false), Detail::Full);
+        assert_ne!(Detail::at(0.49, false), Detail::Full);
+        assert_ne!(Detail::at(2., true), Detail::Full);
+    }
+
+    /// An image card `p` captioned "A", and a text card `t` just below it, under its caption's
+    /// line.
+    const UNDER_CAPTION: &str = r#"{"nodes":[
+        {"id":"p","type":"file","file":"harbour.png","rature-caption":"A","x":0,"y":0,"width":400,"height":300},
+        {"id":"t","type":"text","text":"T","x":0,"y":310,"width":250,"height":60}
+    ],"edges":[]}"#;
+
+    #[test]
+    fn a_caption_is_pressed_where_its_text_is_drawn_and_nowhere_else_on_its_line() {
+        use super::{caption_at, with_caption};
+        use crate::canvas_caption::{GAP, Spot};
+        let file = CanvasFile::read(UNDER_CAPTION, "#000000", None).unwrap();
+        let camera = Camera {
+            x: 0.,
+            y: 0.,
+            zoom: 1.,
+        };
+        // Its line 20 high, 6 below the card's bottom, at 300; "A" drawn 12 wide in its middle,
+        // as the board's paint records it, the board at the window's origin.
+        let line = caption_spot(camera.on_screen(file.cards[0].area), camera.zoom, 20.);
+        assert_eq!((line.y, line.width), (300. + GAP, 400.));
+        let text = Spot {
+            x: 194.,
+            width: 12.,
+            ..line
+        };
+        let drawn = [("p".to_string(), text)];
+        let middle = line.y + 10.;
+        let pressed = |x: f32, y: f32| {
+            let below = hit(&file.cards, camera, 0., None, x, y);
+            with_caption(below, caption_at(&drawn, x, y))
+        };
+        // On the text card below, beside the caption's text: the text card, never the image's.
+        assert_eq!(caption_at(&drawn, 20., 315.), None);
+        assert_eq!(pressed(20., 315.), Hit::Card("t".into()));
+        // On the caption's text, over the text card: the image card, selected, held, or its
+        // caption typed by a double click.
+        assert_eq!(caption_at(&drawn, 200., middle).as_deref(), Some("p"));
+        assert_eq!(pressed(200., middle), Hit::Card("p".into()));
+        // On its line, past the text card and beside the text: nothing.
+        assert_eq!(pressed(380., middle), Hit::Empty);
+        // On the card itself, or below the line: never the caption.
+        assert_eq!(caption_at(&drawn, 200., 150.), None);
+        assert_eq!(caption_at(&drawn, 200., middle + 20.), None);
+        // Nothing drawn (far off, or while a gesture zooms): no caption anywhere.
+        assert_eq!(caption_at(&[], 200., middle), None);
+        // Two drawn over each other: the one painted last, where it lies.
+        let over = Spot { x: 190., ..text };
+        let both = [("p".to_string(), text), ("q".to_string(), over)];
+        assert_eq!(caption_at(&both, 200., middle).as_deref(), Some("q"));
+        assert_eq!(caption_at(&both, 205., middle).as_deref(), Some("p"));
+        // Above the card below its own, as it is drawn.
+        assert_eq!(
+            with_caption(Hit::Card("t".into()), Some("p".into())),
+            Hit::Card("p".into())
+        );
+        assert_eq!(
+            with_caption(Hit::Group("g".into()), Some("p".into())),
+            Hit::Card("p".into())
+        );
+        // A handle of the card selected alone stays its own; no caption, nothing changes.
+        let handle = Hit::Handle("p".into(), Corner::BottomLeft);
+        assert_eq!(with_caption(handle.clone(), Some("p".into())), handle);
+        assert_eq!(with_caption(Hit::Empty, None), Hit::Empty);
+    }
+
+    /// The hover and the press find an edge by the same rule: never under a caption's text, nor
+    /// a card or a handle; on empty space or a group's background.
+    #[test]
+    fn an_edge_is_hovered_where_it_is_pressed_and_never_under_a_caption() {
+        use super::{finds_edges, with_caption};
+        let caption = Some("p".to_string());
+        for below in [Hit::Empty, Hit::Group("g".into()), Hit::Card("t".into())] {
+            let pointed = with_caption(below.clone(), caption.clone());
+            assert!(!finds_edges(&pointed), "{below:?}");
+        }
+        assert!(finds_edges(&with_caption(Hit::Empty, None)));
+        assert!(finds_edges(&with_caption(Hit::Group("g".into()), None)));
+        assert!(!finds_edges(&with_caption(Hit::Card("t".into()), None)));
+        let handle = Hit::Handle("t".into(), Corner::TopLeft);
+        assert!(!finds_edges(&with_caption(handle, caption)));
     }
 
     /// Cards `a` and `b`, an edge between them and one from `b` to `c`, and a group `g` holding
@@ -5202,7 +9161,12 @@ mod tests {
         // What `typed` does: the field had `shown`, the keys made `typed`.
         let typed = |board: &mut Board, shown: &str, typed: &str| {
             let now = text(board.canvas());
-            let ops = rebased(typing_ops(board.canvas(), "a", typed), &now, shown, false);
+            let ops = rebased(
+                typing_ops(board.canvas(), "a", typed),
+                &now,
+                shown,
+                Typed::Text,
+            );
             board.edit_all(ops);
         };
         typed(&mut board, "A", "A1");
@@ -5302,6 +9266,25 @@ mod tests {
         assert_eq!(rect(&moved, "b"), (400., 0., 200., 100.));
     }
 
+    /// A group still sliding to its new size carries what it will hold, not what it holds as
+    /// drawn mid-slide.
+    #[test]
+    fn a_group_carries_what_lies_inside_where_it_is_going() {
+        use super::carried_at;
+        let (_, file) = board();
+        let held_at = |g: Area| -> Vec<String> {
+            carried_at(&file.cards, &ids(&["g"]), |card| match card.id.as_str() {
+                "g" => g,
+                _ => card.area,
+            })
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+        };
+        assert_eq!(held_at(area(-20., -20., 700., 200.)), ["g", "a", "b"]);
+        assert_eq!(held_at(area(-20., -20., 100., 100.)), ["g"]);
+    }
+
     #[test]
     fn a_resize_from_each_corner_keeps_the_opposite_one() {
         let (canvas, file) = board();
@@ -5314,7 +9297,7 @@ mod tests {
             (Corner::BottomRight, (0., 0., 210., 120.), 1),
         ];
         for (corner, expected, count) in cases {
-            let area = resized(start, corner, 10., 20.);
+            let area = resized(start, corner, 10., 20., false);
             let ops = placing(&canvas, &[("a".into(), area)]);
             // A move when the place changes, and the resize.
             assert_eq!(ops.len(), count, "{corner:?}: {ops:?}");
@@ -5327,12 +9310,72 @@ mod tests {
             }
         }
         // Never smaller than the least size, the opposite corner still in place.
-        let small = resized(start, Corner::TopLeft, 500., 500.);
+        let small = resized(start, Corner::TopLeft, 500., 500., false);
         assert_eq!((small.width, small.height), (MIN_SIZE, MIN_SIZE));
         assert_eq!(
             (small.x + small.width, small.y + small.height),
             (200., 100.)
         );
+    }
+
+    /// `c` dragged from (800, 0) by (33, 9): to (840, 0) on the grid, the group's cards keeping
+    /// their places from the card held; with Alt, where the pointer has it.
+    #[test]
+    fn a_drag_snaps_the_card_held_to_the_grid_unless_alt_is_held() {
+        use super::dragged_by;
+        let (canvas, file) = board();
+        let held = carried(&file.cards, &ids(&["g", "c"]));
+        let to = |by: (f32, f32)| -> Vec<(String, Area)> {
+            held.iter()
+                .map(|(id, area)| (id.clone(), moved(*area, by.0, by.1)))
+                .collect()
+        };
+        let by = dragged_by((800., 0.), 33., 9., true);
+        assert_eq!(by, (40., 0.));
+        let snapped = applied(&canvas, &placing(&canvas, &to(by)));
+        assert_eq!(rect(&snapped, "c"), (840., 0., 200., 100.));
+        assert_eq!(rect(&snapped, "g"), (20., -20., 300., 200.));
+        assert_eq!(rect(&snapped, "a"), (40., 0., 200., 100.));
+        let by = dragged_by((800., 0.), 33., 9., false);
+        let free = applied(&canvas, &placing(&canvas, &to(by)));
+        assert_eq!(rect(&free, "c"), (833., 9., 200., 100.));
+        // A card off the grid lands on it: `g` held at (-20, -20) by (-7, 26).
+        assert_eq!(dragged_by((-20., -20.), -7., 26., true), (0., 20.));
+        assert_eq!(dragged_by((-13., 7.), 1., 1., true), (-7., -7.));
+    }
+
+    #[test]
+    fn a_resize_puts_the_edges_dragged_on_the_grid_unless_alt_is_held() {
+        let start = area(10., 0., 200., 100.);
+        // The bottom right corner dragged by (27, 12): its edges at 240 and 120.
+        let snapped = resized(start, Corner::BottomRight, 27., 12., true);
+        assert_eq!(snapped, area(10., 0., 230., 120.));
+        assert_eq!(
+            resized(start, Corner::BottomRight, 27., 12., false),
+            area(10., 0., 227., 112.)
+        );
+        // The top left one by (-3, 11): 10 goes to 0, 11 to 20; the other corner stays.
+        let snapped = resized(start, Corner::TopLeft, -3., 11., true);
+        assert_eq!(snapped, area(0., 20., 210., 80.));
+        // Never smaller than the least size, the grid or not.
+        let small = resized(start, Corner::BottomRight, -190., -95., true);
+        assert_eq!((small.width, small.height), (MIN_SIZE, MIN_SIZE));
+    }
+
+    /// On the grid, an arrow takes the first card to the next line, Shift five lines on; with
+    /// Ctrl, or no grid, by one or ten pixels.
+    #[test]
+    fn a_nudge_goes_a_step_of_the_grid_or_a_pixel() {
+        use super::nudged;
+        let on = area(400., 0., 200., 100.);
+        assert_eq!(nudged(on, 1, 0, false, true), (20., 0.));
+        assert_eq!(nudged(on, 0, -1, true, true), (0., -100.));
+        let off = area(405., 7., 200., 100.);
+        assert_eq!(nudged(off, 1, 0, false, true), (15., 0.));
+        assert_eq!(nudged(off, -1, 0, false, true), (-5., 0.));
+        assert_eq!(nudged(off, 0, 1, true, true), (0., 93.));
+        assert_eq!(nudged(off, -1, 0, false, false), (-1., 0.));
+        assert_eq!(nudged(off, 0, 1, true, false), (0., 10.));
     }
 
     #[test]
@@ -5528,13 +9571,18 @@ mod tests {
 
 #[cfg(test)]
 mod typing_tests {
-    use super::{Camera, CanvasFile, Hit, hit, new_card, text_waits, told, typing_ops, write_now};
+    use super::{
+        Camera, CanvasFile, Hit, caption_waits, dropped_cards, hit, new_card, read_into,
+        text_waits, told, typing_ops, write_now,
+    };
     use crate::canvas::{self, Canvas, NodeKind};
     use crate::canvas_board::{Board, Saved};
+    use crate::canvas_changes::{Replayed, fresh};
     use crate::canvas_ops::{Op, Report};
     use serde_json::Value;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// A card `a` whose text is `A`.
     const ONE: &str = r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100}],"edges":[]}"#;
@@ -5601,6 +9649,146 @@ mod typing_tests {
         assert_eq!(hit(&made.cards, camera, 0., None, x, y), Hit::Card(id));
     }
 
+    /// Another program adds a text card `id` at `y` to the canvas at `path`, as `rature canvas
+    /// edit` would.
+    fn add_from_outside(path: &PathBuf, id: &str, y: f64) {
+        let mut theirs = on_disk(path);
+        let rect = canvas::Rect {
+            x: 0.,
+            y,
+            width: 200.,
+            height: 100.,
+        };
+        Op::add_node(canvas::Node::new_text(id, id, rect))
+            .apply(&mut theirs, &mut Report::default());
+        fs::write(path, theirs.write().unwrap()).unwrap();
+    }
+
+    /// The file at `path` read again by `board`, which last read `read`: the cards fresh, and
+    /// what it read now.
+    fn read_again(
+        board: &mut Board,
+        read: Arc<Canvas>,
+        path: &PathBuf,
+    ) -> (Vec<String>, Arc<Canvas>) {
+        let disk = Arc::new(on_disk(path));
+        let (before, after) = read_into(board, read, Arc::clone(&disk));
+        (fresh(&before, &after), disk)
+    }
+
+    #[test]
+    fn an_outside_write_freshens_its_cards_and_the_boards_own_writes_nothing() {
+        let (folder, path) = canvas_file("view-fresh");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let read = Arc::new(on_disk(&path));
+        // The user moves `a`, not written yet.
+        board.edit(Op::move_node(board.canvas(), "a", 40., 0.).unwrap());
+        // Another program rewords `a` and adds `b`, as `rature canvas edit` would.
+        let mut theirs = on_disk(&path);
+        for op in typing_ops(&theirs, "a", "A from outside") {
+            op.apply(&mut theirs, &mut Report::default());
+        }
+        fs::write(&path, theirs.write().unwrap()).unwrap();
+        add_from_outside(&path, "b", 300.);
+        // Read again: its cards are fresh, the user's move is not, and is kept.
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["a", "b"]);
+        let a = board.canvas().node("a").unwrap();
+        assert_eq!(
+            (a.rect().unwrap().x, a.text()),
+            (40., Some("A from outside"))
+        );
+        // Without a board, the file as shown against the file read.
+        let shown = Replayed::read(Arc::new(Canvas::read(ONE)));
+        assert_eq!(
+            fresh(&shown, &Replayed::read(Arc::clone(&read))),
+            ["a", "b"]
+        );
+        // The board writes the move: read again, nothing is fresh.
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk(&path).node("a").unwrap().rect().unwrap().x, 40.);
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        // Read while its write runs, as the watch tells of it before the write ends: nothing.
+        board.edit(Op::move_node(board.canvas(), "b", 0., 400.).unwrap());
+        let written = board.writing().run().unwrap();
+        assert_eq!(on_disk(&path).node("b").unwrap().rect().unwrap().y, 400.);
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        let (fresh_now, _) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_card_added_from_outside_is_fresh_whenever_the_board_s_write_ends() {
+        let (folder, path) = canvas_file("view-fresh-written");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let read = Arc::new(on_disk(&path));
+        // The user moves `a`; just before its write runs, another program adds `b`, and the
+        // write replays the move on a file that has it.
+        board.edit(Op::move_node(board.canvas(), "a", 40., 0.).unwrap());
+        let writing = board.writing();
+        add_from_outside(&path, "b", 300.);
+        let written = writing.run().unwrap();
+        // The write ends before the file is read again: the board takes the text it wrote,
+        // `b` in it, and the reread still finds `b` fresh, never the user's move.
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        assert!(board.canvas().node("b").is_some());
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["b"]);
+        // The file read again while a write runs: `c` added before it, read before it ends.
+        board.edit(Op::move_node(board.canvas(), "a", 80., 0.).unwrap());
+        let writing = board.writing();
+        add_from_outside(&path, "c", 600.);
+        let written = writing.run().unwrap();
+        let (fresh_now, read) = read_again(&mut board, read, &path);
+        assert_eq!(fresh_now, ["c"]);
+        assert!(matches!(board.written(written), Saved::Done { .. }));
+        // Read once more as the write ends, as the reader does: nothing new.
+        let (fresh_now, _) = read_again(&mut board, read, &path);
+        assert!(fresh_now.is_empty(), "{fresh_now:?}");
+        assert_eq!(on_disk(&path).node("a").unwrap().rect().unwrap().x, 80.);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_file_dropped_from_the_tree_is_written_as_its_card_and_undone() {
+        let (folder, path) = canvas_file("view-tree-drop");
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let nodes = dropped_cards(
+            board.canvas(),
+            (700., 550.),
+            &[("notes/plan.md".to_string(), None)],
+        );
+        let id = nodes[0].id().unwrap().to_string();
+        for node in nodes {
+            board.edit(Op::add_node(node));
+        }
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        let disk = on_disk(&path);
+        let node = disk.node(&id).unwrap();
+        assert_eq!(node.kind(), Some(NodeKind::File));
+        assert_eq!(node.file(), Some("notes/plan.md"));
+        assert_eq!(
+            node.rect(),
+            Some(canvas::Rect {
+                x: 500.,
+                y: 350.,
+                width: 400.,
+                height: 400.,
+            })
+        );
+        // The card it had is left as it was.
+        assert_eq!(disk.node("a").unwrap().text(), Some("A"));
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert!(on_disk(&path).node(&id).is_none());
+        let _ = fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn typing_a_text_is_one_set_text_operation_and_a_card_made_one_action() {
         let (folder, path) = canvas_file("view-typing");
@@ -5643,6 +9831,60 @@ mod typing_tests {
         assert!(on_disk(&path).node(&id).is_none());
         assert!(board.redo());
         assert_eq!(board.canvas().node(&id).unwrap().text(), Some("xy"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn typing_a_caption_is_one_operation_a_blank_one_removes_it_and_undo_gives_it_back() {
+        let (folder, path) = canvas_file("view-caption");
+        let picture = r#"{"nodes":[{"id":"p","type":"file","file":"harbour.png","rature-style":"draw","x":0,"y":0,"width":400,"height":300,"zz":1}],"edges":[]}"#;
+        fs::write(&path, picture).unwrap();
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let type_caption = |board: &mut Board, texts: &[&str]| {
+            for text in texts {
+                if let Some(op) = crate::canvas_caption::set(board.canvas(), "p", text) {
+                    board.edit(op);
+                }
+            }
+        };
+        type_caption(&mut board, &["T", "Th", "The harbour"]);
+        match board.pending() {
+            [Op::Set { id, fields, .. }] => {
+                assert_eq!(id, "p");
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].key, "rature-caption");
+                assert_eq!(fields[0].base, None);
+                assert_eq!(fields[0].value, Some(Value::from("The harbour")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(caption_waits(board.pending(), "p"));
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        assert!(!caption_waits(board.pending(), "p"));
+        // Its own style and the field nobody knows stay where they were, the caption after them.
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(&picture.replacen(
+                r#""zz":1}"#,
+                r#""zz":1,"rature-caption":"The harbour"}"#,
+                1
+            ))
+            .write()
+            .unwrap()
+        );
+        // Typed blank, it goes; undone, it comes back.
+        let mark = board.actions();
+        type_caption(&mut board, &["", "  "]);
+        board.join_since(mark);
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk(&path).node("p").unwrap().caption(), None);
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(
+            on_disk(&path).node("p").unwrap().caption(),
+            Some("The harbour")
+        );
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -5875,5 +10117,920 @@ mod edge_tests {
         assert!(find_edge(&on_disk(), &id).is_none());
         assert_eq!(on_disk(), Canvas::read(TWO));
         let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::Restyle::{Reset, Toggle};
+    use super::{ResetStyle, ToggleStyle, find_edge, keys, press_style, styling, write_now};
+    use crate::canvas::Canvas;
+    use crate::canvas_board::Board;
+    use crate::canvas_ops::Op;
+    use crate::canvas_sketch::{FIELD, Style};
+    use serde_json::Value;
+    use std::fs;
+
+    /// A card, a group around it, a card whose style Rature does not know, and an edge.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","label":"G","x":-50,"y":-50,"width":800,"height":300},
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","rature-style":"wavy","x":400,"y":0,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","toNode":"b","rature-style":2}
+    ]}"##;
+
+    /// The style field of the node or edge `id`.
+    fn style(canvas: &Canvas, id: &str) -> Option<Value> {
+        let fields = match canvas.node(id) {
+            Some(node) => node.fields(),
+            None => find_edge(canvas, id).unwrap().fields(),
+        };
+        fields.get(FIELD).cloned()
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    #[test]
+    fn w_toggles_and_shift_w_resets_the_style_on_a_canvas_only() {
+        use crate::workspace;
+        use gpui_kit::{KeyContext, Keymap, Keystroke};
+        use std::any::TypeId;
+        let mut keymap = Keymap::new(keys());
+        keymap.add_bindings(workspace::keys());
+        let bound = |key: &str, contexts: &[&str]| {
+            let typed = [Keystroke::parse(key).unwrap()];
+            let stack: Vec<KeyContext> = contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, pending) = keymap.bindings_for_input(&typed, &stack);
+            assert!(!pending, "no key begins with {key}");
+            bindings
+                .iter()
+                .map(|binding| binding.action().as_any().type_id())
+                .collect::<Vec<_>>()
+        };
+        let canvas = ["Workspace", "Reader Canvas"];
+        assert_eq!(bound("w", &canvas), [TypeId::of::<ToggleStyle>()]);
+        assert_eq!(bound("shift-w", &canvas), [TypeId::of::<ResetStyle>()]);
+        for key in ["w", "shift-w"] {
+            assert!(bound(key, &["Workspace", "Reader"]).is_empty());
+            assert!(bound(key, &["Workspace", "Tree"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_style_of_the_selection_follows_the_first_and_an_unknown_one_is_none() {
+        let canvas = Canvas::read(BOARD);
+        let styled = |names: &[&str], edge: Option<&str>, configured, what| {
+            let ops = styling(&canvas, &ids(names), edge, configured, what);
+            let mut done = canvas.clone();
+            for op in &ops {
+                op.apply(&mut done, &mut Default::default());
+            }
+            (ops.len(), done)
+        };
+        // A card and its group: the other style than the canvas's.
+        let (count, done) = styled(&["a", "g"], None, Style::Clean, Toggle);
+        assert_eq!(count, 2);
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+        assert_eq!(style(&done, "g"), Some("draw".into()));
+        let (_, done) = styled(&["a"], None, Style::Draw, Toggle);
+        assert_eq!(style(&done, "a"), Some("clean".into()));
+        // A value Rature does not know, a string or not, is none: replaced by the next one.
+        let (_, done) = styled(&["b", "a"], None, Style::Clean, Toggle);
+        assert_eq!(style(&done, "b"), Some("draw".into()));
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+        let (count, done) = styled(&[], Some("ab"), Style::Clean, Toggle);
+        assert_eq!(count, 1);
+        assert_eq!(style(&done, "ab"), Some("draw".into()));
+        // Nothing selected, or what was is gone: nothing.
+        assert_eq!(styled(&[], None, Style::Clean, Toggle).0, 0);
+        assert_eq!(styled(&["gone"], Some("gone"), Style::Clean, Toggle).0, 0);
+        // The first that is there decides.
+        let (count, done) = styled(&["gone", "a"], None, Style::Clean, Toggle);
+        assert_eq!(count, 1);
+        assert_eq!(style(&done, "a"), Some("draw".into()));
+        // The reset removes the field from those that have it, whatever its value.
+        let (count, done) = styled(&["a", "b"], Some("ab"), Style::Draw, Reset);
+        assert_eq!(count, 2);
+        assert_eq!(style(&done, "b"), None);
+        assert_eq!(style(&done, "ab"), None);
+        // None has it, nothing selected, or what was is gone: nothing.
+        assert_eq!(styled(&["a", "g"], None, Style::Clean, Reset).0, 0);
+        assert_eq!(styled(&[], None, Style::Clean, Reset).0, 0);
+        assert_eq!(styled(&["gone"], Some("gone"), Style::Clean, Reset).0, 0);
+    }
+
+    #[test]
+    fn each_press_of_w_is_one_action_written_and_undone_by_one_ctrl_z() {
+        let folder = std::env::temp_dir().join(format!("rature-view-style-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, BOARD).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        // A card, its group and an edge: the first, which has no style of its own, decides.
+        let (cards, edge) = (ids(&["a", "g"]), Some("ab"));
+        let all = ["a", "g", "ab"];
+        let press = |board: &mut Board, what| press_style(board, &cards, edge, Style::Clean, what);
+        let before = board.actions();
+        // Drawn, written.
+        assert!(press(&mut board, Toggle));
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        for id in all {
+            assert_eq!(style(&disk, id), Some("draw".into()), "{id}");
+        }
+        assert_eq!(style(&disk, "b"), Some("wavy".into()), "not selected");
+        // Clean, then the canvas's again, before any write: one action each all the same.
+        assert!(press(&mut board, Toggle));
+        for id in all {
+            assert_eq!(style(board.canvas(), id), Some("clean".into()), "{id}");
+        }
+        assert!(press(&mut board, Reset));
+        assert_eq!(board.actions(), before + 3);
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        for id in all {
+            assert_eq!(style(&disk, id), None, "{id}");
+        }
+        assert_eq!(style(&disk, "b"), Some("wavy".into()), "not selected");
+        // Nothing left to give back: no action.
+        assert!(!press(&mut board, Reset));
+        assert_eq!(board.actions(), before + 3);
+        // One Ctrl-z: the fields as they were before the last press, all three.
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        for id in all {
+            assert_eq!(style(&disk, id), Some("clean".into()), "{id}");
+        }
+        // An edge alone: one operation each press, never joined with the one before.
+        let before = board.actions();
+        assert!(press_style(&mut board, &[], edge, Style::Clean, Toggle));
+        assert!(press_style(&mut board, &[], edge, Style::Clean, Toggle));
+        assert_eq!(board.actions(), before + 2);
+        assert!(board.undo());
+        assert_eq!(style(board.canvas(), "ab"), Some("draw".into()));
+        assert!(board.undo());
+        assert_eq!(style(board.canvas(), "ab"), Some("clean".into()));
+        // A change that is no style keeps the field.
+        let moved = Op::move_node(board.canvas(), "a", 20., 0.).unwrap();
+        board.edit(moved);
+        write_now(&mut board).unwrap().unwrap();
+        let disk = on_disk();
+        for id in all {
+            assert_eq!(style(&disk, id), Some("clean".into()), "{id}");
+        }
+        assert_eq!(style(&disk, "b"), Some("wavy".into()));
+        // Undone to the end: the file as it was, byte for byte.
+        while board.undo() {}
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(BOARD).write().unwrap()
+        );
+        let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod pen_tests {
+    use super::{Area, CanvasFile, deleting, placing, stroke_moved, stroke_placing, write_now};
+    use crate::canvas::Canvas;
+    use crate::canvas_board::Board;
+    use crate::canvas_ops::Op;
+    use crate::canvas_pen::Drawing;
+    use std::fs;
+
+    const CARD: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100}
+    ],"edges":[]}"##;
+
+    #[test]
+    fn a_stroke_drawn_moved_and_deleted_is_written_and_undone_with_ctrl_z() {
+        let folder = std::env::temp_dir().join(format!("rature-view-pen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, CARD).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        // A drag across the card: one point for each move of the pointer.
+        let mut drawing = Drawing::default();
+        for i in 0..20 {
+            drawing.to(i as f32 * 5., 50. + (i % 3) as f32);
+        }
+        let stroke = drawing.stroke(board.canvas(), Some(1)).unwrap();
+        let id = stroke.id().unwrap().to_string();
+        board.edit(Op::add_stroke(stroke));
+        write_now(&mut board).unwrap().unwrap();
+        let drawn = on_disk().stroke(&id).cloned().unwrap();
+        assert_eq!(drawn.points().unwrap(), drawing.points);
+        assert_eq!(drawn.place(), Some((0., 50.)));
+        // The file read again draws it.
+        let text = fs::read_to_string(&path).unwrap();
+        let file = CanvasFile::read(&text, "#000000", None).unwrap();
+        assert_eq!(file.strokes.len(), 1);
+        assert_eq!(file.strokes[0].id, id);
+        // Dragged with the card: one action, the stroke by its place, rounded.
+        let mut ops = placing(
+            board.canvas(),
+            &[(
+                "a".to_string(),
+                Area {
+                    x: 10.,
+                    y: 0.,
+                    width: 200.,
+                    height: 100.,
+                },
+            )],
+        );
+        let to = [(id.clone(), stroke_moved((0., 50.), (10.4, 0.)))];
+        ops.extend(stroke_placing(board.canvas(), &to));
+        assert_eq!(ops.len(), 2);
+        board.edit_all(ops);
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk().stroke(&id).unwrap().place(), Some((10., 50.)));
+        // Deleted with the card, both selected.
+        let ops = deleting(board.canvas(), &["a".to_string(), id.clone()]);
+        assert!(matches!(
+            ops.as_slice(),
+            [Op::DeleteNode { .. }, Op::DeleteStroke { .. }]
+        ));
+        board.edit_all(ops);
+        write_now(&mut board).unwrap().unwrap();
+        assert!(on_disk().stroke(&id).is_none() && on_disk().node("a").is_none());
+        // `Ctrl-z` three times: the file as it was, without the key the stroke brought.
+        for _ in 0..3 {
+            assert!(board.undo());
+            write_now(&mut board).unwrap().unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(CARD).write().unwrap()
+        );
+        let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod toolbar_tests {
+    use super::{Camera, CanvasFile, Hit, hit, link_from, linking, new_card, target, write_now};
+    use crate::canvas::{Canvas, NodeKind};
+    use crate::canvas_board::{Board, Saved};
+    use crate::canvas_edges::Side;
+    use crate::canvas_ops::Op;
+    use crate::canvas_toolbar::{Press, Tool, Tools, framed};
+    use std::fs;
+
+    /// Cards `a` and `b` side by side.
+    const TWO: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":400,"y":0,"width":200,"height":100}
+    ],"edges":[]}"##;
+
+    const CAMERA: Camera = Camera {
+        x: -100.,
+        y: -100.,
+        zoom: 1.,
+    };
+
+    /// What `tool` makes (`make`, against the canvas being edited), done on a board of `TWO`:
+    /// one operation, written once, after which the selection is chosen again; undone by one
+    /// `Ctrl-z`, the file is as it was. The file as it was once written.
+    fn made_once(name: &str, tool: Tool, make: impl FnOnce(&Canvas) -> Option<Op>) -> Canvas {
+        let folder =
+            std::env::temp_dir().join(format!("rature-toolbar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.canvas");
+        fs::write(&path, TWO).unwrap();
+        let on_disk = || Canvas::read(&fs::read_to_string(&path).unwrap());
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let mut tools = Tools::default();
+        tools.press(Press::Tool(tool));
+        board.edit(make(board.canvas()).expect("made"));
+        assert_eq!(board.pending().len(), 1, "one operation");
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        assert!(write_now(&mut board).is_none(), "written once");
+        tools.made();
+        assert_eq!(tools.chosen(), Tool::Select);
+        let done = on_disk();
+        assert_ne!(done, Canvas::read(TWO));
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk(), Canvas::read(TWO));
+        assert!(!board.can_undo(), "one Ctrl-z");
+        let _ = fs::remove_dir_all(&folder);
+        done
+    }
+
+    #[test]
+    fn a_text_card_made_with_its_tool_is_written_once_and_undone() {
+        let mut id = String::new();
+        let done = made_once("text", Tool::Text, |canvas| {
+            let node = new_card(canvas, 700., 550.);
+            id = node.id().unwrap().to_string();
+            Some(Op::add_node(node))
+        });
+        let node = done.node(&id).unwrap();
+        assert_eq!(node.kind(), Some(NodeKind::Text));
+        assert_eq!(node.text(), Some(""));
+    }
+
+    #[test]
+    fn an_edge_made_with_its_tool_is_written_once_and_undone() {
+        let file = CanvasFile::read(TWO, "#000000", None).unwrap();
+        let screen = |x: f32, y: f32| CAMERA.to_screen(x, y);
+        // Pressed anywhere on a card: from its side nearest the pointer.
+        let (x, y) = screen(190., 50.);
+        let (from, side) = link_from(&file.cards, CAMERA, 0., x, y).unwrap();
+        assert_eq!((from.as_str(), side), ("a", Side::Right));
+        let (x, y) = screen(100., 10.);
+        assert_eq!(
+            link_from(&file.cards, CAMERA, 0., x, y),
+            Some(("a".into(), Side::Top))
+        );
+        // Pressed where no card is: nothing to draw from.
+        let (x, y) = screen(300., 50.);
+        assert_eq!(link_from(&file.cards, CAMERA, 0., x, y), None);
+        // Let go on b, near its left side.
+        let (x, y) = screen(420., 50.);
+        let (to, to_side) = target(&file.cards, CAMERA, 0., &from, x, y).unwrap();
+        assert_eq!((to.as_str(), to_side), ("b", Side::Left));
+        let done = made_once("edge", Tool::Link, |canvas| {
+            linking(canvas, &from, side, &to, to_side)
+        });
+        let edge = &done.edges()[0];
+        assert_eq!(edge.source_node(), Some("a"));
+        assert_eq!(edge.target_node(), Some("b"));
+        assert_eq!(edge.fields()["fromSide"], "right");
+        assert_eq!(edge.fields()["toSide"], "left");
+    }
+
+    #[test]
+    fn a_group_framed_with_its_tool_is_written_once_under_the_cards_and_undone() {
+        let done = made_once("group", Tool::Group, |canvas| {
+            framed(canvas, (650.4, 130.), (-20., -20.2))
+        });
+        // Framed from either corner, rounded, below the cards it holds.
+        let group = &done.nodes()[0];
+        assert_eq!(group.kind(), Some(NodeKind::Group));
+        let keys: Vec<&str> = group.fields().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "type", "x", "y", "width", "height"]);
+        let rect = group.rect().unwrap();
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (-20., -20., 670., 150.)
+        );
+        // On the board, a press inside it, off the cards, finds its background.
+        let file = CanvasFile::read(&done.write().unwrap(), "#000000", None).unwrap();
+        let (x, y) = CAMERA.to_screen(300., 50.);
+        let id = group.id().unwrap().to_string();
+        assert_eq!(hit(&file.cards, CAMERA, 0., None, x, y), Hit::Group(id));
+        // A drag shorter than a side gives it its smallest one, from where it started.
+        let canvas = Canvas::read(TWO);
+        let small = |from, to| match framed(&canvas, from, to) {
+            Some(Op::AddNode { node, .. }) => node.rect().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let rect = small((100., 100.), (105., 98.));
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (100., 60., 40., 40.)
+        );
+        // Never a group out of a number's reach.
+        assert!(framed(&canvas, (f32::NAN, 0.), (10., 10.)).is_none());
+        assert!(framed(&canvas, (0., 0.), (f32::INFINITY, 10.)).is_none());
+        assert!(framed(&canvas, (0., 0.), (2e9, 10.)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::{Camera, CanvasFile, Files, Playable, animations};
+    use crate::animation::samples::{BLUE, RED, gif};
+    use crate::canvas_animation as playing;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    /// Seen from just above the canvas's origin, on a board 1000 by 800.
+    const CAMERA: Camera = Camera {
+        x: -10.,
+        y: -10.,
+        zoom: 1.,
+    };
+    const BOARD: (f32, f32) = (1000., 800.);
+
+    /// A canvas in a folder of its own, `pump.gif` in it (64 by 48, two frames) and `note.md`
+    /// showing it: the gif as an image card in sight (`near`), as one too small to be seen
+    /// (`tiny`) and as one far out of sight (`far`); in a text card and in the note's file card,
+    /// both in sight. The canvas, its files read as the board reads them, and its folder.
+    fn pump_board(name: &str) -> (CanvasFile, Files, PathBuf) {
+        let folder = std::env::temp_dir().join(format!(
+            "rature-board-animated-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("pump.gif"),
+            gif(64, 48, &[(RED, 100), (BLUE, 200)]),
+        )
+        .unwrap();
+        std::fs::write(folder.join("note.md"), "# Pump\n\n![Pump](pump.gif)\n").unwrap();
+        let text = r##"{"nodes":[
+            {"id":"near","type":"file","file":"pump.gif","x":0,"y":0,"width":200,"height":150},
+            {"id":"text","type":"text","text":"![Pump](pump.gif)","x":300,"y":0,"width":300,"height":200},
+            {"id":"note","type":"file","file":"note.md","x":0,"y":300,"width":300,"height":200},
+            {"id":"tiny","type":"file","file":"pump.gif","x":700,"y":0,"width":20,"height":15},
+            {"id":"far","type":"file","file":"pump.gif","x":5000,"y":5000,"width":200,"height":150}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&folder)).unwrap();
+        let mut files = Files::default();
+        let paths = [folder.join("pump.gif"), folder.join("note.md")];
+        let asked = files.ask(&paths);
+        let read = paths
+            .iter()
+            .map(|path| (path.clone(), crate::canvas_files::read(path, "#000000")))
+            .collect();
+        assert!(files.put(asked, read, crate::document::IMAGES_MOST));
+        (file, files, folder)
+    }
+
+    /// The animations of the board's cards, by their card's id, at `motion`.
+    fn wanted(file: &CanvasFile, files: &Files, motion: bool) -> Vec<(String, Playable)> {
+        let shown: Vec<_> = file.cards.iter().collect();
+        animations(&shown, files, CAMERA, BOARD, motion)
+            .into_iter()
+            .map(|wanted| (file.cards[wanted.key.card].id.clone(), wanted))
+            .collect()
+    }
+
+    /// The frame `wanted` shows now, and whether it asks for the next one: what its view does
+    /// when it is drawn.
+    fn asks(wanted: &Playable) -> (usize, bool) {
+        let now = Instant::now();
+        let since = wanted.plays.then_some(now);
+        let (frame, next) = playing::shown(&playing::delays(&wanted.frames), since, now);
+        (frame, next.is_some())
+    }
+
+    fn of<'a>(all: &'a [(String, Playable)], id: &str) -> &'a Playable {
+        let found: Vec<_> = all.iter().filter(|(card, _)| card == id).collect();
+        assert_eq!(found.len(), 1, "{id}");
+        &found[0].1
+    }
+
+    #[test]
+    fn a_visible_animated_card_asks_for_its_frames() {
+        let (file, files, folder) = pump_board("visible");
+        let all = wanted(&file, &files, true);
+        // The image card fills its box; a Markdown card's image is drawn at its own size.
+        assert!(of(&all, "near").fill);
+        assert!(!of(&all, "text").fill && !of(&all, "note").fill);
+        for id in ["near", "text", "note"] {
+            let wanted = of(&all, id);
+            assert!(wanted.plays, "{id}");
+            assert_eq!(wanted.frames.frame_count(), 2, "{id}");
+            assert_eq!(asks(wanted), (0, true), "{id}");
+        }
+        // Each card its own view, of the same frames.
+        let keys: std::collections::HashSet<_> = all.iter().map(|(_, w)| w.key).collect();
+        assert_eq!(keys.len(), all.len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animated_card_out_of_sight_or_too_small_asks_for_none() {
+        let (file, files, folder) = pump_board("out-of-sight");
+        let all = wanted(&file, &files, true);
+        for id in ["far", "tiny"] {
+            let wanted = of(&all, id);
+            assert!(!wanted.plays, "{id}");
+            assert_eq!(asks(wanted), (0, false), "{id}");
+        }
+        // Its box (about 195 by 146 in the card) just out of sight on the left; then in it.
+        let away = Camera { x: 200., ..CAMERA };
+        let shown: Vec<_> = file.cards.iter().filter(|card| card.id == "near").collect();
+        let near = animations(&shown, &files, away, BOARD, true);
+        assert!(!near[0].plays);
+        let back = Camera { x: 190., ..CAMERA };
+        assert!(animations(&shown, &files, back, BOARD, true)[0].plays);
+        // Zoomed out until its box is too small to be seen.
+        let far = Camera {
+            zoom: 0.1,
+            ..CAMERA
+        };
+        assert!(!animations(&shown, &files, far, BOARD, true)[0].plays);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn with_motion_off_an_animated_card_asks_for_none_and_shows_its_first_frame() {
+        let (file, files, folder) = pump_board("motion");
+        let all = wanted(&file, &files, false);
+        assert_eq!(all.len(), 5);
+        for (id, wanted) in &all {
+            assert!(!wanted.plays, "{id}");
+            assert_eq!(asks(wanted), (0, false), "{id}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::{OUTLINE_CONTRAST, card_line, grid_inks};
+    use gpui_design_system::Palette;
+    use gpui_design_system::color::contrast;
+    use gpui_design_system::omarchy::palette_from_toml;
+    use gpui_design_system::theme::Shade;
+
+    /// The kit's own palettes, dark and light, and a theme of the desktop in each shade.
+    fn palettes() -> [(&'static str, Palette); 4] {
+        let theme = |background: &str, foreground: &str| {
+            palette_from_toml(&format!(
+                "background = \"{background}\"\nforeground = \"{foreground}\"\n\
+                 accent = \"#5e81ac\"\nblue = \"#4ea7fc\"\n"
+            ))
+            .unwrap()
+        };
+        [
+            ("dark", Palette::own(Shade::Dark)),
+            ("light", Palette::own(Shade::Light)),
+            ("a dark theme", theme("#2e3440", "#d8dee9")),
+            ("a light theme", theme("#eff1f5", "#4c4f69")),
+        ]
+    }
+
+    #[test]
+    fn a_plain_cards_outline_stands_out_of_the_board_by_three_to_one() {
+        for (name, p) in palettes() {
+            let ratio = contrast(card_line(&p), p.bg);
+            assert!(ratio >= OUTLINE_CONTRAST, "{name}: {ratio:.2}");
+            assert!(ratio >= 3., "{name}: WCAG's for the parts of an interface");
+        }
+    }
+
+    #[test]
+    fn the_grid_stands_out_less_than_a_plain_cards_outline() {
+        for (name, p) in palettes() {
+            let line = card_line(&p);
+            let outline = contrast(line, p.bg);
+            let (fine, strong) = grid_inks(&p, line);
+            let (fine, strong) = (contrast(fine, p.bg), contrast(strong, p.bg));
+            assert!(strong < outline, "{name}: {strong:.2} against {outline:.2}");
+            assert!(fine <= strong, "{name}: {fine:.2} against {strong:.2}");
+            // Still a grid: seen, a step and a strong one.
+            assert!(fine > 1.05, "{name}: {fine:.2}");
+        }
+    }
+
+    #[test]
+    fn the_grid_is_held_below_an_outline_that_would_not_stand_out_of_it() {
+        let p = Palette::own(Shade::Dark);
+        // An outline as faint as the theme's strong border was.
+        let faint = p.line2;
+        let (fine, strong) = grid_inks(&p, faint);
+        let outline = contrast(faint, p.bg);
+        assert!(contrast(strong, p.bg) < outline);
+        assert!(contrast(fine, p.bg) < outline);
+    }
+
+    #[test]
+    fn a_plain_cards_fill_is_a_step_above_the_board_toward_the_ink() {
+        for (name, p) in palettes() {
+            // The full card's fill, and the light versions' one.
+            for fill in [p.card, p.card2] {
+                assert!(contrast(fill, p.bg) > 1.02, "{name}: set apart");
+                assert!(
+                    contrast(fill, p.text) < contrast(p.bg, p.text),
+                    "{name}: toward the ink"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{CanvasFile, CanvasView, CardKind, followed, opens_card};
+    use crate::canvas_files::{self, Preview};
+    use crate::document::{Block, Document, Inline};
+    use crate::render::{self, Host};
+    use gpui_kit::{CursorStyle, Modifiers, point, px};
+    use std::fs;
+    use std::ops::Range;
+    use std::path::{Path, PathBuf};
+
+    /// A card's own cursor, where no link asks for another: it sets none, and the board's shows,
+    /// the arrow.
+    const CARD: CursorStyle = CursorStyle::Arrow;
+
+    const TEXT: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"See [the plan](plan.md), or [the pump](gone.md).",
+         "x":0,"y":0,"width":300,"height":100}
+    ],"edges":[]}"##;
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("rature-view-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("plan.md"), "# Plan\n").unwrap();
+        folder
+    }
+
+    /// The ranges a click follows a link from in the first paragraph of `doc`, as it is laid
+    /// out, and whether each of those links is broken.
+    fn links(doc: &Document) -> (Vec<Range<usize>>, Vec<bool>) {
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let broken = inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Text(_, marks) if marks.link.is_some() => Some(marks.broken),
+                _ => None,
+            })
+            .collect();
+        (render::link_ranges_of(inlines), broken)
+    }
+
+    /// The cursor over the character `ix` of a card's paragraph whose links are `links`, with
+    /// `modifiers` held: the hand its link layer asks for, else the card's own.
+    fn over(links: &[Range<usize>], ix: usize, modifiers: Modifiers) -> CursorStyle {
+        let shown = render::hand_at(modifiers, true, || render::link_under(links, ix).is_some());
+        render::link_cursor(shown, modifiers).unwrap_or(CARD)
+    }
+
+    /// The links of the text card of `TEXT`, its links checked from `folder`.
+    fn card_links(folder: &Path) -> (Vec<Range<usize>>, Vec<bool>) {
+        let file = CanvasFile::read(TEXT, "#000000", Some(folder)).unwrap();
+        let CardKind::Text(doc) = &file.cards[0].kind else {
+            panic!("not a text card")
+        };
+        links(doc)
+    }
+
+    #[test]
+    fn a_card_s_link_shows_the_hand_only_while_ctrl_is_held_broken_or_not() {
+        let folder = folder("card-link");
+        let (links, broken) = card_links(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        // "See the plan, or the pump.": the second leads nowhere.
+        assert_eq!(links, [4..12, 17..25]);
+        assert_eq!(broken, [false, true]);
+        for link in &links {
+            let ix = link.start + 1;
+            assert_eq!(over(&links, ix, Modifiers::default()), CARD, "{link:?}");
+            assert_ne!(
+                over(&links, ix, Modifiers::default()),
+                CursorStyle::PointingHand
+            );
+            assert_eq!(over(&links, ix, ctrl()), CursorStyle::PointingHand);
+        }
+        // Beside the links, Ctrl changes nothing.
+        assert_eq!(over(&links, 1, ctrl()), CARD);
+        assert_eq!(over(&links, 13, ctrl()), CARD);
+    }
+
+    #[test]
+    fn ctrl_pressed_or_let_go_over_a_card_s_link_changes_the_cursor_at_once() {
+        let folder = folder("card-ctrl");
+        let (links, _) = card_links(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        // The pointer still on "the plan": only the modifiers change, and the window is drawn
+        // again, the cursor chosen again, when Ctrl does.
+        let mut painted = false;
+        let mut cursor = over(&links, 5, Modifiers::default());
+        assert_eq!(cursor, CARD);
+        let held = [
+            (ctrl(), CursorStyle::PointingHand),
+            (Modifiers::default(), CARD),
+            (shift, CARD),
+            (ctrl(), CursorStyle::PointingHand),
+        ];
+        for (modifiers, expected) in held {
+            if render::redraws(painted, modifiers) {
+                painted = modifiers.secondary();
+                cursor = over(&links, 5, modifiers);
+            }
+            assert_eq!(cursor, expected, "{modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_in_a_card_shows_the_arrow_and_the_hand_only_while_ctrl_is_held() {
+        // A click on a card selects it: no text cursor of the reader's over its image.
+        let layer = |modifiers| render::image_layer_cursor(CanvasView::CLICK_EDITS, modifiers);
+        assert_eq!(
+            layer(Modifiers::default()).unwrap_or(CARD),
+            CursorStyle::Arrow
+        );
+        assert_eq!(layer(ctrl()), Some(CursorStyle::PointingHand));
+        // The hand only where a Ctrl-click follows the image, as it does on a card.
+        assert_eq!(
+            followed(Some("pump.png".into()), ctrl()).as_deref(),
+            Some("pump.png")
+        );
+        let at = point(px(30.), px(40.));
+        render::note_press(ctrl(), true, at, || true);
+        assert!(render::link_pressed(at));
+        assert!(!opens_card(false, true, true));
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_link_of_a_file_card_s_preview_follows_the_link() {
+        let folder = folder("card-preview");
+        let note = folder.join("note.md");
+        fs::write(&note, "See [the plan](plan.md) first.\n").unwrap();
+        let preview = canvas_files::read(&note, "#000000");
+        let _ = fs::remove_dir_all(&folder);
+        let Preview::Markdown(doc) = preview else {
+            panic!("not read as Markdown")
+        };
+        let (links, broken) = links(&doc);
+        assert_eq!(links, [Range { start: 4, end: 12 }]);
+        assert_eq!(broken, [false]);
+        // Ctrl over the link: the hand, as on a text card.
+        assert_eq!(over(&links, 5, ctrl()), CursorStyle::PointingHand);
+        // The press, Ctrl held, on the link: its layer notes it before the board handles it,
+        // and the board does not open the card's file.
+        let at = point(px(52.), px(18.));
+        render::note_press(ctrl(), true, at, || render::link_under(&links, 5).is_some());
+        let on_link = render::link_pressed(at);
+        assert!(on_link);
+        assert!(!opens_card(false, true, on_link));
+        // The click that follows: the link it fell on, followed.
+        assert_eq!(
+            followed(Some("plan.md".into()), ctrl()).as_deref(),
+            Some("plan.md")
+        );
+        // Beside the link, the Ctrl-press opens the card's file, as a double click does.
+        render::note_press(ctrl(), true, at, || render::link_under(&links, 1).is_some());
+        let on_link = render::link_pressed(at);
+        assert!(!on_link);
+        assert!(opens_card(false, true, on_link));
+        assert!(opens_card(true, false, false));
+        // A plain click on the link follows nothing, nor a plain one beside it.
+        assert_eq!(followed(Some("plan.md".into()), Modifiers::default()), None);
+        assert!(!opens_card(false, false, false));
+        assert_eq!(followed(None, ctrl()), None);
+    }
+}
+
+/// The README's table of a canvas's keys, against the keys the board and the reader bind.
+#[cfg(test)]
+mod readme_tests {
+    use super::{card_keys, keys};
+    use crate::{reader, workspace};
+    use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
+    use std::collections::HashSet;
+
+    /// Each key the README gives a canvas: what its cell of keys writes, words of what it says
+    /// the key does, the keys typed, where (on the `board`, a `tool` of the toolbar chosen other
+    /// than the selection, `typing` in a card),
+    /// and the action they are bound to.
+    const KEYS: &str = "
+        arrows                    | nudge                | left             | board  | canvas::NudgeLeft
+        arrows                    | nudge                | right            | board  | canvas::NudgeRight
+        arrows                    | nudge                | up               | board  | canvas::NudgeUp
+        arrows                    | nudge                | down             | board  | canvas::NudgeDown
+        `Shift` and an arrow      | five steps           | shift-left       | board  | canvas::NudgeLeftFar
+        `Shift` and an arrow      | five steps           | shift-right      | board  | canvas::NudgeRightFar
+        `Shift` and an arrow      | five steps           | shift-up         | board  | canvas::NudgeUpFar
+        `Shift` and an arrow      | five steps           | shift-down       | board  | canvas::NudgeDownFar
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-left        | board  | canvas::FreeLeft
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-right       | board  | canvas::FreeRight
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-up          | board  | canvas::FreeUp
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-down        | board  | canvas::FreeDown
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-left  | board  | canvas::FreeLeftFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-right | board  | canvas::FreeRightFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-up    | board  | canvas::FreeUpFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-down  | board  | canvas::FreeDownFar
+        `Enter`                   | type the text card   | enter            | board  | canvas_card::EditCard
+        `Esc`                     | stop typing          | escape           | typing | canvas_card::StopTyping
+        `Ctrl-Enter`              | stop typing          | ctrl-enter       | typing | canvas_card::StopTyping
+        `Ctrl-s`                  | write what was typed | ctrl-s           | typing | canvas_card::WriteCard
+        `Delete`                  | delete               | delete           | board  | canvas::DeleteSelection
+        `Ctrl-z`                  | undo                 | ctrl-z           | board  | canvas::Undo
+        `Ctrl-Shift-z`            | redo                 | ctrl-shift-z     | board  | canvas::Redo
+        `p`                       | pen                  | p                | board  | canvas::TogglePen
+        `Esc`                     | the selection again  | escape           | tool   | canvas::LeaveTool
+        `f`                       | follow               | f                | board  | canvas::ToggleFollow
+        `w`                       | by hand              | w                | board  | canvas::ToggleStyle
+        `W`                       | back                 | shift-w          | board  | canvas::ResetStyle
+        `]c`                      | next                 | ] c              | board  | reader::NextChange
+        `[c`                      | previous             | [ c              | board  | reader::PreviousChange
+        `m`                       | mark read            | m                | board  | reader::MarkRead
+        `D`                       | git                  | shift-d          | board  | reader::SwitchBaseline
+        `o`                       | minimap              | o                | board  | canvas::ToggleMinimap
+        `Ctrl-f`                  | find                 | ctrl-f           | board  | reader::Search
+        `n`                       | next                 | n                | board  | reader::NextHit
+        `N`                       | previous             | shift-n          | board  | reader::PreviousHit
+        `Esc`                     | clear                | escape           | board  | reader::ClearSearch
+        `Ctrl-=`                  | zoom                 | ctrl-=           | board  | reader::ZoomIn
+        `Ctrl-+`                  | zoom                 | ctrl-+           | board  | reader::ZoomIn
+        `Ctrl--`                  | zoom                 | ctrl--           | board  | reader::ZoomOut
+        `Ctrl-0`                  | 100 %                | ctrl-0           | board  | reader::ZoomReset
+    ";
+
+    /// The rows of the README's Canvas table of keys: what is pressed, what it does.
+    fn rows() -> Vec<(String, String)> {
+        let readme = include_str!("../README.md");
+        let keys = readme.split_once("\n## Keys\n").expect("a Keys part").1;
+        let table = keys.split_once("\n**Canvas**\n").expect("its table").1;
+        // Its rows, past the head and the line under it.
+        table
+            .lines()
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'))
+            .skip(2)
+            .map(|line| {
+                let cells: Vec<&str> = line.trim_matches('|').split(" | ").collect();
+                assert_eq!(cells.len(), 2, "{line}");
+                (cells[0].trim().to_owned(), cells[1].trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// Whether a row of `rows` writes `written` among its keys, and `says` of what they do.
+    fn has(rows: &[(String, String)], written: &str, says: &str) -> bool {
+        for (keys, does) in rows {
+            if keys.contains(written) && does.contains(says) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Each key the README gives a canvas is in its table, beside what it does, and is bound to
+    /// that, the keys bound in `main`'s order; each key the board binds is in the table.
+    #[test]
+    fn every_canvas_key_of_the_readme_is_bound_to_what_it_says() {
+        let mut keymap = Keymap::new(reader::keys());
+        keymap.add_bindings(keys());
+        keymap.add_bindings(card_keys());
+        keymap.add_bindings(workspace::keys());
+        let first = |typed: &str, stack: &[&str]| {
+            let typed: Vec<Keystroke> = typed
+                .split(' ')
+                .map(|key| Keystroke::parse(key).unwrap())
+                .collect();
+            let stack: Vec<KeyContext> = stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&typed, &stack);
+            bindings.first().map(|binding| binding.action().name())
+        };
+        let rows = rows();
+        let mut documented = HashSet::new();
+        for line in KEYS.lines().filter(|line| !line.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let [written, says, typed, place, action] = fields[..] else {
+                panic!("five fields: {line}");
+            };
+            let stack: &[&str] = match place {
+                "board" => &["Workspace", "Reader Canvas"],
+                "tool" => &["Workspace", "Reader Canvas Tool"],
+                "typing" => &["Workspace", "Reader Canvas", "CanvasCard"],
+                _ => panic!("no such place: {line}"),
+            };
+            assert!(
+                has(&rows, written, says),
+                "no row of the README's Canvas keys has {written} doing {says}: {rows:#?}"
+            );
+            assert_eq!(first(typed, stack), Some(action), "{typed} on the {place}");
+            documented.insert(action);
+        }
+        let bound: Vec<KeyBinding> = keys().into_iter().chain(card_keys()).collect();
+        for binding in &bound {
+            let action = binding.action().name();
+            assert!(
+                documented.contains(action),
+                "{action} is bound on a canvas, and not in the README"
+            );
+        }
     }
 }

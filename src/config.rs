@@ -10,6 +10,8 @@
 //! font_size = 16
 //! changes = false     # true: a file or canvas read again shows what changed since
 //! motion = true       # false: nothing animates, everything shows in its final state at once
+//! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
+//! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
 //! ```
 //!
 //! With `motion` left on, the desktop's own wish for reduced motion is followed.
@@ -30,6 +32,7 @@ use gpui_design_system::{identity, typography};
 use gpui_kit::{App, Global, SharedString};
 use serde::Deserialize;
 
+use crate::canvas_sketch::Style;
 use crate::fsio::{self, Update};
 use crate::watch;
 
@@ -53,6 +56,11 @@ pub struct Config {
     /// Whether anything animates: a new page, the tree's highlight, blocks and cards arriving,
     /// fades and slides. Off, everything shows in its final state at once.
     pub motion: bool,
+    /// The grid drawn on a canvas, whose step cards snap to when moved, resized and nudged.
+    pub canvas_grid: Grid,
+    /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
+    /// its own [`crate::canvas_sketch::FIELD`].
+    pub canvas_style: Style,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -60,6 +68,15 @@ pub struct Config {
 pub enum Side {
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grid {
+    Dots,
+    Lines,
+    /// No grid, and nothing snaps.
+    None,
 }
 
 /// The window's colours: the desktop's theme, followed as it changes, or one of the kit's own
@@ -104,6 +121,8 @@ impl Default for Config {
             font_size: 16.,
             changes: false,
             motion: true,
+            canvas_grid: Grid::Dots,
+            canvas_style: Style::Clean,
         }
     }
 }
@@ -674,6 +693,27 @@ mod tests {
         assert!(!config.motion);
         assert_eq!(config.column, 760.);
         assert!(Config::parse("motion = true\n").unwrap().motion);
+    }
+
+    #[test]
+    fn a_canvas_has_a_grid_of_dots_unless_set() {
+        assert_eq!(Config::parse("").unwrap().canvas_grid, Grid::Dots);
+        for (text, grid) in [("lines", Grid::Lines), ("none", Grid::None)] {
+            let config = Config::parse(&format!("canvas_grid = \"{text}\"\n")).unwrap();
+            assert_eq!(config.canvas_grid, grid);
+        }
+        assert!(Config::parse("canvas_grid = \"squares\"\n").is_err());
+    }
+
+    #[test]
+    fn a_canvas_is_outlined_clean_unless_drawn_by_hand() {
+        assert_eq!(Config::parse("").unwrap().canvas_style, Style::Clean);
+        let config = Config::parse("canvas_style = \"draw\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Draw);
+        assert_eq!(config.canvas_grid, Grid::Dots);
+        let config = Config::parse("canvas_style = \"clean\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Clean);
+        assert!(Config::parse("canvas_style = \"sketch\"\n").is_err());
     }
 
     #[test]

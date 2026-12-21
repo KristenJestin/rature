@@ -7,6 +7,10 @@
 //!
 //! It is written by a thread of its own, in the order the writes were asked for: each write waits
 //! for the disk to keep it (tens of milliseconds on some disks), which the window does not.
+//!
+//! It is the process's, one for all its windows (a GPUI global): each window changes it in place
+//! and every save writes it whole, so no window writes over what another kept. Positions and
+//! cameras are per file; a file read in two windows keeps where the last one left it.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
