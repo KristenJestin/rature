@@ -87,6 +87,8 @@ pub enum TreeEvent {
     },
     /// `path` is to be deleted, once the window has asked.
     Delete(PathBuf),
+    /// Something changed in the folders shown open.
+    Changed,
 }
 
 /// What a name is being typed for.
@@ -369,6 +371,7 @@ impl Tree {
         self.check(files, cx);
         // An open folder removed is watched no more.
         self.follow_open();
+        cx.emit(TreeEvent::Changed);
         cx.notify();
     }
 
@@ -884,13 +887,18 @@ fn shown_folders(
     shown
 }
 
+/// Goes through `folder` as the tree shows it, without hidden files nor what `.gitignore` ignores:
+/// the file finder lists what the tree does by going through it too.
+pub fn walker(folder: &Path) -> ignore::WalkBuilder {
+    let mut walker = ignore::WalkBuilder::new(folder);
+    walker.hidden(true).git_ignore(true).require_git(false);
+    walker
+}
+
 /// A folder's entries, folders first, as `.gitignore` and hidden files leave them.
 fn list(folder: &Path) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = ignore::WalkBuilder::new(folder)
+    let mut entries: Vec<Entry> = walker(folder)
         .max_depth(Some(1))
-        .hidden(true)
-        .git_ignore(true)
-        .require_git(false)
         .build()
         .filter_map(Result::ok)
         .filter(|e| e.depth() == 1)
@@ -1477,14 +1485,16 @@ impl Render for Tree {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        CLICK_SLOP, Entry, ROW, Tree, TreeFile, list, not_openable, opens_as_click, path_text,
-        shown_folders,
+        CLICK_SLOP, Entry, ROW, Tree, TreeEvent, TreeFile, list, not_openable, opens_as_click,
+        path_text, shown_folders,
     };
     use gpui_design_system::motion::PANEL;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, Point, TestAppContext, VisualTestContext, px};
+    use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::time::Duration;
 
     /// A folder of `inside` files, `docs`, above two files.
@@ -1688,6 +1698,25 @@ mod tests {
         // Its rows there at their full size: the same place.
         assert!((scrolled(cx) - unfolded).abs() <= 1., "{unfolded}");
         assert!(tree.read_with(cx, |tree, _| tree.revealing.is_none()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_change_in_the_folder_is_told_to_the_window(cx: &mut TestAppContext) {
+        let root = notes("told", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let told = Rc::new(Cell::new(0));
+        let count = told.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&tree, move |_, event: &TreeEvent, _| {
+                if matches!(event, TreeEvent::Changed) {
+                    count.set(count.get() + 1);
+                }
+            })
+            .detach();
+            tree.update(cx, |tree, cx| tree.touched(vec![root.join("new.txt")], cx));
+        });
+        assert_eq!(told.get(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

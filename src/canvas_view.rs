@@ -267,7 +267,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-z", Undo, at),
         KeyBinding::new("ctrl-shift-z", Redo, at),
         KeyBinding::new("enter", EditCard, at),
-        // In place of the workspace's `f`, which finds a file: `Ctrl-p` still does on a canvas.
+        // In place of the workspace's `f`, which finds a file: `Ctrl-k` still does on a canvas.
         KeyBinding::new("f", ToggleFollow, at),
         KeyBinding::new("w", ToggleStyle, at),
         KeyBinding::new("shift-w", ResetStyle, at),

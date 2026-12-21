@@ -322,7 +322,7 @@ fn now() -> u64 {
 }
 
 pub(crate) fn folder() -> PathBuf {
-    // The tests that build a window keep a state: never the user's.
+    // Never the user's own from a test, which may open files in a window of GPUI's test platform.
     if cfg!(test) {
         return std::env::temp_dir().join(format!("rature-state-{}", std::process::id()));
     }

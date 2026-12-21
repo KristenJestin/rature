@@ -276,7 +276,9 @@ A large board:
   address may lead anywhere. Among other text, `![[image.png]]`
   is an image and any other embed a link. A block being edited shows its Markdown as written.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
-  letters (`f`, the files read last first).
+  letters of its path (`Ctrl-k`, or `f`): `ca tes` finds `canvas/test.canvas`. It lists the files
+  the tree shows, in closed folders too, the ones read last first until you type; with a file
+  opened alone, those of its folder.
 
 **Live reload**
 
@@ -464,10 +466,10 @@ Rature, but Obsidian does not find it.
 | Keys | Action |
 |---|---|
 | `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear (on a canvas: its cards) |
-| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one); on a canvas `f` follows its changes instead, `Ctrl-p` still finds a file |
+| `Ctrl-k`, `Ctrl-p`, `f` | find a file in the folder (with nothing open: open one); the first two from anywhere in the window, a canvas too, where `f` follows its changes instead |
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
-| in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
+| in a picker (`Ctrl-k` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close (the keys go back where they were) |
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-Shift-n` | a new window, on the start page |
@@ -523,7 +525,7 @@ Rature, but Obsidian does not find it.
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `Esc` | the selection again, from any tool of the toolbar |
-| `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
+| `f` | follow the changes written from outside, or stop (`Ctrl-k` finds a file) |
 | `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
 | `W` | give their outline back to the canvas's setting |
 | `]c` `[c` | next, previous change, or card just written from outside |
@@ -630,6 +632,7 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 
 ## Limits
 
+- The file finder lists the first 50,000 files of a folder and shows the 200 best matches.
 - Linux only: one process per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text

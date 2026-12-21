@@ -306,8 +306,8 @@ pub struct Finder {
     scope: PathBuf,
     /// What a path may not lead out of.
     bounds: Bounds,
-    /// The files of `scope`, listed once ([`crate::picker::list_files`]), by their name in lower
-    /// case.
+    /// The files of `scope`, listed once ([`crate::picker::regular_files`]), by their name in
+    /// lower case.
     names: OnceCell<HashMap<String, Vec<PathBuf>>>,
 }
 
@@ -416,7 +416,7 @@ impl Finder {
         let (last, before) = wanted.split_last()?;
         let names = self.names.get_or_init(|| {
             let mut names: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            for path in crate::picker::list_files(&self.scope) {
+            for path in crate::picker::regular_files(&self.scope) {
                 if let Some(name) = path.file_name() {
                     let name = name.to_string_lossy().to_lowercase();
                     names.entry(name).or_default().push(path);
