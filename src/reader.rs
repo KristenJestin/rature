@@ -17,6 +17,7 @@ use gpui_kit::*;
 use crate::canvas_changes::BoardChanges;
 use crate::canvas_view::{self, Camera, CanvasView};
 use crate::config::{Config, Side};
+use crate::delimited;
 use crate::diff::{Changes, Mark};
 use crate::document::{self, Block, Document, Links};
 use crate::formats::{self, Content, Loaded};
@@ -310,6 +311,10 @@ pub struct Reader {
     list: ListState,
     /// The rows of a CSV file or of a JSON or YAML tree, all as high.
     rows: UniformListScrollHandle,
+    /// A CSV file's table, scrolled sideways with its head.
+    sideways: ScrollHandle,
+    /// The cell of a CSV file selected, its row and its column: shown whole under the table.
+    cell: Option<(usize, usize)>,
     focus: FocusHandle,
     watch: Option<(notify::RecommendedWatcher, Task<()>)>,
     back: Vec<(PathBuf, usize, f32)>,
@@ -413,6 +418,8 @@ impl Reader {
             data_lines: Rc::default(),
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             rows: UniformListScrollHandle::new(),
+            sideways: ScrollHandle::new(),
+            cell: None,
             focus,
             watch: None,
             back: Vec::new(),
@@ -546,6 +553,8 @@ impl Reader {
         self.set_content(Content::Empty, Vec::new(), cx);
         self.list.reset(0);
         self.rows = UniformListScrollHandle::new();
+        self.sideways = ScrollHandle::new();
+        self.cell = None;
         let now = cx.background_executor().now();
         self.entrances.opened(now);
         // The path changes now; the page arrives once it is read.
@@ -1434,6 +1443,7 @@ impl Reader {
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = false;
         self.query.clear();
+        self.cell = None;
         self.search_field
             .update(cx, |field, cx| field.set_value("", window, cx));
         if let Some(board) = &self.board {
@@ -2736,13 +2746,55 @@ impl Reader {
                 .track_scroll(&self.rows)
         };
         match &self.content {
-            Content::Table(rows) => {
-                let count = rows.len();
+            Content::Table(sheet) => {
+                let widths = self.sheet_widths(sheet, config);
+                let wide = widths.iter().fold(px(2.), |sum, width| sum + *width);
+                let t = palette(cx);
+                let query = (!self.query.is_empty()).then(|| self.query.clone());
+                let ctx = Ctx::new(&t, config, self.zoom, &self.drawn, query.as_deref(), cx);
+                let head = (!sheet.rows.is_empty())
+                    .then(|| render::sheet_row(&ctx, sheet, 0, &widths, self.cell));
+                let footer = render::sheet_footer(&ctx, sheet, self.cell);
+                // The head is the first row: the list holds those under it.
+                let count = sheet.rows.len().saturating_sub(1);
                 let view = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     this.table_rows(range, cx)
                 });
-                page(uniform_list("csv", count, view))
+                let mut rows = uniform_list("csv", count, view)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pb(px(48.))
+                    .track_scroll(&self.rows);
+                // A sideways swipe moves the table, not its rows; the table only goes sideways.
+                rows.style().restrict_scroll_to_axis = Some(true);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .pt(space::XXXL)
                     .px_8()
+                    .child(
+                        // The head stays above the rows scrolled, and goes sideways with them.
+                        div()
+                            .id("csv-sideways")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.sideways)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(wide)
+                                    .flex()
+                                    .flex_col()
+                                    .children(head)
+                                    .child(rows),
+                            ),
+                    )
+                    .child(footer)
                     .into_any_element()
             }
             Content::Data(_) => {
@@ -2776,19 +2828,34 @@ impl Reader {
         range: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Content::Table(rows) = &self.content else {
+        let Content::Table(sheet) = &self.content else {
             return Vec::new();
         };
         let (t, config) = (palette(cx), cx.global::<Config>().clone());
         let query = (!self.query.is_empty()).then(|| self.query.clone());
         let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
-        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let widths = self.sheet_widths(sheet, &config);
+        // The list's rows are those under the head.
         range
-            .filter_map(|ix| {
-                let row = rows.get(ix)?;
-                Some(render::table_row(&ctx, row, ix, rows.len(), columns))
-            })
+            .map(|ix| ix + 1)
+            .filter(|ix| *ix < sheet.rows.len())
+            .map(|ix| render::sheet_row(&ctx, sheet, ix, &widths, self.cell))
             .collect()
+    }
+
+    /// The width of each column of a CSV file's table, at the page's zoom.
+    fn sheet_widths(&self, sheet: &delimited::Sheet, config: &Config) -> Vec<Pixels> {
+        sheet
+            .widths
+            .iter()
+            .map(|chars| render::sheet_column(config.font_size, self.zoom, *chars))
+            .collect()
+    }
+
+    /// Selects a cell of a CSV file's table, shown whole under it; selected, lets it go.
+    pub(crate) fn select_cell(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        self.cell = (self.cell != Some((row, column))).then_some((row, column));
+        cx.notify();
     }
 
     fn data_rows(

@@ -16,6 +16,7 @@ mod canvas_pen;
 mod canvas_sketch;
 mod canvas_view;
 mod config;
+mod delimited;
 mod diagram;
 mod diff;
 mod document;

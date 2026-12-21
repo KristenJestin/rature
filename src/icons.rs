@@ -25,6 +25,8 @@ pub const DISCARD: Icon = Icon::Lucide("trash");
 pub const SAVE: Icon = Icon::Lucide("save");
 pub const NEW_CANVAS: Icon = Icon::Lucide("layout-dashboard");
 pub const NEW_FOLDER: Icon = Icon::Lucide("folder-plus");
+/// After a link that leaves Rature: the kit's arrow out of a box.
+pub const EXTERNAL: Icon = Icon::OpenInEditor;
 
 gpui_kit::assets::icon_assets!(
     Lucide,
@@ -95,6 +97,7 @@ mod tests {
             SAVE,
             NEW_CANVAS,
             NEW_FOLDER,
+            EXTERNAL,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }
