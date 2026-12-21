@@ -245,11 +245,32 @@ impl Pen {
         self.paths.clone()
     }
 
-    /// The canvas was read again: paths of strokes no more there let go, a ghost's with them,
-    /// built again once if it is still drawn.
-    pub fn forget(&self, inks: &[Ink]) {
-        self.paths.0.borrow_mut().retain(|_, built| {
-            inks.iter()
+    /// The canvas was read again, its strokes `was` now `now`: the path of a stroke whose points
+    /// and size stayed is kept for its outline worked out again (the same points give the same
+    /// outline); the paths of strokes no more there let go, a ghost's with them, built again
+    /// once if it is still drawn.
+    pub fn forget(&self, was: &[Ink], now: &[Ink]) {
+        let was: HashMap<&str, &Ink> = was
+            .iter()
+            .filter(|ink| !ink.id.is_empty())
+            .map(|ink| (ink.id.as_str(), ink))
+            .collect();
+        let mut paths = self.paths.0.borrow_mut();
+        for ink in now {
+            let Some(old) = was.get(ink.id.as_str()) else {
+                continue;
+            };
+            let same = *old.offsets == *ink.offsets && old.size == ink.size;
+            if !same || Arc::ptr_eq(&old.outline, &ink.outline) {
+                continue;
+            }
+            if let Some(mut built) = paths.remove(&key(&old.outline)) {
+                built.outline = Arc::clone(&ink.outline);
+                paths.insert(key(&ink.outline), built);
+            }
+        }
+        paths.retain(|_, built| {
+            now.iter()
                 .any(|ink| Arc::ptr_eq(&ink.outline, &built.outline))
         });
     }
@@ -375,7 +396,7 @@ fn shifted(path: &Path<Pixels>, by: Point<Pixels>) -> Path<Pixels> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would come with it, and stand for the standard one.
-    use super::{Drawing, ink_at, inks};
+    use super::{Built, Drawing, Pen, ink_at, inks, key};
     use crate::canvas::{Canvas, Color};
     use crate::canvas_view::Tint;
     use crate::pen;
@@ -415,6 +436,29 @@ mod tests {
             *again[0].outline,
             *pen::outline(&again[0].offsets, 4., true)
         );
+    }
+
+    #[test]
+    fn a_stroke_read_again_as_it_was_keeps_its_path() {
+        let pen = Pen::default();
+        let was = inks(&Canvas::read(DRAWN), &[]);
+        for ink in &was {
+            let built = Built {
+                zoom: 1.,
+                outline: Arc::clone(&ink.outline),
+                path: None,
+            };
+            pen.paths.0.borrow_mut().insert(key(&ink.outline), built);
+        }
+        // Read again from the file, `s1`'s points changed: every outline worked out anew.
+        let now = inks(&Canvas::read(&DRAWN.replace("[50,0]", "[50,30]")), &[]);
+        assert!(!Arc::ptr_eq(&now[1].outline, &was[1].outline));
+        pen.forget(&was, &now);
+        let paths = pen.paths.0.borrow();
+        // `s2`'s path is kept for its new outline; `s1`'s and the one without an id let go.
+        let kept = paths.get(&key(&now[1].outline)).expect("s2's path");
+        assert!(Arc::ptr_eq(&kept.outline, &now[1].outline));
+        assert_eq!(paths.len(), 1);
     }
 
     #[test]

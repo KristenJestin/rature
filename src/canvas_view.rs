@@ -1389,8 +1389,10 @@ impl CanvasView {
             self.changes.arrived(&self.file, &file, now);
         }
         let read = Arc::clone(&self.file.canvas);
-        self.file = file;
-        self.pen.forget(&self.file.strokes);
+        let was = std::mem::replace(&mut self.file, file);
+        // Read off the main thread, its outlines all worked out anew: a stroke as it was keeps
+        // its path all the same.
+        self.pen.forget(&was.strokes, &self.file.strokes);
         let (before, after) = self.read_again(read, cx);
         self.compare_fresh(before, after, cx);
         // Asked for before the file held them: framed now, or never.
@@ -2942,7 +2944,7 @@ impl CanvasView {
         }
         let strokes = canvas_pen::inks(canvas, &self.file.strokes);
         if strokes != self.file.strokes {
-            self.pen.forget(&strokes);
+            self.pen.forget(&self.file.strokes, &strokes);
             Arc::make_mut(&mut self.file).strokes = strokes;
         }
         self.show_held();
