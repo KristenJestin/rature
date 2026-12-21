@@ -612,14 +612,15 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   are decoded once read, four bytes a pixel, and count as such against the 256 MiB of a page's
   images, or of a canvas's image cards and groups.
 - Obsidian does not show the pen's strokes, the hand-drawn style or the captions.
-- On the board, a double click makes only a text card, and a drop a file card: a link card or a
-  group is made with `rature canvas` (or Obsidian). The board gives a colour to an edge but not
-  to a card, does not move an edge's end to another card or side, nor a card above or below
-  the others; `rature canvas edit` does all of these (`update_node`, `update_edge`, `to_front`,
-  `to_back`).
+- On the board, a double click or the toolbar makes a text card, a group or an image's file
+  card, and a drop a file card: a link card is made with `rature canvas` (or Obsidian). The
+  board gives a colour to an edge but not to a card, does not move an edge's end to another
+  card or side, nor a card above or below the others; `rature canvas edit` does all of these
+  (`update_node`, `update_edge`, `to_front`, `to_back`).
 - On the board, cards are selected by clicks only, not by a box drawn around them (a drag on
-  empty space pans), and they are not copied, pasted or duplicated. `Ctrl-z` undoes the window's
-  own changes, not those written from outside.
+  empty space pans), and they are not copied, pasted or duplicated: duplicating comes with
+  [#110](https://github.com/KristenJestin/rature/issues/110), the toolbar's button greyed until
+  then. `Ctrl-z` undoes the window's own changes, not those written from outside.
 - A canvas embedded in a page is a picture of it: it is not moved, zoomed nor edited there, and
   its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
   cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block
