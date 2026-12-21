@@ -57,7 +57,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_design_system::color::mix;
+use gpui_design_system::color::{contrast, mix, readable};
 use gpui_design_system::motion::{Motion, PRESS};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Icon, Palette, icon, palette, toast};
@@ -126,6 +126,9 @@ const GLIDE: Duration = PRESS;
 /// The grid's ink, from the board's background toward its muted text: a step, a strong one.
 const GRID_INK: f32 = 0.22;
 const GRID_STRONG_INK: f32 = 0.4;
+/// The contrast the outline of a card with no colour of its own reaches against the board:
+/// WCAG's for the parts of an interface (non-text contrast, 1.4.11).
+const OUTLINE_CONTRAST: f32 = 3.;
 /// What an arrow pans with nothing selected, on screen: a line of the reader.
 const PAN_LINE: f32 = 64.;
 /// How long nudges rest before they are written, as the reader's autosave.
@@ -956,6 +959,9 @@ pub struct CanvasView {
     /// How what chooses no style of its own is outlined, as the configuration had it at the last
     /// frame.
     style: Style,
+    /// The outline of a card with no colour of its own ([`card_line`]), worked out once a frame
+    /// rather than for each card.
+    line: Hsla,
     /// The shapes of what is drawn by hand, kept while what they are made from stays.
     sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
@@ -1433,6 +1439,7 @@ impl CanvasView {
             hovered_card: None,
             paths: Rc::default(),
             style: Style::Clean,
+            line: card_line(&palette(cx)),
             sketches: Rc::default(),
             labels: Rc::default(),
             caption_drawn: Rc::default(),
@@ -1929,7 +1936,7 @@ impl CanvasView {
         let zoom = camera.zoom;
         let width = |zoom: f32| edge_width(zoom, changed.is_some());
         let frame = placed(div().id(("card", card.index)), area).opacity(shown);
-        let border = changed.map_or(color.unwrap_or(p.line2), |(border, _)| border);
+        let border = changed.map_or(color.unwrap_or(self.line), |(border, _)| border);
         let background = |own: Hsla| changed.and_then(|(_, bg)| bg).unwrap_or(own);
         let sketch = self.by_hand(card.style).then(|| {
             let line = |zoom: f32| match card.kind {
@@ -1959,6 +1966,7 @@ impl CanvasView {
                 px(TITLE.max(f32::from(ctx.size(1.)))),
                 self.files.background(card),
                 sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
+                self.line,
                 p,
             ),
             CardKind::Text(doc) => {
@@ -2163,14 +2171,14 @@ impl CanvasView {
         let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
-            return group(card, area, color, px(TITLE), None, sketch, p);
+            return group(card, area, color, px(TITLE), None, sketch, self.line, p);
         }
         let look = Look {
             border: changed.map_or(
                 if broken {
                     p.fail
                 } else {
-                    color.unwrap_or(p.line2)
+                    color.unwrap_or(self.line)
                 },
                 |(border, _)| border,
             ),
@@ -2260,7 +2268,7 @@ impl CanvasView {
             CardKind::Group => (
                 area,
                 color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
-                color.map_or(p.line2, |c| c.opacity(0.6)),
+                color.map_or(self.line, |c| c.opacity(0.6)),
             ),
             _ if self.broken(card) => {
                 (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
@@ -2268,12 +2276,12 @@ impl CanvasView {
             _ if self.is_image(card) => (
                 area,
                 color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
-                color.unwrap_or(p.line2),
+                color.unwrap_or(self.line),
             ),
             _ => (
                 area,
                 color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
-                color.unwrap_or(p.line2),
+                color.unwrap_or(self.line),
             ),
         }
     }
@@ -4538,16 +4546,13 @@ fn edge_width(zoom: f32, changed: bool) -> f32 {
 /// The grid, below everything else, painted in one element: the levels [`grid::levels`] draws
 /// at the camera's zoom, as dots where their lines cross or as lines, each a pixel wide on
 /// screen whatever the zoom; a fine dot or line under a strong one is left to it.
-fn grid_layer(camera: Camera, kind: Grid, p: &Palette) -> Option<AnyElement> {
+fn grid_layer(camera: Camera, kind: Grid, p: &Palette, line: Hsla) -> Option<AnyElement> {
     let levels = grid::levels(camera.zoom);
     if kind == Grid::None || levels.is_empty() {
         return None;
     }
-    let (bg, fine, strong) = (
-        p.bg,
-        mix(p.bg, p.mute, GRID_INK),
-        mix(p.bg, p.mute, GRID_STRONG_INK),
-    );
+    let bg = p.bg;
+    let (fine, strong) = grid_inks(p, line);
     let element = canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -4609,6 +4614,29 @@ fn grid_layer(camera: Camera, kind: Grid, p: &Palette) -> Option<AnyElement> {
     Some(element.into_any_element())
 }
 
+/// The outline of a card, a group or a link with no colour of its own: the theme's strong border,
+/// moved toward the ink until it stands out of the board by [`OUTLINE_CONTRAST`]. An empty card
+/// is told from the board by its outline alone, the fill a step above the board's.
+fn card_line(p: &Palette) -> Hsla {
+    readable(p.line2, p.bg, OUTLINE_CONTRAST)
+}
+
+/// The grid's inks, a step and a strong one: from the board's background toward its muted text,
+/// and halved toward the background while they would stand out of it as much as a card's
+/// outline `line` does, so that a card is never lost among the dots.
+fn grid_inks(p: &Palette, line: Hsla) -> (Hsla, Hsla) {
+    let most = contrast(line, p.bg);
+    let quieter = |share: f32| {
+        std::iter::successors(Some(mix(p.bg, p.mute, share)), |&ink| {
+            Some(mix(p.bg, ink, 0.5))
+        })
+        .take(8)
+        .find(|&ink| contrast(ink, p.bg) < most)
+        .unwrap_or(p.bg)
+    };
+    (quieter(GRID_INK), quieter(GRID_STRONG_INK))
+}
+
 /// `div` set at `area` of the board.
 fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
     div.absolute()
@@ -4655,8 +4683,10 @@ fn dressed<E: Styled + ParentElement>(
 }
 
 /// A group: a tinted background, its `background` image over it when it is drawn, from the bytes
-/// read and checked, its label above its top left corner in `label` type; outlined by hand
-/// when `sketch` draws it, from the shapes kept with it.
+/// read and checked, its label above its top left corner in `label` type; outlined in its
+/// colour, or `outline` without one, by hand when `sketch` draws it, from the shapes kept with
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn group(
     card: &Card,
     area: Area,
@@ -4664,6 +4694,7 @@ fn group(
     label: Pixels,
     background: Option<&Arc<Image>>,
     sketch: Option<(&CardSketch, &Sketches)>,
+    outline: Hsla,
     p: &Palette,
 ) -> AnyElement {
     let line = label * 1.4;
@@ -4674,7 +4705,7 @@ fn group(
             .object_fit(ObjectFit::Cover)
     });
     let look = Look {
-        border: color.map_or(p.line2, |c| c.opacity(0.6)),
+        border: color.map_or(outline, |c| c.opacity(0.6)),
         fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
         width: GROUP_LINE,
         radius: 6.,
@@ -6902,6 +6933,8 @@ impl Render for CanvasView {
         let p = palette(cx);
         let config = cx.global::<Config>().clone();
         self.style = config.canvas_style;
+        // Here, where the palette is read: it follows the theme as it fades to another.
+        self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.
         self.sketches.borrow_mut().next_frame();
         let this = cx.entity().downgrade();
@@ -7034,7 +7067,7 @@ impl Render for CanvasView {
         };
         self.players
             .show(wanted, window, cx, |board: &mut Self| &mut board.players);
-        board = board.children(grid_layer(camera, config.canvas_grid, &p));
+        board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
@@ -9887,6 +9920,80 @@ mod animation_tests {
             assert_eq!(asks(wanted), (0, false), "{id}");
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::{OUTLINE_CONTRAST, card_line, grid_inks};
+    use gpui_design_system::Palette;
+    use gpui_design_system::color::contrast;
+    use gpui_design_system::omarchy::palette_from_toml;
+    use gpui_design_system::theme::Shade;
+
+    /// The kit's own palettes, dark and light, and a theme of the desktop in each shade.
+    fn palettes() -> [(&'static str, Palette); 4] {
+        let theme = |background: &str, foreground: &str| {
+            palette_from_toml(&format!(
+                "background = \"{background}\"\nforeground = \"{foreground}\"\n\
+                 accent = \"#5e81ac\"\nblue = \"#4ea7fc\"\n"
+            ))
+            .unwrap()
+        };
+        [
+            ("dark", Palette::own(Shade::Dark)),
+            ("light", Palette::own(Shade::Light)),
+            ("a dark theme", theme("#2e3440", "#d8dee9")),
+            ("a light theme", theme("#eff1f5", "#4c4f69")),
+        ]
+    }
+
+    #[test]
+    fn a_plain_cards_outline_stands_out_of_the_board_by_three_to_one() {
+        for (name, p) in palettes() {
+            let ratio = contrast(card_line(&p), p.bg);
+            assert!(ratio >= OUTLINE_CONTRAST, "{name}: {ratio:.2}");
+            assert!(ratio >= 3., "{name}: WCAG's for the parts of an interface");
+        }
+    }
+
+    #[test]
+    fn the_grid_stands_out_less_than_a_plain_cards_outline() {
+        for (name, p) in palettes() {
+            let line = card_line(&p);
+            let outline = contrast(line, p.bg);
+            let (fine, strong) = grid_inks(&p, line);
+            let (fine, strong) = (contrast(fine, p.bg), contrast(strong, p.bg));
+            assert!(strong < outline, "{name}: {strong:.2} against {outline:.2}");
+            assert!(fine <= strong, "{name}: {fine:.2} against {strong:.2}");
+            // Still a grid: seen, a step and a strong one.
+            assert!(fine > 1.05, "{name}: {fine:.2}");
+        }
+    }
+
+    #[test]
+    fn the_grid_is_held_below_an_outline_that_would_not_stand_out_of_it() {
+        let p = Palette::own(Shade::Dark);
+        // An outline as faint as the theme's strong border was.
+        let faint = p.line2;
+        let (fine, strong) = grid_inks(&p, faint);
+        let outline = contrast(faint, p.bg);
+        assert!(contrast(strong, p.bg) < outline);
+        assert!(contrast(fine, p.bg) < outline);
+    }
+
+    #[test]
+    fn a_plain_cards_fill_is_a_step_above_the_board_toward_the_ink() {
+        for (name, p) in palettes() {
+            // The full card's fill, and the light versions' one.
+            for fill in [p.card, p.card2] {
+                assert!(contrast(fill, p.bg) > 1.02, "{name}: set apart");
+                assert!(
+                    contrast(fill, p.text) < contrast(p.bg, p.text),
+                    "{name}: toward the ink"
+                );
+            }
+        }
     }
 }
 
