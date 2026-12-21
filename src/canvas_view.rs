@@ -25,7 +25,9 @@
 //! Markdown file's heading, or its icon and name; in red when it is not there. The folders of
 //! those files are watched, and a file read again when it changes. A link card shows its
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
-//! back returning to the board; the address by the desktop, as a link of a page is.
+//! back returning to the board; the address by the desktop, as a link of a page is. A Ctrl-click
+//! on a link or an image of a file card's preview follows it, as on a text card's: the pointer
+//! turns to a hand over one only while Ctrl is held ([`render::link_pressed`]).
 //!
 //! With the pen on (`p`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
 //! stroke is selected, moved and deleted as a card is.
@@ -53,7 +55,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_design_system::color::mix;
+use gpui_design_system::color::{contrast, mix, readable};
 use gpui_design_system::motion::{Motion, PRESS};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Icon, Palette, icon, palette, toast};
@@ -121,6 +123,9 @@ const GLIDE: Duration = PRESS;
 /// The grid's ink, from the board's background toward its muted text: a step, a strong one.
 const GRID_INK: f32 = 0.22;
 const GRID_STRONG_INK: f32 = 0.4;
+/// The contrast the outline of a card with no colour of its own reaches against the board:
+/// WCAG's for the parts of an interface (non-text contrast, 1.4.11).
+const OUTLINE_CONTRAST: f32 = 3.;
 /// What an arrow pans with nothing selected, on screen: a line of the reader.
 const PAN_LINE: f32 = 64.;
 /// How long nudges rest before they are written, as the reader's autosave.
@@ -972,6 +977,9 @@ pub struct CanvasView {
     /// How what chooses no style of its own is outlined, as the configuration had it at the last
     /// frame.
     style: Style,
+    /// The outline of a card with no colour of its own ([`card_line`]), worked out once a frame
+    /// rather than for each card.
+    line: Hsla,
     /// The shapes of what is drawn by hand, kept while what they are made from stays.
     sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
@@ -1443,6 +1451,7 @@ impl CanvasView {
             hovered_card: None,
             paths: Rc::default(),
             style: Style::Clean,
+            line: card_line(&palette(cx)),
             sketches: Rc::default(),
             labels: Rc::default(),
             caption_drawn: Rc::default(),
@@ -1868,11 +1877,13 @@ impl CanvasView {
     }
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Asked at every press, so that a later one is never taken for this one.
+        let on_link = render::link_pressed(event.position);
         if self.pen.on && !self.space {
             self.press_pen(event, cx);
             return;
         }
-        if self.press_typing(event, window, cx) {
+        if self.press_typing(event, on_link, window, cx) {
             return;
         }
         self.pointer = None;
@@ -1974,7 +1985,7 @@ impl CanvasView {
         let zoom = camera.zoom;
         let width = |zoom: f32| edge_width(zoom, changed.is_some());
         let frame = placed(div().id(("card", card.index)), area).opacity(shown);
-        let border = changed.map_or(color.unwrap_or(p.line2), |(border, _)| border);
+        let border = changed.map_or(color.unwrap_or(self.line), |(border, _)| border);
         let background = |own: Hsla| changed.and_then(|(_, bg)| bg).unwrap_or(own);
         let sketch = self.by_hand(card.style).then(|| {
             let line = |zoom: f32| match card.kind {
@@ -2004,6 +2015,7 @@ impl CanvasView {
                 px(TITLE.max(f32::from(ctx.size(1.)))),
                 self.files.background(card),
                 sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
+                self.line,
                 p,
             ),
             CardKind::Text(doc) => {
@@ -2023,13 +2035,7 @@ impl CanvasView {
                             .line_height(ctx.line_height(render::LINE))
                             .map(|body| self.card_text(ctx, card, doc, body)),
                     ))
-                    .on_click(ctx.cx.listener(|this, event: &ClickEvent, window, cx| {
-                        if let Some(link) = this.clicked_link.take()
-                            && event.modifiers().secondary()
-                        {
-                            this.follow(&link, window, cx);
-                        }
-                    }))
+                    .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
                     .into_any_element()
             }
@@ -2067,10 +2073,8 @@ impl CanvasView {
                             .line_height(ctx.line_height(render::LINE))
                             .children(self.file_body(ctx, card, file, broken, p)),
                     ))
-                    .on_click(ctx.cx.listener(|this, _: &ClickEvent, _, _| {
-                        // A link of the preview is not followed: the card opens its file.
-                        this.clicked_link = None;
-                    }))
+                    // The press opened the file, unless it fell on a link with Ctrl held.
+                    .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
                     .into_any_element()
             }
@@ -2109,6 +2113,15 @@ impl CanvasView {
                     .children(outline)
                     .into_any_element()
             }
+        }
+    }
+
+    /// A click on a card's Markdown, a text card's or a file card's preview: the link or image
+    /// it fell on followed with Ctrl held ([`followed`]); a plain click on one follows nothing,
+    /// the press having selected the card.
+    fn click_markdown(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = followed(self.clicked_link.take(), event.modifiers()) {
+            self.follow(&link, window, cx);
         }
     }
 
@@ -2197,14 +2210,14 @@ impl CanvasView {
         let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
-            return group(card, area, color, px(TITLE), None, sketch, p);
+            return group(card, area, color, px(TITLE), None, sketch, self.line, p);
         }
         let look = Look {
             border: changed.map_or(
                 if broken {
                     p.fail
                 } else {
-                    color.unwrap_or(p.line2)
+                    color.unwrap_or(self.line)
                 },
                 |(border, _)| border,
             ),
@@ -2294,7 +2307,7 @@ impl CanvasView {
             CardKind::Group => (
                 area,
                 color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
-                color.map_or(p.line2, |c| c.opacity(0.6)),
+                color.map_or(self.line, |c| c.opacity(0.6)),
             ),
             _ if self.broken(card) => {
                 (area, color.map_or(p.card2, |c| mix(p.card, c, 0.4)), p.fail)
@@ -2302,12 +2315,12 @@ impl CanvasView {
             _ if self.is_image(card) => (
                 area,
                 color.map_or(image_tint(p), |c| mix(p.card, c, 0.45)),
-                color.unwrap_or(p.line2),
+                color.unwrap_or(self.line),
             ),
             _ => (
                 area,
                 color.map_or(p.card2, |c| mix(p.card, c, 0.4)),
-                color.unwrap_or(p.line2),
+                color.unwrap_or(self.line),
             ),
         }
     }
@@ -3446,9 +3459,12 @@ impl CanvasView {
     /// typed in, its field takes it; anywhere else the typing ends first. A double click on a
     /// text card types in it, the caret where it was; on empty space or a group's background, it
     /// makes a text card there. On a stroke, the press is the selection's, as its single click.
+    /// A double click or a Ctrl-click opens a file or link card, unless the Ctrl-press fell on a
+    /// link or an image of its preview (`on_link`): the click follows that.
     fn press_typing(
         &mut self,
         event: &MouseDownEvent,
+        on_link: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -3497,7 +3513,7 @@ impl CanvasView {
             && event.modifiers.secondary()
             && !event.modifiers.shift
             && !event.modifiers.alt;
-        if (double || control)
+        if opens_card(double, control, on_link)
             && let Hit::Card(id) = &hit
             && self.open_card(id, window, cx)
         {
@@ -3680,7 +3696,9 @@ impl CanvasView {
         let field = cx.new(|cx| {
             let field = LiveBlock::new(text, caret, links, window, cx);
             match what {
-                Typed::Caption => field.single_line(),
+                // Bounded as the caption it opens on ([`canvas_caption::typable`]): a long paste
+                // would be laid out whole at every frame.
+                Typed::Caption => field.single_line().at_most(canvas_caption::LOOKED),
                 Typed::Text | Typed::Label => field,
             }
         });
@@ -4567,16 +4585,13 @@ fn edge_width(zoom: f32, changed: bool) -> f32 {
 /// The grid, below everything else, painted in one element: the levels [`grid::levels`] draws
 /// at the camera's zoom, as dots where their lines cross or as lines, each a pixel wide on
 /// screen whatever the zoom; a fine dot or line under a strong one is left to it.
-fn grid_layer(camera: Camera, kind: Grid, p: &Palette) -> Option<AnyElement> {
+fn grid_layer(camera: Camera, kind: Grid, p: &Palette, line: Hsla) -> Option<AnyElement> {
     let levels = grid::levels(camera.zoom);
     if kind == Grid::None || levels.is_empty() {
         return None;
     }
-    let (bg, fine, strong) = (
-        p.bg,
-        mix(p.bg, p.mute, GRID_INK),
-        mix(p.bg, p.mute, GRID_STRONG_INK),
-    );
+    let bg = p.bg;
+    let (fine, strong) = grid_inks(p, line);
     let element = canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -4638,6 +4653,29 @@ fn grid_layer(camera: Camera, kind: Grid, p: &Palette) -> Option<AnyElement> {
     Some(element.into_any_element())
 }
 
+/// The outline of a card, a group or a link with no colour of its own: the theme's strong border,
+/// moved toward the ink until it stands out of the board by [`OUTLINE_CONTRAST`]. An empty card
+/// is told from the board by its outline alone, the fill a step above the board's.
+fn card_line(p: &Palette) -> Hsla {
+    readable(p.line2, p.bg, OUTLINE_CONTRAST)
+}
+
+/// The grid's inks, a step and a strong one: from the board's background toward its muted text,
+/// and halved toward the background while they would stand out of it as much as a card's
+/// outline `line` does, so that a card is never lost among the dots.
+fn grid_inks(p: &Palette, line: Hsla) -> (Hsla, Hsla) {
+    let most = contrast(line, p.bg);
+    let quieter = |share: f32| {
+        std::iter::successors(Some(mix(p.bg, p.mute, share)), |&ink| {
+            Some(mix(p.bg, ink, 0.5))
+        })
+        .take(8)
+        .find(|&ink| contrast(ink, p.bg) < most)
+        .unwrap_or(p.bg)
+    };
+    (quieter(GRID_INK), quieter(GRID_STRONG_INK))
+}
+
 /// `div` set at `area` of the board.
 fn placed(div: Stateful<Div>, area: Area) -> Stateful<Div> {
     div.absolute()
@@ -4684,8 +4722,10 @@ fn dressed<E: Styled + ParentElement>(
 }
 
 /// A group: a tinted background, its `background` image over it when it is drawn, from the bytes
-/// read and checked, its label above its top left corner in `label` type; outlined by hand
-/// when `sketch` draws it, from the shapes kept with it.
+/// read and checked, its label above its top left corner in `label` type; outlined in its
+/// colour, or `outline` without one, by hand when `sketch` draws it, from the shapes kept with
+/// it.
+#[allow(clippy::too_many_arguments)]
 fn group(
     card: &Card,
     area: Area,
@@ -4693,6 +4733,7 @@ fn group(
     label: Pixels,
     background: Option<&Arc<Image>>,
     sketch: Option<(&CardSketch, &Sketches)>,
+    outline: Hsla,
     p: &Palette,
 ) -> AnyElement {
     let line = label * 1.4;
@@ -4703,7 +4744,7 @@ fn group(
             .object_fit(ObjectFit::Cover)
     });
     let look = Look {
-        border: color.map_or(p.line2, |c| c.opacity(0.6)),
+        border: color.map_or(outline, |c| c.opacity(0.6)),
         fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
         width: GROUP_LINE,
         radius: 6.,
@@ -6577,6 +6618,18 @@ fn link_host(url: &str) -> String {
     host.to_string()
 }
 
+/// Whether a press on a file or link card opens it: a double click, or a Ctrl-click that did not
+/// fall on a link or an image of its preview (`on_link`), which the click follows instead.
+fn opens_card(double: bool, control: bool, on_link: bool) -> bool {
+    double || (control && !on_link)
+}
+
+/// What a click on a card's Markdown follows: the link or image it fell on (`clicked`), with
+/// Ctrl held only. Taken at every click, so that one is never followed by a later click.
+fn followed(clicked: Option<String>, modifiers: Modifiers) -> Option<String> {
+    clicked.filter(|_| modifiers.secondary())
+}
+
 impl Host for CanvasView {
     /// A Markdown card's animated image shows its first frame: each frame it played would have
     /// the whole board drawn again.
@@ -6829,6 +6882,8 @@ impl Render for CanvasView {
         let p = palette(cx);
         let config = cx.global::<Config>().clone();
         self.style = config.canvas_style;
+        // Here, where the palette is read: it follows the theme as it fades to another.
+        self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.
         self.sketches.borrow_mut().next_frame();
         let this = cx.entity().downgrade();
@@ -6957,7 +7012,7 @@ impl Render for CanvasView {
         if self.changes.rise(&shown, cx.background_executor().now()) {
             window.request_animation_frame();
         }
-        board = board.children(grid_layer(camera, config.canvas_grid, &p));
+        board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
@@ -9643,5 +9698,258 @@ mod pen_tests {
             Canvas::read(CARD).write().unwrap()
         );
         let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::{OUTLINE_CONTRAST, card_line, grid_inks};
+    use gpui_design_system::Palette;
+    use gpui_design_system::color::contrast;
+    use gpui_design_system::omarchy::palette_from_toml;
+    use gpui_design_system::theme::Shade;
+
+    /// The kit's own palettes, dark and light, and a theme of the desktop in each shade.
+    fn palettes() -> [(&'static str, Palette); 4] {
+        let theme = |background: &str, foreground: &str| {
+            palette_from_toml(&format!(
+                "background = \"{background}\"\nforeground = \"{foreground}\"\n\
+                 accent = \"#5e81ac\"\nblue = \"#4ea7fc\"\n"
+            ))
+            .unwrap()
+        };
+        [
+            ("dark", Palette::own(Shade::Dark)),
+            ("light", Palette::own(Shade::Light)),
+            ("a dark theme", theme("#2e3440", "#d8dee9")),
+            ("a light theme", theme("#eff1f5", "#4c4f69")),
+        ]
+    }
+
+    #[test]
+    fn a_plain_cards_outline_stands_out_of_the_board_by_three_to_one() {
+        for (name, p) in palettes() {
+            let ratio = contrast(card_line(&p), p.bg);
+            assert!(ratio >= OUTLINE_CONTRAST, "{name}: {ratio:.2}");
+            assert!(ratio >= 3., "{name}: WCAG's for the parts of an interface");
+        }
+    }
+
+    #[test]
+    fn the_grid_stands_out_less_than_a_plain_cards_outline() {
+        for (name, p) in palettes() {
+            let line = card_line(&p);
+            let outline = contrast(line, p.bg);
+            let (fine, strong) = grid_inks(&p, line);
+            let (fine, strong) = (contrast(fine, p.bg), contrast(strong, p.bg));
+            assert!(strong < outline, "{name}: {strong:.2} against {outline:.2}");
+            assert!(fine <= strong, "{name}: {fine:.2} against {strong:.2}");
+            // Still a grid: seen, a step and a strong one.
+            assert!(fine > 1.05, "{name}: {fine:.2}");
+        }
+    }
+
+    #[test]
+    fn the_grid_is_held_below_an_outline_that_would_not_stand_out_of_it() {
+        let p = Palette::own(Shade::Dark);
+        // An outline as faint as the theme's strong border was.
+        let faint = p.line2;
+        let (fine, strong) = grid_inks(&p, faint);
+        let outline = contrast(faint, p.bg);
+        assert!(contrast(strong, p.bg) < outline);
+        assert!(contrast(fine, p.bg) < outline);
+    }
+
+    #[test]
+    fn a_plain_cards_fill_is_a_step_above_the_board_toward_the_ink() {
+        for (name, p) in palettes() {
+            // The full card's fill, and the light versions' one.
+            for fill in [p.card, p.card2] {
+                assert!(contrast(fill, p.bg) > 1.02, "{name}: set apart");
+                assert!(
+                    contrast(fill, p.text) < contrast(p.bg, p.text),
+                    "{name}: toward the ink"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{CanvasFile, CanvasView, CardKind, followed, opens_card};
+    use crate::canvas_files::{self, Preview};
+    use crate::document::{Block, Document, Inline};
+    use crate::render::{self, Host};
+    use gpui_kit::{CursorStyle, Modifiers, point, px};
+    use std::fs;
+    use std::ops::Range;
+    use std::path::{Path, PathBuf};
+
+    /// A card's own cursor, where no link asks for another: it sets none, and the board's shows,
+    /// the arrow.
+    const CARD: CursorStyle = CursorStyle::Arrow;
+
+    const TEXT: &str = r##"{"nodes":[
+        {"id":"a","type":"text","text":"See [the plan](plan.md), or [the pump](gone.md).",
+         "x":0,"y":0,"width":300,"height":100}
+    ],"edges":[]}"##;
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("rature-view-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("plan.md"), "# Plan\n").unwrap();
+        folder
+    }
+
+    /// The ranges a click follows a link from in the first paragraph of `doc`, as it is laid
+    /// out, and whether each of those links is broken.
+    fn links(doc: &Document) -> (Vec<Range<usize>>, Vec<bool>) {
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let broken = inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Text(_, marks) if marks.link.is_some() => Some(marks.broken),
+                _ => None,
+            })
+            .collect();
+        (render::link_ranges_of(inlines), broken)
+    }
+
+    /// The cursor over the character `ix` of a card's paragraph whose links are `links`, with
+    /// `modifiers` held: the hand its link layer asks for, else the card's own.
+    fn over(links: &[Range<usize>], ix: usize, modifiers: Modifiers) -> CursorStyle {
+        let shown = render::hand_at(modifiers, true, || render::link_under(links, ix).is_some());
+        render::link_cursor(shown, modifiers).unwrap_or(CARD)
+    }
+
+    /// The links of the text card of `TEXT`, its links checked from `folder`.
+    fn card_links(folder: &Path) -> (Vec<Range<usize>>, Vec<bool>) {
+        let file = CanvasFile::read(TEXT, "#000000", Some(folder)).unwrap();
+        let CardKind::Text(doc) = &file.cards[0].kind else {
+            panic!("not a text card")
+        };
+        links(doc)
+    }
+
+    #[test]
+    fn a_card_s_link_shows_the_hand_only_while_ctrl_is_held_broken_or_not() {
+        let folder = folder("card-link");
+        let (links, broken) = card_links(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        // "See the plan, or the pump.": the second leads nowhere.
+        assert_eq!(links, [4..12, 17..25]);
+        assert_eq!(broken, [false, true]);
+        for link in &links {
+            let ix = link.start + 1;
+            assert_eq!(over(&links, ix, Modifiers::default()), CARD, "{link:?}");
+            assert_ne!(
+                over(&links, ix, Modifiers::default()),
+                CursorStyle::PointingHand
+            );
+            assert_eq!(over(&links, ix, ctrl()), CursorStyle::PointingHand);
+        }
+        // Beside the links, Ctrl changes nothing.
+        assert_eq!(over(&links, 1, ctrl()), CARD);
+        assert_eq!(over(&links, 13, ctrl()), CARD);
+    }
+
+    #[test]
+    fn ctrl_pressed_or_let_go_over_a_card_s_link_changes_the_cursor_at_once() {
+        let folder = folder("card-ctrl");
+        let (links, _) = card_links(&folder);
+        let _ = fs::remove_dir_all(&folder);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        // The pointer still on "the plan": only the modifiers change, and the window is drawn
+        // again, the cursor chosen again, when Ctrl does.
+        let mut painted = false;
+        let mut cursor = over(&links, 5, Modifiers::default());
+        assert_eq!(cursor, CARD);
+        let held = [
+            (ctrl(), CursorStyle::PointingHand),
+            (Modifiers::default(), CARD),
+            (shift, CARD),
+            (ctrl(), CursorStyle::PointingHand),
+        ];
+        for (modifiers, expected) in held {
+            if render::redraws(painted, modifiers) {
+                painted = modifiers.secondary();
+                cursor = over(&links, 5, modifiers);
+            }
+            assert_eq!(cursor, expected, "{modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_in_a_card_shows_the_arrow_and_the_hand_only_while_ctrl_is_held() {
+        // A click on a card selects it: no text cursor of the reader's over its image.
+        let layer = |modifiers| render::image_layer_cursor(CanvasView::CLICK_EDITS, modifiers);
+        assert_eq!(
+            layer(Modifiers::default()).unwrap_or(CARD),
+            CursorStyle::Arrow
+        );
+        assert_eq!(layer(ctrl()), Some(CursorStyle::PointingHand));
+        // The hand only where a Ctrl-click follows the image, as it does on a card.
+        assert_eq!(
+            followed(Some("pump.png".into()), ctrl()).as_deref(),
+            Some("pump.png")
+        );
+        let at = point(px(30.), px(40.));
+        render::note_press(ctrl(), true, at, || true);
+        assert!(render::link_pressed(at));
+        assert!(!opens_card(false, true, true));
+    }
+
+    #[test]
+    fn a_ctrl_click_on_a_link_of_a_file_card_s_preview_follows_the_link() {
+        let folder = folder("card-preview");
+        let note = folder.join("note.md");
+        fs::write(&note, "See [the plan](plan.md) first.\n").unwrap();
+        let preview = canvas_files::read(&note, "#000000");
+        let _ = fs::remove_dir_all(&folder);
+        let Preview::Markdown(doc) = preview else {
+            panic!("not read as Markdown")
+        };
+        let (links, broken) = links(&doc);
+        assert_eq!(links, [Range { start: 4, end: 12 }]);
+        assert_eq!(broken, [false]);
+        // Ctrl over the link: the hand, as on a text card.
+        assert_eq!(over(&links, 5, ctrl()), CursorStyle::PointingHand);
+        // The press, Ctrl held, on the link: its layer notes it before the board handles it,
+        // and the board does not open the card's file.
+        let at = point(px(52.), px(18.));
+        render::note_press(ctrl(), true, at, || render::link_under(&links, 5).is_some());
+        let on_link = render::link_pressed(at);
+        assert!(on_link);
+        assert!(!opens_card(false, true, on_link));
+        // The click that follows: the link it fell on, followed.
+        assert_eq!(
+            followed(Some("plan.md".into()), ctrl()).as_deref(),
+            Some("plan.md")
+        );
+        // Beside the link, the Ctrl-press opens the card's file, as a double click does.
+        render::note_press(ctrl(), true, at, || render::link_under(&links, 1).is_some());
+        let on_link = render::link_pressed(at);
+        assert!(!on_link);
+        assert!(opens_card(false, true, on_link));
+        assert!(opens_card(true, false, false));
+        // A plain click on the link follows nothing, nor a plain one beside it.
+        assert_eq!(followed(Some("plan.md".into()), Modifiers::default()), None);
+        assert!(!opens_card(false, false, false));
+        assert_eq!(followed(None, ctrl()), None);
     }
 }

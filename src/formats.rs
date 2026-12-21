@@ -59,10 +59,6 @@ pub fn is_image(path: &Path) -> bool {
     IMAGES.contains(&extension(path).as_str())
 }
 
-pub fn is_svg(path: &Path) -> bool {
-    extension(path) == "svg"
-}
-
 pub fn is_markdown(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),

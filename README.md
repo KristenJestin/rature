@@ -105,7 +105,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it, and the pointer turns
   to a hand over a link only while `Ctrl` is held. Over an image it is an arrow, a hand with
-  `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. Outside Rature, only
+  `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. On a canvas, a card's
+  text and a file card's preview do the same, a plain click selecting the card: a `Ctrl`-click
+  on a link of the preview follows it, beside one it opens the card's file. Outside Rature, only
   `http`, `https` and `mailto` links open.
 - A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
   not) shows an arrow out of a box after its text, which goes to the next line with its last
@@ -396,6 +398,11 @@ Cards moved, resized or nudged on the board snap to it (`Alt` held while draggin
 with the arrows, places them freely); with `canvas_grid = "none"` nothing snaps. The grid is the
 window's alone: `rature canvas` writes positions as they are given.
 
+Whatever the theme, dark or light, a card, a group or a link with no colour of its own is
+outlined at a contrast of at least 3:1 against the board (WCAG's for the parts of an interface),
+its fill a step above the board's, and the grid stays fainter than that outline. A card with a
+colour of its own keeps it.
+
 With `canvas_style = "draw"`, the outlines of a canvas's cards, groups and edges are drawn by
 hand: a small wobble along each side, corners that do not quite meet, an edge's curve and its
 arrows wobbling likewise; so are the green and yellow outlines and the ghosts of what changed
@@ -411,12 +418,16 @@ kept by any other change; `w` replaces it, `W` removes it.
 An image card may have a caption: one line under the image, small, centred, in the card's
 colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
 `"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
-show. Only a file card whose file is a png, jpeg or svg image, by its name, takes one:
-`rature canvas edit` refuses to give it to any other card. It removes it with `""` or `null` from
-a file card, whatever its file, and refuses to name it on a text, link or group card. Spaces and
-line breaks in it show as one space, and no more than its first 200 characters are drawn. Typed
-on the board, it is one line, cut at the card's width; line breaks it already has are kept,
-unseen, and a caption longer than 4096 bytes is not typed there.
+show. Only a file card that shows an image takes one: its file named as a png, jpeg or svg, and
+an image the window draws, by its content. `rature canvas edit` reads the file's header as the
+window does, and refuses to give a caption to any other card; it removes the caption of a card
+it gives a file that is not such an image. It removes it with `""` or `null` from a file card,
+whatever its file, and refuses to name it on a text, link or group card. A caption left on a card
+that shows no image, written by another program, is not drawn, and `rature canvas read` shows
+it. Spaces and line breaks in it show as one space, and no more than its first 200 characters
+are drawn. Typed on the board, it is one line, cut at the card's width; line breaks it already
+has are kept, unseen. A caption longer than 4096 bytes is not typed there, and a paste is cut so
+that it holds no more.
 
 ## Where it keeps things
 

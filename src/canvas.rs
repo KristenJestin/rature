@@ -500,8 +500,9 @@ pub fn image_card_size(width: f64, height: f64) -> (f64, f64) {
 /// The images a file card shows, and an image dropped onto the board makes a card of.
 const CARD_IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "svg"];
 
-/// Whether a file card showing `path` shows it as an image, by its name alone: the window and
-/// `rature canvas` decide by it which file cards are images, and which take a caption.
+/// Whether a file card showing `path` may show it as an image, by its name alone: the window and
+/// `rature canvas` read only such a file as one, and show it as one, or give its card a caption,
+/// only when its content is one they draw ([`crate::canvas_files::picture`]).
 pub fn is_card_image(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
     extension.is_some_and(|e| CARD_IMAGES.contains(&e.as_str()))

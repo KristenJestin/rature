@@ -677,13 +677,16 @@ pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle>
 /// Whether the hand shows at a point of a link layer: Ctrl held, the point inside the layer,
 /// and over a link there. `over` is asked only with Ctrl held, so a move without it costs
 /// nothing.
-fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
+pub(crate) fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
     modifiers.secondary() && inside && over()
 }
 
 thread_local! {
     /// Whether Ctrl was held when a layer that shows the hand was last painted.
     static PAINTED_CTRL: Cell<bool> = const { Cell::new(false) };
+    /// Where the last press with Ctrl held fell on what shows the hand, a link or an image a
+    /// Ctrl-click follows: the click there follows it ([`link_pressed`]).
+    static LINK_PRESS: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
 }
 
 /// The window's root hears every change of the modifiers, wherever the focus is: GPUI draws
@@ -691,8 +694,45 @@ thread_local! {
 /// released since the layers were painted, the window is drawn again, and the hand comes or
 /// goes with the pointer still. Shift or Alt alone draw nothing.
 pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
-    if PAINTED_CTRL.get() != event.modifiers.secondary() {
+    forget_link_press(event.modifiers);
+    if redraws(PAINTED_CTRL.get(), event.modifiers) {
         window.refresh();
+    }
+}
+
+/// Whether the modifiers held now draw the window again, the layers that show the hand painted
+/// with Ctrl held or not (`painted_ctrl`): only when Ctrl changed.
+pub(crate) fn redraws(painted_ctrl: bool, modifiers: Modifiers) -> bool {
+    painted_ctrl != modifiers.secondary()
+}
+
+/// A press of the left button at `at`, in the capture phase, on a layer `hovered` or not: noted
+/// when it shows the hand there (`hand_at`), so that what the press does with Ctrl held where
+/// it falls (a canvas's file card opens its file) leaves the click to follow the link.
+pub(crate) fn note_press(
+    modifiers: Modifiers,
+    hovered: bool,
+    at: Point<Pixels>,
+    over: impl FnOnce() -> bool,
+) {
+    if hand_at(modifiers, hovered, over) {
+        LINK_PRESS.set(Some(at));
+    }
+}
+
+/// Whether the press at `at` fell, Ctrl held, on what shows the hand: a link, or an image a
+/// Ctrl-click follows. Asked once, by what holds the layers, as it handles the press: the
+/// answer is let go, so that a later press, at the same point but on no link, is not taken for
+/// it.
+pub fn link_pressed(at: Point<Pixels>) -> bool {
+    LINK_PRESS.take() == Some(at)
+}
+
+/// Ctrl let go: a press noted on a link that nothing asked about, outside a canvas, is
+/// forgotten.
+fn forget_link_press(modifiers: Modifiers) {
+    if !modifiers.secondary() {
+        LINK_PRESS.set(None);
     }
 }
 
@@ -703,6 +743,7 @@ pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
 /// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
 /// draws nothing.
 pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+    let over = Rc::new(over);
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
@@ -713,6 +754,16 @@ pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoEl
             if let Some(cursor) = link_cursor(shown, modifiers) {
                 window.set_cursor_style(cursor, &hitbox);
             }
+            let (pressed, on) = (hitbox.clone(), over.clone());
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the layer handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = pressed.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || {
+                        on(event.position)
+                    });
+                }
+            });
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 // Capture: nothing in front stops it.
                 if phase == DispatchPhase::Capture
@@ -743,15 +794,30 @@ fn image_layer(edits: bool) -> impl IntoElement {
             let modifiers = window.modifiers();
             // Over the whole image, so only Ctrl changes it (`modifiers_changed`).
             PAINTED_CTRL.set(modifiers.secondary());
-            if edits || modifiers.secondary() {
-                window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
+            if let Some(cursor) = image_layer_cursor(edits, modifiers) {
+                window.set_cursor_style(cursor, &hitbox);
             }
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the image handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = hitbox.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || true);
+                }
+            });
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// The cursor an image layer asks for, a Ctrl-click on the image following something always:
+/// `image_cursor` where the block holding it shows `EDITABLE` (`edits`), else only the hand
+/// while Ctrl is held, the cursor of what holds it showing otherwise (a canvas's card: the
+/// board's).
+pub(crate) fn image_layer_cursor(edits: bool, modifiers: Modifiers) -> Option<CursorStyle> {
+    (edits || modifiers.secondary()).then(|| image_cursor(true, modifiers))
 }
 
 /// Laid out after the text of a link that leaves Rature, the room its icon is drawn in: no-break
@@ -1412,8 +1478,16 @@ fn link_ranges(
     text.chain(rooms).collect()
 }
 
+/// The ranges of a paragraph's text, as `text_flow` lays it out, a click follows a link from.
+#[cfg(test)]
+pub(crate) fn link_ranges_of(inlines: &[Inline]) -> Vec<Range<usize>> {
+    let (_, pieces, rooms) = laid_out(inlines);
+    let links = link_ranges(&pieces, &rooms);
+    links.into_iter().map(|(range, _, _)| range).collect()
+}
+
 /// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
-fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
+pub(crate) fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
     links.iter().position(|range| range.contains(&ix))
 }
 
@@ -2067,9 +2141,10 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 mod tests {
     use super::{
         ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
-        address_under, block_cursor, click, click_in_page, data_lines, formula_drop, hand_at,
-        icon_after, icon_box, image_cursor, laid_out, line_height, lines, link_cursor, link_ranges,
-        link_under, next_word, node_at, one_line, sheet_column, shown_address,
+        address_under, block_cursor, click, click_in_page, data_lines, forget_link_press,
+        formula_drop, hand_at, icon_after, icon_box, image_cursor, image_layer_cursor, laid_out,
+        line_height, lines, link_cursor, link_pressed, link_ranges, link_under, next_word, node_at,
+        note_press, one_line, redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2236,6 +2311,67 @@ mod tests {
         );
         assert_eq!(image_cursor(follows, ctrl()), CursorStyle::Arrow);
         assert_eq!(IMAGE, CursorStyle::Arrow);
+    }
+
+    #[test]
+    fn an_image_layer_leaves_the_cursor_to_what_holds_it_unless_ctrl_or_a_click_edits() {
+        // In a block a click edits: the arrow, the hand with Ctrl held.
+        let plain = Modifiers::default();
+        assert_eq!(image_layer_cursor(true, plain), Some(CursorStyle::Arrow));
+        assert_eq!(
+            image_layer_cursor(true, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+        // Elsewhere (a canvas's card): none of its own, the hand with Ctrl held.
+        assert_eq!(image_layer_cursor(false, plain), None);
+        assert_eq!(
+            image_layer_cursor(false, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+    }
+
+    #[test]
+    fn only_ctrl_pressed_or_let_go_draws_the_window_again() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(redraws(false, ctrl()));
+        assert!(redraws(true, Modifiers::default()));
+        assert!(!redraws(false, shift));
+        assert!(!redraws(true, ctrl()));
+    }
+
+    #[test]
+    fn a_press_with_ctrl_on_a_link_is_noted_and_asked_about_once() {
+        let (at, beside) = (point(px(40.), px(60.)), point(px(41.), px(60.)));
+        assert!(!link_pressed(at));
+        // Without Ctrl, off the layer, or beside its links: nothing noted, nothing asked.
+        let asked = std::cell::Cell::new(0);
+        let over = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        note_press(Modifiers::default(), true, at, || over(true));
+        note_press(ctrl(), false, at, || over(true));
+        assert_eq!(asked.get(), 0);
+        note_press(ctrl(), true, at, || over(false));
+        assert!(!link_pressed(at));
+        // On a link: noted, and asked about once.
+        note_press(ctrl(), true, at, || over(true));
+        assert!(link_pressed(at));
+        assert!(!link_pressed(at));
+        // The next press, elsewhere and on no link, is not taken for it, nor one after it.
+        note_press(ctrl(), true, at, || true);
+        assert!(!link_pressed(beside));
+        assert!(!link_pressed(at));
+        // Ctrl still held, a note nothing asked about is kept; let go, it is forgotten.
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(ctrl());
+        assert!(link_pressed(at));
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(Modifiers::default());
+        assert!(!link_pressed(at));
     }
 
     #[test]
