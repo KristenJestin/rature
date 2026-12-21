@@ -15,6 +15,7 @@ mod canvas_minimap;
 mod canvas_ops;
 mod canvas_pen;
 mod canvas_sketch;
+mod canvas_toolbar;
 mod canvas_view;
 mod config;
 mod delimited;

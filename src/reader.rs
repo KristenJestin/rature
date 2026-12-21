@@ -3217,8 +3217,9 @@ impl Render for Reader {
             self.list.remeasure();
         }
         let board = self.board.clone();
-        // `Esc` leaves the pen, rather than clearing the search, while it is on.
-        let pen = board.as_ref().is_some_and(|board| board.read(cx).pen_on());
+        // `Esc` leaves a tool of the board's bar (the pen...) for the selection, rather than
+        // clearing the search, while one is chosen.
+        let tool = board.as_ref().is_some_and(|board| board.read(cx).tool_on());
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
         } else if self.in_rows() {
@@ -3247,8 +3248,8 @@ impl Render for Reader {
                 div()
                     .id("page")
                     .when(!editing, |d| {
-                        d.key_context(match (&board, pen) {
-                            (Some(_), true) => "Reader Canvas Pen",
+                        d.key_context(match (&board, tool) {
+                            (Some(_), true) => "Reader Canvas Tool",
                             (Some(_), false) => "Reader Canvas",
                             (None, _) => "Reader",
                         })
