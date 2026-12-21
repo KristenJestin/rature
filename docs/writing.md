@@ -80,6 +80,9 @@ Shows: list; task done `Sow the beans`; task open `Water them`; item `Mulch`; nu
 A numbered list starts at its first number. Lists nest by indenting. A click on a task's box
 ticks it, in the file.
 
+Lists, quotes and footnotes nest 24 deep at most, one inside the other, 12 in a note embedded:
+what is deeper shows as its source.
+
 ### Quotes and alerts
 
 ```markdown example

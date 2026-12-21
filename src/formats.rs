@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::canvas_view::CanvasFile;
 use crate::delimited::{self, Sheet};
 use crate::document::{self, Document, ImageFile};
-use crate::{fsio, icons};
+use crate::{fsio, icons, nesting};
 use gpui_design_system::Icon;
 
 /// Larger than this, a file is not read: Rature is for reading, not for logs.
@@ -282,6 +282,8 @@ fn read(path: &Path, ext: &str, text: String, ink: &str, shown: Option<&Path>) -
             Ok(value) => Content::Data(vec![from_json(None, value)]),
             Err(_) => code("json", text),
         },
+        // Its reader calls itself a level down, as serde_json does, but without a bound.
+        "yaml" | "yml" if nesting::yaml_too_deep(&text) => code("yaml", text),
         "yaml" | "yml" => match yaml_rust2::YamlLoader::load_from_str(&text) {
             Ok(docs) if !docs.is_empty() => {
                 Content::Data(docs.into_iter().map(|d| from_yaml(None, d)).collect())
@@ -361,6 +363,18 @@ mod tests {
     fn kind(name: &str, text: &str) -> Content {
         let path = Path::new(name);
         read(path, &extension(path), text.to_string(), "#ffffff", None)
+    }
+
+    #[test]
+    fn data_nested_deep_is_shown_as_its_text() {
+        for name in ["a.json", "a.yaml"] {
+            let lists = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+            assert!(matches!(kind(name, &lists(100)), Content::Data(_)));
+            for text in [lists(5000), "[".repeat(20_000)] {
+                let shown = kind(name, &text);
+                assert!(matches!(shown, Content::Code { text: kept, .. } if kept == text));
+            }
+        }
     }
 
     #[test]

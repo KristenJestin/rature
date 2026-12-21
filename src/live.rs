@@ -14,6 +14,7 @@ use markdown::mdast::Node;
 use crate::config::Config;
 use crate::document::Links;
 use crate::highlight;
+use crate::nesting::{self, Tree};
 use crate::whole::Key;
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
 use gpui_design_system::palette;
@@ -1259,9 +1260,7 @@ fn looks(
             l.zone = zone;
         });
     }
-    if let Ok(tree) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        inline(&tree, &mut each, broken);
-    }
+    inline(&parsed(text).root, &mut each, broken);
     let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
     for (ix, look) in each.into_iter().enumerate() {
         match runs.last_mut() {
@@ -1348,6 +1347,11 @@ fn line_marker(line: &str) -> usize {
     at
 }
 
+/// `text` parsed, no deeper than a page draws it.
+fn parsed(text: &str) -> Tree {
+    Tree::read(text, &markdown::ParseOptions::gfm(), nesting::MOST)
+}
+
 /// The address of the link `at` falls in.
 fn link_at(text: &str, at: usize) -> Option<String> {
     fn find(node: &Node, at: usize) -> Option<String> {
@@ -1358,10 +1362,7 @@ fn link_at(text: &str, at: usize) -> Option<String> {
         }
         node.children()?.iter().find_map(|child| find(child, at))
     }
-    find(
-        &markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?,
-        at,
-    )
+    find(&parsed(text).root, at)
 }
 
 /// The offset of `text` a pointer is at, from the index the layout of what is drawn of it, its
@@ -1473,6 +1474,7 @@ mod tests {
         Ink, Inks, Modifiers, TextRun, TextStyle, fitting, floor_char, from_shown, hsla, link_at,
         looks, over_link, source_at, text_run, to_shown,
     };
+    use crate::nesting::samples;
     use crate::render::{EDITABLE, link_cursor};
     use gpui_kit::CursorStyle;
     use std::ops::Range;
@@ -1496,6 +1498,20 @@ mod tests {
             .map(|(_, look)| look.ink)
             .collect();
         assert_eq!(inks, [Ink::Link, Ink::Broken]);
+    }
+
+    #[test]
+    fn a_text_nested_deep_is_edited() {
+        for text in [
+            samples::list(300),
+            samples::quote(5000),
+            samples::hidden_quote(2000),
+            samples::marks(500),
+        ] {
+            let runs = looks(&text, &[], &|_| false);
+            assert_eq!(runs.last().map(|(range, _)| range.end), Some(text.len()));
+            assert_eq!(link_at(&text, text.len() / 2), None);
+        }
     }
 
     /// Each text's runs as a block being edited draws them, by what they show.

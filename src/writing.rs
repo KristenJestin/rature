@@ -597,6 +597,8 @@ mod tests {
             format!("{} MiB of them", embed::MOST_BYTES / mib),
             format!("{} canvases", embed::MOST_BOARDS),
             format!("{} deep", embed::MOST_DEPTH),
+            format!("nest {} deep at most", crate::nesting::MOST),
+            format!("{} in a note embedded", crate::nesting::MOST_EMBEDDED),
             format!("{} characters", canvas_caption::MOST),
         ] {
             assert!(GUIDE.contains(&said), "the guide does not say {said:?}");
