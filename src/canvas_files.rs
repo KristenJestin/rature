@@ -420,6 +420,20 @@ mod tests {
         document::parse(source, INK, None)
     }
 
+    /// usvg bounds what it nests (1024), which a worker's stack holds.
+    #[test]
+    fn an_svg_nested_deep_is_read_or_refused() {
+        let svg = |levels: usize| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">{}<rect width="20" height="10"/>{}</svg>"#,
+                r#"<g opacity="0.5">"#.repeat(levels),
+                "</g>".repeat(levels)
+            )
+        };
+        assert_eq!(svg_size(svg(1000).as_bytes()).unwrap(), (20., 10.));
+        assert!(svg_size(svg(100_000).as_bytes()).is_err());
+    }
+
     /// Blocks: 0 `# Garden`, 1 intro, 2 `## Beds`, 3 text, 4 `### Raised`, 5 text, 6 `## Tools`,
     /// 7 text, 8 `# Notes`, 9 text.
     const GARDEN: &str = "# Garden\n\nIntro.\n\n## Beds\n\nFour beds.\n\n### Raised\n\nTwo of them.\n\n## Tools\n\nA spade.\n\n# Notes\n\nLater.\n";

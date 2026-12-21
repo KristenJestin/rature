@@ -1,5 +1,5 @@
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use gpui_kit::{Image, RenderImage};
 use markdown::mdast::Node;
 
 use crate::embed::{self, Embed, Embedded, Page};
+use crate::nesting::{self, Tree};
 use crate::wikilink::{self, Finder, Missing, Piece, Wiki};
 use crate::{animation, canvas_files, formats, math};
 
@@ -35,7 +36,8 @@ pub enum Block {
     Picture(Picture),
     /// A Mermaid diagram, by its source: drawn off the main thread, once per source.
     Diagram(String),
-    /// Source that could not be drawn, shown as code with the reason.
+    /// Source that could not be drawn, or is nested too deep to be ([`nesting`]), shown as code
+    /// with the reason.
     Broken {
         source: String,
         error: String,
@@ -218,14 +220,20 @@ fn makes_block(node: &Node) -> bool {
 /// Where each top-level block of `source` is, as `Document::spans` has it, without drawing its
 /// formulas nor checking its links: what finding a block again after a format needs.
 pub fn block_spans(source: &str) -> Vec<Range<usize>> {
-    let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
-    root.children()
+    let tree = Tree::read(source, &options(), nesting::MOST);
+    tree.root
+        .children()
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
         .filter(|node| makes_block(node))
         .filter_map(|node| node.position().map(|p| p.start.offset..p.end.offset))
         .collect()
+}
+
+/// Whether something in `source` is nested deeper than a page draws it.
+pub fn too_deep(source: &str) -> bool {
+    Tree::read(source, &options(), nesting::MOST).cut
 }
 
 /// Reads `source`; formulas are drawn in `ink`. Relative links are checked against `folder`, and
@@ -272,11 +280,21 @@ fn read(
     shown: Option<&Path>,
     page: Option<&Page>,
 ) -> Document {
-    let root = markdown::to_mdast(source, &options()).expect("Markdown without MDX never fails");
+    let most = match page {
+        Some(page) if page.chain.len() > 1 => nesting::MOST_EMBEDDED,
+        _ => nesting::MOST,
+    };
+    let tree = Tree::read(source, &options(), most);
+    let (root, deep) = (tree.root, tree.plain);
     let nodes = root.children().map(Vec::as_slice).unwrap_or_default();
     let mut definitions = HashMap::new();
     collect_definitions(&root, &mut definitions);
-    let reader = Reader { ink, definitions };
+    let reader = Reader {
+        ink,
+        definitions,
+        deep,
+        most,
+    };
     let mut doc = Document {
         source: source.to_string(),
         blocks: Vec::new(),
@@ -329,6 +347,9 @@ struct Reader<'a> {
     ink: &'a str,
     /// Where each reference's definition leads, by its identifier.
     definitions: HashMap<String, String>,
+    /// Where each block nested deeper than `most` starts: its node is its source.
+    deep: HashSet<usize>,
+    most: usize,
 }
 
 /// The address of each definition under `node`, by its identifier, into `out`: a definition may
@@ -351,6 +372,12 @@ impl Reader<'_> {
             .get(identifier)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Whether `node` stands for a block nested too deep.
+    fn too_deep(&self, node: &Node) -> bool {
+        let start = node.position().map(|p| p.start.offset);
+        start.is_some_and(|start| self.deep.contains(&start))
     }
 
     fn blocks(&self, nodes: &[Node]) -> Vec<Block> {
@@ -388,6 +415,13 @@ impl Reader<'_> {
                         None => Block::Paragraph(wikis(inlines)),
                     }
                 }
+            },
+            Node::Code(c) if self.too_deep(node) => Block::Broken {
+                source: c.value.clone(),
+                error: format!(
+                    "Shown as it is written: nested more than {} deep.",
+                    self.most
+                ),
             },
             Node::Code(c) if c.lang.as_deref() == Some("mermaid") => {
                 Block::Diagram(c.value.clone())
@@ -684,6 +718,9 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
                 .map(|parts| parts.join(", ")),
             _ => None,
         }
+    }
+    if nesting::yaml_too_deep(yaml) {
+        return vec![(String::new(), yaml.to_string())];
     }
     match YamlLoader::load_from_str(yaml)
         .ok()
@@ -1365,6 +1402,7 @@ pub fn code_blocks(blocks: &[Block], out: &mut Vec<(String, String)>) {
 mod tests {
     use super::*;
     use crate::formats;
+    use crate::nesting::samples;
     use gpui_kit::ImageFormat;
 
     const SAMPLE: &str = include_str!("../examples/sample.md");
@@ -2391,6 +2429,88 @@ mod tests {
         };
         assert_eq!(text, "[cell]");
         assert_eq!(marks.link.as_deref(), Some("b.png"));
+    }
+
+    /// The source of the block shown as it is written somewhere in `block`, with the reason.
+    fn written(block: &Block) -> Option<(&str, &str)> {
+        match block {
+            Block::Broken { source, error } => Some((source.as_str(), error.as_str())),
+            Block::List { items, .. } => {
+                let mut inside = items.iter().flat_map(|item| &item.blocks);
+                inside.find_map(written)
+            }
+            Block::Quote(blocks) | Block::Alert(_, blocks) | Block::Footnote { blocks, .. } => {
+                blocks.iter().find_map(written)
+            }
+            Block::Embed(_) => embedded(block).iter().find_map(written),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_note_nested_too_deep_shows_its_text_and_why() {
+        for source in [
+            samples::list(300),
+            samples::list(1000),
+            samples::quote(5000),
+            samples::quote(100_000),
+        ] {
+            let doc = parse(&source, INK, None);
+            assert_eq!(doc.blocks.len(), 1);
+            let (text, why) = written(&doc.blocks[0]).expect("drawn");
+            assert_eq!(text, source.trim_end());
+            assert!(why.contains("nested more than 24 deep"), "{why}");
+            assert_eq!(doc.source_of(0), source.trim_end());
+            assert_eq!(block_spans(&source), doc.spans);
+        }
+    }
+
+    #[test]
+    fn a_list_past_the_bound_is_drawn_down_to_it_and_the_rest_of_the_note_too() {
+        let source = format!("# Beds\n\n{}\nAfter.\n", samples::list(60));
+        let doc = parse(&source, INK, None);
+        assert_eq!(doc.blocks.len(), 3);
+        let (text, _) = written(&doc.blocks[1]).expect("drawn");
+        assert!(text.starts_with("- level 24\n"), "{text}");
+        assert!(text.contains("- level 59"), "{text}");
+        // A search finds what is past the bound.
+        assert!(doc.texts[1].contains("level 59"));
+        assert_eq!(plain(&doc.blocks[2]), "After.");
+    }
+
+    #[test]
+    fn quotes_marks_and_front_matter_nested_deep_are_read() {
+        let doc = parse(&samples::hidden_quote(2000), INK, None);
+        assert!(doc.blocks.iter().any(|block| written(block).is_some()));
+        let doc = parse(&samples::marks(500), INK, None);
+        assert!(plain(&doc.blocks[0]).contains('x'));
+        let yaml = format!("a: {}{}", "[".repeat(5000), "]".repeat(5000));
+        let doc = parse(&format!("---\n{yaml}\n---\n"), INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("not front matter")
+        };
+        assert_eq!(*pairs, [(String::new(), yaml)]);
+    }
+
+    #[test]
+    fn a_note_nested_deep_shows_its_text_where_it_is_embedded() {
+        let folder = images_folder("deep-embed");
+        for (name, source) in [
+            ("list.md", samples::list(300)),
+            ("quote.md", samples::quote(5000)),
+            ("less.md", samples::list(20)),
+        ] {
+            std::fs::write(folder.join(name), source).unwrap();
+        }
+        let page = "![[list]]\n\n![[quote]]\n\n![[less]]\n";
+        let doc = parse_page(page, INK, &folder.join("page.md"), None);
+        assert_eq!(doc.blocks.len(), 3);
+        for block in &doc.blocks {
+            // An embed is drawn half as deep as the page.
+            let (_, why) = written(block).expect("drawn");
+            assert!(why.contains("nested more than 12 deep"), "{why}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

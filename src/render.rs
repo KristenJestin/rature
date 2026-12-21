@@ -2852,3 +2852,144 @@ mod tests {
         assert_eq!(one_line("a\nb"), "a↵b");
     }
 }
+
+/// What nests deep, read with a worker's stack (a test's thread has as much) and laid out on
+/// GPUI's test platform with the main thread's.
+#[cfg(test)]
+mod depth_tests {
+    use super::{Ctx, Drawn, Host, block};
+    use crate::canvas_view::{CanvasFile, CardKind};
+    use crate::config::Config;
+    use crate::document::{Document, parse, parse_page};
+    use crate::formats::{self, Content};
+    use crate::nesting::{MOST, MOST_EMBEDDED, samples};
+    use gpui_design_system::Palette;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AnyElement, Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext,
+        Window, div,
+    };
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    const INK: &str = "#000000";
+    /// The main thread's stack on Linux.
+    const STACK: usize = 8 * 1024 * 1024;
+
+    /// A document drawn whole, and whether it was.
+    struct Page(Arc<Document>, Rc<Cell<bool>>);
+
+    impl Host for Page {
+        fn link_clicked(&mut self, _: String) {}
+        fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+        fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (theme, config, drawn) = (Palette::base(), Config::default(), Drawn::default());
+            let ctx = Ctx::new(&theme, &config, 1., &drawn, None, cx);
+            let blocks: Vec<AnyElement> = self.0.blocks.iter().map(|b| block(&ctx, b)).collect();
+            self.1.set(true);
+            div().size_full().flex().flex_col().children(blocks)
+        }
+    }
+
+    fn is_drawn(doc: Arc<Document>) {
+        let draw = move || {
+            let mut cx = TestAppContext::single();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            });
+            let drawn = Rc::new(Cell::new(false));
+            let page = Page(doc, drawn.clone());
+            cx.add_window_view(move |_, _| page);
+            cx.quit();
+            assert!(drawn.get());
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        thread.spawn(draw).unwrap().join().unwrap();
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let name = format!("rature-depth-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_note_nested_deep_is_drawn() {
+        let alerts: String = (1..=60)
+            .map(|level| format!("{}[!NOTE]\n", "> ".repeat(level)))
+            .collect();
+        for source in [
+            samples::list(60),
+            samples::list(300),
+            samples::list(1000),
+            samples::quote(60),
+            samples::quote(5000),
+            samples::quote(100_000),
+            samples::hidden_quote(2000),
+            samples::marks(500),
+            "- > ".repeat(40) + "deep",
+            "[^a]: ".repeat(40) + "deep",
+            alerts,
+        ] {
+            is_drawn(Arc::new(parse(&source, INK, None)));
+        }
+    }
+
+    #[test]
+    fn a_canvas_s_cards_nested_deep_are_drawn() {
+        let folder = folder("cards");
+        for source in [
+            samples::list(60),
+            samples::list(300),
+            samples::list(1000),
+            samples::quote(5000),
+        ] {
+            let card = serde_json::json!({
+                "id": "a", "type": "text", "text": source,
+                "x": 0, "y": 0, "width": 200, "height": 100,
+            });
+            let canvas = serde_json::json!({ "nodes": [card], "edges": [] }).to_string();
+            let file = CanvasFile::read_beside(&canvas, INK, None, None).unwrap();
+            let CardKind::Text(doc) = &file.cards[0].kind else {
+                panic!("not a text card")
+            };
+            is_drawn(doc.clone());
+            // The note a file card shows.
+            let note = folder.join("note.md");
+            std::fs::write(&note, &source).unwrap();
+            let loaded = formats::load_card(&note, INK, None).unwrap();
+            let Content::Markdown(doc) = loaded.content else {
+                panic!("not a note")
+            };
+            is_drawn(doc);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The deepest a page goes: each note down to its bound, the next embedded at its bottom.
+    #[test]
+    fn notes_embedded_at_the_bottom_of_each_other_are_drawn() {
+        let folder = folder("embeds");
+        let holding = |levels: usize, note: &str| {
+            let above = samples::list(levels - 1);
+            format!("{above}{}- ![[{note}]]\n", "  ".repeat(levels - 1))
+        };
+        std::fs::write(folder.join("a.md"), holding(MOST_EMBEDDED, "b")).unwrap();
+        std::fs::write(folder.join("b.md"), holding(MOST_EMBEDDED, "c")).unwrap();
+        std::fs::write(folder.join("c.md"), samples::list(60)).unwrap();
+        let page = holding(MOST, "a");
+        let doc = parse_page(&page, INK, &folder.join("page.md"), None);
+        // The last note is there, down to what it shows as it is written.
+        assert_eq!(doc.embedded.len(), 3);
+        is_drawn(Arc::new(doc));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}

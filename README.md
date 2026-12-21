@@ -640,6 +640,11 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - "What changed" covers Markdown files and canvases only. A paragraph holding math is shown old
   and new, not word by word. Your own edits in a note count as changes until you mark it read; a
   canvas marks its own writes read at once.
+- Lists, quotes and footnotes are drawn 24 deep, one inside the other, and 12 deep in a note
+  embedded in a page: what is nested deeper is shown as it is written, with a line saying so. A
+  note nested more than 100 deep is shown so whole. Bold, italic, struck text and links past 32
+  one inside the other keep their marks as text. `Ctrl-s` saves a note nested that deep without
+  formatting it. A YAML file nested more than 128 deep is shown as its text, as a JSON file is.
 - A JSON or YAML value stays on one line: a long value scrolls sideways. A CSV cell stays on one
   line too, its line breaks shown as `↵`, cut to its column (40 characters at most): hovering or
   selecting it shows it whole. Columns are sized by counting characters, not measuring them.
