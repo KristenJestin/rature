@@ -1,4 +1,4 @@
-//! Freehand strokes drawn on a canvas with the pen (`P`), free of GPUI: the points a drag
+//! Freehand strokes drawn on a canvas with the pen (`p`), free of GPUI: the points a drag
 //! records, in the canvas's pixels, and the outline `perfect_freehand` draws around them, its
 //! thickness following the hand's speed. The pressure is simulated from the distance between two
 //! points the pointer sent one after the other: a fast hand draws thinner, no tablet needed.

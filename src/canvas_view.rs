@@ -25,7 +25,7 @@
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
 //! back returning to the board; the address by the desktop, as a link of a page is.
 //!
-//! With the pen on (`P`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
+//! With the pen on (`p`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
 //! stroke is selected, moved and deleted as a card is.
 //!
 //! A file card whose file is a png, a jpeg or an SVG shows the image, contained in the card and
@@ -936,7 +936,7 @@ pub struct CanvasView {
     /// The newest comparison that found cards and was put in place: an older one's result,
     /// arriving after it, does not move the camera.
     fresh_followed: u64,
-    /// The pen (`P`): on or off, its colour, its strokes' paths.
+    /// The pen (`p`): on or off, its colour, its strokes' paths.
     pen: Pen,
 }
 
@@ -1441,7 +1441,7 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// `P`: the pen on, or off. What was selected is let go: a drag draws now.
+    /// `p`: the pen on, or off. What was selected is let go: a drag draws now.
     pub fn toggle_pen(&mut self, cx: &mut Context<Self>) {
         if self.pen.on {
             self.leave_pen(cx);
@@ -1457,7 +1457,7 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// `Esc`, or `P` again: the pen off. A stroke being drawn is let go of, not written.
+    /// `Esc`, or `p` again: the pen off. A stroke being drawn is let go of, not written.
     pub fn leave_pen(&mut self, cx: &mut Context<Self>) {
         if !self.pen.on {
             return;

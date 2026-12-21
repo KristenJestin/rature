@@ -1,4 +1,4 @@
-//! The pen on the board (`P`, `Esc` to leave): a drag draws a stroke, its points recorded in the
+//! The pen on the board (`p`, `Esc` to leave): a drag draws a stroke, its points recorded in the
 //! canvas's pixels, written as an operation of [`crate::canvas_ops`] when the pointer is let go,
 //! undone with `Ctrl-z`; its colour the preset chosen in the pen's tools.
 //!
