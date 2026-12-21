@@ -358,11 +358,17 @@ impl Reader {
                 |this, field, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.query = field.read(cx).value().to_lowercase();
+                        if let Some(board) = &this.board {
+                            board.update(cx, |board, cx| board.search(&this.query, cx));
+                        }
                         cx.notify();
                     }
                     InputEvent::PressEnter { shift, .. } => {
                         this.searching = false;
-                        this.next_hit(!shift, window, cx);
+                        // On a canvas, Enter frames the first card found.
+                        if !this.board_match(true, !shift, cx) {
+                            this.next_hit(!shift, window, cx);
+                        }
                         window.focus(&this.focus, cx);
                     }
                     _ => {}
@@ -832,7 +838,13 @@ impl Reader {
                     .and_then(Camera::from_kept);
                 let reader = cx.entity().downgrade();
                 let path = self.path.clone().unwrap_or_default();
-                Some(cx.new(|cx| CanvasView::new(file.clone(), camera, path, reader, cx)))
+                let query = self.query.clone();
+                Some(cx.new(|cx| {
+                    let mut board = CanvasView::new(file.clone(), camera, path, reader, cx);
+                    // The search on when the canvas was opened looks through it too.
+                    board.search(&query, cx);
+                    board
+                }))
             }
             // No more a canvas (broken by another program, say): what was not written is tried,
             // and said if it cannot be.
@@ -1424,6 +1436,9 @@ impl Reader {
         self.query.clear();
         self.search_field
             .update(cx, |field, cx| field.set_value("", window, cx));
+        if let Some(board) = &self.board {
+            board.update(cx, |board, cx| board.search("", cx));
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1443,6 +1458,9 @@ impl Reader {
     }
 
     fn next_hit(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_match(false, forward, cx) {
+            return;
+        }
         let hits = self.hits();
         self.go_through(&hits, forward, "No match", window, cx);
     }
@@ -1488,6 +1506,19 @@ impl Reader {
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
         self.go_through(&stops, false, "Nothing changed", window, cx);
+    }
+
+    /// On a canvas, the search frames the cards it finds: the first (or the last, not
+    /// `forward`), or the next (or the one before) after the one framed, round the end. False on
+    /// anything else.
+    fn board_match(&mut self, first: bool, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some(board) = self.board.clone() else {
+            return false;
+        };
+        if !board.update(cx, |board, cx| board.go_to_match(first, forward, cx)) {
+            self.say("No match", cx);
+        }
+        true
     }
 
     /// On a canvas, `]c` and `[c` frame its changes one after the other: false on anything
@@ -2389,7 +2420,17 @@ impl Reader {
                     |_, window, cx| window.dispatch_action(Box::new(DiscardDraft), cx),
                 ))
         });
-        let hits = (!self.query.is_empty()).then(|| self.hits().len());
+        // A canvas's cards, found when the query or the canvas changed: never per frame.
+        let hits = match (&self.board, self.query.is_empty()) {
+            (_, true) => None,
+            (Some(board), false) => Some(board.read(cx).found()),
+            (None, false) => Some(self.hits().len()),
+        };
+        let found = if self.board.is_some() {
+            "card"
+        } else {
+            "block"
+        };
         let status: AnyElement = if self.searching || hits.is_some() {
             let focused = self
                 .search_field
@@ -2421,7 +2462,7 @@ impl Reader {
                         .flex_none()
                         .mono(11.5)
                         .text_color(if n == 0 { p.fail } else { p.mute })
-                        .child(format!("{n} block{}", if n == 1 { "" } else { "s" }))
+                        .child(format!("{n} {found}{}", if n == 1 { "" } else { "s" }))
                 }))
                 .into_any_element()
         } else if changes > 0 {
