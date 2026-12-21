@@ -384,6 +384,16 @@ pub fn image_card_size(width: f64, height: f64) -> (f64, f64) {
     (IMAGE_CARD_WIDTH, height)
 }
 
+/// The images a file card shows, and an image dropped onto the board makes a card of.
+const CARD_IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "svg"];
+
+/// Whether a file card showing `path` shows it as an image, by its name alone: the window and
+/// `rature canvas` decide by it which file cards are images, and which take a caption.
+pub fn is_card_image(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    extension.is_some_and(|e| CARD_IMAGES.contains(&e.as_str()))
+}
+
 /// Takes the entries of the list at `key` out of `top`, leaving `null` in its place; what is
 /// not a list of objects is told in `broken`, and left out.
 fn take_list(

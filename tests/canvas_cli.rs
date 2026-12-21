@@ -1674,7 +1674,10 @@ fn an_edit_that_does_not_name_the_caption_keeps_it_byte_for_byte() {
 #[test]
 fn window_an_image_cards_caption_typed_or_cleared_update_node_rature_caption() {
     let place = Place::new("window-caption");
-    place.write("work/a.canvas", THREE);
+    place.write(
+        "work/a.canvas",
+        &THREE.replacen("notes.md", "photos/harbour.png", 1),
+    );
     let caption = |place: &Place| {
         by_id(&place.canvas("a.canvas")["nodes"], "f")
             .get("rature-caption")
@@ -1704,7 +1707,7 @@ fn window_an_image_cards_caption_typed_or_cleared_update_node_rature_caption() {
 }
 
 #[test]
-fn add_node_gives_a_file_card_its_caption_and_refuses_one_elsewhere() {
+fn add_node_gives_an_image_card_its_caption_and_refuses_one_elsewhere() {
     let place = Place::new("caption-add");
     place.write("work/a.canvas", THREE);
     let output = place.edit(
@@ -1713,6 +1716,26 @@ fn add_node_gives_a_file_card_its_caption_and_refuses_one_elsewhere() {
     );
     let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "img")).clone();
     assert_eq!(card["rature-caption"], "The harbour");
+    // A file card that shows no image takes none: by its file's name, there or not.
+    for file in ["notes.md", "photos/plan.pdf", "photos/png"] {
+        let text = place.edit_refused(
+            "a.canvas",
+            json!([{"op": "add_node", "type": "file", "file": file, "rature-caption": "No"}]),
+            "invalid",
+        );
+        assert!(
+            text.contains("`rature-caption` is the caption of a card showing an image"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{file:?}")), "{text}");
+    }
+    // A blank one is none: the card is added without it.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_node", "ref": "md", "type": "file", "file": "notes.md", "rature-caption": " "}]),
+    );
+    let card = by_id(&place.canvas("a.canvas")["nodes"], created(&output, "md")).clone();
+    assert!(card.get("rature-caption").is_none(), "{card}");
     // A file card's field only.
     let text = place.edit_refused(
         "a.canvas",
@@ -1740,6 +1763,65 @@ fn add_node_gives_a_file_card_its_caption_and_refuses_one_elsewhere() {
         "invalid",
     );
     assert!(text.contains("`rature-caption` must be a string"), "{text}");
+}
+
+#[test]
+fn update_node_gives_a_caption_to_an_image_card_only_and_removes_it_from_any() {
+    let place = Place::new("caption-update");
+    place.write("work/a.canvas", THREE);
+    // `f` shows notes.md.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": "Notes"}]),
+        "invalid",
+    );
+    assert!(
+        text.contains("`rature-caption` is the caption of a card showing an image"),
+        "{text}"
+    );
+    assert!(text.contains("f shows \"notes.md\""), "{text}");
+    // The file the same operation sets decides, rather than the card's own.
+    let text = place.edit_refused(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "file": "photos/plan.pdf", "rature-caption": "Plan"}]),
+        "invalid",
+    );
+    assert!(text.contains("f shows \"photos/plan.pdf\""), "{text}");
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "file": "photos/harbour.JPG", "rature-caption": "The harbour"}]),
+    );
+    assert_eq!(output["changed"], json!(["f"]));
+    let card = by_id(&place.canvas("a.canvas")["nodes"], "f").clone();
+    assert_eq!(card["file"], "photos/harbour.JPG");
+    assert_eq!(card["rature-caption"], "The harbour");
+    // An image card now, by its own file.
+    place.edit(
+        "a.canvas",
+        json!([{"op": "update_node", "id": "f", "rature-caption": "The quay"}]),
+    );
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["nodes"], "f")["rature-caption"],
+        "The quay"
+    );
+    // A caption a card that shows no image holds, written by another program, goes with
+    // `null` or a blank one.
+    for removed in [Value::Null, json!("")] {
+        place.write(
+            "work/a.canvas",
+            &THREE.replacen(
+                r#""file":"notes.md""#,
+                r#""file":"notes.md","rature-caption":"Old""#,
+                1,
+            ),
+        );
+        place.edit(
+            "a.canvas",
+            json!([{"op": "update_node", "id": "f", "rature-caption": removed}]),
+        );
+        let card = by_id(&place.canvas("a.canvas")["nodes"], "f").clone();
+        assert!(card.get("rature-caption").is_none(), "{card}");
+    }
 }
 
 #[test]

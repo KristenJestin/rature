@@ -68,7 +68,7 @@ pub fn read(path: &Path, ink: &str) -> Preview {
     if meta.is_dir() {
         return Preview::Folder;
     }
-    if formats::is_card_image(path) {
+    if crate::canvas::is_card_image(path) {
         // A pipe would hold the read waiting.
         if let Some(what) = fsio::not_a_file(&meta) {
             return Preview::Unread(format!("It is {what}: only regular files are read here."));

@@ -24,7 +24,6 @@ use crate::canvas_caption;
 use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
 use crate::canvas_ops::{Op, Report, Target};
-use crate::formats;
 use crate::fsio::{self, Update};
 
 const OPS: [&str; 8] = [
@@ -268,7 +267,7 @@ fn size_images(steps: &mut [Step], root: &mut canvas::CardRoot) {
         let path = root.find(file);
         // A pipe would hold the read waiting.
         let regular = std::fs::metadata(&path).is_ok_and(|meta| fsio::not_a_file(&meta).is_none());
-        if !formats::is_card_image(&path) || !regular {
+        if !canvas::is_card_image(&path) || !regular {
             continue;
         }
         if let Ok(picture) = canvas_files::picture(&path) {
@@ -681,11 +680,15 @@ fn add_node(args: &Args, names: &mut HashSet<String>) -> Result<NewNode, Failure
         }
         "file" => {
             let file = args.required("file", "the path of the file the card shows")?;
+            let (subpath, caption) = (args.subpath()?, args.caption()?);
+            if caption.is_some() && !canvas::is_card_image(Path::new(&file)) {
+                return Err(args.invalid(no_caption("this card", &file)));
+            }
             content.push(("file", file.into()));
-            if let Some(subpath) = args.subpath()? {
+            if let Some(subpath) = subpath {
                 content.push(("subpath", subpath.into()));
             }
-            if let Some(caption) = args.caption()? {
+            if let Some(caption) = caption {
                 content.push((canvas_caption::FIELD, caption.into()));
             }
         }
@@ -951,6 +954,22 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
                         ));
                     }
                 }
+                // A caption given, not removed: the file the card shows once the operation is
+                // applied must be an image, the one it sets or else its own.
+                let captioned = fields
+                    .iter()
+                    .any(|(key, value)| *key == canvas_caption::FIELD && value.is_some());
+                if captioned {
+                    let file = fields
+                        .iter()
+                        .find(|(key, _)| *key == "file")
+                        .and_then(|(_, file)| file.as_ref()?.as_str())
+                        .or_else(|| node.file())
+                        .unwrap_or_default();
+                    if !canvas::is_card_image(Path::new(file)) {
+                        return Err(step.fail("invalid", no_caption(&id, file)));
+                    }
+                }
                 if let Some((old, new)) = replace {
                     if kind != "text" {
                         return Err(step.fail(
@@ -1071,6 +1090,15 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
         }
     }
     Ok(applied)
+}
+
+/// Why a caption is refused on the card `card`, which shows `file`: not an image
+/// ([`canvas_caption::takes`]).
+fn no_caption(card: &str, file: &str) -> String {
+    format!(
+        "`{}` is the caption of a card showing an image (png, jpeg or svg), and {card} shows {file:?}, which is not one: give it to an image card, or leave it out.",
+        canvas_caption::FIELD
+    )
 }
 
 /// Where the cards lying wholly inside the group `id` go when `fields` move it, as a drag of

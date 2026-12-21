@@ -791,7 +791,9 @@ fn card(
         _ => None,
     };
     let caption = match &kind {
-        CardKind::File(_) => node.caption().and_then(canvas_caption::shown),
+        CardKind::File(_) if canvas_caption::takes(node) => {
+            node.caption().and_then(canvas_caption::shown)
+        }
         _ => None,
     };
     Some(Card {
@@ -2721,7 +2723,8 @@ impl CanvasView {
             if let (Some(id), Some(area)) = (node.id(), node.rect().and_then(board_area)) {
                 areas.entry(id).or_insert(area);
             }
-            if let (Some(id), Some(caption)) = (node.id(), node.caption()) {
+            let caption = node.caption().filter(|_| canvas_caption::takes(node));
+            if let (Some(id), Some(caption)) = (node.id(), caption) {
                 captions.entry(id).or_insert(caption);
             }
         }
@@ -5718,7 +5721,7 @@ impl CanvasView {
         let (images, mut others): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .iter()
             .cloned()
-            .partition(|path| formats::is_card_image(path));
+            .partition(|path| model::is_card_image(path));
         let files = if any {
             std::mem::take(&mut others)
         } else {
@@ -7304,6 +7307,27 @@ mod tests {
             [Op::Set { fields, .. }] => assert_eq!(fields[0].base, None),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// An image card with a caption, `p`; one without, `q`; a Markdown file's card holding a
+    /// caption, `m`; a text card and a link card, joined by an edge.
+    const CAPTIONS: &str = r#"{"nodes":[
+        {"id":"p","type":"file","file":"harbour.png","rature-caption":"The harbour","x":0,"y":0,"width":400,"height":300},
+        {"id":"q","type":"file","file":"quay.png","x":420,"y":0,"width":400,"height":300},
+        {"id":"m","type":"file","file":"notes.md","rature-caption":"Not drawn","x":840,"y":0,"width":400,"height":300},
+        {"id":"t","type":"text","text":"T","x":0,"y":400,"width":250,"height":60},
+        {"id":"l","type":"link","url":"https://example.org","x":300,"y":400,"width":400,"height":300}
+    ],"edges":[{"id":"e","fromNode":"t","toNode":"l"}]}"#;
+
+    #[test]
+    fn a_caption_is_read_for_an_image_card_only() {
+        let file = CanvasFile::read(CAPTIONS, "#000000", None).unwrap();
+        let caption = |id: &str| {
+            let card = file.cards.iter().find(|card| card.id == id).unwrap();
+            card.caption.clone()
+        };
+        assert_eq!(caption("p").as_deref(), Some("The harbour"));
+        assert_eq!(caption("m"), None);
     }
 
     /// Cards `a` and `b`, an edge between them and one from `b` to `c`, and a group `g` holding

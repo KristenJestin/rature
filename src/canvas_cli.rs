@@ -64,7 +64,8 @@ Operations, each a JSON object with "op":
     absolute, and a heading or block in "subpath", "#..."), link ("url") or group ("label").
     Without x and y, Rature places it where it overlaps no card, right of "near" (a node's id or
     ref) or of all the cards; without a size, one that fits its text, or an image's aspect. A
-    file card may have a caption, "rature-caption", a string: one line drawn under its image.
+    file card showing a png, jpeg or svg image may have a caption, "rature-caption", a string:
+    one line drawn under its image; refused on any other card.
       {"op":"add_node","ref":"plan","type":"text","text":"# Plan\n\nThree steps."}
       {"op":"add_node","type":"file","file":"photos/harbour.png","x":0,"y":400}
       {"op":"add_node","type":"file","file":"photos/quay.png","rature-caption":"The quay"}

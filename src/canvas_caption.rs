@@ -1,5 +1,6 @@
 //! An image card's caption, free of GPUI: one line of text under a file card that shows an image,
-//! in the card's ink, small, centred, cut by "…" at the card's width.
+//! in the card's ink, small, centred, cut by "…" at the card's width. Only such a card takes one
+//! ([`takes`]): a caption another card holds is kept as the file has it, never drawn nor typed.
 //!
 //! It is Rature's own string field [`FIELD`] on the file node (`"rature-caption": "The harbour"`),
 //! which Obsidian keeps as it keeps any field it does not know. Never an object or a list:
@@ -10,9 +11,11 @@
 //! ([`shown`]), before GPUI lays it out at every frame. The cut at the card's width is GPUI's, on
 //! the text it is given.
 
+use std::path::Path;
+
 use serde_json::Value;
 
-use crate::canvas::{Canvas, NodeKind};
+use crate::canvas::{self, Canvas, Node, NodeKind};
 use crate::canvas_ops::{Op, Target};
 
 /// The field of a file node that holds its caption.
@@ -106,12 +109,21 @@ pub fn stored(typed: &str) -> Option<&str> {
         .then_some(typed)
 }
 
-/// The operation that gives the file card `id` of `canvas` the caption `typed`, or removes it
-/// ([`stored`]); its other fields left as they are. `None` when there is no such file card, or
-/// nothing to change.
+/// Whether `node` takes a caption: a file card whose file is an image, by its name
+/// ([`canvas::is_card_image`]).
+pub fn takes(node: &Node) -> bool {
+    node.kind() == Some(NodeKind::File)
+        && node
+            .file()
+            .is_some_and(|file| canvas::is_card_image(Path::new(file)))
+}
+
+/// The operation that gives the image card `id` of `canvas` the caption `typed`, or removes it
+/// ([`stored`]); its other fields left as they are. `None` when there is no such card that
+/// [`takes`] a caption, or nothing to change.
 pub fn set(canvas: &Canvas, id: &str, typed: &str) -> Option<Op> {
     let node = canvas.node(id)?;
-    if node.kind() != Some(NodeKind::File) {
+    if !takes(node) {
         return None;
     }
     Op::set(
@@ -261,6 +273,28 @@ mod tests {
         assert_eq!(set(&canvas, "q", ""), None);
         assert_eq!(set(&canvas, "nobody", "X"), None);
         assert_eq!(set(&canvas, "t", "X"), None);
+    }
+
+    #[test]
+    fn only_a_file_card_showing_an_image_takes_a_caption() {
+        let canvas = Canvas::read(
+            r#"{"nodes":[
+                {"id":"p","type":"file","file":"Harbour.PNG","x":0,"y":0,"width":400,"height":300},
+                {"id":"s","type":"file","file":"maps/quay.svg","x":420,"y":0,"width":400,"height":300},
+                {"id":"m","type":"file","file":"notes.md","rature-caption":"Kept","x":0,"y":320,"width":400,"height":400},
+                {"id":"n","type":"file","file":"png","x":420,"y":320,"width":400,"height":400},
+                {"id":"l","type":"link","url":"https://example.org/pier.png","x":0,"y":740,"width":400,"height":300}
+            ],"edges":[]}"#,
+        );
+        let image = |id: &str| takes(canvas.node(id).unwrap());
+        assert!(image("p") && image("s"));
+        assert!(!image("m") && !image("n") && !image("l"));
+        assert!(set(&canvas, "p", "The harbour").is_some());
+        // Neither given nor removed on another card, even one that holds a caption already.
+        assert_eq!(set(&canvas, "m", "Notes"), None);
+        assert_eq!(set(&canvas, "m", ""), None);
+        assert_eq!(set(&canvas, "n", "A file"), None);
+        assert_eq!(set(&canvas, "l", "A link"), None);
     }
 
     #[test]

@@ -346,8 +346,10 @@ same at every frame. A card or an edge may choose for itself with a field of its
 An image card may have a caption: one line under the image, small, centred, in the card's
 colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
 `"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
-show; `rature canvas edit` sets it on any file card (`""` or `null` removes it). Spaces and line
-breaks in it show as one space, and no more than its first 200 characters are drawn.
+show. Only a file card whose file is a png, jpeg or svg image, by its name, takes one:
+`rature canvas edit` refuses it on any other card, and removes it from any card with `""` or
+`null`. Spaces and line breaks in it show as one space, and no more than its first 200
+characters are drawn.
 
 ## Where it keeps things
 
