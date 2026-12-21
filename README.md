@@ -117,7 +117,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   long, and characters that would not show (controls, right-to-left marks) written as their
   `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
-  letters (`f`, the files read last first).
+  letters of its path (`Ctrl-k`, or `f`): `ca tes` finds `canvas/test.canvas`. It lists the files
+  the tree shows, in closed folders too, the ones read last first until you type; with a file
+  opened alone, those of its folder.
 
 **Live reload**
 
@@ -226,10 +228,10 @@ until they are, and the recent ones `O` lists, shown meanwhile as the last `O` f
 | Keys | Action |
 |---|---|
 | `Ctrl-f`, `n` `N`, `Esc` | search the file, next and previous hit, clear |
-| `f`, `Ctrl-p` | find a file in the folder (with nothing open: open one) |
+| `Ctrl-k`, `Ctrl-p`, `f` | find a file in the folder (with nothing open: open one); the first two from anywhere in the window |
 | `s`, `Ctrl-Shift-f` | search the folder (ripgrep) |
 | `O` | open a recent file or folder, or a path (`Tab` completes it) |
-| in a picker (`f` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close |
+| in a picker (`Ctrl-k` `s` `o` `O`): `Up` `Down`, `Ctrl-p` `Ctrl-n`, `Ctrl-k` `Ctrl-j`, `Esc` | previous, next, close (the keys go back where they were) |
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-,` | the settings page, from anywhere in the window (or the ⚙ button beside "Open"); again, or `Esc`, goes back |
@@ -329,6 +331,7 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 
 ## Limits
 
+- The file finder lists the first 50,000 files of a folder and shows the 200 best matches.
 - Linux only: one window per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text

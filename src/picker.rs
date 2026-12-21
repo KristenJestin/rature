@@ -1,6 +1,7 @@
 //! The box that finds something to go to: a file by a few letters of its path, a line of the
 //! folder by ripgrep, a heading of the file being read, or any file or folder to open.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -12,12 +13,13 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config as MatcherConfig, Matcher};
+use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 
 use crate::config::home;
 use crate::formats;
 use crate::icons;
 use crate::kit::focus_frame;
+use crate::tree;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing};
 use gpui_design_system::modal::Modal;
@@ -27,6 +29,10 @@ use gpui_design_system::{Icon, Type, icon, palette, presence, space};
 
 /// How many results the box keeps.
 const SHOWN: usize = 200;
+/// How many files of a folder the finder lists at most.
+const FILES: usize = 50_000;
+/// How long a folder that keeps changing is left alone between two listings of its files.
+const RELIST: Duration = Duration::from_millis(500);
 
 actions!(picker, [Next, Previous, Pick, Dismiss, Complete]);
 
@@ -72,11 +78,32 @@ impl EventEmitter<PickerEvent> for Picker {}
 enum Source {
     /// Matched by name against all of them.
     Fixed(Vec<Choice>),
+    /// The files of a folder, listed and matched off the main thread.
+    Files(Folder),
     /// ripgrep in this folder, run again as the query changes.
     Grep(PathBuf),
     /// These by name, or, for a query that is a path, what its folder holds.
     Paths(Vec<Choice>),
 }
+
+/// The folder whose files the finder lists.
+struct Folder {
+    root: PathBuf,
+    /// The files read last, the latest first: the first ones while nothing is typed.
+    read: Arc<[PathBuf]>,
+    /// Its files by path, none before they are first listed.
+    files: Option<Arc<Vec<Choice>>>,
+    /// Whether they are being listed, and whether the folder changed meanwhile.
+    listing: bool,
+    stale: bool,
+}
+
+/// The files the finder listed last, and their folder: shown at once by the next one there, while
+/// it lists them again.
+#[derive(Default)]
+struct LastFiles(Option<(PathBuf, Arc<Vec<Choice>>)>);
+
+impl Global for LastFiles {}
 
 pub struct Picker {
     title: &'static str,
@@ -94,6 +121,12 @@ pub struct Picker {
     moved: bool,
     scroll: ScrollHandle,
     running: Option<Task<()>>,
+    /// The files being listed, and again while the folder changes.
+    lister: Option<Task<()>>,
+    /// Whether the files are being matched with what is typed: the rows shown are older than it.
+    matching: bool,
+    /// Enter was typed before the rows followed what is typed: the first is chosen once they do.
+    picking: bool,
     /// The ripgrep run of the last query: replacing or dropping it stops it.
     search: Option<Stopper>,
     /// Said instead of the results when the search cannot run.
@@ -139,6 +172,9 @@ impl Picker {
             moved: false,
             scroll: ScrollHandle::new(),
             running: None,
+            lister: None,
+            matching: false,
+            picking: false,
             search: None,
             notice: None,
             _events: events,
@@ -147,55 +183,139 @@ impl Picker {
         picker
     }
 
-    /// The files under `root`, the ones read last first while the query is empty (`read`, the
-    /// latest first: `State::read_last`).
+    /// The files under `root`, those its tree shows, the ones read last first while the query is
+    /// empty (`read`, the latest first: `State::read_last`). They are listed off the main thread,
+    /// those the last box listed there shown meanwhile.
     pub fn files(
         root: PathBuf,
         read: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let choices = read
-            .iter()
-            .filter(|p| p.starts_with(&root) && p.is_file())
-            .map(|p| file_choice(&root, p))
-            .collect();
+        let files = match &cx.default_global::<LastFiles>().0 {
+            Some((listed, files)) if *listed == root => Some(files.clone()),
+            _ => None,
+        };
         let mut picker = Self::new(
             "Files",
             "Find a file",
             "↑↓ move · Enter open · Esc close",
-            Source::Fixed(choices),
+            Source::Files(Folder {
+                root,
+                read: read.into(),
+                files,
+                listing: false,
+                stale: false,
+            }),
             window,
             cx,
         );
-        let listed = cx.background_executor().spawn({
-            let root = root.clone();
-            async move { list_files(&root) }
-        });
-        picker.running = Some(cx.spawn(async move |this, cx| {
-            let files = listed.await;
-            this.update(cx, |this, cx| {
-                let Source::Fixed(choices) = &mut this.source else {
-                    return;
-                };
-                let known: std::collections::HashSet<PathBuf> = choices
-                    .iter()
-                    .filter_map(|c| match &c.target {
-                        Target::File(p) => Some(p.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                choices.extend(
-                    files
-                        .iter()
-                        .filter(|p| !known.contains(*p))
-                        .map(|p| file_choice(&root, p)),
-                );
-                this.refresh(cx);
-            })
-            .ok();
-        }));
+        picker.relist(cx);
         picker
+    }
+
+    /// Whether it is shown for something to be chosen, not fading out.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Something changed in the folder: its files, if they are what is listed, are listed again.
+    pub fn folder_changed(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.relist(cx);
+        }
+    }
+
+    /// Lists the folder's files off the main thread, one listing at a time: a change met while
+    /// one runs asks for one more after it, however many there are.
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        let Source::Files(folder) = &mut self.source else {
+            return;
+        };
+        if folder.listing {
+            folder.stale = true;
+            return;
+        }
+        folder.listing = true;
+        let root = folder.root.clone();
+        self.lister = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let folder = root.clone();
+                let files = cx
+                    .background_executor()
+                    .spawn(async move { list_files(&folder) })
+                    .await;
+                let again = this.update(cx, |this, cx| this.listed(files, cx));
+                if !again.unwrap_or(false) {
+                    return;
+                }
+                cx.background_executor().timer(RELIST).await;
+            }
+        }));
+    }
+
+    /// The folder's files listed: they are matched with what is typed. True when the folder
+    /// changed meanwhile, for them to be listed again.
+    fn listed(&mut self, files: Vec<Choice>, cx: &mut Context<Self>) -> bool {
+        let Source::Files(folder) = &mut self.source else {
+            return false;
+        };
+        let files = Arc::new(files);
+        folder.files = Some(files.clone());
+        let again = std::mem::take(&mut folder.stale) && self.open;
+        folder.listing = again;
+        let root = folder.root.clone();
+        cx.set_global(LastFiles(Some((root, files))));
+        self.rematch(cx);
+        again
+    }
+
+    /// Matches the folder's files with what is typed, off the main thread; only the last query's
+    /// result is kept.
+    fn rematch(&mut self, cx: &mut Context<Self>) {
+        let Source::Files(folder) = &self.source else {
+            return;
+        };
+        let Some(files) = folder.files.clone() else {
+            return;
+        };
+        let read = folder.read.clone();
+        let query = self.field.read(cx).value().to_string();
+        let matched = cx
+            .background_executor()
+            .spawn(async move { best_files(&files, &read, &query) });
+        self.matching = true;
+        self.running = Some(cx.spawn(async move |this, cx| {
+            let best = matched.await;
+            this.update(cx, |this, cx| this.matched(best, cx)).ok();
+        }));
+    }
+
+    /// The files matched, shown; the selection stays on the row the keys moved to if it is still
+    /// there.
+    fn matched(&mut self, best: Vec<Choice>, cx: &mut Context<Self>) {
+        let chosen = match self.moved {
+            true => self.shown.get(self.selected).map(Choice::key),
+            false => None,
+        };
+        self.matching = false;
+        self.shown = best;
+        let at = kept(chosen, &self.shown);
+        self.selected = at.unwrap_or(0);
+        self.moved = at.is_some();
+        if let Some(at) = at {
+            self.scroll.scroll_to_item(at);
+        }
+        cx.notify();
+        if std::mem::take(&mut self.picking) {
+            self.pick(cx);
+        }
+    }
+
+    /// Whether the rows do not follow what is typed yet: the files are being listed for the first
+    /// time, or matched.
+    fn waits(&self) -> bool {
+        self.matching || matches!(&self.source, Source::Files(folder) if folder.files.is_none())
     }
 
     pub fn grep(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -276,7 +396,12 @@ impl Picker {
         let query = self.field.read(cx).value().to_string();
         self.selected = 0;
         self.moved = false;
+        self.picking = false;
         match &self.source {
+            Source::Files(_) => {
+                self.rematch(cx);
+                cx.notify();
+            }
             Source::Paths(_) if query.starts_with(['/', '~']) => {
                 self.shown = children(&query);
                 cx.notify();
@@ -352,16 +477,22 @@ impl Picker {
     }
 
     fn pick(&mut self, cx: &mut Context<Self>) {
+        if self.waits() {
+            self.picking = true;
+            return;
+        }
         let target = self.shown.get(self.selected).map(|c| c.target.clone());
         if target.is_some() {
             self.close(target, cx);
         }
     }
 
+    /// The row `key` clicked: the one seen, whatever is being matched.
     fn pick_key(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(at) = self.shown.iter().position(|c| c.key() == key) {
             self.selected = at;
-            self.pick(cx);
+            let target = self.shown[at].target.clone();
+            self.close(Some(target), cx);
         }
     }
 
@@ -584,16 +715,53 @@ fn file_choice(root: &Path, path: &Path) -> Choice {
     }
 }
 
-/// The files under `root` that `.gitignore` leaves, at most a few tens of thousands.
-pub fn list_files(root: &Path) -> Vec<PathBuf> {
-    ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .require_git(false)
+/// The files under `root` that its tree shows, folders closed or not, a link to a file among them,
+/// by path; at most [`FILES`]. It reads the whole folder: never on the main thread.
+fn list_files(root: &Path) -> Vec<Choice> {
+    let mut files: Vec<PathBuf> = tree::walker(root)
         .build()
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| {
+            e.file_type()
+                .is_some_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
+        })
         .map(|e| e.into_path())
-        .take(50_000)
+        .take(FILES)
+        .collect();
+    files.sort();
+    files.iter().map(|path| file_choice(root, path)).collect()
+}
+
+/// The first [`SHOWN`] of `files` for `query`, matched letter by letter with their path in the
+/// folder: the best first, then those read last (`read`, the latest first), then as listed.
+/// Nothing typed matches them all alike. It goes through every file: never on the main thread.
+fn best_files(files: &[Choice], read: &[PathBuf], query: &str) -> Vec<Choice> {
+    let read: HashMap<&Path, usize> = read
+        .iter()
+        .enumerate()
+        .map(|(at, path)| (path.as_path(), at))
+        .collect();
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut matcher = Matcher::new(MatcherConfig::DEFAULT.match_paths());
+    let mut buffer = Vec::new();
+    let mut scored: Vec<(Reverse<u32>, usize, usize)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, choice)| {
+            let path = format!("{}{}", choice.before(), choice.label);
+            let score = pattern.score(Utf32Str::new(&path, &mut buffer), &mut matcher)?;
+            let last = match &choice.target {
+                Target::File(path) => read.get(path.as_path()).copied(),
+                _ => None,
+            };
+            Some((Reverse(score), last.unwrap_or(usize::MAX), ix))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored
+        .into_iter()
+        .take(SHOWN)
+        .map(|(.., ix)| files[ix].clone())
         .collect()
 }
 
@@ -793,6 +961,14 @@ impl Choice {
         }
     }
 
+    /// What comes before the label in what is matched: a file's folder, in the folder listed.
+    fn before(&self) -> String {
+        match &self.target {
+            Target::File(_) if !self.detail.is_empty() => format!("{}/", self.detail),
+            _ => String::new(),
+        }
+    }
+
     fn icon(&self) -> Icon {
         match &self.target {
             Target::File(path) | Target::Open(path) | Target::Line(path, _) => formats::icon(path),
@@ -802,26 +978,30 @@ impl Choice {
 }
 
 /// `label` in pieces, those `query` matched marked: the letters a fuzzy match took, or the
-/// stretches a plain search found.
-fn pieces(label: &str, query: &str, fuzzy: bool) -> Vec<(String, bool)> {
+/// stretches a plain search found. A fuzzy match is made with `before` ahead of the label, as the
+/// choice was matched.
+fn pieces(
+    before: &str,
+    label: &str,
+    query: &str,
+    fuzzy: Option<&mut Matcher>,
+) -> Vec<(String, bool)> {
     let query = query.trim();
     if query.is_empty() || query.starts_with(['/', '~']) {
         return vec![(label.to_string(), false)];
     }
     let chars: Vec<char> = label.chars().collect();
     let mut hit = vec![false; chars.len()];
-    if fuzzy {
+    if let Some(matcher) = fuzzy {
         let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-        let mut matcher = Matcher::new(MatcherConfig::DEFAULT.match_paths());
         let mut buffer = Vec::new();
         let mut indices = Vec::new();
-        pattern.indices(
-            nucleo_matcher::Utf32Str::new(label, &mut buffer),
-            &mut matcher,
-            &mut indices,
-        );
+        let whole = format!("{before}{label}");
+        pattern.indices(Utf32Str::new(&whole, &mut buffer), matcher, &mut indices);
+        let ahead = before.chars().count();
         for at in indices {
-            if let Some(h) = hit.get_mut(at as usize) {
+            let at = (at as usize).checked_sub(ahead);
+            if let Some(h) = at.and_then(|at| hit.get_mut(at)) {
                 *h = true;
             }
         }
@@ -883,7 +1063,9 @@ impl Render for Picker {
             self.list.sync(items, now, reduce);
         }
         let query = self.field.read(cx).value().to_string();
-        let fuzzy = !matches!(self.source, Source::Grep(_));
+        // One for every row: it is costly to make.
+        let mut matcher = (!matches!(self.source, Source::Grep(_)))
+            .then(|| Matcher::new(MatcherConfig::DEFAULT.match_paths()));
         let marked = self.shown.get(self.selected).map(Choice::key);
         let this = cx.entity().downgrade();
         let rows: Vec<AnyElement> = self
@@ -900,11 +1082,12 @@ impl Render for Picker {
                     .items_center()
                     .pl(px(14. * choice.indent as f32))
                     .child(icon(choice.icon()).size(px(14.)).text_color(p.mute));
+                let label = pieces(&choice.before(), &choice.label, &query, matcher.as_mut());
                 let row_content = ListRow::new(
                     ElementId::Name(format!("picker-row-{key}").into()),
                     choice.label.clone(),
                 )
-                .pieces(pieces(&choice.label, &query, fuzzy))
+                .pieces(label)
                 .leading(leading)
                 .when(!choice.detail.is_empty(), |row| {
                     row.line(choice.detail.clone()).mono_line()
@@ -926,7 +1109,7 @@ impl Render for Picker {
                 .into_any_element()
             })
             .collect();
-        let nothing = self.open && self.shown.is_empty() && !query.is_empty();
+        let nothing = self.open && self.shown.is_empty() && !query.is_empty() && !self.waits();
         let close_with = this.clone();
         let key_with = this.clone();
         Modal::new("picker", self.title)
@@ -982,11 +1165,29 @@ impl Render for Picker {
 }
 
 #[cfg(test)]
+impl Picker {
+    /// How many files the folder was found to hold, none before it is first listed.
+    pub fn files_listed(&self) -> Option<usize> {
+        match &self.source {
+            Source::Files(folder) => folder.files.as_ref().map(|files| files.len()),
+            _ => None,
+        }
+    }
+
+    /// The rows shown, each as the path matched, and the one selected.
+    pub fn rows(&self) -> (Vec<String>, usize) {
+        let path = |choice: &Choice| format!("{}{}", choice.before(), choice.label);
+        (self.shown.iter().map(path).collect(), self.selected)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     // Not `super::*`: it brings gpui's own `test` attribute.
     use super::{
-        Checked, Choice, LONGEST, SHOWN, Search, Stopper, Target, base64, grep, kept, matches,
-        name, recent_choices, shown,
+        Checked, Choice, LONGEST, Matcher, MatcherConfig, SHOWN, Search, Stopper, Target, base64,
+        best_files, file_choice, grep, kept, list_files, matches, name, pieces, recent_choices,
+        shown,
     };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
@@ -1260,6 +1461,125 @@ mod tests {
         let open = &code[from..from + code[from..].find("\n    }\n").unwrap()];
         for disk in ["name(", ".exists()", ".is_dir()", ".is_file()", "fs::"] {
             assert!(!open.contains(disk), "{disk} in Picker::open");
+        }
+    }
+
+    /// The files of `/notes`, as listed there.
+    fn files(paths: &[&str]) -> Vec<Choice> {
+        let root = Path::new("/notes");
+        paths
+            .iter()
+            .map(|path| file_choice(root, &root.join(path)))
+            .collect()
+    }
+
+    /// The paths of `choices` in their folder.
+    fn inside(choices: &[Choice]) -> Vec<String> {
+        choices
+            .iter()
+            .map(|c| format!("{}{}", c.before(), c.label))
+            .collect()
+    }
+
+    #[test]
+    fn ca_tes_finds_canvas_test_canvas_first() {
+        let files = files(&[
+            "README.md",
+            "canvas/other.canvas",
+            "case/latest.md",
+            "cat-tests.md",
+            "notes/scale-tests.md",
+            "test.canvas",
+            "canvas/test.canvas",
+        ]);
+        // Read last or not, the best match comes first.
+        for read in [vec![], vec![PathBuf::from("/notes/case/latest.md")]] {
+            let best = inside(&best_files(&files, &read, "ca tes"));
+            assert_eq!(best[0], "canvas/test.canvas", "{best:?}");
+            assert!(!best.contains(&"README.md".to_string()), "{best:?}");
+        }
+    }
+
+    #[test]
+    fn with_nothing_typed_the_files_read_last_come_first() {
+        let files = files(&["a.md", "b.md", "docs/c.md", "docs/d.md"]);
+        let read = [
+            "/notes/docs/d.md",
+            "/elsewhere/x.md",
+            "/notes/gone.md",
+            "/notes/b.md",
+        ]
+        .map(PathBuf::from);
+        for nothing in ["", "  "] {
+            assert_eq!(
+                inside(&best_files(&files, &read, nothing)),
+                ["docs/d.md", "b.md", "a.md", "docs/c.md"],
+                "the latest first, then the others as listed, none that is not listed"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_and_ignored_files_are_left_out_as_in_the_tree() {
+        let root = std::env::temp_dir().join(format!("rature-finder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["docs/deep", "target", ".obsidian"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(root.join("docs/.gitignore"), "draft.md\n").unwrap();
+        for file in [
+            "a.md",
+            "b.log",
+            ".hidden.md",
+            ".obsidian/app.json",
+            "target/out.md",
+            "docs/b.canvas",
+            "docs/draft.md",
+            "docs/deep/c.png",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("a.md"), root.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling.md")).unwrap();
+        let listed = list_files(&root);
+        // Read last, a file left out stays out.
+        let best = best_files(&listed, &[root.join(".hidden.md")], "");
+        std::fs::remove_dir_all(&root).unwrap();
+        let shown = ["a.md", "docs/b.canvas", "docs/deep/c.png", "link.md"];
+        assert_eq!(inside(&listed), shown);
+        assert_eq!(inside(&best), shown);
+    }
+
+    #[test]
+    fn the_letters_matched_in_the_folder_leave_those_of_the_name_marked() {
+        let mut matcher = Matcher::new(MatcherConfig::DEFAULT.match_paths());
+        let marked = pieces("canvas/", "test.canvas", "ca tes", Some(&mut matcher));
+        let expected = [("tes".to_string(), true), ("t.canvas".to_string(), false)];
+        assert_eq!(marked, expected);
+    }
+
+    #[test]
+    fn the_finder_lists_and_matches_only_off_the_main_thread() {
+        // A guard on the source, beside the window's test: neither the walk of the folder nor
+        // the match of its files runs but on the background executor.
+        let code = include_str!("picker.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module")
+            .0;
+        for (word, called) in [
+            ("list_files(", ".spawn(async move { list_files(&folder) })"),
+            (
+                "best_files(",
+                ".spawn(async move { best_files(&files, &read, &query) });",
+            ),
+        ] {
+            let calls: Vec<&str> = code
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.contains(word) && !line.starts_with("fn "))
+                .collect();
+            assert_eq!(calls, [called]);
         }
     }
 
