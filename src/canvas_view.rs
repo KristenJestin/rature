@@ -6612,15 +6612,15 @@ impl CanvasView {
                 }),
             ))
             .child(
-                tool("edge-delete", false)
-                    .child(icon(Icon::Trash).size(px(14.)))
+                icon_tool("edge-delete", Icon::Trash, p)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             this.delete(cx);
                         }),
-                    ),
+                    )
+                    .test_support(),
             );
         let wide = 480.;
         Some(
@@ -6689,6 +6689,12 @@ fn tool(name: &'static str, chosen: bool, p: &Palette) -> Stateful<Div> {
         .text_color(if chosen { p.text } else { p.mute })
         .when(chosen, |d| d.bg(p.sel))
         .cursor_pointer()
+}
+
+/// A button in such a box that shows an icon, in the ink of the others: GPUI paints no icon
+/// without a colour of its own, whatever the button's.
+fn icon_tool(name: &'static str, glyph: Icon, p: &Palette) -> Stateful<Div> {
+    tool(name, false, p).child(icon(glyph).size(px(14.)).text_color(p.mute))
 }
 
 /// What parts the tools in such a box.
@@ -6807,24 +6813,24 @@ impl CanvasView {
                 );
             tools = tools.child(title);
         }
-        let duplicate = tool("selection-duplicate", false, p)
-            .child(icon(icons::DUPLICATE).size(px(14.)))
+        let duplicate = icon_tool("selection-duplicate", icons::DUPLICATE, p)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.duplicate(cx);
                 }),
-            );
-        let delete = tool("selection-delete", false, p)
-            .child(icon(Icon::Trash).size(px(14.)))
+            )
+            .test_support();
+        let delete = icon_tool("selection-delete", Icon::Trash, p)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.delete(cx);
                 }),
-            );
+            )
+            .test_support();
         Some(
             div()
                 .absolute()
@@ -11541,7 +11547,7 @@ mod contrast_tests {
     use gpui_design_system::theme::Shade;
 
     /// The kit's own palettes, dark and light, and a theme of the desktop in each shade.
-    fn palettes() -> [(&'static str, Palette); 4] {
+    pub(super) fn palettes() -> [(&'static str, Palette); 4] {
         let theme = |background: &str, foreground: &str| {
             palette_from_toml(&format!(
                 "background = \"{background}\"\nforeground = \"{foreground}\"\n\
@@ -11601,6 +11607,145 @@ mod contrast_tests {
                     contrast(fill, p.text) < contrast(p.bg, p.text),
                     "{name}: toward the ink"
                 );
+            }
+        }
+    }
+}
+
+/// The bars of tools over what is selected, drawn in a window of GPUI's test platform with
+/// Rature's own icons.
+#[cfg(test)]
+mod bar_tests {
+    use super::contrast_tests::palettes;
+    use super::{CanvasFile, CanvasView, tool};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use gpui_design_system::Palette;
+    use gpui_design_system::color::contrast;
+    use gpui_design_system::theme::set_palette;
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, HeadlessAppContext, NoopTextSystem, Styled as _, WeakEntity, Window, px,
+        size,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","label":"G","x":0,"y":0,"width":240,"height":160},
+        {"id":"a","type":"text","text":"A","x":20,"y":40,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":500,"y":40,"width":200,"height":100}
+    ],"edges":[{"id":"e","fromNode":"a","toNode":"b"}]}"##;
+
+    /// What WCAG asks of the parts of an interface, against what they lie on.
+    const SEEN: f32 = 3.;
+
+    /// The middle of an icon as `Window::painted_sprites` writes it, in the screen's pixels: the
+    /// first four lengths of its line are its bounds. None for what is no icon.
+    fn middle(line: &str) -> Option<(f32, f32)> {
+        let bounds = line.strip_prefix("monochrome ")?;
+        let lengths: Vec<f32> = bounds
+            .split("px (scaled)")
+            .take(4)
+            .filter_map(|piece| piece.rsplit(' ').next()?.parse().ok())
+            .collect();
+        let [x, y, width, height] = lengths[..] else {
+            panic!("no bounds in {line}");
+        };
+        Some((x + width / 2., y + height / 2.))
+    }
+
+    /// The icons painted inside the tool `name`, each as its line. The test platform's text has
+    /// no glyphs to paint.
+    fn icons_in(window: &Window, name: &'static str) -> Vec<String> {
+        let area = window.find(name).bounds();
+        let scale = window.scale_factor();
+        let within = |at: f32, from: gpui_kit::Pixels, length: gpui_kit::Pixels| {
+            let from = f32::from(from) * scale;
+            at > from && at < from + f32::from(length) * scale
+        };
+        let mut sprites = window.painted_sprites();
+        sprites.retain(|line| {
+            middle(line).is_some_and(|(x, y)| {
+                within(x, area.origin.x, area.size.width)
+                    && within(y, area.origin.y, area.size.height)
+            })
+        });
+        sprites
+    }
+
+    /// Draws the board in the colours `p` with `selected` or the edge `edge` selected, and checks
+    /// that each of `tools` paints one icon, in the ink of the bar's other tools.
+    fn icons_are_painted(
+        theme: &str,
+        p: Palette,
+        selected: &[&str],
+        edge: Option<&str>,
+        tools: &[&'static str],
+    ) {
+        let mut cx =
+            HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), Arc::new(Assets));
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_global(Config::default());
+            cx.set_reduce_motion(true);
+            set_palette(p, cx);
+        });
+        let file = Arc::new(CanvasFile::read(BOARD, "#000000", None).expect("a canvas"));
+        let handle = cx
+            .open_window(size(px(1200.), px(800.)), |_, cx| {
+                let path = PathBuf::from("board.canvas");
+                cx.new(|cx| CanvasView::new(file, None, path, WeakEntity::new_invalid(), cx))
+            })
+            .expect("a window");
+        handle
+            .update(&mut cx, |view, _, cx| {
+                view.edits.selected = selected.iter().map(|id| (*id).to_owned()).collect();
+                view.edits.edge = edge.map(str::to_owned);
+                cx.notify();
+            })
+            .expect("the board");
+        cx.update_window(handle.into(), |_, window, cx| {
+            // The first frame lays the board out, the next one draws its cards and the bar.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let ink = format!("{:?}", p.mute);
+            for &name in tools {
+                let icons = icons_in(window, name);
+                assert_eq!(icons.len(), 1, "{theme}, {name}: {icons:?}");
+                assert!(icons[0].ends_with(&ink), "{theme}, {name}: {icons:?}");
+            }
+        })
+        .expect("the window");
+    }
+
+    #[test]
+    fn the_selection_s_duplicate_and_delete_icons_are_painted_in_the_tools_ink() {
+        for (theme, p) in palettes() {
+            // A card, a group, both.
+            for selected in [&["b"][..], &["g"], &["g", "b"]] {
+                let tools = ["selection-duplicate", "selection-delete"];
+                icons_are_painted(theme, p, selected, None, &tools);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_s_delete_icon_is_painted_in_the_tools_ink() {
+        for (theme, p) in palettes() {
+            icons_are_painted(theme, p, &[], Some("e"), &["edge-delete"]);
+        }
+    }
+
+    #[test]
+    fn a_tool_s_ink_stands_out_of_the_bar() {
+        for (theme, p) in palettes() {
+            // Chosen, a tool has a fill of its own.
+            for (chosen, fill) in [(false, p.card), (true, p.sel)] {
+                let ink = tool("tool", chosen, &p).text_style().color;
+                let ratio = contrast(ink.expect("an ink"), fill);
+                assert!(ratio >= SEEN, "{theme}, chosen {chosen}: {ratio:.2}");
             }
         }
     }
