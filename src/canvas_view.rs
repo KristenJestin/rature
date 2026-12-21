@@ -36,9 +36,9 @@
 //! the tree, a file card of Obsidian's size.
 //!
 //! An image card's caption ([`crate::canvas_caption`]) is drawn under it, close up, in the card's
-//! ink; a press on it is a press on its card. `Enter` on the image card selected alone, or a double
-//! click on its caption, types it in a [`LiveBlock`] of one line, which `Enter` ends. Typed blank,
-//! it is removed.
+//! ink; a press on its text is a press on its card, beside it on what lies there. `Enter` on the
+//! image card selected alone, or a double click on its caption, types it in a [`LiveBlock`] of one
+//! line, which `Enter` ends. Typed blank, it is removed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -915,6 +915,9 @@ pub struct CanvasView {
     labels: Labels,
     /// Where the caption typed in was last drawn, in the window.
     caption_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where each caption's text, or the field of the one typed, was last drawn, in the window,
+    /// by its card's id, in the order painted: what a press or a hover finds of them.
+    captions_drawn: Captions,
     /// What changed since the canvas was last read, and the cards rising into place.
     changes: OnBoard,
     /// The files the file cards show.
@@ -1367,6 +1370,7 @@ impl CanvasView {
             sketches: Rc::default(),
             labels: Rc::default(),
             caption_drawn: Rc::default(),
+            captions_drawn: Rc::default(),
             changes: OnBoard::new(cx.background_executor().now()),
             files: Files::default(),
             free: false,
@@ -1389,6 +1393,7 @@ impl CanvasView {
     pub fn set_file(&mut self, file: Arc<CanvasFile>, cx: &mut Context<Self>) {
         self.paths.borrow_mut().clear();
         self.labels.borrow_mut().clear();
+        self.captions_drawn.borrow_mut().clear();
         self.hovered = None;
         // With change marks off, or without motion, a card another program added is simply
         // there.
@@ -2201,17 +2206,16 @@ impl CanvasView {
             cx.notify();
             return false;
         }
-        // A caption is its card's: pressed, it selects or holds that card as the card would.
-        let caption = self.caption_under(camera, x, y, cx);
-        // Found only where no card nor caption is: on empty space or a group's background.
-        if caption.is_none()
-            && let Some(id) = self.edge_id_under(at, cx)
-        {
+        // Found only where no card nor caption is: on empty space or a group's background, as
+        // the hover finds it.
+        if let Some(id) = self.edge_id_under(at, cx) {
             self.edits.selected.clear();
             self.edits.edge = Some(id);
             cx.notify();
             return false;
         }
+        // A caption is its card's: pressed, it selects or holds that card as the card would.
+        let caption = self.caption_under(at);
         let edits = &mut self.edits;
         let hit = with_caption(
             hit(&self.file.cards, camera, label, edits.alone(), x, y),
@@ -3083,7 +3087,7 @@ impl CanvasView {
         }
         let (x, y) = local(event.position, bounds);
         let label = self.label_line(camera, cx);
-        let caption = self.caption_under(camera, x, y, cx);
+        let caption = self.caption_under(event.position);
         let hit = with_caption(
             hit(&self.file.cards, camera, label, self.edits.alone(), x, y),
             caption.clone(),
@@ -3632,22 +3636,16 @@ impl CanvasView {
         (size, size * 1.4)
     }
 
-    /// The image card whose caption is drawn at the board's point (`x`, `y`) ([`caption_at`]).
-    fn caption_under(&self, camera: Camera, x: f32, y: f32, cx: &App) -> Option<String> {
-        let (_, line) = Self::caption_size(camera, cx.global::<Config>().font_size);
-        caption_at(
-            &self.file.cards,
-            camera,
-            Detail::at(camera.zoom, self.gesturing),
-            line,
-            |card| self.shows_image(card),
-            x,
-            y,
-        )
+    /// The image card whose caption was last drawn at `position`, in the window: where its text
+    /// is, or its field ([`caption_at`]).
+    fn caption_under(&self, position: Point<Pixels>) -> Option<String> {
+        let drawn = self.captions_drawn.borrow();
+        caption_at(&drawn, f32::from(position.x), f32::from(position.y))
     }
 
     /// The captions under the image cards `shown`, at the full detail only, in their cards' ink,
-    /// cut by GPUI at their width; the one typed in at every detail, as its field.
+    /// cut by GPUI at their width; the one typed in at every detail, as its field. Where each is
+    /// drawn goes to [`CanvasView::captions_drawn`].
     fn captions(
         &self,
         shown: &[&Card],
@@ -3657,6 +3655,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.caption_drawn.set(None);
+        self.captions_drawn.borrow_mut().clear();
         let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Caption);
         let (size, line) = Self::caption_size(camera, cx.global::<Config>().font_size);
         let mut out = Vec::new();
@@ -3680,9 +3679,10 @@ impl CanvasView {
                 .line_height(px(line))
                 .text_color(ink)
                 .text_center();
+            let (drawn, id) = (self.captions_drawn.clone(), card.id.clone());
             let element = match field {
                 Some(typing) => {
-                    let drawn = self.caption_drawn.clone();
+                    let typed_at = self.caption_drawn.clone();
                     // Laid out from its left, as a label's field: its caret is placed so.
                     place
                         .min_h(px(line))
@@ -3692,21 +3692,48 @@ impl CanvasView {
                         .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
                         .child(typing.field.clone())
                         .child(
-                            canvas(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
+                            canvas(
+                                move |bounds, _, _| {
+                                    typed_at.set(Some(bounds));
+                                    drawn.borrow_mut().push((id, spot(bounds)));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .into_any_element()
+                }
+                // Its text as wide as it is, centred: beside it, the pointer is on what lies
+                // below, a card or an edge.
+                None => place
+                    .h(px(line))
+                    .opacity(opacity)
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .min_w_0()
+                            .max_w(px(at.width))
+                            .h(px(line))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(card.caption.clone().unwrap_or_default())
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| drawn.borrow_mut().push((id, spot(bounds))),
+                                    |_, _, _, _| {},
+                                )
                                 .absolute()
                                 .top_0()
                                 .left_0()
                                 .size_full(),
-                        )
-                        .into_any_element()
-                }
-                None => place
-                    .h(px(line))
-                    .opacity(opacity)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(card.caption.clone().unwrap_or_default())
+                            ),
+                    )
                     .into_any_element(),
             };
             out.push(element);
@@ -3732,28 +3759,30 @@ fn caption_shown(detail: Detail, caption: Option<&str>, typed: bool) -> bool {
     typed || (detail == Detail::Full && caption.is_some())
 }
 
-/// The card whose caption lies at the screen's point (`x`, `y`) in the board, `line` high under
-/// it: the topmost of the cards with a caption that `shows_image` says show their image, as they
-/// are drawn. None but at the full `detail`, the only one captions are drawn at.
-fn caption_at(
-    cards: &[Card],
-    camera: Camera,
-    detail: Detail,
-    line: f32,
-    shows_image: impl Fn(&Card) -> bool,
-    x: f32,
-    y: f32,
-) -> Option<String> {
-    if detail != Detail::Full {
-        return None;
+/// Where captions keep where they were drawn, in the window, by their card's id, in the order
+/// painted.
+type Captions = Rc<RefCell<Vec<(String, Spot)>>>;
+
+/// `bounds` in the window, as a [`Spot`].
+fn spot(bounds: Bounds<Pixels>) -> Spot {
+    Spot {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
     }
-    cards
+}
+
+/// The card whose caption lies at the window's point (`x`, `y`), from where the captions were
+/// last drawn (`drawn`, in the order painted): the last painted there, the topmost. A caption
+/// lies where its text is drawn, as wide as it, never across its card's whole width; none is
+/// drawn but close up, or the one typed in.
+fn caption_at(drawn: &[(String, Spot)], x: f32, y: f32) -> Option<String> {
+    drawn
         .iter()
         .rev()
-        .filter(|card| !card.id.is_empty() && card.caption.is_some())
-        .filter(|&card| shows_image(card))
-        .find(|card| caption_spot(camera.on_screen(card.area), camera.zoom, line).contains(x, y))
-        .map(|card| card.id.clone())
+        .find(|(_, at)| at.contains(x, y))
+        .map(|(id, _)| id.clone())
 }
 
 /// What a press is on, `caption` (the card whose caption it is on) taken for that card: drawn
@@ -3764,6 +3793,13 @@ fn with_caption(hit: Hit, caption: Option<String>) -> Hit {
         (hit @ Hit::Handle(..), _) | (hit, None) => hit,
         (_, Some(id)) => Hit::Card(id),
     }
+}
+
+/// Whether an edge may be found under the pointer on `pointed` ([`with_caption`]): only where
+/// no card, handle nor caption is, on empty space or a group's background. The hover and the
+/// press ask it alike.
+fn finds_edges(pointed: &Hit) -> bool {
+    matches!(pointed, Hit::Group(_) | Hit::Empty)
 }
 
 /// What `Enter` types in, nothing held nor typed: the label of the edge selected (`edge`), else
@@ -4843,7 +4879,9 @@ impl CanvasView {
             return Some(id);
         }
         let label = self.label_line(camera, cx);
-        match hit(cards, camera, label, self.edits.alone(), x, y) {
+        // A caption is its card's, as a press finds it.
+        let caption = self.caption_under(position);
+        match with_caption(hit(cards, camera, label, self.edits.alone(), x, y), caption) {
             Hit::Handle(id, _) | Hit::Card(id) => Some(id),
             // Where no card is, the outer half of a handle of one.
             Hit::Group(id) => handle_beside(cards, camera, x, y).or(Some(id)),
@@ -4915,8 +4953,9 @@ impl CanvasView {
         }
     }
 
-    /// The edge within `HOVER` of `position` on screen, unless a card, a handle or a group's
-    /// label is there, as a press finds them: they come first, and hide the edges below them.
+    /// The edge within `HOVER` of `position` on screen, unless a card, a handle, a group's label
+    /// or a caption is there, as a press finds them: they come first, and hide the edges below
+    /// them ([`finds_edges`]).
     fn edge_under(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return None;
@@ -4926,9 +4965,12 @@ impl CanvasView {
         }
         let (x, y) = local(position, bounds);
         let label = self.label_line(camera, cx);
-        match hit(&self.file.cards, camera, label, self.edits.alone(), x, y) {
-            Hit::Handle(..) | Hit::Card(_) => return None,
-            Hit::Group(_) | Hit::Empty => {}
+        let pointed = with_caption(
+            hit(&self.file.cards, camera, label, self.edits.alone(), x, y),
+            self.caption_under(position),
+        );
+        if !finds_edges(&pointed) {
+            return None;
         }
         if link_at(&self.file.cards, camera, self.hovered_card.as_deref(), x, y).is_some() {
             return None;
@@ -7486,49 +7528,57 @@ mod tests {
         assert_ne!(Detail::at(2., true), Detail::Full);
     }
 
+    /// An image card `p` captioned "A", and a text card `t` just below it, under its caption's
+    /// line.
+    const UNDER_CAPTION: &str = r#"{"nodes":[
+        {"id":"p","type":"file","file":"harbour.png","rature-caption":"A","x":0,"y":0,"width":400,"height":300},
+        {"id":"t","type":"text","text":"T","x":0,"y":310,"width":250,"height":60}
+    ],"edges":[]}"#;
+
     #[test]
-    fn a_click_or_a_double_click_on_a_caption_is_on_its_card() {
+    fn a_caption_is_pressed_where_its_text_is_drawn_and_nowhere_else_on_its_line() {
         use super::{caption_at, with_caption};
-        use crate::canvas_caption::GAP;
-        let file = CanvasFile::read(CAPTIONS, "#000000", None).unwrap();
+        use crate::canvas_caption::{GAP, Spot};
+        let file = CanvasFile::read(UNDER_CAPTION, "#000000", None).unwrap();
         let camera = Camera {
             x: 0.,
             y: 0.,
             zoom: 1.,
         };
-        // Captions 20 high, from 6 below their cards' bottom, at 300.
-        let line = 20.;
-        let middle = 300. + GAP + line / 2.;
-        let at = |detail: Detail, x: f32, y: f32| {
-            caption_at(&file.cards, camera, detail, line, shows_image, x, y)
+        // Its line 20 high, 6 below the card's bottom, at 300; "A" drawn 12 wide in its middle,
+        // as the board's paint records it, the board at the window's origin.
+        let line = caption_spot(camera.on_screen(file.cards[0].area), camera.zoom, 20.);
+        assert_eq!((line.y, line.width), (300. + GAP, 400.));
+        let text = Spot {
+            x: 194.,
+            width: 12.,
+            ..line
         };
-        assert_eq!(at(Detail::Full, 200., middle).as_deref(), Some("p"));
-        assert_eq!(at(Detail::Full, 1., 300. + GAP).as_deref(), Some("p"));
-        // Not drawn farther, so not there.
-        assert_eq!(at(Detail::Light, 200., middle), None);
-        // On the card itself, past the caption, beside it; under a card with none, or one that
-        // is no image.
-        for (x, y) in [(200., 150.), (200., middle + line), (410., middle)] {
-            assert_eq!(at(Detail::Full, x, y), None, "{x}, {y}");
-        }
-        assert_eq!(at(Detail::Full, 620., middle), None);
-        assert_eq!(at(Detail::Full, 1040., middle), None);
-        // An image not drawn has no caption drawn.
-        let none = caption_at(
-            &file.cards,
-            camera,
-            Detail::Full,
-            line,
-            |_| false,
-            200.,
-            middle,
-        );
-        assert_eq!(none, None);
-        // Under no card, the press is on its card: selected, held, or typed by a double click.
-        let hit_there = hit(&file.cards, camera, 0., None, 200., middle);
-        assert_eq!(hit_there, Hit::Empty);
-        let caption = at(Detail::Full, 200., middle);
-        assert_eq!(with_caption(hit_there, caption), Hit::Card("p".into()));
+        let drawn = [("p".to_string(), text)];
+        let middle = line.y + 10.;
+        let pressed = |x: f32, y: f32| {
+            let below = hit(&file.cards, camera, 0., None, x, y);
+            with_caption(below, caption_at(&drawn, x, y))
+        };
+        // On the text card below, beside the caption's text: the text card, never the image's.
+        assert_eq!(caption_at(&drawn, 20., 315.), None);
+        assert_eq!(pressed(20., 315.), Hit::Card("t".into()));
+        // On the caption's text, over the text card: the image card, selected, held, or its
+        // caption typed by a double click.
+        assert_eq!(caption_at(&drawn, 200., middle).as_deref(), Some("p"));
+        assert_eq!(pressed(200., middle), Hit::Card("p".into()));
+        // On its line, past the text card and beside the text: nothing.
+        assert_eq!(pressed(380., middle), Hit::Empty);
+        // On the card itself, or below the line: never the caption.
+        assert_eq!(caption_at(&drawn, 200., 150.), None);
+        assert_eq!(caption_at(&drawn, 200., middle + 20.), None);
+        // Nothing drawn (far off, or while a gesture zooms): no caption anywhere.
+        assert_eq!(caption_at(&[], 200., middle), None);
+        // Two drawn over each other: the one painted last, where it lies.
+        let over = Spot { x: 190., ..text };
+        let both = [("p".to_string(), text), ("q".to_string(), over)];
+        assert_eq!(caption_at(&both, 200., middle).as_deref(), Some("q"));
+        assert_eq!(caption_at(&both, 205., middle).as_deref(), Some("p"));
         // Above the card below its own, as it is drawn.
         assert_eq!(
             with_caption(Hit::Card("t".into()), Some("p".into())),
@@ -7542,6 +7592,23 @@ mod tests {
         let handle = Hit::Handle("p".into(), Corner::BottomLeft);
         assert_eq!(with_caption(handle.clone(), Some("p".into())), handle);
         assert_eq!(with_caption(Hit::Empty, None), Hit::Empty);
+    }
+
+    /// The hover and the press find an edge by the same rule: never under a caption's text, nor
+    /// a card or a handle; on empty space or a group's background.
+    #[test]
+    fn an_edge_is_hovered_where_it_is_pressed_and_never_under_a_caption() {
+        use super::{finds_edges, with_caption};
+        let caption = Some("p".to_string());
+        for below in [Hit::Empty, Hit::Group("g".into()), Hit::Card("t".into())] {
+            let pointed = with_caption(below.clone(), caption.clone());
+            assert!(!finds_edges(&pointed), "{below:?}");
+        }
+        assert!(finds_edges(&with_caption(Hit::Empty, None)));
+        assert!(finds_edges(&with_caption(Hit::Group("g".into()), None)));
+        assert!(!finds_edges(&with_caption(Hit::Card("t".into()), None)));
+        let handle = Hit::Handle("t".into(), Corner::TopLeft);
+        assert!(!finds_edges(&with_caption(handle, caption)));
     }
 
     /// Cards `a` and `b`, an edge between them and one from `b` to `c`, and a group `g` holding

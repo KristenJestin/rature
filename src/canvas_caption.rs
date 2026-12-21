@@ -144,8 +144,9 @@ pub struct Spot {
 }
 
 impl Spot {
-    /// Where the caption of the card at `card` lies, on screen at `zoom`: as wide as the card,
-    /// [`GAP`] below it, `line` high.
+    /// The line the caption of the card at `card` is laid out on, on screen at `zoom`: as wide
+    /// as the card, [`GAP`] below it, `line` high. Its text is centred on it, as wide as the
+    /// text: only that is the caption's to the pointer, the rest of the line what lies below.
     pub fn under(card: Spot, zoom: f32, line: f32) -> Self {
         Self {
             x: card.x,
