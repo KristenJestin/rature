@@ -114,6 +114,8 @@ pub struct Picker {
     list: Listing<Choice>,
     source: Source,
     field: Entity<InputState>,
+    /// What was typed when the results were last asked for.
+    query: String,
     shown: Vec<Choice>,
     selected: usize,
     /// Whether the keys moved the selection since the results were last listed: the recent ones
@@ -153,6 +155,9 @@ impl Picker {
                 &field,
                 window,
                 |this, _, event: &InputEvent, _, cx| match event {
+                    // The field says it changed after an Enter too, its text the same: a file
+                    // waited for is still the one asked.
+                    InputEvent::Change if *this.field.read(cx).value() == *this.query => {}
                     InputEvent::Change => this.refresh(cx),
                     InputEvent::PressEnter { .. } => this.pick(cx),
                     _ => {}
@@ -167,6 +172,7 @@ impl Picker {
             list: Listing::default(),
             source,
             field,
+            query: String::new(),
             shown: Vec::new(),
             selected: 0,
             moved: false,
@@ -394,6 +400,7 @@ impl Picker {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let query = self.field.read(cx).value().to_string();
+        self.query = query.clone();
         self.selected = 0;
         self.moved = false;
         self.picking = false;
