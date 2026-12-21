@@ -1044,13 +1044,13 @@ impl Render for LiveBlock {
         let line_top = self.goal.map(|goal| goal.y);
         let placing = self.pending.is_some();
         let whole = self.whole;
-        let (text, hidden) = (self.text.clone(), self.hidden.clone());
+        let (source, hidden) = (self.text.clone(), self.hidden.clone());
         let link_layout = layout.clone();
         // A plain click places the caret, on a link as anywhere: the hand only with Ctrl held.
         let over = move |position| {
             link_layout
                 .index_for_position(position)
-                .is_ok_and(|shown| over_link(&text, &hidden, shown))
+                .is_ok_and(|shown| over_link(&source, &hidden, shown))
         };
         div()
             .when(!closing, |d| d.key_context("LiveBlock"))
