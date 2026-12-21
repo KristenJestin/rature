@@ -11,8 +11,10 @@ be corrected where it is read. Keyboard first, no webview. It also shows JSON, Y
 and code.
 
 **The [README](README.md) is the reference for behaviour** (features, keys, config, where it
-keeps things, limits); [`docs/releases.md`](docs/releases.md) for versions, CI and releases. This
-file is how to work.
+keeps things, limits); [`docs/releases.md`](docs/releases.md) for versions, CI and releases;
+[`docs/writing.md`](docs/writing.md), the writing guide, for what Rature draws of a note or a
+canvas written for it, each of its examples checked by a test (`src/writing.rs`). This file is
+how to work.
 
 ## Commands
 
@@ -39,7 +41,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 
 | File | What it is |
 |---|---|
-| `main.rs` | The entry: arguments (`--help`, `--version`, `--new`, `canvas`, `FILE --show IDS` with the ids checked on the canvas before anything is handed over), the hand-over to a running window, leaving the terminal, starting the window |
+| `main.rs` | The entry: arguments (`--help`, `--help-writing`, `--version`, `--new`, `canvas`, `FILE --show IDS` with the ids checked on the canvas before anything is handed over), the hand-over to a running window, leaving the terminal, starting the window |
 | `canvas_cli.rs` | `rature canvas`: a canvas read, changed and made from the command line, no window; its arguments, its `--help` (every operation with an example), `read` (nodes, edges and the pen's strokes) with `--ids` and `--summary`; JSON on stdout, an error on stderr ending with its code (`[stale]`), exit 1 (2 for a wrong command line); a regular `.canvas` file only, with the user's rights |
 | `canvas_cli_edit.rs` | `rature canvas edit` and `create`: OPS (a JSON array of operations by id, or stdin) checked before any file is read, then applied all or none on the disk's canvas under its lock, written once through `canvas_board`; an operation for each change the window makes to cards, edges and the pen's strokes (a stroke's points checked and bounded as they come from outside, kept as the window keeps them; ids never taken again, the strokes' key kept by any other change), a group moved carrying the cards inside it, an image card's caption (given only to a file card whose file the window draws as an image, its header read as the window reads it; removed from any file card, and from one given a file that is no image), the outline style of several nodes and edges; a dropped image's size |
 | `instance.rs` | One process per user: a second `rature` hands what it asks for (a file, a new window or note, cards of a canvas to show) to the running one over a socket in the runtime folder, and exits |
@@ -96,6 +98,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `transition.rs` | The move to another file: the page fading in as it rises, the breadcrumb's fade, the tree's highlight sliding; free of GPUI |
 | `icons.rs` | The icons Rature adds to the kit's (Lucide) |
 | `kit.rs` | What Rature adds to the design system until the kit has it: the link colour, a text field's focus ring |
+| `writing.rs` | The writing guide, `docs/writing.md`, built into the binary for `rature --help-writing`; its tests read each example of it (a fenced `markdown example`, `json canvas` or `json ops`, then the line `Shows:`), parse it as Rature does, and find each block, link, embed or card the guide says it shows; and check the bounds, languages and fields it names against the code |
 
 Besides `src/`:
 

@@ -482,6 +482,21 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
     }
 }
 
+/// OPS applied to the canvas whose text is `now`, in `folder`, as `rature canvas edit` applies
+/// them, with no lock and nothing written: the text it would write, and what it would print. The
+/// writing guide's examples of operations are checked with it.
+#[cfg(test)]
+pub(crate) fn replayed(now: &str, ops: &str, folder: &Path) -> Result<(String, Value), Failure> {
+    let mut steps = parse_ops(ops, false)?;
+    let mut images = Images::new(canvas::CardRoot::new(folder));
+    images.look(&steps);
+    size_images(&mut steps, &mut images);
+    let (applied, text) = edit_text(now, "the canvas", None, &steps, &mut images)?;
+    let text = text.unwrap_or_else(|| now.to_owned());
+    let output = applied.output(&text);
+    Ok((text, output))
+}
+
 fn written(canvas: &Canvas, path: &str) -> Result<String, Failure> {
     canvas.write().map_err(|problems| {
         Failure::invalid(format!(

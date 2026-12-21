@@ -207,7 +207,13 @@ rature docs/        # a folder: its tree and its README
 rt notes.md         # the same, shorter
 rature --new        # a blank note (or -n)
 rature --version    # the version, its channel and its commit
+rature --help-writing  # the writing guide
 ```
+
+Writing a note or a canvas for Rature, by hand or as an agent? The writing guide,
+[docs/writing.md](docs/writing.md), says what it draws (Markdown, links and wikilinks, embeds,
+images, a canvas's fields), what it shows as source or leaves out, each with an example;
+`rature --help-writing` prints it.
 
 The window opens and the terminal is given back. Every window runs in one Rature process per
 user: while it runs, another `rature notes.md` opens a new window on that file, unless a window
