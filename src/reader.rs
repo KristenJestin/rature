@@ -34,7 +34,7 @@ use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
-use crate::workspace::{DiscardDraft, ToggleTree};
+use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
 use crate::{drafts, files, format, timing, watch};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
@@ -260,6 +260,12 @@ struct Editing {
 
 /// What a button of the bar does to the reader.
 type Run = fn(&mut Reader, &mut Window, &mut Context<Reader>);
+
+/// The bar's ⚙ button: its tip, and what it asks the window, `Ctrl-,`'s own action, so that it
+/// does what the key does.
+pub(crate) fn settings_button() -> (&'static str, Box<dyn Action>) {
+    ("Settings  Ctrl-,", Box::new(OpenSettings))
+}
 
 pub struct Reader {
     path: Option<PathBuf>,
@@ -2709,6 +2715,14 @@ impl Reader {
                     |this, window, cx| this.search(&Search, window, cx),
                 ))
             })
+            // While the page is open it covers the bar, which comes back as it closes: the
+            // button has no state of its own to show.
+            .child(act(
+                "settings",
+                Icon::Settings,
+                settings_button().0,
+                |_, window, cx| window.dispatch_action(settings_button().1, cx),
+            ))
             .children(right)
     }
 

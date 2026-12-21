@@ -63,12 +63,17 @@ pub fn bind_keys(cx: &mut App) {
         // From anywhere in the window, a field being typed in too; a picker and the open menu
         // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
-        // From anywhere too; again, it leaves the page.
-        KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
+        settings_key(),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
     ]);
+}
+
+/// `Ctrl-,`, from anywhere too; again, it leaves the page. The bar's ⚙ button sends the same
+/// action (`reader::settings_button`).
+fn settings_key() -> KeyBinding {
+    KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
 }
 
 pub struct Workspace {
@@ -924,6 +929,11 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
+    // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
+    use super::{OpenSettings, settings_key};
+    use crate::reader::settings_button;
+    use gpui_kit::Keystroke;
+
     /// This file's code, its tests left out.
     fn code() -> &'static str {
         include_str!("workspace.rs")
@@ -983,5 +993,19 @@ mod tests {
                 "_ if self.launching.is_some() => d,"
             ]
         );
+    }
+
+    #[test]
+    fn the_bars_settings_button_sends_what_ctrl_comma_does() {
+        let key = settings_key();
+        let (tip, sent) = settings_button();
+        assert!(sent.partial_eq(key.action()));
+        assert!(sent.partial_eq(&OpenSettings));
+        assert_eq!(
+            key.match_keystrokes(&[Keystroke::parse("ctrl-,").unwrap()]),
+            Some(false),
+            "Ctrl-, is the whole binding"
+        );
+        assert_eq!(tip, "Settings  Ctrl-,");
     }
 }
