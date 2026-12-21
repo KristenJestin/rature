@@ -17,6 +17,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
+use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
@@ -24,7 +25,9 @@ use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing};
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
-use gpui_design_system::{Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space};
+use gpui_design_system::{
+    Button, Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space,
+};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 
 actions!(
@@ -135,6 +138,9 @@ pub struct Tree {
     actions: Entity<Menu>,
     /// The header's "+": a note, a canvas or a folder made in the folder selected.
     add: Entity<Menu>,
+    /// The window's "Open" menu, with ⚙ beside it, while the header is where they stand
+    /// (`open_menu::place`): the window hands it over, and takes it back for the content's bar.
+    open_menu: Option<AnyView>,
     /// The menu a right click opened: where, and on which row (none: the folder shown).
     context: Option<(Point<Pixels>, Option<Entry>)>,
     naming: Option<Naming>,
@@ -179,6 +185,7 @@ impl Tree {
             watch,
             actions,
             add,
+            open_menu: None,
             context: None,
             naming: None,
         };
@@ -197,6 +204,12 @@ impl Tree {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The window's "Open" menu and ⚙ in the header, or out of it.
+    pub fn set_open_menu(&mut self, menu: Option<AnyView>, cx: &mut Context<Self>) {
+        self.open_menu = menu;
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -1199,6 +1212,15 @@ impl Render for Tree {
                                 }),
                             ),
                     )
+                    .children(self.open_menu.clone())
+                    .when(self.open_menu.is_some(), |d| {
+                        d.child(
+                            Button::icon("tree-settings", Icon::Settings, settings_button().0)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(settings_button().1, cx)
+                                }),
+                        )
+                    })
                     .child(self.add.clone())
                     .child(self.actions.clone()),
             )

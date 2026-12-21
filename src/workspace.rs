@@ -10,7 +10,7 @@ use crate::config::{Config, Side};
 use crate::files::{self, Kind};
 use crate::formats::is_markdown;
 use crate::instance::Ask;
-use crate::open_menu::OpenMenu;
+use crate::open_menu::{self, OpenMenu, Place};
 use crate::picker::{Choice, Picker, PickerEvent, Target};
 use crate::reader::{Jump, Reader, ReaderEvent};
 use crate::settings::{Settings, SettingsEvent};
@@ -70,8 +70,8 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// `Ctrl-,`, from anywhere too; again, it leaves the page. The bar's ⚙ button sends the same
-/// action (`reader::settings_button`).
+/// `Ctrl-,`, from anywhere too; again, it leaves the page. The ⚙ button, in the tree's header or
+/// the content's bar, sends the same action (`reader::settings_button`).
 fn settings_key() -> KeyBinding {
     KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
 }
@@ -99,8 +99,8 @@ pub struct Workspace {
     /// before they are read drops it, which lets the read go.
     launching: Option<Task<()>>,
     toasts: Entity<ToastStack>,
-    /// The bar's "Open" menu, which the reader draws.
-    _open_menu: Entity<OpenMenu>,
+    /// The "Open" menu, one for the window, which the tree's header or the reader's bar draws.
+    open_menu: Entity<OpenMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,7 +162,7 @@ impl Workspace {
             deleting: false,
             launching: None,
             toasts: cx.new(ToastStack::new),
-            _open_menu: open_menu,
+            open_menu,
             _subscriptions: vec![subscription, picked, configured],
         }
     }
@@ -232,7 +232,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// What the start page, or the bar's menu that offers the same, asks.
+    /// What the start page, or the "Open" menu that offers the same, asks.
     fn start_event(&mut self, event: &StartEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             StartEvent::Open(path) => self.open(Some(path.clone()), window, cx),
@@ -406,12 +406,19 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Tells the reader, whose bar holds the button that shows and hides the tree.
+    /// Tells the reader, whose bar holds the button that shows and hides the tree, and the tree,
+    /// whose header holds the "Open" menu and ⚙ while it is shown; the bar holds them otherwise,
+    /// never both in one frame.
     fn tree_changed(&self, cx: &mut Context<Self>) {
         let tree = self
             .tree
             .is_some()
             .then(|| (cx.global::<Config>().tree, self.tree_shown));
+        let in_tree = open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree;
+        if let Some(panel) = &self.tree {
+            let menu = in_tree.then(|| self.open_menu.clone().into());
+            panel.update(cx, |panel, cx| panel.set_open_menu(menu, cx));
+        }
         self.reader
             .update(cx, |reader, cx| reader.set_tree(tree, cx));
     }
@@ -1007,5 +1014,81 @@ mod tests {
             "Ctrl-, is the whole binding"
         );
         assert_eq!(tip, "Settings  Ctrl-,");
+    }
+
+    /// The code of `source`, the lines holding `word`, comments left out, trimmed.
+    fn lines_of(source: &'static str, word: &str) -> Vec<&'static str> {
+        let code = source
+            .split_once("#[cfg(test)]")
+            .map_or(source, |(code, _)| code);
+        code.lines()
+            .filter(|line| line.contains(word) && !line.trim_start().starts_with("//"))
+            .map(str::trim)
+            .collect()
+    }
+
+    #[test]
+    fn one_open_menu_is_handed_to_the_trees_header_or_the_bar_never_both() {
+        // Without a window, a guard on the source (#118). One menu for the window: opened from
+        // the tree's header or from the content's bar, it lists the same entries, and its keys
+        // and its focus are the same (#60).
+        assert_eq!(lines_of(include_str!("workspace.rs"), "OpenMenu::new(").len(), 1);
+        // Where it stands is decided once, from what the reader is told of the tree, and the
+        // tree's header gets it only when the bar does not.
+        let told = between("fn tree_changed(", "\n    }\n");
+        let decided = told
+            .find("open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree")
+            .expect("decided from the reader's tree");
+        let handed = told
+            .find("in_tree.then(|| self.open_menu.clone().into())")
+            .expect("handed to the tree only in its place");
+        assert!(decided < handed);
+        assert!(told.contains("panel.set_open_menu(menu, cx)"));
+        assert!(told.contains("reader.set_tree(tree, cx)"));
+        // Every change of the tree, its side or whether it is shown tells them both.
+        for changed in ["pub fn open(&mut self", "fn toggle_tree(&mut self"] {
+            assert!(between(changed, "\n    }\n").contains("self.tree_changed(cx);"));
+        }
+    }
+
+    #[test]
+    fn the_bar_draws_open_and_the_settings_button_only_when_the_tree_does_not() {
+        let reader = include_str!("reader.rs");
+        let decided = lines_of(reader, "let window_buttons =");
+        assert_eq!(decided.len(), 1);
+        assert!(decided[0].ends_with("place(self.tree.map(|(_, shown)| shown)) == Place::Bar;"));
+        assert_eq!(
+            lines_of(reader, "self.open_menu.clone()"),
+            [".children(self.open_menu.clone().filter(|_| window_buttons))"]
+        );
+        // ⚙ only under the same condition.
+        let bar = &reader[reader.find("fn bar(&self").unwrap()..];
+        let bar = &bar[..bar.find("\n    }\n").unwrap()];
+        let settings = bar.find("settings_button().1").expect("the bar's ⚙");
+        let when = bar[..settings].rfind(".when(").unwrap();
+        assert!(bar[when..settings].starts_with(".when(window_buttons, |d| {"));
+        assert_eq!(bar.matches("settings_button()").count(), 2);
+    }
+
+    #[test]
+    fn the_trees_header_draws_open_and_the_settings_button_while_it_holds_the_menu() {
+        let tree = include_str!("tree.rs");
+        let code = tree.split_once("#[cfg(test)]").unwrap().0;
+        let header = &code[code.find(".id(\"tree-folder\")").unwrap()..];
+        // The header is not the rows' element, which takes the focus: a mouse down on the
+        // button gives it to nothing, as in the bar, and the menu gives the keys back to what
+        // held them (#60).
+        let header = &header[..header.find(".id(\"tree\")").unwrap()];
+        assert!(!header.contains("track_focus("));
+        let menu = header
+            .find(".children(self.open_menu.clone())")
+            .expect("the menu in the header");
+        let gear = header
+            .find(".when(self.open_menu.is_some(), |d| {")
+            .expect("⚙ beside it, under the same condition");
+        let add = header.find(".child(self.add.clone())").unwrap();
+        assert!(menu < gear && gear < add);
+        assert!(header[gear..add].contains("window.dispatch_action(settings_button().1, cx)"));
+        assert_eq!(lines_of(tree, "self.open_menu = "), ["self.open_menu = menu;"]);
     }
 }
