@@ -91,7 +91,10 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
 - The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
   zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
   does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
-  box with its title, then a rectangle. Each file keeps its camera.
+  box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
+  board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
+  100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
+  hidden. A nested group's label never lies over its parent's. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
   Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
@@ -627,8 +630,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   empty space pans), and they are not copied, pasted or duplicated: duplicating comes with
   [#110](https://github.com/KristenJestin/rature/issues/110), the toolbar's button greyed until
   then. `Ctrl-z` undoes the window's own changes, not those written from outside.
-- A canvas embedded in a page is a picture of it: it is not moved, zoomed nor edited there, and
-  its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
+- A canvas embedded in a page is a picture of it, its cards drawn as the board draws them at the
+  same zoom: it is not moved, zoomed nor edited there, and its images take 32 MiB at most. A note embedded among other text, or in a heading or a table's
   cell, is a link to it; in a canvas's card, only an image is embedded. Obsidian's block
   references (`#^id`) show the whole note. A wikilink's name not yet found is not looked for
   again until the page is read again; the folder listed for names holds 50,000 files at most.
