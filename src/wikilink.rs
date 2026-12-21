@@ -3,7 +3,8 @@
 //! before them, `![[file]]`, embed the file in the page. They are found in a paragraph's text
 //! ([`pieces`]), and the file they name is found as Obsidian finds it ([`Finder`]): a path from
 //! the note's folder, then from the vault's root, `.md` added when it is left out; else the
-//! nearest file of that name in the folder shown.
+//! nearest file of that name in the folder shown. One whose real file, symbolic links followed,
+//! is out of the vault is refused ([`Missing::Outside`]).
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -178,21 +179,52 @@ pub fn link_to(path: &Path, anchor: Option<&str>) -> String {
     link
 }
 
+/// What a refused wikilink's address starts with, before its file as written: a scheme, so that
+/// following it opens no file, and the reader says why.
+pub const OUTSIDE: &str = "outside:";
+
+/// The address of a wikilink to `file`, refused.
+pub fn refused(file: &str) -> String {
+    format!("{OUTSIDE}{}", link_to(Path::new(file.trim()), None))
+}
+
+/// Why a wikilink has no file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missing {
+    /// None is found.
+    Nowhere,
+    /// It leads out of what holds the note ([`Finder`]), by its path or through a symbolic link.
+    Outside,
+}
+
+/// What holds a note, which no wikilink nor embed of it leads out of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    Vault,
+    /// Outside a vault, the folder shown, when it holds the note.
+    Shown,
+    /// With neither, the note's folder.
+    Folder,
+}
+
 /// Finds the file a wikilink names, from a note's folder, as Obsidian does: a path from the
 /// note's folder, then from the vault's root ([`canvas::vault_root`]), each as written, then with
 /// `.md` added when it does not end with it; else the file of that name, or ending with that
-/// path, nearest the note in the folder searched. No path leads out of the widest of the note's
-/// folder, the vault and the folder shown: `..` and a leading `/` are read on the path's text.
-/// Looks on disk, and lists the folder searched the first time a name is looked for: call it off
-/// the main thread.
+/// path, nearest the note in the folder searched. None leads out of the vault, or outside one of
+/// the folder shown, or with neither of the note's folder: `..` and a leading `/` are read on the
+/// path's text, then the real file, symbolic links followed, is looked at. Looks on disk, and
+/// lists the folder searched the first time a name is looked for: call it off the main thread.
 pub struct Finder {
     folder: PathBuf,
     root: Option<PathBuf>,
-    /// Where a name is looked for: the folder shown when it holds the note, else the vault's
-    /// root, else the note's folder.
+    /// Where a name is looked for: the folder shown when it holds the note and is in its vault,
+    /// else the vault's root, else the note's folder.
     scope: PathBuf,
-    /// What a path may not lead out of.
-    bound: PathBuf,
+    /// What a path may not lead out of, and which folder it is.
+    top: PathBuf,
+    bound: Bound,
+    /// `top` as the disk names it, symbolic links followed.
+    real: PathBuf,
     /// The files of `scope`, listed once ([`crate::picker::list_files`]), by their name in lower
     /// case.
     names: OnceCell<HashMap<String, Vec<PathBuf>>>,
@@ -209,60 +241,100 @@ impl Finder {
         let folder = clean(folder);
         let root = canvas::vault_root(&folder, top).map(|root| clean(&root));
         let shown = shown.map(clean).filter(|shown| folder.starts_with(shown));
+        let (top, bound) = match (&root, &shown) {
+            (Some(root), _) => (root.clone(), Bound::Vault),
+            (None, Some(shown)) => (shown.clone(), Bound::Shown),
+            (None, None) => (folder.clone(), Bound::Folder),
+        };
         let scope = shown
-            .clone()
-            .or_else(|| root.clone())
-            .unwrap_or_else(|| folder.clone());
-        // All of them hold the note's folder: the widest holds the others.
-        let bound = [Some(folder.clone()), root.clone(), shown]
-            .into_iter()
-            .flatten()
-            .min_by_key(|path| path.components().count())
-            .unwrap_or_else(|| folder.clone());
+            .filter(|shown| shown.starts_with(&top))
+            .unwrap_or_else(|| top.clone());
+        let real = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
         Self {
             folder,
             root,
             scope,
+            top,
             bound,
+            real,
             names: OnceCell::new(),
         }
     }
 
-    /// The file `file`, a wikilink's, names: by its path, else by its name; none when none is
-    /// found.
-    pub fn find(&self, file: &str) -> Option<PathBuf> {
-        self.find_path(file).or_else(|| {
-            let relative = file.trim().trim_start_matches('/');
-            (!relative.is_empty() && !relative.contains('\0'))
-                .then(|| self.by_name(relative))
-                .flatten()
-        })
+    /// The file `file`, a wikilink's, names: by its path, else by its name.
+    pub fn find(&self, file: &str) -> Result<PathBuf, Missing> {
+        match self.find_path(file) {
+            // What its path names is refused: another file of that name is not what it means.
+            Err(Missing::Nowhere) => {}
+            found => return found,
+        }
+        let relative = file.trim().trim_start_matches('/');
+        if relative.is_empty() || relative.contains('\0') {
+            return Err(Missing::Nowhere);
+        }
+        match self.by_name(relative) {
+            Some(path) => self.held(path),
+            None => Err(Missing::Nowhere),
+        }
     }
 
     /// The file `file` names by its path alone, from the note's folder or the vault's root: what
-    /// a canvas's card looks for, which lists no folder for a name.
-    pub fn find_path(&self, file: &str) -> Option<PathBuf> {
+    /// a canvas's card looks for, which lists no folder for a name. The first there decides.
+    pub fn find_path(&self, file: &str) -> Result<PathBuf, Missing> {
         let file = file.trim();
-        if file.is_empty() || file.contains('\0') {
-            return None;
-        }
         // A path in the vault, never from the disk's root.
         let relative = file.trim_start_matches('/');
-        if relative.is_empty() {
-            return None;
+        if relative.is_empty() || relative.contains('\0') {
+            return Err(Missing::Nowhere);
         }
         let plain = !relative.to_lowercase().ends_with(".md");
         let bases = std::iter::once(&self.folder).chain(self.root.as_ref());
+        let mut missing = Missing::Outside;
         for base in bases {
             let path = canvas::resolve(base, relative);
             let md = plain.then(|| with_md(&path));
             for path in std::iter::once(path).chain(md) {
-                if path.starts_with(&self.bound) && is_file(&path) {
-                    return Some(path);
+                // Out by its text: not even looked for.
+                if !path.starts_with(&self.top) {
+                    continue;
                 }
+                if is_file(&path) {
+                    return self.held(path);
+                }
+                missing = Missing::Nowhere;
             }
         }
-        None
+        Err(missing)
+    }
+
+    /// `path`, unless its real file is out of what holds the note.
+    fn held(&self, path: PathBuf) -> Result<PathBuf, Missing> {
+        match self.holds(&path) {
+            true => Ok(path),
+            false => Err(Missing::Outside),
+        }
+    }
+
+    /// Whether the real file at `path`, symbolic links followed, is in what holds the note.
+    fn holds(&self, path: &Path) -> bool {
+        std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&self.real))
+    }
+
+    /// Whether the file at `path`, there, may be shown from an image's address (`![](path)`):
+    /// not out of the vault, or of the folder shown. With neither, nothing says what holds the
+    /// note, and an address may lead beside its folder (`../images/sky.png`).
+    pub fn shows(&self, path: &Path) -> bool {
+        self.bound == Bound::Folder || self.holds(path)
+    }
+
+    /// Why a file out of what holds the note is not shown.
+    pub fn why_outside(&self) -> String {
+        let bound = match self.bound {
+            Bound::Vault => "the vault",
+            Bound::Shown => "the folder shown",
+            Bound::Folder => "the note's folder",
+        };
+        format!("Not shown: it is outside {bound}.")
     }
 
     /// The file of the folder searched whose path ends with `relative`, `.md` optional, in any
@@ -465,35 +537,66 @@ mod tests {
         }
         let finder = Finder::within(&notes, Some(&vault), &top);
         // From the note's folder, `.md` optional, another extension as written.
-        assert_eq!(finder.find("beside"), Some(notes.join("beside.md")));
-        assert_eq!(finder.find("beside.md"), Some(notes.join("beside.md")));
-        assert_eq!(
-            finder.find("board.canvas"),
-            Some(notes.join("board.canvas"))
-        );
+        assert_eq!(finder.find("beside"), Ok(notes.join("beside.md")));
+        assert_eq!(finder.find("beside.md"), Ok(notes.join("beside.md")));
+        assert_eq!(finder.find("board.canvas"), Ok(notes.join("board.canvas")));
         // From the vault's root; a dot in the name is not an extension.
-        assert_eq!(finder.find("plans/root"), Some(vault.join("plans/root.md")));
-        assert_eq!(
-            finder.find("/plans/root"),
-            Some(vault.join("plans/root.md"))
-        );
-        assert_eq!(finder.find("plans/v1.2"), Some(vault.join("plans/v1.2.md")));
+        assert_eq!(finder.find("plans/root"), Ok(vault.join("plans/root.md")));
+        assert_eq!(finder.find("/plans/root"), Ok(vault.join("plans/root.md")));
+        assert_eq!(finder.find("plans/v1.2"), Ok(vault.join("plans/v1.2.md")));
         // By name, the nearest; by the end of its path; in any case.
-        assert_eq!(finder.find("named"), Some(notes.join("sub/named.md")));
+        assert_eq!(finder.find("named"), Ok(notes.join("sub/named.md")));
         assert_eq!(
             finder.find("deep/named"),
-            Some(vault.join("far/deep/named.md"))
+            Ok(vault.join("far/deep/named.md"))
         );
-        assert_eq!(finder.find("ROOT"), Some(vault.join("plans/root.md")));
-        assert_eq!(finder.find("twice"), Some(notes.join("twice.md")));
-        // Not found: none.
-        assert_eq!(finder.find("nowhere"), None);
-        assert_eq!(finder.find("plans"), None, "a folder is no note");
+        assert_eq!(finder.find("ROOT"), Ok(vault.join("plans/root.md")));
+        assert_eq!(finder.find("twice"), Ok(notes.join("twice.md")));
+        // Not found; a folder is no note.
+        assert_eq!(finder.find("nowhere"), Err(Missing::Nowhere));
+        assert_eq!(finder.find("plans"), Err(Missing::Nowhere));
         // Nothing out of the vault, by `..` or from the disk's root.
         write(&top.join("outside.md"));
-        assert_eq!(finder.find("../../outside"), None);
-        assert_eq!(finder.find("../outside"), None);
-        assert_eq!(finder.find("/etc/hostname"), None);
+        assert_eq!(finder.find("../../outside"), Err(Missing::Outside));
+        assert_eq!(finder.find("../outside"), Err(Missing::Nowhere));
+        assert_eq!(finder.find("/etc/hostname"), Err(Missing::Nowhere));
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_symbolic_link_out_of_the_vault_is_refused_and_one_inside_it_followed() {
+        use std::os::unix::fs::symlink;
+        let top = scratch("links");
+        let vault = top.join("v");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        write(&vault.join("plans/root.md"));
+        write(&vault.join("far/leak.md"));
+        write(&top.join("private/secret.md"));
+        symlink(top.join("private/secret.md"), vault.join("leak.md")).unwrap();
+        symlink(top.join("private"), vault.join("away")).unwrap();
+        symlink(vault.join("plans/root.md"), vault.join("alias.md")).unwrap();
+        symlink(vault.join("plans"), vault.join("near")).unwrap();
+        // The folder shown, wider than the vault, lets nothing more out of it.
+        for shown in [None, Some(vault.as_path()), Some(top.as_path())] {
+            let finder = Finder::within(&vault, shown, &top);
+            // Refused, whatever other file has that name.
+            assert_eq!(finder.find("leak"), Err(Missing::Outside));
+            assert_eq!(finder.find_path("leak.md"), Err(Missing::Outside));
+            assert_eq!(finder.find("away/secret"), Err(Missing::Outside));
+            assert_eq!(finder.find("secret"), Err(Missing::Nowhere));
+            assert!(!finder.shows(&vault.join("leak.md")));
+            assert!(finder.why_outside().contains("outside the vault"));
+            // Found by the link's own path.
+            assert_eq!(finder.find("alias"), Ok(vault.join("alias.md")));
+            assert_eq!(finder.find("near/root"), Ok(vault.join("near/root.md")));
+            assert!(finder.shows(&vault.join("near/root.md")));
+        }
+        // A vault opened through a link to it holds its files.
+        symlink(&vault, top.join("opened")).unwrap();
+        let opened = top.join("opened");
+        let finder = Finder::within(&opened, None, &top);
+        assert_eq!(finder.find("alias"), Ok(opened.join("alias.md")));
+        assert_eq!(finder.find("leak"), Err(Missing::Outside));
         std::fs::remove_dir_all(top).unwrap();
     }
 
@@ -505,19 +608,29 @@ mod tests {
         write(&notes.join("a.md"));
         write(&shown.join("specs/plan.md"));
         let finder = Finder::within(&notes, Some(&shown), &top);
-        assert_eq!(finder.find("plan"), Some(shown.join("specs/plan.md")));
+        assert_eq!(finder.find("plan"), Ok(shown.join("specs/plan.md")));
         // A path up from the note, inside the folder shown.
         assert_eq!(
             finder.find("../../specs/plan"),
-            Some(shown.join("specs/plan.md"))
+            Ok(shown.join("specs/plan.md"))
         );
+        // Nor out of it through a symbolic link.
+        write(&top.join("outside.md"));
+        std::os::unix::fs::symlink(top.join("outside.md"), notes.join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(shown.join("specs"), notes.join("near")).unwrap();
+        assert_eq!(finder.find("leak"), Err(Missing::Outside));
+        assert_eq!(finder.find("near/plan"), Ok(notes.join("near/plan.md")));
+        assert!(finder.why_outside().contains("outside the folder shown"));
         // Without the folder shown, only the note's own folder.
         let alone = Finder::within(&notes, None, &top);
-        assert_eq!(alone.find("plan"), None);
-        assert_eq!(alone.find("a"), Some(notes.join("a.md")));
+        assert_eq!(alone.find("plan"), Err(Missing::Nowhere));
+        assert_eq!(alone.find("a"), Ok(notes.join("a.md")));
+        assert_eq!(alone.find("leak"), Err(Missing::Outside));
+        // But an image's address may lead beside it: nothing says what holds the note.
+        assert!(alone.shows(&shown.join("specs/plan.md")));
         // A folder shown that does not hold the note is not searched.
         let other = Finder::within(&notes, Some(&top.join("other")), &top);
-        assert_eq!(other.find("plan"), None);
+        assert_eq!(other.find("plan"), Err(Missing::Nowhere));
         std::fs::remove_dir_all(top).unwrap();
     }
 }

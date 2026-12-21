@@ -4,7 +4,9 @@
 //! [`formats::LARGEST`] bytes, never a pipe or a device; an image checked as a page's images are
 //! (#57), the canvas's own images bounded once it is drawn (#65). A page's embeds are bounded all
 //! together ([`MOST_FILES`], [`MOST_BYTES`], [`MOST_BOARDS`]); one embedded inside another no
-//! deeper than [`MOST_DEPTH`], and never one that holds it. What is not shown says why.
+//! deeper than [`MOST_DEPTH`], and never one that holds it. One whose real file, symbolic links
+//! followed, is out of the vault is refused before it comes here ([`crate::wikilink::Finder`]).
+//! What is not shown says why.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

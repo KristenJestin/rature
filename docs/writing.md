@@ -282,11 +282,14 @@ How its file is found, as Obsidian finds it:
    vault's root is the nearest folder up the note's path, links not followed, that holds a
    `.obsidian` folder of yours;
 2. else by its name, or the end of its path (`[[seeds/tomato]]`), in any case: the file nearest
-   the note in the folder shown beside it (the tree's, when it holds the note; else the vault;
-   else the note's folder), what `.gitignore` hides left out, 50,000 files at most.
+   the note in the folder shown beside it (the tree's, when it holds the note and is inside its
+   vault; else the vault; else the note's folder), what `.gitignore` hides left out, 50,000 files
+   at most.
 
-No path leads out of the widest of the note's folder, the vault and the folder shown. A name not
-found is not looked for again until the page is read again.
+None leads out of the vault; without a vault, out of the folder shown; with neither, out of the
+note's folder. What counts is the real file, symbolic links followed: a link in the vault to a
+file outside it is refused, its wikilink in red and opening nothing; a link to a file inside it is
+followed. A name not found is not looked for again until the page is read again.
 
 Wikilinks are read in paragraphs, headings, list items and table cells; not in code, nor in the
 text of a Markdown link. Marks inside one break it:
@@ -325,8 +328,9 @@ Shows: embedded note `plan > Raised beds`; in `plan > Raised beds`: paragraph `F
   opens it.
 - `![[image.png]]` is the image, as `![](image.png)` is (below). A size after `|` (`|300`,
   `|300x200`) is not followed; other text there is its alternative text.
-- Its file is found as a wikilink's is. One not found, or that cannot be shown, shows its name in
-  red and why.
+- Its file is found as a wikilink's is, and refused as a wikilink's is when its real place is
+  outside the vault. One not found, refused, or that cannot be shown, shows its name in red and
+  why.
 - A note embedded embeds in turn, 3 deep at most, and never the note that holds it. A page embeds
   32 notes and canvases at most, 10 MiB of them, and 8 canvases. A file it embeds, changed on
   disk, changes in the page.
@@ -362,6 +366,9 @@ Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among te
 - An image alone in its paragraph is drawn centred, as wide as the column at most; among text,
   on its own line in its paragraph. In a heading or a table's cell, its alternative text in
   brackets stands for it, a link to the image.
+- An image whose real file, symbolic links followed, is outside the vault, or without one outside
+  the folder shown, is refused, and says why; so is a lone `![](board.canvas)`. In a note opened
+  with neither, or in a canvas's card outside a vault, the address may lead anywhere.
 - Rature never fetches an image from the web: it shows its alternative text and address, as it
   does for a file that is not there.
 - An image is drawn by what its file holds, not by its name: PNG, JPEG, GIF, WebP, BMP, TIFF,

@@ -245,10 +245,12 @@ A large board:
   heading, and show in red when nothing is found. The file is looked for as Obsidian does: a path
   from the note's folder, then from the vault's root (the nearest folder up holding a
   `.obsidian`), each as written and then with `.md` added; else, in any case, the file of that
-  name, or whose path ends with it, nearest the note in the folder shown (the tree's; else the
-  vault, else the note's folder), what `.gitignore` hides left out. No path leads out of the
-  vault, the folder shown or the note's folder. `#^block` opens the note at its top. In a
-  canvas's card, a wikilink's file is looked for by its path only.
+  name, or whose path ends with it, nearest the note in the folder shown (the tree's, inside the
+  vault; else the vault, else the note's folder), what `.gitignore` hides left out. None leads
+  out of the vault, or without one out of the folder shown (with neither, the note's folder): a
+  file whose real place, symbolic links followed, is outside is refused, its wikilink in red and
+  opening nothing. A symbolic link to a file inside is followed. `#^block` opens the note at its
+  top. In a canvas's card, a wikilink's file is looked for by its path only.
 - A paragraph that is only `![[file]]` shows the file in the page, read only: `![[note]]` (or
   `![[note#Heading]]`, cut to that heading) its text in a frame; `![[board.canvas]]`, and a lone
   `![](board.canvas)`, the canvas drawn as its board draws it, framed whole to the page's width
@@ -256,7 +258,10 @@ A large board:
   the image, as `![](image.png)`. A file changed on disk changes in the page. A note embedded
   embeds in turn, three deep at most; a page embeds 32 notes and canvases, 10 MB of them and 8
   canvases at most, the images it embeds held within its own images' room. One not found, refused, too deep, or
-  holding the note that embeds it shows in red, with why. Among other text, `![[image.png]]`
+  holding the note that embeds it shows in red, with why. So does one outside the vault, or
+  without one outside the folder shown, as for a wikilink, and an image `![](image.png)` too; but
+  in a note opened with neither, or a canvas's card outside a vault, an image's address may lead
+  anywhere. Among other text, `![[image.png]]`
   is an image and any other embed a link. A block being edited shows its Markdown as written.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
