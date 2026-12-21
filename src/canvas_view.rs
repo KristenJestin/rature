@@ -34,8 +34,12 @@
 //! dragged from the tree, makes a file card where it was dropped, as wide as
 //! [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any other file dragged from
 //! the tree, a file card of Obsidian's size.
+//!
+//! An image card's caption ([`crate::canvas_caption`]) is drawn under it, close up, in the card's
+//! ink; `Enter` on the image card selected alone, or a double click on its caption, types it in a
+//! [`LiveBlock`] of one line, which `Enter` ends. Typed blank, it is removed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,6 +58,7 @@ use futures::{SinkExt as _, StreamExt as _};
 
 use crate::canvas::{self as model, Canvas, Color, Edge, End, Node, NodeKind, Problem, Rect};
 use crate::canvas_board::{self, Board, Saved, Written};
+use crate::canvas_caption::{self, Spot};
 use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_files::{self, Picture, Preview};
@@ -522,6 +527,8 @@ pub struct Card {
     /// A group's background image, found from the canvas's [`model::CardRoot`], drawn to cover
     /// it: with `backgroundStyle` `cover` or none; `ratio` and `repeat` are not drawn yet.
     pub background: Option<PathBuf>,
+    /// The line a file card's caption draws under its image ([`canvas_caption::shown`]).
+    pub caption: Option<String>,
 }
 
 /// A canvas file, read off the main thread and ready to draw.
@@ -783,6 +790,10 @@ fn card(
         }
         _ => None,
     };
+    let caption = match &kind {
+        CardKind::File(_) => node.caption().and_then(canvas_caption::shown),
+        _ => None,
+    };
     Some(Card {
         index,
         id: node.id().unwrap_or_default().to_string(),
@@ -792,6 +803,7 @@ fn card(
         kind,
         title,
         background,
+        caption,
     })
 }
 
@@ -893,6 +905,8 @@ pub struct CanvasView {
     sketches: Sketches,
     /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
     labels: Labels,
+    /// Where the caption typed in was last drawn, in the window.
+    caption_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// What changed since the canvas was last read, and the cards rising into place.
     changes: OnBoard,
     /// The files the file cards show.
@@ -1235,11 +1249,22 @@ struct Edits {
     typing: Option<Typing>,
 }
 
-/// A text card whose Markdown is typed whole, where it is read.
+/// What is typed in a field, where it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typed {
+    /// A text card's Markdown, whole.
+    Text,
+    /// An edge's label.
+    Label,
+    /// An image card's caption.
+    Caption,
+}
+
+/// A text card whose Markdown is typed whole, an edge's label or an image card's caption.
 struct Typing {
     /// The card's id, or the edge's when its label is typed.
     id: String,
-    label: bool,
+    what: Typed,
     field: Entity<LiveBlock>,
     /// How many actions undo held before: those done since are one once it ends.
     mark: usize,
@@ -1333,6 +1358,7 @@ impl CanvasView {
             style: Style::Clean,
             sketches: Rc::default(),
             labels: Rc::default(),
+            caption_drawn: Rc::default(),
             changes: OnBoard::new(cx.background_executor().now()),
             files: Files::default(),
             free: false,
@@ -2685,14 +2711,18 @@ impl CanvasView {
     }
 
     /// The cards where the canvas being edited has them (the file's, before any edit), those it
-    /// no longer has left out; the cards held where the pointer has them.
+    /// no longer has left out, with their captions; the cards held where the pointer has them.
     fn show_board(&mut self) {
         let disk = self.file.canvas.clone();
         let canvas = self.edits.board.as_ref().map_or(&*disk, Board::canvas);
         let mut areas: HashMap<&str, Area> = HashMap::new();
+        let mut captions: HashMap<&str, &str> = HashMap::new();
         for node in canvas.nodes() {
             if let (Some(id), Some(area)) = (node.id(), node.rect().and_then(board_area)) {
                 areas.entry(id).or_insert(area);
+            }
+            if let (Some(id), Some(caption)) = (node.id(), node.caption()) {
+                captions.entry(id).or_insert(caption);
             }
         }
         let changes: Vec<(usize, Option<Area>)> = self
@@ -2722,6 +2752,24 @@ impl CanvasView {
                 index += 1;
                 !gone.contains(&(index - 1))
             });
+        }
+        let captioned: Vec<(usize, Option<String>)> = self
+            .file
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| !card.id.is_empty() && matches!(card.kind, CardKind::File(_)))
+            .filter_map(|(index, card)| {
+                let caption = captions.get(card.id.as_str()).copied();
+                let now = caption.and_then(canvas_caption::shown);
+                (now != card.caption).then_some((index, now))
+            })
+            .collect();
+        if !captioned.is_empty() {
+            let file = Arc::make_mut(&mut self.file);
+            for (index, caption) in captioned {
+                file.cards[index].caption = caption;
+            }
         }
         self.show_held();
         self.keep_glides();
@@ -3021,19 +3069,28 @@ impl CanvasView {
         let label = self.label_line(camera, cx);
         let hit = hit(&self.file.cards, camera, label, self.edits.alone(), x, y);
         if let Some(typing) = &self.edits.typing {
-            let inside = if typing.label {
-                self.label_bounds(&typing.id)
-                    .is_some_and(|at| at.contains(&event.position))
-            } else {
-                hit == Hit::Card(typing.id.clone())
+            let inside = match typing.what {
+                Typed::Label => self
+                    .label_bounds(&typing.id)
+                    .is_some_and(|at| at.contains(&event.position)),
+                Typed::Caption => {
+                    (self.caption_drawn.get()).is_some_and(|at| at.contains(&event.position))
+                }
+                Typed::Text => hit == Hit::Card(typing.id.clone()),
             };
             if inside {
                 return true;
             }
             self.stop_typing(cx);
         }
-        // A file or link card opens, rather than being typed in or selected.
         let double = event.click_count == 2 && !event.modifiers.modified();
+        // A caption lies above the cards: its own, typed, rather than one below it opened.
+        if double && let Some(id) = self.caption_under(camera, x, y, cx) {
+            self.type_caption(id, Caret::At(event.position), window, cx);
+            window.prevent_default();
+            return true;
+        }
+        // A file or link card opens, rather than being typed in or selected.
         let control = event.click_count == 1
             && event.modifiers.secondary()
             && !event.modifiers.shift
@@ -3076,8 +3133,13 @@ impl CanvasView {
             .any(|card| card.id == id && matches!(card.kind, CardKind::Text(_)))
     }
 
-    /// Enter: the label of the edge selected, or the text card selected alone, is typed in, the
-    /// caret at its end.
+    /// Whether `card` is a file card that shows its image: the one a caption is drawn under.
+    fn shows_image(&self, card: &Card) -> bool {
+        !self.broken(card) && self.is_image(card)
+    }
+
+    /// Enter: the label of the edge selected, the text card selected alone, or the caption of the
+    /// image card selected alone, is typed in, the caret at its end.
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edits.held.is_some() || self.typing() {
             return;
@@ -3091,6 +3153,8 @@ impl CanvasView {
         };
         if self.is_text(&id) {
             self.type_in(id, Caret::End, window, cx);
+        } else if (self.file.cards.iter()).any(|card| card.id == id && self.shows_image(card)) {
+            self.type_caption(id, Caret::End, window, cx);
         }
     }
 
@@ -3104,7 +3168,7 @@ impl CanvasView {
             return;
         };
         let (text, mark) = (text.to_string(), board.actions());
-        self.start_typing(id, text, caret, false, mark, window, cx);
+        self.start_typing(id, text, caret, Typed::Text, mark, window, cx);
     }
 
     /// The label of the edge `id` typed in, as the canvas being edited has it: empty when it has
@@ -3127,7 +3191,30 @@ impl CanvasView {
             edge.label().unwrap_or_default().to_string(),
             board.actions(),
         );
-        self.start_typing(id, text, caret, true, mark, window, cx);
+        self.start_typing(id, text, caret, Typed::Label, mark, window, cx);
+    }
+
+    /// The caption of the image card `id` typed in, as the canvas being edited has it: empty when
+    /// it has none, the caption made by the first key.
+    fn type_caption(
+        &mut self,
+        id: String,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_board(cx);
+        let Some(board) = &self.edits.board else {
+            return;
+        };
+        let Some(node) = board.canvas().node(&id) else {
+            return;
+        };
+        let (text, mark) = (
+            node.caption().unwrap_or_default().to_string(),
+            board.actions(),
+        );
+        self.start_typing(id, text, caret, Typed::Caption, mark, window, cx);
     }
 
     /// A text card made at the canvas's point (`x`, `y`), empty, and typed in: written once the
@@ -3145,17 +3232,25 @@ impl CanvasView {
         }
         self.show_texts(cx);
         self.save_later(TYPING_REST, cx);
-        self.start_typing(id, String::new(), Caret::Start, false, mark, window, cx);
+        self.start_typing(
+            id,
+            String::new(),
+            Caret::Start,
+            Typed::Text,
+            mark,
+            window,
+            cx,
+        );
     }
 
-    /// The text of the card `id`, or the label of the edge `id`, typed in a field.
+    /// The text or the caption of the card `id`, or the label of the edge `id`, typed in a field.
     #[allow(clippy::too_many_arguments)]
     fn start_typing(
         &mut self,
         id: String,
         text: String,
         caret: Caret,
-        label: bool,
+        what: Typed,
         mark: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3173,7 +3268,13 @@ impl CanvasView {
             .unwrap_or_default();
         let links = Rc::new(Links::new(folder.to_path_buf(), anchors));
         let shown = text.clone();
-        let field = cx.new(|cx| LiveBlock::new(text, caret, links, window, cx));
+        let field = cx.new(|cx| {
+            let field = LiveBlock::new(text, caret, links, window, cx);
+            match what {
+                Typed::Caption => field.single_line(),
+                Typed::Text | Typed::Label => field,
+            }
+        });
         let events = cx.subscribe_in(
             &field,
             window,
@@ -3181,10 +3282,11 @@ impl CanvasView {
                 LiveEvent::Change => this.typed(cx),
                 LiveEvent::Blur => this.stop_typing(cx),
                 LiveEvent::Follow(link) => this.follow(link, window, cx),
+                // Enter in a caption's field, the one of a single line: it is done.
+                LiveEvent::Break(_) => this.stop_typing(cx),
                 // Typed whole: nothing past its edges, no line of an owner to break or join, no
                 // note around it (Ctrl-a selects the card's text).
                 LiveEvent::Leave(_)
-                | LiveEvent::Break(_)
                 | LiveEvent::Join
                 | LiveEvent::SelectNote
                 | LiveEvent::Note(_)
@@ -3194,7 +3296,7 @@ impl CanvasView {
         let before = window.focused(cx);
         let focus = field.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
-        if label {
+        if what == Typed::Label {
             self.edits.selected.clear();
             self.edits.edge = Some(id.clone());
         } else {
@@ -3203,7 +3305,7 @@ impl CanvasView {
         }
         self.edits.typing = Some(Typing {
             id,
-            label,
+            what,
             field,
             mark,
             shown,
@@ -3222,19 +3324,25 @@ impl CanvasView {
             return;
         };
         let (id, text) = (typing.id.clone(), typing.field.read(cx).value().to_string());
-        let (label, shown) = (typing.label, typing.shown.clone());
+        let (what, shown) = (typing.what, typing.shown.clone());
         let make = |canvas: &Canvas| {
-            let (ops, now) = match label {
-                true => (
+            let (ops, now) = match what {
+                Typed::Label => (
                     labelling(canvas, &id, &text),
                     find_edge(canvas, &id).and_then(Edge::label),
                 ),
-                false => (
+                Typed::Caption => (
+                    canvas_caption::set(canvas, &id, &text)
+                        .into_iter()
+                        .collect(),
+                    canvas.node(&id).and_then(Node::caption),
+                ),
+                Typed::Text => (
                     typing_ops(canvas, &id, &text),
                     canvas.node(&id).and_then(Node::text),
                 ),
             };
-            rebased(ops, now.unwrap_or_default(), &shown, label)
+            rebased(ops, now.unwrap_or_default(), &shown, what)
         };
         let done = self.edit(make, cx);
         if let Some(typing) = &mut self.edits.typing {
@@ -3300,17 +3408,22 @@ impl CanvasView {
         let (Some(typing), Some(board)) = (&self.edits.typing, &self.edits.board) else {
             return;
         };
-        let (text, waits) = if typing.label {
-            let edge = find_edge(board.canvas(), &typing.id);
-            (
-                edge.map(|edge| edge.label().unwrap_or_default()),
-                label_waits(board.pending(), &typing.id),
-            )
-        } else {
-            (
+        let (text, waits) = match typing.what {
+            Typed::Label => {
+                let edge = find_edge(board.canvas(), &typing.id);
+                (
+                    edge.map(|edge| edge.label().unwrap_or_default()),
+                    label_waits(board.pending(), &typing.id),
+                )
+            }
+            Typed::Caption => (
+                (board.canvas().node(&typing.id)).map(|node| node.caption().unwrap_or_default()),
+                caption_waits(board.pending(), &typing.id),
+            ),
+            Typed::Text => (
                 board.canvas().node(&typing.id).and_then(Node::text),
                 text_waits(board.pending(), &typing.id),
-            )
+            ),
         };
         let field = typing.field.clone();
         match text.map(str::to_string) {
@@ -3340,7 +3453,7 @@ impl CanvasView {
             .edits
             .typing
             .as_ref()
-            .filter(|typing| !typing.label)
+            .filter(|typing| typing.what == Typed::Text)
             .map(|typing| typing.id.as_str());
         let (mut added, mut read) = (Vec::new(), Vec::new());
         let root = self.file.root.clone();
@@ -3443,13 +3556,13 @@ impl CanvasView {
         self.edits
             .typing
             .as_ref()
-            .is_some_and(|typing| !typing.label && typing.id == card.id)
+            .is_some_and(|typing| typing.what == Typed::Text && typing.id == card.id)
     }
 
     /// A text card's body: its Markdown read, or the field it is typed in.
     fn card_text(&self, ctx: &Ctx<Self>, card: &Card, doc: &Arc<Document>, body: Div) -> Div {
         match &self.edits.typing {
-            Some(typing) if !typing.label && typing.id == card.id => body
+            Some(typing) if typing.what == Typed::Text && typing.id == card.id => body
                 .key_context("CanvasCard")
                 .on_action(
                     ctx.cx
@@ -3482,7 +3595,7 @@ impl CanvasView {
         config: &Config,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let typing = self.edits.typing.as_ref().filter(|typing| !typing.label)?;
+        let typing = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Text)?;
         if detail == Detail::Full {
             return None;
         }
@@ -3491,6 +3604,111 @@ impl CanvasView {
         let ctx = Ctx::new(p, config, zoom, &self.drawn, None, cx);
         Some(self.full_card(&ctx, card, camera, p))
     }
+
+    /// How large a caption's text is on screen, and how high its line, at the board's text
+    /// size `font`.
+    fn caption_size(camera: Camera, font: f32) -> (f32, f32) {
+        let size = font * camera.text_zoom(font) * canvas_caption::SIZE;
+        (size, size * 1.4)
+    }
+
+    /// The image card whose caption is drawn at the board's point (`x`, `y`): the topmost, as
+    /// they are drawn. Captions are drawn close up only.
+    fn caption_under(&self, camera: Camera, x: f32, y: f32, cx: &App) -> Option<String> {
+        if Detail::at(camera.zoom, self.gesturing) != Detail::Full {
+            return None;
+        }
+        let (_, line) = Self::caption_size(camera, cx.global::<Config>().font_size);
+        self.file
+            .cards
+            .iter()
+            .rev()
+            .filter(|card| !card.id.is_empty() && card.caption.is_some())
+            .filter(|card| self.shows_image(card))
+            .find(|card| {
+                caption_spot(camera.on_screen(card.area), camera.zoom, line).contains(x, y)
+            })
+            .map(|card| card.id.clone())
+    }
+
+    /// The captions under the image cards `shown`, at the full detail only, in their cards' ink,
+    /// cut by GPUI at their width; the one typed in at every detail, as its field.
+    fn captions(
+        &self,
+        shown: &[&Card],
+        camera: Camera,
+        detail: Detail,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.caption_drawn.set(None);
+        let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Caption);
+        let (size, line) = Self::caption_size(camera, cx.global::<Config>().font_size);
+        let mut out = Vec::new();
+        for card in shown {
+            let field = typed.filter(|typing| typing.id == card.id);
+            if field.is_none() && (detail != Detail::Full || card.caption.is_none()) {
+                continue;
+            }
+            if !self.shows_image(card) {
+                continue;
+            }
+            let (area, opacity) = self.changes.risen(&card.id, camera.on_screen(card.area));
+            let at = caption_spot(area, camera.zoom, line);
+            let ink = card.tint.map_or(p.mute, |t| tint(p, t));
+            let place = div()
+                .absolute()
+                .left(px(at.x))
+                .top(px(at.y))
+                .w(px(at.width))
+                .text_size(px(size))
+                .line_height(px(line))
+                .text_color(ink)
+                .text_center();
+            let element = match field {
+                Some(typing) => {
+                    let drawn = self.caption_drawn.clone();
+                    // Laid out from its left, as a label's field: its caret is placed so.
+                    place
+                        .min_h(px(line))
+                        .text_left()
+                        .key_context("CanvasCard")
+                        .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
+                        .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+                        .child(typing.field.clone())
+                        .child(
+                            canvas(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                        .into_any_element()
+                }
+                None => place
+                    .h(px(line))
+                    .opacity(opacity)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(card.caption.clone().unwrap_or_default())
+                    .into_any_element(),
+            };
+            out.push(element);
+        }
+        out
+    }
+}
+
+/// Where the caption of a card at `area` on screen is drawn, `line` high, at `zoom`.
+fn caption_spot(area: Area, zoom: f32, line: f32) -> Spot {
+    let card = Spot {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    };
+    Spot::under(card, zoom, line)
 }
 
 /// A new text card, empty, at its default size, its middle at the canvas's point (`x`, `y`):
@@ -3515,14 +3733,16 @@ fn typing_ops(canvas: &Canvas, id: &str, text: &str) -> Vec<Op> {
 /// before the keys: from `shown` when the two differ. A write's conflict left the disk's text
 /// in the canvas while what was typed waited; what is typed next, replayed on it, must not
 /// take it over unsaid.
-fn rebased(mut ops: Vec<Op>, now: &str, shown: &str, label: bool) -> Vec<Op> {
+fn rebased(mut ops: Vec<Op>, now: &str, shown: &str, what: Typed) -> Vec<Op> {
     if now == shown {
         return ops;
     }
-    // As `labelling` gives a label: none when it says nothing.
-    let base = match label {
-        true => (!shown.trim().is_empty()).then(|| shown.into()),
-        false => Some(shown.into()),
+    // As `labelling` gives a label, and `canvas_caption::set` a caption: none when it says
+    // nothing.
+    let base = match what {
+        Typed::Label => (!shown.trim().is_empty()).then(|| shown.into()),
+        Typed::Caption => canvas_caption::stored(shown).map(Into::into),
+        Typed::Text => Some(shown.into()),
     };
     for op in &mut ops {
         if let Op::Set { fields, .. } = op {
@@ -3542,6 +3762,11 @@ fn text_waits(pending: &[Op], id: &str) -> bool {
 /// Whether a label typed for the edge `id` waits in `pending` to be written.
 fn label_waits(pending: &[Op], id: &str) -> bool {
     field_waits(pending, Target::Edge, id, "label")
+}
+
+/// Whether a caption typed for the card `id` waits in `pending` to be written.
+fn caption_waits(pending: &[Op], id: &str) -> bool {
+    field_waits(pending, Target::Node, id, canvas_caption::FIELD)
 }
 
 fn field_waits(pending: &[Op], target: Target, id: &str, key: &str) -> bool {
@@ -4409,7 +4634,7 @@ impl CanvasView {
             .collect();
         self.labels.borrow_mut().clear();
         // The label typed is drawn at every detail, the others at the full one only.
-        let typed = self.edits.typing.as_ref().filter(|typing| typing.label);
+        let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Label);
         let size = px(camera.text_zoom(font_size) * font_size);
         let labels: Vec<AnyElement> = shown
             .iter()
@@ -5003,7 +5228,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let id = self.edits.edge.clone()?;
-        let typing_label = self.edits.typing.as_ref().is_some_and(|t| t.label);
+        let typing_label = (self.edits.typing.as_ref()).is_some_and(|t| t.what == Typed::Label);
         if self.edits.held.is_some() || typing_label {
             return None;
         }
@@ -5949,6 +6174,8 @@ impl Render for CanvasView {
                     .child(self.rects(&shown, camera, &p))
             }
         };
+        // Above every card: a caption may lie over the card below its own.
+        board = board.children(self.captions(&shown, camera, detail, &p, cx));
         // Lit above the cards, so that it shows on any of them.
         if self.changes.glowing(now) {
             window.request_animation_frame();
@@ -5992,8 +6219,8 @@ mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
         Area, Camera, CanvasFile, Corner, Detail, HANDLE, Hit, MAX_ZOOM, MIN_SIZE, MIN_ZOOM, ROOM,
-        STEP, Tint, carried, deleting, edge_id, handle_at, handle_beside, hit, moved, placing,
-        rebased, resized, tint, typing_ops,
+        STEP, Tint, Typed, caption_spot, carried, deleting, edge_id, handle_at, handle_beside, hit,
+        moved, placing, rebased, resized, tint, typing_ops,
     };
     use super::{lost, write_now};
     use crate::canvas::Canvas;
@@ -7004,6 +7231,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_file_cards_caption_is_read_as_the_line_it_draws_and_no_other_cards() {
+        let text = r#"{"nodes":[
+            {"id":"p","type":"file","file":"harbour.png","rature-caption":" The\nharbour ","x":0,"y":0,"width":400,"height":300},
+            {"id":"q","type":"file","file":"quay.png","rature-caption":7,"x":420,"y":0,"width":400,"height":300},
+            {"id":"r","type":"file","file":"pier.png","rature-caption":" \t","x":840,"y":0,"width":400,"height":300},
+            {"id":"t","type":"text","text":"T","rature-caption":"Not mine","x":0,"y":400,"width":250,"height":60}
+        ],"edges":[]}"#;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        let captions: Vec<(&str, Option<&str>)> = file
+            .cards
+            .iter()
+            .map(|card| (card.id.as_str(), card.caption.as_deref()))
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                ("p", Some("The harbour")),
+                ("q", None),
+                ("r", None),
+                ("t", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caption_lies_under_its_card_on_screen_and_follows_the_zoom() {
+        let camera = Camera {
+            x: -100.,
+            y: -50.,
+            zoom: 0.5,
+        };
+        let card = Area {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 300.,
+        };
+        let on_screen = camera.on_screen(card);
+        let at = caption_spot(on_screen, camera.zoom, 10.);
+        assert_eq!((at.x, at.width, at.height), (50., 200., 10.));
+        assert!(close(
+            at.y,
+            on_screen.y + on_screen.height + crate::canvas_caption::GAP * 0.5
+        ));
+    }
+
+    #[test]
+    fn a_caption_typed_after_a_conflict_starts_from_what_the_field_showed() {
+        let canvas = Canvas::read(
+            r#"{"nodes":[{"id":"p","type":"file","file":"harbour.png","rature-caption":"Theirs","x":0,"y":0,"width":400,"height":300}],"edges":[]}"#,
+        );
+        let typed = crate::canvas_caption::set(&canvas, "p", "Mine, typed");
+        let ops = rebased(
+            typed.into_iter().collect(),
+            "Theirs",
+            "Mine",
+            Typed::Caption,
+        );
+        match ops.as_slice() {
+            [Op::Set { fields, .. }] => {
+                assert_eq!(fields[0].key, "rature-caption");
+                assert_eq!(fields[0].base, Some(serde_json::Value::from("Mine")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A blank field showed no caption: the base is none.
+        let typed = crate::canvas_caption::set(&canvas, "p", "X");
+        let ops = rebased(typed.into_iter().collect(), "Theirs", " ", Typed::Caption);
+        match ops.as_slice() {
+            [Op::Set { fields, .. }] => assert_eq!(fields[0].base, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Cards `a` and `b`, an edge between them and one from `b` to `c`, and a group `g` holding
     /// `a` alone.
     const BOARD: &str = r##"{"nodes":[
@@ -7099,7 +7401,12 @@ mod tests {
         // What `typed` does: the field had `shown`, the keys made `typed`.
         let typed = |board: &mut Board, shown: &str, typed: &str| {
             let now = text(board.canvas());
-            let ops = rebased(typing_ops(board.canvas(), "a", typed), &now, shown, false);
+            let ops = rebased(
+                typing_ops(board.canvas(), "a", typed),
+                &now,
+                shown,
+                Typed::Text,
+            );
             board.edit_all(ops);
         };
         typed(&mut board, "A", "A1");
@@ -7505,8 +7812,8 @@ mod tests {
 #[cfg(test)]
 mod typing_tests {
     use super::{
-        Camera, CanvasFile, Hit, dropped_cards, hit, new_card, read_into, text_waits, told,
-        typing_ops, write_now,
+        Camera, CanvasFile, Hit, caption_waits, dropped_cards, hit, new_card, read_into,
+        text_waits, told, typing_ops, write_now,
     };
     use crate::canvas::{self, Canvas, NodeKind};
     use crate::canvas_board::{Board, Saved};
@@ -7764,6 +8071,60 @@ mod typing_tests {
         assert!(on_disk(&path).node(&id).is_none());
         assert!(board.redo());
         assert_eq!(board.canvas().node(&id).unwrap().text(), Some("xy"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn typing_a_caption_is_one_operation_a_blank_one_removes_it_and_undo_gives_it_back() {
+        let (folder, path) = canvas_file("view-caption");
+        let picture = r#"{"nodes":[{"id":"p","type":"file","file":"harbour.png","rature-style":"draw","x":0,"y":0,"width":400,"height":300,"zz":1}],"edges":[]}"#;
+        fs::write(&path, picture).unwrap();
+        let mut board = Board::open_with_locks(&path, folder.join("locks")).unwrap();
+        let type_caption = |board: &mut Board, texts: &[&str]| {
+            for text in texts {
+                if let Some(op) = crate::canvas_caption::set(board.canvas(), "p", text) {
+                    board.edit(op);
+                }
+            }
+        };
+        type_caption(&mut board, &["T", "Th", "The harbour"]);
+        match board.pending() {
+            [Op::Set { id, fields, .. }] => {
+                assert_eq!(id, "p");
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].key, "rature-caption");
+                assert_eq!(fields[0].base, None);
+                assert_eq!(fields[0].value, Some(Value::from("The harbour")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(caption_waits(board.pending(), "p"));
+        let saved = write_now(&mut board).unwrap().unwrap();
+        assert!(matches!(saved, Saved::Done { written: true, report } if report.is_clean()));
+        assert!(!caption_waits(board.pending(), "p"));
+        // Its own style and the field nobody knows stay where they were, the caption after them.
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            Canvas::read(&picture.replacen(
+                r#""zz":1}"#,
+                r#""zz":1,"rature-caption":"The harbour"}"#,
+                1
+            ))
+            .write()
+            .unwrap()
+        );
+        // Typed blank, it goes; undone, it comes back.
+        let mark = board.actions();
+        type_caption(&mut board, &["", "  "]);
+        board.join_since(mark);
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(on_disk(&path).node("p").unwrap().caption(), None);
+        assert!(board.undo());
+        write_now(&mut board).unwrap().unwrap();
+        assert_eq!(
+            on_disk(&path).node("p").unwrap().caption(),
+            Some("The harbour")
+        );
         let _ = fs::remove_dir_all(&folder);
     }
 
