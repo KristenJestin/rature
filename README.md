@@ -268,6 +268,26 @@ when it writes the file, but does not draw it. `rature canvas` reads them, draws
 deletes them as the window does (`add_stroke`, `move_stroke`, `delete_stroke`), and keeps them
 as they are when it changes anything else.
 
+A toolbar stands at the foot of a canvas, centred, always there: what a press on the board
+does, one tool at a time, the one chosen filled, its name and its key in its tooltip.
+
+- **Select** (`Esc`), the default: cards, strokes and edges selected, moved and resized; an edge
+  drawn from a side's handle.
+- **Hand** (Space held does the same for as long as it is): a drag pans, wherever it starts.
+- **Pen** (`p`): a drag draws a stroke.
+- **Edge**: a drag from a card onto another adds an edge, from the side of the first nearest
+  where it was pressed to the side of the other nearest where it is let go.
+- **Text card**: a click puts a text card down there and types in it.
+- **Image**: the desktop's file chooser; a png, jpeg or svg chosen is put down at the middle of
+  the view, as one dropped there.
+- **Group**: a drag frames a group, 40 pixels a side at least, under the cards it holds.
+
+Once a card, an edge, a group or an image is made, the selection is chosen again; the pen and
+the hand stay until `Esc`. Beside the tools, undo, redo and delete the selection, each greyed
+when it would do nothing; duplicate is there too, always greyed: Rature does not duplicate yet.
+The bar stays clear of the pen's colours, at the top, and of the minimap, rising above it when
+the board is too narrow for both side by side.
+
 ## Keys
 
 **Reading**
@@ -340,6 +360,7 @@ as they are when it changes anything else.
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg, gif, webp or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
+| `Esc` | the selection again, from any tool of the toolbar |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
 | `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
 | `W` | give their outline back to the canvas's setting |
