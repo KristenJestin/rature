@@ -428,7 +428,10 @@ mod tests {
         assert_eq!(Press::Tool(Tool::Group).tip(), "Group");
         assert_eq!(Press::Act(Act::Undo).tip(), "Undo (Ctrl-z)");
         assert_eq!(Press::Act(Act::Redo).tip(), "Redo (Ctrl-Shift-z)");
-        assert_eq!(Press::Act(Act::Duplicate).tip(), "Duplicate the selection (Ctrl-d)");
+        assert_eq!(
+            Press::Act(Act::Duplicate).tip(),
+            "Duplicate the selection (Ctrl-d)"
+        );
     }
 
     #[test]

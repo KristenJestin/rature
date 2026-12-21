@@ -231,7 +231,10 @@ mod tests {
         assert!(board.redo());
         assert_eq!(board.canvas().nodes().len(), 5);
         // Written once, as one action.
-        assert!(matches!(board.save(), Ok(Saved::Done { written: true, .. })));
+        assert!(matches!(
+            board.save(),
+            Ok(Saved::Done { written: true, .. })
+        ));
         let written = Canvas::read(&fs::read_to_string(folder.0.join("a.canvas")).unwrap());
         assert_eq!(written.nodes().len(), 5);
         assert_eq!(written.edges().len(), 4);
