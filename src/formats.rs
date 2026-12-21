@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
+use crate::delimited::{self, Sheet};
 use crate::document::{self, Document, ImageFile};
 use crate::{fsio, icons};
 use gpui_design_system::Icon;
@@ -20,7 +21,8 @@ pub enum Content {
         text: String,
     },
     Data(Vec<Node>),
-    Table(Vec<Vec<String>>),
+    /// A CSV or TSV file.
+    Table(Sheet),
     /// An image, checked as a page's are.
     Image(ImageFile),
     /// A JSON Canvas, shown as a board.
@@ -182,21 +184,7 @@ fn read(path: &Path, ext: &str, text: String, ink: &str) -> Content {
             }
             _ => code("yaml", text),
         },
-        "csv" | "tsv" => {
-            let delimiter = if ext == "tsv" { b'\t' } else { b',' };
-            let rows: Result<Vec<Vec<String>>, _> = csv::ReaderBuilder::new()
-                .delimiter(delimiter)
-                .has_headers(false)
-                .flexible(true)
-                .from_reader(text.as_bytes())
-                .records()
-                .map(|r| r.map(|r| r.iter().map(str::to_string).collect()))
-                .collect();
-            match rows {
-                Ok(rows) => Content::Table(rows),
-                Err(_) => code(ext, text),
-            }
-        }
+        "csv" | "tsv" => Content::Table(delimited::read(&text, ext == "tsv")),
         _ => {
             let lang = if ext.is_empty() {
                 path.file_name()
@@ -288,10 +276,14 @@ mod tests {
         );
         assert!(matches!(kind("a.yaml", "a:\n  b: 1\n"), Content::Data(_)));
         assert!(matches!(kind("a.rs", "fn main() {}"), Content::Code { lang, .. } if lang == "rs"));
-        let Content::Table(rows) = kind("a.csv", "herb,grams\nbasil,120\n") else {
+        let Content::Table(sheet) = kind("a.csv", "herb;grams\nbasil;120\n") else {
             panic!("not a table")
         };
-        assert_eq!(rows[1], ["basil", "120"]);
+        assert_eq!(sheet.rows[1], ["basil", "120"]);
+        let Content::Table(sheet) = kind("a.tsv", "herb;grams\tnote\n") else {
+            panic!("not a table")
+        };
+        assert_eq!(sheet.rows[0], ["herb;grams", "note"]);
     }
 
     fn folder(name: &str) -> PathBuf {

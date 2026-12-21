@@ -79,6 +79,12 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
+- A CSV file's separator (`,`, `;`, tab or `|`) is found from its first rows, quotes kept whole;
+  a `.tsv` file is split on tabs. Each column is as wide as its content, within bounds, and a
+  numeric one (`1,5`, `2.25`, `-3`, `40 %`) is aligned right. The head stays in sight as the rows
+  scroll, and the table scrolls sideways. A cell cut to its column is read whole by hovering it,
+  or by clicking it: it shows under the table until clicked again or `Esc`. The line under the
+  table gives its rows, its columns and its separator.
 - Code opens in an editor, highlighted by its extension.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
@@ -101,6 +107,11 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   to a hand over a link only while `Ctrl` is held. Over an image it is an arrow, a hand with
   `Ctrl` held: `Ctrl`-click follows the link it sits in, or opens the image. Outside Rature, only
   `http`, `https` and `mailto` links open.
+- A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
+  not) shows an arrow out of a box after its text, which goes to the next line with its last
+  word. With `Ctrl` held over it, a tooltip shows its address, cut in its middle when it is
+  long, and characters that would not show (controls, right-to-left marks) written as their
+  `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters (`f`, the files read last first).
 
@@ -187,7 +198,8 @@ and a file or a folder through the chooser. A draft another window shows is not 
 that window is asked to come to the front. The recent ones are what you opened this way, or from
 the command line, `O` or a save under a new name: a file you go to from the folder or the file
 shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leaves the folder
-where it is.
+where it is. Both lists are read without holding the window: on a slow disk, the page and the
+menu show them as last read, or only what opens something else, until they are read again.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
 window: everything the window can do to a canvas's cards, edges and pen strokes has an operation,
@@ -405,8 +417,12 @@ file each).
   shifts by their width. `Enter` splits a block only once it is saved.
 - "What changed" covers Markdown files only. A paragraph holding math is shown old and new, not
   word by word. Your own edits count as changes until you mark the file read.
-- A CSV cell or a JSON or YAML value stays on one line: a cell is cut to its column, a long value
-  scrolls sideways.
+- A JSON or YAML value stays on one line: a long value scrolls sideways. A CSV cell stays on one
+  line too, its line breaks shown as `↵`, cut to its column (40 characters at most): hovering or
+  selecting it shows it whole. Columns are sized by counting characters, not measuring them.
+- A CSV file shows its first 100,000 rows, 1,000,000 cells and 256 columns, and 4 KB of each
+  cell; the line under the table says what is left out. A quote not closed within 64 KB is read
+  as a plain character.
 - An image in a page, opened on its own, in a canvas's file card or behind a canvas's group, is
   not drawn when it is not a regular file (a pipe, a device), when it is larger than 10 MiB, or
   when it is larger than 8192 pixels a side; nor are the images of a page past 256 MiB in all, as
