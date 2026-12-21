@@ -28,6 +28,8 @@ The canvases of the examples are in `garden/boards/`.
   (`[text][ref]`) loses its text. TOML front matter (`+++`) is not shown at all.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
+- `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
+  check there what Rature did not draw.
 
 ## Markdown
 
@@ -354,9 +356,11 @@ Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among te
   larger than 10 MiB, or larger than 8192 pixels a side. Nor are the images of a page past
   256 MiB in all, as read from their files, the notes it embeds included. An SVG that names
   another file (`<image href="photo.png">`) is not drawn, nor is a compressed one (`.svgz`).
-- An animated GIF or WebP plays in a page, round and round; on a canvas it shows its first
-  frame. One of more than 1000 frames, or of more than 8192 by 8192 pixels in all its frames
-  together, is not drawn. Its frames count against the page's 256 MiB as they are decoded, four
+- An animated GIF or WebP plays in a page, round and round, and on a canvas in an image card or
+  a text card, close up: while it is in sight and at least 24 pixels a side on screen, its first
+  frame otherwise (and with `motion = false`). One of more than 1000 frames, or of more than
+  8192 by 8192 pixels in all its frames together, is not drawn. Its frames count against the
+  256 MiB of a page's images, or of a canvas's image cards and groups, as they are decoded, four
   bytes a pixel. A frame said to last 10 ms or less lasts 100 ms.
 
 ## Not drawn
@@ -371,6 +375,10 @@ Shows: paragraph `==Ripe== #harvest %%note to self%% :seedling:`
 
 Obsidian's highlights, tags, comments and emoji codes are plain text. So are block ids (`^id`),
 superscript and subscript.
+
+Whatever is drawn, `r` (or the button in the bar) switches a note, a canvas, JSON, YAML, CSV or
+an SVG to its raw view: its text exactly as it is in the file, in the code font, read only, to
+select and copy; `r` again goes back. Each file opens in the view it was left in.
 
 A reference link loses its text, and its definition is not shown: write the address in the link
 instead.
@@ -400,6 +408,7 @@ Rature draws it as a board, and writes it back without losing anything of it.
 		{"id":"plan","type":"file","file":"plan.md","subpath":"#Raised beds","x":360,"y":0,"width":360,"height":300},
 		{"id":"sky","type":"file","file":"sky.png","x":0,"y":500,"width":400,"height":200,"rature-caption":"The sky at dawn"},
 		{"id":"site","type":"link","url":"https://example.org","x":500,"y":500,"width":300,"height":200,"rature-style":"draw"},
+		{"id":"sprout","type":"file","file":"sprout.gif","x":900,"y":500,"width":200,"height":200},
 		{"id":"later","type":"text","text":"No place yet"}
 	],
 	"edges":[
@@ -409,7 +418,7 @@ Rature draws it as a board, and writes it back without losing anything of it.
 }
 ```
 
-Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow`; in `note`: wikilink `the plan` to `plan.md`; `note` in colour 4; note card `plan` of `plan.md`; `plan` cut to `#Raised beds`; image card `sky` of `sky.png`; caption `The sky at dawn` under `sky`; link card `site` to `https://example.org`; `site` drawn by hand; `later` left off the board; edge `to-plan` labelled `see`; stroke `ring`
+Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow`; in `note`: wikilink `the plan` to `plan.md`; `note` in colour 4; note card `plan` of `plan.md`; `plan` cut to `#Raised beds`; image card `sky` of `sky.png`; caption `The sky at dawn` under `sky`; link card `site` to `https://example.org`; `site` drawn by hand; animated image card `sprout` of `sprout.gif`; `later` left off the board; edge `to-plan` labelled `see`; stroke `ring`
 
 ### The fields Rature reads
 
@@ -425,9 +434,9 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
 - `file`: `file`, a path from the vault's root (the nearest folder up the canvas's path holding
   a `.obsidian`), else from the canvas's folder; a file not found there is looked for from the
   canvas's folder. A Markdown file shows its blocks, cut to the heading `subpath` names
-  (`"#Heading"`, `"#A#B"`; `"#^id"` shows it whole). A `.png`, `.jpg`, `.jpeg` or `.svg` file
-  shows its image, contained and centred, within the bounds of a page's images. Any other file
-  shows its name.
+  (`"#Heading"`, `"#A#B"`; `"#^id"` shows it whole). A `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or
+  `.svg` file shows its image, contained and centred, within the bounds of a page's images; an
+  animated GIF or WebP plays (see Images). Any other file shows its name.
   A file that is not there, or a folder, shows in red.
 - `link`: `url`, shown as its address; a double click or a `Ctrl`-click opens it.
 - `group`: `label`, and `background`, an image found as a file card's is, drawn to cover the
@@ -460,10 +469,19 @@ Obsidian keeps them, and does not draw them.
 - `"rature-style": "draw"` or `"rature-style": "clean"` on a node or an edge: its outline drawn
   by hand or ruled, whatever `canvas_style` says in the config. Another value is kept, and
   drawn as the config says. `w` on the board sets it; `W` removes it.
-- `"rature-caption": "The sky at dawn"` on a file card whose file is a png, jpeg or svg image,
-  by its name: one line under the image, small, centred, in the card's colour, cut by "…" at
+- `"rature-caption": "The sky at dawn"` on a file card whose file is named as a png, jpeg,
+  gif, webp or svg image, and is one Rature draws, by its content: one line under the image, small, centred, in the card's colour, cut by "…" at
   the card's width. Spaces and line breaks in it show as one space, and its first 200 characters
   at most are drawn. On any other card it is kept, and not drawn.
+
+### The board's toolbar
+
+In the window, a toolbar at the foot of the board makes what a canvas holds without a key:
+Select (`Esc`), Hand (a drag pans), Pen (`p`, a stroke), Edge (a drag from a card onto
+another), Text card (a click puts one down), Image (a png, jpeg or svg chosen through the
+desktop's file chooser, put down as a file card) and Group (a drag frames one); beside them,
+undo, redo and delete. What they make is written as the fields above, as `rature canvas` writes
+them.
 
 ### `rature canvas`: a canvas without a window
 

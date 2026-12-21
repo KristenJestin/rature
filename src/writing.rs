@@ -399,6 +399,7 @@ mod tests {
                         .map(|path| canvas_files::read(path, INK));
                     let what = match &preview {
                         Some(Preview::Markdown(_)) => "note",
+                        Some(Preview::Image(_, _, Some(_))) => "animated image",
                         Some(Preview::Image(..)) => "image",
                         Some(Preview::Missing) | None => "missing",
                         Some(Preview::Folder) => "folder",
