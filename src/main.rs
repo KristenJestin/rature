@@ -212,8 +212,10 @@ fn main() {
                 workspace.update(cx, |workspace, cx| workspace.launch(ask, window, cx))
             });
             let reader = workspace.read(cx).reader().clone();
-            // The file asked for is read off the main thread: the timings wait for it too.
-            timing::expect(1 + usize::from(reader.read(cx).path().is_some()));
+            // The file asked for is read off the main thread, and so are the drafts with nothing
+            // asked: the timings wait for the file, or for the drafts to show none.
+            let reading = reader.read(cx).path().is_some() || workspace.read(cx).launching();
+            timing::expect(1 + usize::from(reading));
             window.on_window_should_close(cx, move |_, cx| {
                 reader.update(cx, |reader, cx| reader.put_down(cx));
                 cx.global::<state::State>().save();

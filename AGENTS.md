@@ -43,7 +43,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `mcp.rs` | `rature mcp`: an MCP server on stdin and stdout, both eras (2026-07-28 stateless, 2025-11-25 with `initialize`), `canvas_read`, reading and writing only inside its allowed folders; no window |
 | `mcp_edit.rs` | `canvas_edit` and `canvas_create`: a call's operations checked, then applied all or none on the disk's canvas under its lock, written once through `canvas_board` |
 | `instance.rs` | One window per user: a second `rature` hands its file to the running one over a socket in the runtime folder, and exits |
-| `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
+| `workspace.rs` | The window: the reader, a folder's tree beside it, and the picker over them; at launch with nothing asked, the draft written last, else the start page, once the drafts are read off the main thread; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
@@ -71,7 +71,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `state.rs` | What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, written by a thread of its own |
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |
 | `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files; its `+` button and right-click menu, a name typed in place, `F2` and `Delete` |
-| `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open |
+| `picker.rs` | The pickers: a file by a few letters, a line of the folder (ripgrep), a heading, a file or folder to open, its recent ones checked off the main thread and shown meanwhile as last checked |
 | `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser; its lists and the open menu's read off the main thread, the last ones read shown meanwhile |
 | `open_menu.rs` | The bar's "Open" menu, with a file open: the start page's drafts, recent files and chooser, and a new note |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional |

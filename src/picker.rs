@@ -1,6 +1,7 @@
 //! The box that finds something to go to: a file by a few letters of its path, a line of the
 //! folder by ripgrep, a heading of the file being read, or any file or folder to open.
 
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -88,6 +89,9 @@ pub struct Picker {
     field: Entity<InputState>,
     shown: Vec<Choice>,
     selected: usize,
+    /// Whether the keys moved the selection since the results were last listed: the recent ones
+    /// checked keep it on the same row then.
+    moved: bool,
     scroll: ScrollHandle,
     running: Option<Task<()>>,
     /// The ripgrep run of the last query: replacing or dropping it stops it.
@@ -132,6 +136,7 @@ impl Picker {
             field,
             shown: Vec::new(),
             selected: 0,
+            moved: false,
             scroll: ScrollHandle::new(),
             running: None,
             search: None,
@@ -204,26 +209,56 @@ impl Picker {
         )
     }
 
-    /// The files and folders read last, and any other by its path.
+    /// The files and folders read last, and any other by its path. Whether each recent one is
+    /// still there is read off the main thread: the recent ones can be on a slow disk, and the box
+    /// never waits for them. Meanwhile it lists them as the last box found them.
     pub fn open(recent: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let choices = recent
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| Choice {
-                label: name(p),
-                detail: p.parent().map(shown).unwrap_or_default(),
-                indent: 0,
-                target: Target::Open(p.clone()),
-            })
-            .collect();
-        Self::new(
+        let last = cx.default_global::<Checked>();
+        let meanwhile = last.meanwhile(&recent);
+        let n = last.ask();
+        let mut picker = Self::new(
             "Open",
             "A recent file or folder, or a path: ~/notes/",
             "↑↓ move · Tab completes a path · Enter open · Esc close",
-            Source::Paths(choices),
+            Source::Paths(meanwhile),
             window,
             cx,
-        )
+        );
+        let checked = cx
+            .background_executor()
+            .spawn(async move { recent_choices(&recent) });
+        picker.running = Some(cx.spawn(async move |this, cx| {
+            let there = checked.await;
+            this.update(cx, |this, cx| {
+                cx.default_global::<Checked>().offer(n, &there);
+                this.checked(there, cx);
+            })
+            .ok();
+        }));
+        picker
+    }
+
+    /// The recent ones checked, listed in place of those listed meanwhile, matched again against
+    /// what is typed; the selection stays on the row the keys moved to if it is still listed.
+    fn checked(&mut self, there: Vec<Choice>, cx: &mut Context<Self>) {
+        let Source::Paths(choices) = &mut self.source else {
+            return;
+        };
+        *choices = there;
+        // A path typed lists what its folder holds, not these: it is not read again for them.
+        if self.field.read(cx).value().starts_with(['/', '~']) {
+            return;
+        }
+        let chosen = match self.moved {
+            true => self.shown.get(self.selected).map(Choice::key),
+            false => None,
+        };
+        self.refresh(cx);
+        if let Some(at) = kept(chosen, &self.shown) {
+            self.selected = at;
+            self.moved = true;
+            self.scroll.scroll_to_item(at);
+        }
     }
 
     pub fn outline(choices: Vec<Choice>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -240,6 +275,7 @@ impl Picker {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let query = self.field.read(cx).value().to_string();
         self.selected = 0;
+        self.moved = false;
         match &self.source {
             Source::Paths(_) if query.starts_with(['/', '~']) => {
                 self.shown = children(&query);
@@ -342,6 +378,7 @@ impl Picker {
         }
         let last = self.shown.len() as isize - 1;
         self.selected = (self.selected as isize + by).clamp(0, last) as usize;
+        self.moved = true;
         self.scroll.scroll_to_item(self.selected);
         cx.notify();
     }
@@ -388,6 +425,73 @@ impl Picker {
             .update(cx, |field, cx| field.set_value(text, window, cx));
         self.refresh(cx);
     }
+}
+
+/// The recent ones still there, as the `O` box lists them. It reads the disk, whether each is
+/// there and is a folder: never on the main thread ([`Picker::open`]).
+fn recent_choices(recent: &[PathBuf]) -> Vec<Choice> {
+    recent
+        .iter()
+        .filter(|p| p.exists())
+        .map(|p| Choice {
+            label: name(p),
+            detail: p.parent().map(shown).unwrap_or_default(),
+            indent: 0,
+            target: Target::Open(p.clone()),
+        })
+        .collect()
+}
+
+/// The `O` box's recent ones as the last box found them, listed while the next one checks them
+/// again, and the checks asked, numbered: a check that lands after a later one is let go.
+#[derive(Default)]
+struct Checked {
+    asked: u64,
+    /// The check the choices are from; 0 before any.
+    kept: u64,
+    there: HashMap<PathBuf, Choice>,
+}
+
+impl Global for Checked {}
+
+impl Checked {
+    /// A new check asked: its number.
+    fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// The choices of check `n`, kept unless a later check's already are. True when kept.
+    fn offer(&mut self, n: u64, there: &[Choice]) -> bool {
+        if n <= self.kept {
+            return false;
+        }
+        self.kept = n;
+        self.there = there
+            .iter()
+            .filter_map(|choice| match &choice.target {
+                Target::Open(path) => Some((path.clone(), choice.clone())),
+                _ => None,
+            })
+            .collect();
+        true
+    }
+
+    /// The recent ones the last check found there, in `recent`'s order: none before any check,
+    /// nor one opened since, which only a check says is there.
+    fn meanwhile(&self, recent: &[PathBuf]) -> Vec<Choice> {
+        recent
+            .iter()
+            .filter_map(|path| self.there.get(path).cloned())
+            .collect()
+    }
+}
+
+/// Where the selection goes once the recent ones are checked: on the row the keys moved to
+/// (`chosen`, its key) if it is still listed; else where a new list puts it.
+fn kept(chosen: Option<String>, shown: &[Choice]) -> Option<usize> {
+    let chosen = chosen?;
+    shown.iter().position(|choice| choice.key() == chosen)
 }
 
 /// `path` with the home folder as `~`.
@@ -880,7 +984,10 @@ impl Render for Picker {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it brings gpui's own `test` attribute.
-    use super::{Choice, LONGEST, SHOWN, Search, Stopper, Target, base64, grep, matches};
+    use super::{
+        Checked, Choice, LONGEST, SHOWN, Search, Stopper, Target, base64, grep, kept, matches,
+        name, recent_choices, shown,
+    };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
@@ -985,6 +1092,175 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    /// A recent one as the `O` box lists it: its name, its folder, its path.
+    fn listed(choices: &[Choice]) -> Vec<(String, String, PathBuf)> {
+        choices
+            .iter()
+            .map(|c| match &c.target {
+                Target::Open(path) => (c.label.clone(), c.detail.clone(), path.clone()),
+                _ => panic!("the box opens paths"),
+            })
+            .collect()
+    }
+
+    fn open(path: &str) -> Choice {
+        Choice {
+            label: path.rsplit('/').next().unwrap().into(),
+            detail: String::new(),
+            indent: 0,
+            target: Target::Open(path.into()),
+        }
+    }
+
+    fn paths(choices: &[Choice]) -> Vec<PathBuf> {
+        listed(choices)
+            .into_iter()
+            .map(|(_, _, path)| path)
+            .collect()
+    }
+
+    #[test]
+    fn the_recent_ones_checked_off_the_main_thread_are_those_listed_on_it_before() {
+        let dir = std::env::temp_dir().join(format!("rature-picker-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (file, folder, gone, dangling) = (
+            dir.join("a.md"),
+            dir.join("notes"),
+            dir.join("gone.md"),
+            dir.join("dangling.md"),
+        );
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere.md"), &dangling).unwrap();
+        let recent = vec![
+            gone.clone(),
+            folder.clone(),
+            dangling.clone(),
+            file.clone(),
+            PathBuf::from(OsStr::from_bytes(b"/nowhere/caf\xe9.md")),
+        ];
+        // As `Picker::open` listed them on the main thread before.
+        let before: Vec<(String, String, PathBuf)> = recent
+            .iter()
+            .filter(|p| p.exists())
+            .map(|p| {
+                (
+                    name(p),
+                    p.parent().map(shown).unwrap_or_default(),
+                    p.clone(),
+                )
+            })
+            .collect();
+        // Checked on another thread, as the background executor does.
+        let checked = {
+            let recent = recent.clone();
+            std::thread::spawn(move || recent_choices(&recent))
+                .join()
+                .unwrap()
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(listed(&checked), before);
+        assert_eq!(
+            paths(&checked),
+            [folder, file],
+            "the order kept, the missing ones and a dangling link left out"
+        );
+        assert_eq!(checked[0].label, "notes/");
+        assert_eq!(checked[1].label, "a.md");
+    }
+
+    #[test]
+    fn the_box_opens_without_waiting_for_the_check_with_the_recent_ones_last_checked() {
+        let mut last = Checked::default();
+        let (a, b, new) = (
+            PathBuf::from("/notes/a.md"),
+            PathBuf::from("/notes/b.md"),
+            PathBuf::from("/notes/new.md"),
+        );
+        assert!(
+            last.meanwhile(&[a.clone(), b.clone()]).is_empty(),
+            "nothing before any check"
+        );
+        let n = last.ask();
+        assert!(last.offer(n, &[open("/notes/a.md"), open("/notes/b.md")]));
+        // The check held as a slow disk would hold it: the box lists at once what the last one
+        // found, in the order the recent ones have now, then the check's land.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let checking = std::thread::spawn(move || {
+            held.recv().unwrap();
+            vec![open("/notes/new.md"), open("/notes/b.md")]
+        });
+        let n = last.ask();
+        let recent = [new.clone(), b.clone(), a.clone()];
+        assert_eq!(
+            paths(&last.meanwhile(&recent)),
+            [b.clone(), a],
+            "one opened since waits for the check"
+        );
+        assert!(!checking.is_finished(), "listed while the check is held");
+        release.send(()).unwrap();
+        let there = checking.join().unwrap();
+        assert!(last.offer(n, &there));
+        assert_eq!(paths(&last.meanwhile(&recent)), [new, b]);
+    }
+
+    #[test]
+    fn a_check_that_lands_after_a_later_one_is_let_go() {
+        let mut last = Checked::default();
+        let (older, later) = (last.ask(), last.ask());
+        let recent = [
+            PathBuf::from("/notes/old.md"),
+            PathBuf::from("/notes/new.md"),
+        ];
+        assert!(last.offer(later, &[open("/notes/new.md")]));
+        assert!(!last.offer(older, &[open("/notes/old.md")]));
+        assert_eq!(
+            paths(&last.meanwhile(&recent)),
+            [PathBuf::from("/notes/new.md")]
+        );
+    }
+
+    #[test]
+    fn the_recent_ones_checked_keep_the_row_the_keys_moved_to() {
+        let checked = [open("/notes/a.md"), open("/notes"), open("/notes/b.md")];
+        let key = |path: &str| Some(open(path).key());
+        // Not moved: where a new list puts it, the top.
+        assert_eq!(kept(None, &checked), None);
+        assert_eq!(kept(key("/notes/b.md"), &checked), Some(2));
+        assert_eq!(kept(key("/notes"), &checked), Some(1));
+        // Gone since: the top.
+        assert_eq!(kept(key("/notes/gone.md"), &checked), None);
+    }
+
+    #[test]
+    fn the_box_checks_the_recent_ones_only_off_the_main_thread() {
+        // Without a window, a guard on the source: whether a recent one is there, or a folder,
+        // is read only in `recent_choices`, which runs only on the background executor.
+        let code = include_str!("picker.rs")
+            .split_once("#[cfg(test)]")
+            .expect("the tests' module")
+            .0;
+        let lines = |word: &str| -> Vec<&str> {
+            code.lines()
+                .filter(|line| line.contains(word) && !line.trim_start().starts_with("//"))
+                .map(str::trim)
+                .collect()
+        };
+        assert_eq!(
+            lines("recent_choices("),
+            [
+                ".spawn(async move { recent_choices(&recent) });",
+                "fn recent_choices(recent: &[PathBuf]) -> Vec<Choice> {",
+            ]
+        );
+        assert_eq!(lines(".exists()"), [".filter(|p| p.exists())"]);
+        let from = code.find("pub fn open(").unwrap();
+        let open = &code[from..from + code[from..].find("\n    }\n").unwrap()];
+        for disk in ["name(", ".exists()", ".is_dir()", ".is_file()", "fs::"] {
+            assert!(!open.contains(disk), "{disk} in Picker::open");
+        }
     }
 
     #[test]
