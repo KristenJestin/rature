@@ -2074,7 +2074,11 @@ impl CanvasView {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .child(card_body(ctx, card.area, self.body_of(ctx, card, true, false)))
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
+                    ))
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
                     .into_any_element()
@@ -2110,7 +2114,11 @@ impl CanvasView {
                         .into_any_element();
                 }
                 frame
-                    .child(card_body(ctx, card.area, self.body_of(ctx, card, true, broken)))
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, broken),
+                    ))
                     // The press opened the file, unless it fell on a link with Ctrl held.
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
@@ -2120,7 +2128,11 @@ impl CanvasView {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .child(card_body(ctx, card.area, self.body_of(ctx, card, true, false)))
+                    .child(card_body(
+                        ctx,
+                        card.area,
+                        self.body_of(ctx, card, true, false),
+                    ))
                     .children(outline)
                     .into_any_element()
             }
@@ -2158,9 +2170,7 @@ impl CanvasView {
                         .child(link_host(&card.title)),
                 )
                 .child(div().text_color(ctx.link).child(card.title.clone())),
-            CardKind::Group | CardKind::Other => {
-                body.text_color(p.mute).child(card.title.clone())
-            }
+            CardKind::Group | CardKind::Other => body.text_color(p.mute).child(card.title.clone()),
         }
     }
 
@@ -2277,7 +2287,17 @@ impl CanvasView {
         if let CardKind::Group = card.kind {
             let color = changed.map(|(border, _)| border).or(color);
             let label = (ctx.size(1.), label);
-            return group(card, area, color, label, camera.zoom, None, sketch, self.line, p);
+            return group(
+                card,
+                area,
+                color,
+                label,
+                camera.zoom,
+                None,
+                sketch,
+                self.line,
+                p,
+            );
         }
         let look = Look {
             border: changed.map_or(
@@ -4958,7 +4978,12 @@ fn group(
         width: GROUP_LINE,
         radius: GROUP_RADIUS * zoom,
     };
-    let inside = div().absolute().top_0().left_0().size_full().overflow_hidden();
+    let inside = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden();
     let (inside, outline) = dressed(inside, look, sketch);
     let row = row.filter(|_| f32::from(label) >= canvas_text::LEGIBLE);
     let title = row.map(|top| {
@@ -7698,9 +7723,9 @@ mod tests {
     };
     use super::{embedded_height, lost, write_now};
     use crate::canvas::Canvas;
-    use crate::canvas_text;
     use crate::canvas_board::{Board, Saved};
     use crate::canvas_ops::{Op, Report};
+    use crate::canvas_text;
     use gpui_design_system::Palette;
 
     fn close(a: f32, b: f32) -> bool {

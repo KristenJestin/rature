@@ -79,7 +79,10 @@ fn of_block(block: &Block) -> Option<Summary> {
     let text = match block {
         Block::Heading(_, inlines) | Block::Paragraph(inlines) => document::plain_inlines(inlines),
         Block::List { items, .. } => {
-            return items.iter().flat_map(|item| &item.blocks).find_map(of_block);
+            return items
+                .iter()
+                .flat_map(|item| &item.blocks)
+                .find_map(of_block);
         }
         Block::Quote(blocks) | Block::Alert(_, blocks) | Block::Footnote { blocks, .. } => {
             return blocks.iter().find_map(of_block);
@@ -90,7 +93,10 @@ fn of_block(block: &Block) -> Option<Summary> {
             .unwrap_or_default()
             .to_string(),
         Block::Table(rows) => rows.first().map_or_else(String::new, |row| {
-            let cells: Vec<String> = row.iter().map(|cell| document::plain_inlines(cell)).collect();
+            let cells: Vec<String> = row
+                .iter()
+                .map(|cell| document::plain_inlines(cell))
+                .collect();
             cells.join(" ")
         }),
         Block::Image { alt, .. } => alt.clone(),
@@ -196,7 +202,11 @@ pub fn label_rows(groups: &[Area], line: f32) -> Vec<Option<f32>> {
         let found = (-1..=TRIED)
             .map(|k| k as f32 * line)
             .take_while(|&top| top < 0. || top + line <= group.height)
-            .find(|&top| !held.iter().any(|row| overlap(&row_of(&group, top, line), row)));
+            .find(|&top| {
+                !held
+                    .iter()
+                    .any(|row| overlap(&row_of(&group, top, line), row))
+            });
         rows[i] = found;
     }
     rows
@@ -249,9 +259,15 @@ mod tests {
         );
         // The first block, not the first heading further down.
         assert_eq!(summary(&parsed("Intro line\n\n## Plan")).text, "Intro line");
-        assert_eq!(summary(&parsed("- **first** item\n- second")).text, "first item");
+        assert_eq!(
+            summary(&parsed("- **first** item\n- second")).text,
+            "first item"
+        );
         assert_eq!(summary(&parsed("> quoted *words*")).text, "quoted words");
-        assert_eq!(summary(&parsed("***\n\nAfter the rule")).text, "After the rule");
+        assert_eq!(
+            summary(&parsed("***\n\nAfter the rule")).text,
+            "After the rule"
+        );
         assert_eq!(summary(&parsed("")), Summary::default());
     }
 
@@ -379,7 +395,10 @@ mod tests {
             width: 300.,
             height: 200.,
         };
-        assert_eq!(label_rows(&[parent, nested], line), [Some(-line), Some(-line)]);
+        assert_eq!(
+            label_rows(&[parent, nested], line),
+            [Some(-line), Some(-line)]
+        );
         // No line inside a group too low for one is free: its label is not drawn.
         let flat = Area {
             x: 10.,

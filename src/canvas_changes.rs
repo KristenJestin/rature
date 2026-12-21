@@ -481,9 +481,8 @@ impl BoardChanges {
                 }
                 (None, _) => None,
             };
-            let shown = frame.children(
-                text.map(|(ctx, text)| canvas_view::card_body(ctx, gone.area, text)),
-            );
+            let shown = frame
+                .children(text.map(|(ctx, text)| canvas_view::card_body(ctx, gone.area, text)));
             out.push(shown.children(outline).into_any_element());
         }
         out
