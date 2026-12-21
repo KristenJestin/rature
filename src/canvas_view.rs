@@ -27,7 +27,7 @@
 //!
 //! A file card shows its file as [`crate::canvas_files`] reads it, off the main thread: a
 //! Markdown file's heading, or its icon and name; in red when it is not there, or refused, its
-//! real place out of the vault ([`Bounds`]): neither read nor watched then. The folders of
+//! real place out of the vault ([`wikilink::Bounds`]): neither read nor watched then. The folders of
 //! those files are watched, and a file read again when it changes. A link card shows its
 //! address. A double click or a Ctrl-click opens either: the file in the reader, at its heading,
 //! back returning to the board; the address by the desktop, as a link of a page is. A Ctrl-click
@@ -99,8 +99,7 @@ use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::tree::TreeFile;
-use crate::wikilink::Bounds;
-use crate::{formats, icons, timing, watch};
+use crate::{formats, icons, timing, watch, wikilink};
 
 /// The closest and the furthest the camera goes.
 pub const MIN_ZOOM: f32 = 0.1;
@@ -661,7 +660,7 @@ pub struct CanvasFile {
     /// without a folder.
     pub root: Option<model::CardRoot>,
     /// What the files its cards show may not lead out of; none without a folder.
-    pub bounds: Option<Bounds>,
+    pub bounds: Option<wikilink::Bounds>,
     /// The files its file cards and its groups' backgrounds show, and why each is refused, when
     /// it is: its real place is out of `bounds`.
     pub refusals: HashMap<PathBuf, Option<String>>,
@@ -731,7 +730,7 @@ impl CanvasFile {
             .collect();
         // Stable: each kind keeps the canvas's order.
         cards.sort_by_key(|card| !matches!(card.kind, CardKind::Group));
-        let bounds = folder.map(|folder| Bounds::new(folder, shown));
+        let bounds = folder.map(|folder| wikilink::Bounds::new(folder, shown));
         let mut refusals = HashMap::new();
         if let Some(bounds) = &bounds {
             for path in cards.iter().filter_map(Card::shows) {
@@ -7391,7 +7390,7 @@ const READ_AHEAD: usize = 2;
 async fn read_each(
     paths: Vec<PathBuf>,
     ink: String,
-    bounds: Option<Bounds>,
+    bounds: Option<wikilink::Bounds>,
     mut send: futures::channel::mpsc::Sender<(PathBuf, Preview)>,
 ) {
     for path in paths {
