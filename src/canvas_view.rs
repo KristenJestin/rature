@@ -10691,3 +10691,139 @@ mod link_tests {
         assert_eq!(followed(None, ctrl()), None);
     }
 }
+
+/// The README's table of a canvas's keys, against the keys the board and the reader bind.
+#[cfg(test)]
+mod readme_tests {
+    use super::{card_keys, keys};
+    use crate::{reader, workspace};
+    use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke};
+    use std::collections::HashSet;
+
+    /// Each key the README gives a canvas: what its cell of keys writes, words of what it says
+    /// the key does, the keys typed, where (on the `board`, a `tool` of the toolbar chosen other
+    /// than the selection, `typing` in a card),
+    /// and the action they are bound to.
+    const KEYS: &str = "
+        arrows                    | nudge                | left             | board  | canvas::NudgeLeft
+        arrows                    | nudge                | right            | board  | canvas::NudgeRight
+        arrows                    | nudge                | up               | board  | canvas::NudgeUp
+        arrows                    | nudge                | down             | board  | canvas::NudgeDown
+        `Shift` and an arrow      | five steps           | shift-left       | board  | canvas::NudgeLeftFar
+        `Shift` and an arrow      | five steps           | shift-right      | board  | canvas::NudgeRightFar
+        `Shift` and an arrow      | five steps           | shift-up         | board  | canvas::NudgeUpFar
+        `Shift` and an arrow      | five steps           | shift-down       | board  | canvas::NudgeDownFar
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-left        | board  | canvas::FreeLeft
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-right       | board  | canvas::FreeRight
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-up          | board  | canvas::FreeUp
+        `Ctrl` and an arrow       | 1 or 10 pixels       | ctrl-down        | board  | canvas::FreeDown
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-left  | board  | canvas::FreeLeftFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-right | board  | canvas::FreeRightFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-up    | board  | canvas::FreeUpFar
+        `Ctrl-Shift` and an arrow | 1 or 10 pixels       | ctrl-shift-down  | board  | canvas::FreeDownFar
+        `Enter`                   | type the text card   | enter            | board  | canvas_card::EditCard
+        `Esc`                     | stop typing          | escape           | typing | canvas_card::StopTyping
+        `Ctrl-Enter`              | stop typing          | ctrl-enter       | typing | canvas_card::StopTyping
+        `Ctrl-s`                  | write what was typed | ctrl-s           | typing | canvas_card::WriteCard
+        `Delete`                  | delete               | delete           | board  | canvas::DeleteSelection
+        `Ctrl-z`                  | undo                 | ctrl-z           | board  | canvas::Undo
+        `Ctrl-Shift-z`            | redo                 | ctrl-shift-z     | board  | canvas::Redo
+        `p`                       | pen                  | p                | board  | canvas::TogglePen
+        `Esc`                     | the selection again  | escape           | tool   | canvas::LeaveTool
+        `f`                       | follow               | f                | board  | canvas::ToggleFollow
+        `w`                       | by hand              | w                | board  | canvas::ToggleStyle
+        `W`                       | back                 | shift-w          | board  | canvas::ResetStyle
+        `]c`                      | next                 | ] c              | board  | reader::NextChange
+        `[c`                      | previous             | [ c              | board  | reader::PreviousChange
+        `m`                       | mark read            | m                | board  | reader::MarkRead
+        `D`                       | git                  | shift-d          | board  | reader::SwitchBaseline
+        `o`                       | minimap              | o                | board  | canvas::ToggleMinimap
+        `Ctrl-f`                  | find                 | ctrl-f           | board  | reader::Search
+        `n`                       | next                 | n                | board  | reader::NextHit
+        `N`                       | previous             | shift-n          | board  | reader::PreviousHit
+        `Esc`                     | clear                | escape           | board  | reader::ClearSearch
+        `Ctrl-=`                  | zoom                 | ctrl-=           | board  | reader::ZoomIn
+        `Ctrl-+`                  | zoom                 | ctrl-+           | board  | reader::ZoomIn
+        `Ctrl--`                  | zoom                 | ctrl--           | board  | reader::ZoomOut
+        `Ctrl-0`                  | 100 %                | ctrl-0           | board  | reader::ZoomReset
+    ";
+
+    /// The rows of the README's Canvas table of keys: what is pressed, what it does.
+    fn rows() -> Vec<(String, String)> {
+        let readme = include_str!("../README.md");
+        let keys = readme.split_once("\n## Keys\n").expect("a Keys part").1;
+        let table = keys.split_once("\n**Canvas**\n").expect("its table").1;
+        // Its rows, past the head and the line under it.
+        table
+            .lines()
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'))
+            .skip(2)
+            .map(|line| {
+                let cells: Vec<&str> = line.trim_matches('|').split(" | ").collect();
+                assert_eq!(cells.len(), 2, "{line}");
+                (cells[0].trim().to_owned(), cells[1].trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// Whether a row of `rows` writes `written` among its keys, and `says` of what they do.
+    fn has(rows: &[(String, String)], written: &str, says: &str) -> bool {
+        for (keys, does) in rows {
+            if keys.contains(written) && does.contains(says) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Each key the README gives a canvas is in its table, beside what it does, and is bound to
+    /// that, the keys bound in `main`'s order; each key the board binds is in the table.
+    #[test]
+    fn every_canvas_key_of_the_readme_is_bound_to_what_it_says() {
+        let mut keymap = Keymap::new(reader::keys());
+        keymap.add_bindings(keys());
+        keymap.add_bindings(card_keys());
+        keymap.add_bindings(workspace::keys());
+        let first = |typed: &str, stack: &[&str]| {
+            let typed: Vec<Keystroke> = typed
+                .split(' ')
+                .map(|key| Keystroke::parse(key).unwrap())
+                .collect();
+            let stack: Vec<KeyContext> = stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&typed, &stack);
+            bindings.first().map(|binding| binding.action().name())
+        };
+        let rows = rows();
+        let mut documented = HashSet::new();
+        for line in KEYS.lines().filter(|line| !line.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let [written, says, typed, place, action] = fields[..] else {
+                panic!("five fields: {line}");
+            };
+            let stack: &[&str] = match place {
+                "board" => &["Workspace", "Reader Canvas"],
+                "tool" => &["Workspace", "Reader Canvas Tool"],
+                "typing" => &["Workspace", "Reader Canvas", "CanvasCard"],
+                _ => panic!("no such place: {line}"),
+            };
+            assert!(
+                has(&rows, written, says),
+                "no row of the README's Canvas keys has {written} doing {says}: {rows:#?}"
+            );
+            assert_eq!(first(typed, stack), Some(action), "{typed} on the {place}");
+            documented.insert(action);
+        }
+        let bound: Vec<KeyBinding> = keys().into_iter().chain(card_keys()).collect();
+        for binding in &bound {
+            let action = binding.action().name();
+            assert!(
+                documented.contains(action),
+                "{action} is bound on a canvas, and not in the README"
+            );
+        }
+    }
+}

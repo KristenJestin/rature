@@ -1746,6 +1746,32 @@ fn occurrences(text: &str, old: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// The README names each command, option and operation of `rature canvas` its help gives.
+    #[test]
+    fn the_readme_names_every_command_option_and_operation() {
+        let readme = include_str!("../README.md");
+        let usage = canvas_cli::USAGE;
+        for op in OPS {
+            assert!(usage.contains(&format!("{{\"op\":\"{op}\"")), "{op}");
+            assert!(readme.contains(&format!("`{op}`")), "{op}");
+        }
+        let (synopsis, _) = usage.split_once("\n\n").expect("its synopsis");
+        for command in ["read", "edit", "create"] {
+            let given = format!("rature canvas {command} ");
+            assert!(synopsis.contains(&given), "{given}");
+            assert!(readme.contains(&given), "{given}");
+        }
+        let options: Vec<&str> = synopsis
+            .split([' ', '[', ']', '\n'])
+            .filter(|word| word.starts_with("--"))
+            .collect();
+        assert_eq!(options, ["--ids", "--summary", "--if-revision"]);
+        for option in options {
+            assert!(readme.contains(&format!("`{option}")), "{option}");
+        }
+        assert!(readme.contains("rature canvas --help "));
+    }
+
     #[test]
     fn occurrences_count_overlaps_up_to_two() {
         assert_eq!(occurrences("abc", "x"), 0);
