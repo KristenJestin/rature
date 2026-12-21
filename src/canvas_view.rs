@@ -32,15 +32,17 @@
 //! With the pen on (`p`, `Esc` to leave), a drag draws a stroke ([`crate::canvas_pen`]); a
 //! stroke is selected, moved and deleted as a card is.
 //!
-//! A file card whose file is a png, a jpeg or an SVG shows the image, contained in the card and
-//! centred, from the bytes read and checked as a page's images are, never from its path: a png
-//! or a jpeg decoded by GPUI off the main thread as the reader's images are; an SVG drawn off
-//! the main thread at the size it is seen at once the board rests, so that it stays sharp, a
-//! tinted box until it is. In the light versions, a tinted box. A group's `background` covers
-//! it, from its bytes likewise. An image dropped onto the board from outside the window, or
-//! dragged from the tree, makes a file card where it was dropped, as wide as
-//! [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any other file dragged from
-//! the tree, a file card of Obsidian's size.
+//! A file card whose file is a png, a jpeg, a gif, a webp or an SVG shows the image, contained in
+//! the card and centred, from the bytes read and checked as a page's images are, never from its
+//! path: a png or a jpeg decoded by GPUI off the main thread as the reader's images are; an SVG
+//! drawn off the main thread at the size it is seen at once the board rests, so that it stays
+//! sharp, a tinted box until it is; an animated gif or webp, as an animated image of a Markdown
+//! card, played from its frames decoded off the main thread, by a view of its own, only while it
+//! is in sight and large enough to be seen ([`crate::canvas_animation`]). In the light versions,
+//! a tinted box. A group's `background` covers it, from its bytes likewise. An image dropped
+//! onto the board from outside the window, or dragged from the tree, makes a file card where it
+//! was dropped, as wide as [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any
+//! other file dragged from the tree, a file card of Obsidian's size.
 //!
 //! An image card's caption ([`crate::canvas_caption`]) is drawn under it, close up, in the card's
 //! ink; a press on its text is a press on its card, beside it on what lies there. `Enter` on the
@@ -65,6 +67,7 @@ use gpui_kit::*;
 use futures::{SinkExt as _, StreamExt as _};
 
 use crate::canvas::{self as model, Canvas, Color, Edge, End, Node, NodeKind, Problem, Rect};
+use crate::canvas_animation::{self as playing, Key, Playable, Players};
 use crate::canvas_board::{self, Board, Saved, Written};
 use crate::canvas_caption::{self, Spot};
 use crate::canvas_changes::{self, BoardChanges, OnBoard, Replayed};
@@ -999,6 +1002,8 @@ pub struct CanvasView {
     find: Find,
     /// The pen (`p`): on or off, its colour, its strokes' paths.
     pen: Pen,
+    /// The animated images the cards in sight play, a view each.
+    players: Players,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1120,6 +1125,11 @@ impl Files {
         drawn(self.preview(file))
     }
 
+    /// The frames the image card `file` plays, when its image is an animation.
+    fn card_frames(&self, file: &FileCard) -> Option<&Arc<RenderImage>> {
+        played(self.preview(file))
+    }
+
     /// A group's background image, when it can be drawn: only an image read and checked as one,
     /// as a file card's, never the path as the canvas has it (`/dev/zero`).
     fn background(&self, card: &Card) -> Option<&Arc<Image>> {
@@ -1159,8 +1169,8 @@ impl Files {
                 continue;
             };
             let old = drawn(shown.preview.as_ref()).map(|(_, image)| image.id());
-            if let Preview::Image(_, image) = &preview
-                && let Some(why) = self.past_room(&path, image, 0, most)
+            if let Preview::Image(..) = &preview
+                && let Some(why) = self.past_room(&path, room_taken(Some(&preview)), 0, most)
             {
                 preview = Preview::Unread(why);
             }
@@ -1177,10 +1187,11 @@ impl Files {
         put
     }
 
-    /// Why `image`, read at `path`, is not held, when the images held, `more` bytes besides,
-    /// would take with it more than `most` bytes, as they were read from their files.
-    fn past_room(&self, path: &Path, image: &Image, more: u64, most: u64) -> Option<String> {
-        let all = self.held(path) + more + image.bytes().len() as u64;
+    /// Why an image read at `path`, taking `taken` bytes ([`room_taken`]), is not held, when the
+    /// images held, `more` bytes besides, would take with it more than `most` bytes, as they were
+    /// read from their files, an animation's frames as they were decoded.
+    fn past_room(&self, path: &Path, taken: u64, more: u64, most: u64) -> Option<String> {
+        let all = self.held(path) + more + taken;
         (all > most).then(|| {
             format!(
                 "It is not drawn: the images of this canvas take more than {} MiB.",
@@ -1189,14 +1200,14 @@ impl Files {
         })
     }
 
-    /// Why `image`, dropped onto the board for a card of the file at `path`, is not held, when
-    /// it is not: `counted` are the files of the images of the same drop let in before it,
-    /// `more` what they take besides the images the board holds. An image the board shows
-    /// already, or dropped twice, takes its room once.
+    /// Why an image taking `taken` bytes ([`room_taken`]), dropped onto the board for a card of
+    /// the file at `path`, is not held, when it is not: `counted` are the files of the images of
+    /// the same drop let in before it, `more` what they take besides the images the board holds.
+    /// An image the board shows already, or dropped twice, takes its room once.
     fn let_in(
         &self,
         path: &Path,
-        image: &Image,
+        taken: u64,
         counted: &mut HashSet<PathBuf>,
         more: &mut u64,
         most: u64,
@@ -1204,7 +1215,7 @@ impl Files {
         if counted.contains(path) {
             return None;
         }
-        let why = self.past_room(path, image, *more, most);
+        let why = self.past_room(path, taken, *more, most);
         if why.is_none() {
             let shown = self
                 .previews
@@ -1213,20 +1224,20 @@ impl Files {
                 .is_some();
             // Shown, its room is counted among the images held.
             if !shown {
-                *more += image.bytes().len() as u64;
+                *more += taken;
             }
             counted.insert(path.to_path_buf());
         }
         why
     }
 
-    /// The bytes of the images read and held for their cards, but the one at `path`'s.
+    /// The bytes of the images read and held for their cards, but the one at `path`'s: an
+    /// animation's frames as they were decoded.
     fn held(&self, path: &Path) -> u64 {
         self.previews
             .iter()
             .filter(|(at, _)| at.as_path() != path)
-            .filter_map(|(_, shown)| drawn(shown.preview.as_ref()))
-            .map(|(_, image)| image.bytes().len() as u64)
+            .map(|(_, shown)| room_taken(shown.preview.as_ref()))
             .sum()
     }
 
@@ -1448,6 +1459,7 @@ impl CanvasView {
             minimap: Minimap::default(),
             find: Find::default(),
             pen: Pen::default(),
+            players: Players::default(),
         };
         view.set_file(file, cx);
         view
@@ -1993,8 +2005,18 @@ impl CanvasView {
                     // Drawn by hand, the card has no border to keep clear.
                     let inside = if sketch.is_some() { 0. } else { width(zoom) };
                     let at = image_box(area, inside, picture);
+                    // An animation by its view, or its first frame when it has none.
+                    let played = self.files.card_frames(file).map(|frames| {
+                        let key = Key {
+                            card: card.index,
+                            frames: frames.id.0,
+                            nth: 0,
+                        };
+                        (self.players.view(key))
+                            .unwrap_or_else(|| img(frames.clone()).size_full().into_any_element())
+                    });
                     return frame
-                        .child(self.image(path, picture, image, at, p))
+                        .child(self.image(path, picture, image, played, at, p))
                         .children(outline)
                         .into_any_element();
                 }
@@ -4735,9 +4757,102 @@ pub fn contained(area: Area, picture: Picture) -> Area {
 /// then (`/dev/zero`, a pipe).
 fn drawn(preview: Option<&Preview>) -> Option<(Picture, &Arc<Image>)> {
     match preview {
-        Some(Preview::Image(picture, image)) => Some((*picture, image)),
+        Some(Preview::Image(picture, image, _)) => Some((*picture, image)),
         _ => None,
     }
+}
+
+/// The frames an image card plays of its file, read as `preview`: an animated gif's or webp's,
+/// decoded from the bytes read and checked.
+fn played(preview: Option<&Preview>) -> Option<&Arc<RenderImage>> {
+    match preview {
+        Some(Preview::Image(_, _, frames)) => frames.as_ref(),
+        _ => None,
+    }
+}
+
+/// What the image read as `preview` takes of the room a canvas's images have: its bytes, and an
+/// animation's frames decoded, which take far more.
+fn room_taken(preview: Option<&Preview>) -> u64 {
+    match preview {
+        Some(Preview::Image(_, image, frames)) => taken_by(image, frames.as_deref()),
+        _ => 0,
+    }
+}
+
+/// What an image of the bytes `image` takes of the room, its animation's `frames` with them.
+fn taken_by(image: &Image, frames: Option<&RenderImage>) -> u64 {
+    image.bytes().len() as u64 + frames.map_or(0, crate::animation::size)
+}
+
+/// The animations the cards `shown` draw at the full detail, their files read into `files`, each
+/// with whether it plays ([`playing::plays`]) on a board `board` wide and high seen by `camera`,
+/// with `motion` or without: an image card's, where its box lies; a Markdown card's, at its own
+/// size no wider than its card, where its card lies (where in the card is known only once it is
+/// laid out).
+fn animations(
+    shown: &[&Card],
+    files: &Files,
+    camera: Camera,
+    board: (f32, f32),
+    motion: bool,
+) -> Vec<Playable> {
+    let mut wanted = Vec::new();
+    for card in shown {
+        let area = camera.on_screen(card.area);
+        let blocks = match &card.kind {
+            CardKind::Text(doc) => &doc.blocks[..],
+            CardKind::File(file) => match files.preview(file) {
+                Some(Preview::Image(picture, _, Some(frames))) => {
+                    let at = image_box(area, edge_width(camera.zoom, false), *picture);
+                    let at = Area {
+                        x: area.x + at.x,
+                        y: area.y + at.y,
+                        ..at
+                    };
+                    wanted.push(Playable {
+                        key: Key {
+                            card: card.index,
+                            frames: frames.id.0,
+                            nth: 0,
+                        },
+                        frames: frames.clone(),
+                        fill: true,
+                        plays: playing::plays(at, (at.width, at.height), board, motion),
+                    });
+                    continue;
+                }
+                Some(Preview::Markdown(doc)) => {
+                    let section = canvas_files::section(doc, file.subpath.as_deref());
+                    &doc.blocks[section.blocks]
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let mut found = Vec::new();
+        document::animations(blocks, &mut found);
+        let mut met: HashMap<usize, usize> = HashMap::new();
+        for frames in found {
+            let nth = met.entry(frames.id.0).or_default();
+            let size = frames.size(0);
+            let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+            let drawn = width.min(area.width);
+            let size = (drawn, drawn * height / width.max(1.));
+            wanted.push(Playable {
+                key: Key {
+                    card: card.index,
+                    frames: frames.id.0,
+                    nth: *nth,
+                },
+                plays: playing::plays(area, size, board, motion),
+                frames,
+                fill: false,
+            });
+            *nth += 1;
+        }
+    }
+    wanted
 }
 
 /// The largest an SVG is drawn, in device pixels, across or down.
@@ -5946,14 +6061,15 @@ impl CanvasView {
     }
 
     /// The image of the file at `path`, its bytes `image` as they were read and checked, drawn at
-    /// `at` in its card: a png or a jpeg by GPUI as the reader's images are; an SVG drawn at its
-    /// size once the board rests, a tinted box until it is (GPUI would draw it at twice its own
-    /// size).
+    /// `at` in its card: an animation as `played` draws it; a png or a jpeg by GPUI as the
+    /// reader's images are; an SVG drawn at its size once the board rests, a tinted box until it
+    /// is (GPUI would draw it at twice its own size).
     fn image(
         &self,
         path: &Path,
         picture: Picture,
         image: &Arc<Image>,
+        played: Option<AnyElement>,
         at: Area,
         p: &Palette,
     ) -> AnyElement {
@@ -5965,6 +6081,9 @@ impl CanvasView {
                 .w(px(at.width))
                 .h(px(at.height))
         };
+        if let Some(played) = played {
+            return place(div().child(played)).into_any_element();
+        }
         if !picture.svg {
             return place(div().child(img(image.clone()).size_full())).into_any_element();
         }
@@ -5999,6 +6118,10 @@ impl CanvasView {
             else {
                 continue;
             };
+            // An animation's bytes are never handed to GPUI: its frames are, by its view.
+            if self.files.card_frames(file).is_some() {
+                continue;
+            }
             if !picture.svg {
                 loaded.push((path.clone(), image.clone()));
                 continue;
@@ -6343,13 +6466,14 @@ impl CanvasView {
         for (path, preview) in read {
             let named = card_name(root.as_deref(), &path);
             match (preview, named) {
-                (Preview::Image(picture, image), Some(named)) => {
+                (Preview::Image(picture, image, frames), Some(named)) => {
                     // The file as the board will hold it for its card: found as `card` finds it.
                     let held = found(self.file.root.as_ref(), &named);
                     let most = document::IMAGES_MOST;
+                    let taken = taken_by(&image, frames.as_deref());
                     match self
                         .files
-                        .let_in(&held, &image, &mut counted, &mut more, most)
+                        .let_in(&held, taken, &mut counted, &mut more, most)
                     {
                         Some(why) => refused.push((path, Some(why))),
                         None => images.push((named, Some(picture))),
@@ -6562,8 +6686,8 @@ fn followed(clicked: Option<String>, modifiers: Modifiers) -> Option<String> {
 }
 
 impl Host for CanvasView {
-    /// A Markdown card's animated image shows its first frame: each frame it played would have
-    /// the whole board drawn again.
+    /// A Markdown card's animated image is not played by GPUI, which would have the whole board
+    /// drawn again at each frame: by its own view instead ([`crate::canvas_animation`]).
     const PLAYS: bool = false;
 
     fn link_clicked(&mut self, link: String) {
@@ -6903,9 +7027,11 @@ impl Render for CanvasView {
             window.request_animation_frame();
         }
         self.files.let_go(window, cx);
+        self.players.let_go(window);
         // Made here, where the window is known: its textures go with the board.
         if self.files.release.is_none() {
             self.files.release = Some(cx.on_release_in(window, |this, window, cx| {
+                this.players.clear(window);
                 let files = &mut this.files;
                 let shown: Vec<PathBuf> = files
                     .loaded
@@ -6931,6 +7057,16 @@ impl Render for CanvasView {
         if self.changes.rise(&shown, cx.background_executor().now()) {
             window.request_animation_frame();
         }
+        // Drawn at the full detail only: further out, an image card is a tinted box.
+        let board_size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let wanted = match detail {
+            Detail::Full => {
+                animations(&shown, &self.files, camera, board_size, !cx.reduce_motion())
+            }
+            Detail::Light | Detail::Rects => Vec::new(),
+        };
+        self.players
+            .show(wanted, window, cx, |board: &mut Self| &mut board.players);
         board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
@@ -6941,16 +7077,21 @@ impl Render for CanvasView {
             Detail::Full => {
                 let zoom = camera.text_zoom(config.font_size);
                 let query = self.find.query();
-                let ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
+                let players = &self.players;
+                let play = |frames: &Arc<RenderImage>| players.met(frames);
+                let mut ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
+                ctx.animations = Some(&play);
                 board
                     .children(marks.into_iter().flat_map(|m| {
                         m.ghosts(Some(&ctx), camera, &seen, &p, self.style, &self.sketches)
                     }))
-                    .children(
-                        shown
-                            .iter()
-                            .map(|card| self.full_card(&ctx, card, camera, &p)),
-                    )
+                    .children(shown.iter().map(|card| {
+                        // What the card shows of an animation is its own view, met once.
+                        players.enter(card.index);
+                        let drawn = self.full_card(&ctx, card, camera, &p);
+                        players.leave();
+                        drawn
+                    }))
             }
             // The card typed in is drawn whole, after them.
             Detail::Light => board
@@ -7576,7 +7717,7 @@ mod tests {
         use gpui_kit::{Image, ImageFormat};
         use std::sync::Arc;
         let image = Arc::new(Image::from_bytes(ImageFormat::Png, png(1, 1)));
-        let read = Preview::Image(picture(10., 10.), image.clone());
+        let read = Preview::Image(picture(10., 10.), image.clone(), None);
         let (size, bytes) = drawn(Some(&read)).expect("not drawn");
         assert_eq!(size, picture(10., 10.));
         assert!(Arc::ptr_eq(bytes, &image));
@@ -7739,6 +7880,7 @@ mod tests {
         crate::canvas_files::Preview::Image(
             picture(width as f32, height as f32),
             std::sync::Arc::new(image),
+            None,
         )
     }
 
@@ -7779,6 +7921,36 @@ mod tests {
     }
 
     #[test]
+    fn an_animation_takes_its_decoded_frames_from_the_room_of_its_canvas() {
+        use crate::animation::samples::{BLUE, RED, gif};
+        use crate::canvas_files::Preview;
+        let folder =
+            std::env::temp_dir().join(format!("rature-board-animated-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let pump = folder.join("pump.gif");
+        // Two frames of 64 by 48, four bytes a pixel: far more than their file.
+        let bytes = gif(64, 48, &[(RED, 100), (BLUE, 100)]);
+        let decoded = 2 * 64 * 48 * 4;
+        assert!((bytes.len() as u64) < decoded / 2);
+        std::fs::write(&pump, &bytes).unwrap();
+        let put = |most: u64| {
+            let mut files = super::Files::default();
+            let asked = files.ask(std::slice::from_ref(&pump));
+            let read = vec![(pump.clone(), crate::canvas_files::read(&pump, "#000000"))];
+            assert!(files.put(asked, read, most));
+            files.previews[&pump].preview.clone().expect("not put")
+        };
+        let all = bytes.len() as u64 + decoded;
+        assert!(matches!(put(all), Preview::Image(_, _, Some(_))));
+        assert!(matches!(
+            put(all - 1),
+            Preview::Unread(why) if why.contains("the images of this canvas take more than")
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn an_image_dropped_takes_its_room_once_beside_those_dropped_with_it() {
         use gpui_kit::{Image, ImageFormat};
         use std::collections::HashSet;
@@ -7792,7 +7964,8 @@ mod tests {
         let image = |width, height| Image::from_bytes(ImageFormat::Png, png(width, height));
         let (mut counted, mut more) = (HashSet::new(), 0);
         let mut let_in = |path: &PathBuf, image: &Image| {
-            files.let_in(path, image, &mut counted, &mut more, most)
+            let taken = super::taken_by(image, None);
+            files.let_in(path, taken, &mut counted, &mut more, most)
         };
         // Shown already, dropped again: its room is the one it has.
         assert_eq!(let_in(&a, &image(2, 1)), None);
@@ -9614,6 +9787,139 @@ mod pen_tests {
             Canvas::read(CARD).write().unwrap()
         );
         let _ = fs::remove_dir_all(&folder);
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::{Camera, CanvasFile, Files, Playable, animations};
+    use crate::animation::samples::{BLUE, RED, gif};
+    use crate::canvas_animation as playing;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    /// Seen from just above the canvas's origin, on a board 1000 by 800.
+    const CAMERA: Camera = Camera {
+        x: -10.,
+        y: -10.,
+        zoom: 1.,
+    };
+    const BOARD: (f32, f32) = (1000., 800.);
+
+    /// A canvas in a folder of its own, `pump.gif` in it (64 by 48, two frames) and `note.md`
+    /// showing it: the gif as an image card in sight (`near`), as one too small to be seen
+    /// (`tiny`) and as one far out of sight (`far`); in a text card and in the note's file card,
+    /// both in sight. The canvas, its files read as the board reads them, and its folder.
+    fn pump_board(name: &str) -> (CanvasFile, Files, PathBuf) {
+        let folder = std::env::temp_dir().join(format!(
+            "rature-board-animated-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("pump.gif"),
+            gif(64, 48, &[(RED, 100), (BLUE, 200)]),
+        )
+        .unwrap();
+        std::fs::write(folder.join("note.md"), "# Pump\n\n![Pump](pump.gif)\n").unwrap();
+        let text = r##"{"nodes":[
+            {"id":"near","type":"file","file":"pump.gif","x":0,"y":0,"width":200,"height":150},
+            {"id":"text","type":"text","text":"![Pump](pump.gif)","x":300,"y":0,"width":300,"height":200},
+            {"id":"note","type":"file","file":"note.md","x":0,"y":300,"width":300,"height":200},
+            {"id":"tiny","type":"file","file":"pump.gif","x":700,"y":0,"width":20,"height":15},
+            {"id":"far","type":"file","file":"pump.gif","x":5000,"y":5000,"width":200,"height":150}
+        ],"edges":[]}"##;
+        let file = CanvasFile::read(text, "#000000", Some(&folder)).unwrap();
+        let mut files = Files::default();
+        let paths = [folder.join("pump.gif"), folder.join("note.md")];
+        let asked = files.ask(&paths);
+        let read = paths
+            .iter()
+            .map(|path| (path.clone(), crate::canvas_files::read(path, "#000000")))
+            .collect();
+        assert!(files.put(asked, read, crate::document::IMAGES_MOST));
+        (file, files, folder)
+    }
+
+    /// The animations of the board's cards, by their card's id, at `motion`.
+    fn wanted(file: &CanvasFile, files: &Files, motion: bool) -> Vec<(String, Playable)> {
+        let shown: Vec<_> = file.cards.iter().collect();
+        animations(&shown, files, CAMERA, BOARD, motion)
+            .into_iter()
+            .map(|wanted| (file.cards[wanted.key.card].id.clone(), wanted))
+            .collect()
+    }
+
+    /// The frame `wanted` shows now, and whether it asks for the next one: what its view does
+    /// when it is drawn.
+    fn asks(wanted: &Playable) -> (usize, bool) {
+        let now = Instant::now();
+        let since = wanted.plays.then_some(now);
+        let (frame, next) = playing::shown(&playing::delays(&wanted.frames), since, now);
+        (frame, next.is_some())
+    }
+
+    fn of<'a>(all: &'a [(String, Playable)], id: &str) -> &'a Playable {
+        let found: Vec<_> = all.iter().filter(|(card, _)| card == id).collect();
+        assert_eq!(found.len(), 1, "{id}");
+        &found[0].1
+    }
+
+    #[test]
+    fn a_visible_animated_card_asks_for_its_frames() {
+        let (file, files, folder) = pump_board("visible");
+        let all = wanted(&file, &files, true);
+        // The image card fills its box; a Markdown card's image is drawn at its own size.
+        assert!(of(&all, "near").fill);
+        assert!(!of(&all, "text").fill && !of(&all, "note").fill);
+        for id in ["near", "text", "note"] {
+            let wanted = of(&all, id);
+            assert!(wanted.plays, "{id}");
+            assert_eq!(wanted.frames.frame_count(), 2, "{id}");
+            assert_eq!(asks(wanted), (0, true), "{id}");
+        }
+        // Each card its own view, of the same frames.
+        let keys: std::collections::HashSet<_> = all.iter().map(|(_, w)| w.key).collect();
+        assert_eq!(keys.len(), all.len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_animated_card_out_of_sight_or_too_small_asks_for_none() {
+        let (file, files, folder) = pump_board("out-of-sight");
+        let all = wanted(&file, &files, true);
+        for id in ["far", "tiny"] {
+            let wanted = of(&all, id);
+            assert!(!wanted.plays, "{id}");
+            assert_eq!(asks(wanted), (0, false), "{id}");
+        }
+        // Its box (about 195 by 146 in the card) just out of sight on the left; then in it.
+        let away = Camera { x: 200., ..CAMERA };
+        let shown: Vec<_> = file.cards.iter().filter(|card| card.id == "near").collect();
+        let near = animations(&shown, &files, away, BOARD, true);
+        assert!(!near[0].plays);
+        let back = Camera { x: 190., ..CAMERA };
+        assert!(animations(&shown, &files, back, BOARD, true)[0].plays);
+        // Zoomed out until its box is too small to be seen.
+        let far = Camera {
+            zoom: 0.1,
+            ..CAMERA
+        };
+        assert!(!animations(&shown, &files, far, BOARD, true)[0].plays);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn with_motion_off_an_animated_card_asks_for_none_and_shows_its_first_frame() {
+        let (file, files, folder) = pump_board("motion");
+        let all = wanted(&file, &files, false);
+        assert_eq!(all.len(), 5);
+        for (id, wanted) in &all {
+            assert!(!wanted.plays, "{id}");
+            assert_eq!(asks(wanted), (0, false), "{id}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
 
