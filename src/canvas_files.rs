@@ -13,10 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::{Image, ImageFormat, RenderImage};
 use image::ImageDecoder as _;
 use image::metadata::Orientation;
 
+use crate::animation;
 use crate::document::{Document, Heading};
 use crate::formats::{self, Content, Loaded};
 use crate::fsio;
@@ -101,7 +102,8 @@ pub fn read(path: &Path, ink: &str) -> Preview {
 
 /// The most pixels a raster image a card or a page shows has across or down: GPUI decodes the
 /// whole image, four bytes a pixel, and one of 8192 by 8192 already takes 256 MiB. An animated
-/// gif's frames are each that large, and their number is not bounded here.
+/// gif's or webp's frames are each that large, and are bounded in all apart
+/// ([`animation::MOST_PIXELS`]).
 pub const MOST_PIXELS: u32 = 8192;
 
 /// How much of a png or a jpeg is read for its size: its header and the metadata before it. The
@@ -141,16 +143,26 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
 /// waiting; a png, a jpeg... of at most [`MOST_PIXELS`] a side ([`raster_size`]), or else an SVG
 /// that names no file and is not compressed ([`svg_size`]). GPUI is given these bytes, never the
 /// path: it would read the file again when it first draws it, whatever it has become by then (a
-/// pipe, `/dev/zero`). A page's images and a canvas's are checked here alike. Reads and parses:
-/// call it off the main thread.
+/// pipe, `/dev/zero`). A page's images and a canvas's are checked here alike, an animated gif or
+/// webp decoded too, and refused past its bounds ([`animation::frames`]): GPUI, given a gif's
+/// bytes, would decode every one of its frames. Reads, parses and decodes: call it off the main
+/// thread.
 pub fn checked(path: &Path) -> io::Result<(Image, Picture)> {
+    checked_frames(path).map(|(image, picture, _)| (image, picture))
+}
+
+/// As [`checked`], with the frames of an animated gif or webp, decoded ([`animation::frames`]),
+/// which GPUI plays: none for any other image.
+pub fn checked_frames(path: &Path) -> io::Result<(Image, Picture, Option<Arc<RenderImage>>)> {
     let bytes = fsio::read_regular(path, formats::LARGEST)?;
+    let mut frames = None;
     let (format, picture) = match image::guess_format(&bytes) {
         Ok(known) => {
             let format = raster(known)
                 .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
             // GPUI decodes it whole, four bytes a pixel.
             let (width, height) = raster_size(&bytes)?;
+            frames = animation::frames(&bytes)?;
             let picture = Picture {
                 width: width as f32,
                 height: height as f32,
@@ -169,7 +181,7 @@ pub fn checked(path: &Path) -> io::Result<(Image, Picture)> {
             (ImageFormat::Svg, picture)
         }
     };
-    Ok((Image::from_bytes(format, bytes), picture))
+    Ok((Image::from_bytes(format, bytes), picture, frames))
 }
 
 /// GPUI's name of a kind of image it decodes.
@@ -702,6 +714,25 @@ mod tests {
         assert!(why.contains("names an image outside itself"), "{why}");
         // Each said as a page says it.
         assert!(why.starts_with("It cannot be drawn: "), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_animated_gif_is_bounded_as_a_pages_is() {
+        use crate::animation::{MOST_FRAMES, samples};
+        let root = folder("animated");
+        // GPUI, given its bytes, would decode every frame: past the bound, it is refused.
+        let many = samples::gif(1, 1, &vec![(samples::RED, 100); MOST_FRAMES + 1]);
+        std::fs::write(root.join("many.png"), many).unwrap();
+        let why = unread(&root.join("many.png"));
+        assert!(why.contains("more than 1000 frames"), "{why}");
+        // Within it, a card shows the image GPUI draws from those bytes.
+        let three = samples::gif(3, 2, &[(samples::RED, 100); 3]);
+        std::fs::write(root.join("three.png"), &three).unwrap();
+        let (picture, image) = drawn(&root.join("three.png"));
+        assert_eq!((picture.width, picture.height), (3., 2.));
+        assert_eq!(image.format, ImageFormat::Gif);
+        assert_eq!(image.bytes(), three.as_slice());
         std::fs::remove_dir_all(root).unwrap();
     }
 
