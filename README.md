@@ -351,10 +351,12 @@ the next launch.
 
 Started without a file (from the launcher, say), Rature opens the draft written last if one is
 kept, else lists the drafts and the recent files and folders, with a new note and buttons to the
-desktop's file chooser. With a file open, the bar's "Open" menu of each window, beside the path,
-offers the same: the drafts, the recent files and folders (the one shown left out), a new note,
-and a file or a folder through the chooser. A draft another window shows is not opened twice:
-that window is asked to come to the front. The recent ones are what you opened this way, or from
+desktop's file chooser. With a file open, the "Open" menu of each window offers the same: the
+drafts, the recent files and folders (the one shown left out), a new note, and a file or a folder
+through the chooser. Its button, with the settings' ⚙ beside it, stands in the tree's header,
+beside `+` and `⋯`; with no tree (a file opened alone) or the tree hidden, both are in the bar
+over the page, beside the path. A draft another window shows is not opened twice: that window is
+asked to come to the front. The recent ones are what you opened this way, or from
 the command line, `O` or a save under a new name: a file you go to from the folder or the file
 shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leaves the folder
 where it is. Both lists are read without holding the window: on a slow disk, the page and the
@@ -442,8 +444,8 @@ Rature, but Obsidian does not find it.
 | on the start page: `j` `k`, `Enter` or `l`, `n` | move, open, new note |
 | `Ctrl-n` | a blank note, from anywhere in the window |
 | `Ctrl-Shift-n` | a new window, on the start page |
-| `Ctrl-,` | the settings page, from anywhere in the window (or the ⚙ button at the end of the bar); again, or `Esc`, goes back |
-| the bar's "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser, the settings; close |
+| `Ctrl-,` | the settings page, from anywhere in the window (or the ⚙ button beside "Open"); again, or `Esc`, goes back |
+| the "Open" menu, `Esc` | a draft, a recent file or folder, a new note, the file chooser, the settings; close |
 | in the "Open" menu: `j` `k`, `Down` `Up`, `Ctrl-n` `Ctrl-p`, `Enter` | next, previous, open |
 
 **What changed** (with `changes = true`)
@@ -562,8 +564,7 @@ kept by any other change; `w` replaces it, `W` removes it.
 Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"` are Rature's own,
 whatever the desktop.
 
-The settings page (`Ctrl-,`, the ⚙ button at the end of the bar, or "Settings" in the bar's
-"Open" menu) shows every key with what it does and its default, and "Reset" brings a key back to
+The settings page (`Ctrl-,`, the ⚙ button beside "Open", or "Settings" in the "Open" menu) shows every key with what it does and its default, and "Reset" brings a key back to
 it. A change is in use at once: it is written into `config.toml` as an edit of that one value, so
 the file's comments, the order of its keys and the keys Rature does not know stay as they are; a
 link to the file is written through.

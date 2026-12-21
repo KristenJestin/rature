@@ -28,6 +28,7 @@ use crate::kit::focus_frame;
 use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
+use crate::open_menu::{self, Place};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
@@ -266,8 +267,8 @@ struct Editing {
 /// What a button of the bar does to the reader.
 type Run = fn(&mut Reader, &mut Window, &mut Context<Reader>);
 
-/// The bar's ⚙ button: its tip, and what it asks the window, `Ctrl-,`'s own action, so that it
-/// does what the key does.
+/// The ⚙ button, in the tree's header or the content's bar: its tip, and what it asks the
+/// window, `Ctrl-,`'s own action, so that it does what the key does.
 pub(crate) fn settings_button() -> (&'static str, Box<dyn Action>) {
     ("Settings  Ctrl-,", Box::new(OpenSettings))
 }
@@ -329,7 +330,8 @@ pub struct Reader {
     data_lines: Rc<Vec<DataRow>>,
     /// The folder's tree, if there is one: the side it stands on and whether it is shown.
     tree: Option<(Side, bool)>,
-    /// The window's "Open" menu, drawn in the bar beside the path.
+    /// The window's "Open" menu, drawn in the bar beside the path while the tree's header is not
+    /// where it stands (`open_menu::place`).
     open_menu: Option<AnyView>,
     /// The page's blocks, of which only those in sight are built.
     list: ListState,
@@ -2866,6 +2868,8 @@ impl Reader {
             Some((Side::Right, button)) => (None, Some(button)),
             None => (None, None),
         };
+        // The open menu and ⚙ act on no file: in the tree's header while it is shown.
+        let window_buttons = open_menu::place(self.tree.map(|(_, shown)| shown)) == Place::Bar;
         div()
             .flex_none()
             .h(px(44.))
@@ -2878,7 +2882,7 @@ impl Reader {
             .bg(p.bg)
             .ui_text()
             .children(left)
-            .children(self.open_menu.clone())
+            .children(self.open_menu.clone().filter(|_| window_buttons))
             .children(crumbs)
             .child(div().flex_1())
             .child(status)
@@ -2902,12 +2906,14 @@ impl Reader {
             })
             // While the page is open it covers the bar, which comes back as it closes: the
             // button has no state of its own to show.
-            .child(act(
-                "settings",
-                Icon::Settings,
-                settings_button().0,
-                |_, window, cx| window.dispatch_action(settings_button().1, cx),
-            ))
+            .when(window_buttons, |d| {
+                d.child(act(
+                    "settings",
+                    Icon::Settings,
+                    settings_button().0,
+                    |_, window, cx| window.dispatch_action(settings_button().1, cx),
+                ))
+            })
             .children(right)
     }
 
