@@ -1561,6 +1561,51 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_row_scrolled_to_comes_into_view_under_the_highlight(cx: &mut TestAppContext) {
+        let root = notes("view", 80);
+        let (tree, cx) = tree(&root, true, cx);
+        // The room left in view above the row of `docs/<n>.txt` and below it: negative, it is out
+        // of view on that side. `docs` is above it, and the highlight, drawn before the rows.
+        let room = |n: usize, cx: &mut VisualTestContext| {
+            tree.read_with(cx, |tree, _| {
+                assert!(tree.highlight.is_shown());
+                let view = tree.scroll.bounds();
+                let row = tree.scroll.bounds_for_item(n + 2).unwrap();
+                let top = row.top() + tree.scroll.offset().y;
+                let above = f32::from(top - view.top());
+                (above, f32::from(view.size.height) - above - ROW)
+            })
+        };
+        let file = |n: usize| root.join(format!("docs/{n:02}.txt"));
+
+        // In a folder still closed.
+        reveal(&tree, &file(40), cx);
+        advance(cx, PANEL);
+        let (_, below) = room(40, cx);
+        assert!(below.abs() <= 1., "{below} below the file revealed");
+
+        // By a file opened or a link followed, then by the keys: each time to a row below what is
+        // in view, then to one above.
+        for keys in [false, true] {
+            for (n, down) in [(75, true), (5, false)] {
+                let (above, below) = room(n, cx);
+                let hidden = if down { below } else { above };
+                assert!(hidden < -ROW, "{n} is in view already: {above}, {below}");
+                if keys {
+                    cx.update(|_, cx| tree.update(cx, |tree, cx| tree.select(n + 1, cx)));
+                } else {
+                    reveal(&tree, &file(n), cx);
+                }
+                advance(cx, PANEL);
+                let (above, below) = room(n, cx);
+                let edge = if down { below } else { above };
+                assert!(edge.abs() <= 1., "{n} at {above}, {below}, keys: {keys}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_change_in_the_folder_is_told_to_the_window(cx: &mut TestAppContext) {
         let root = notes("told", 0);
         let (tree, cx) = tree(&root, true, cx);
