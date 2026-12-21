@@ -2055,7 +2055,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("notes.md");
         std::fs::write(&file, b"# Caf\xe9\n\nSee [the plan](plan.md).\n").unwrap();
-        let loaded = crate::formats::load(&file, "#ffffff").unwrap();
+        let loaded = crate::formats::load(&file, "#ffffff", crate::formats::View::Drawn).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(!loaded.editable);
         assert_eq!(block_cursor(loaded.editable), CursorStyle::Arrow);

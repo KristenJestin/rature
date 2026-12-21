@@ -20,7 +20,7 @@ use crate::config::{Config, Side};
 use crate::delimited;
 use crate::diff::{Changes, Mark};
 use crate::document::{self, Block, Document, Links};
-use crate::formats::{self, Content, Loaded};
+use crate::formats::{self, Content, Loaded, View};
 use crate::fsio::{self, Update};
 use crate::highlight::Highlighter;
 use crate::icons;
@@ -84,6 +84,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ToggleView,
     ]
 );
 
@@ -130,6 +131,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, at),
         KeyBinding::new("ctrl--", ZoomOut, at),
         KeyBinding::new("ctrl-0", ZoomReset, at),
+        // On a canvas too: its board's keys leave `r` free.
+        KeyBinding::new("r", ToggleView, at),
         KeyBinding::new("escape", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-enter", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
@@ -166,6 +169,16 @@ struct CodeFile {
     shown: String,
     autosave: Option<Task<()>>,
     _events: Subscription,
+}
+
+/// A file's raw view: its text in an editor that is never typed in, for it to be selected and
+/// copied, coloured as its kind.
+struct RawFile {
+    field: Entity<EditorState>,
+    /// The text the editor was given: the same one read again is not given again.
+    text: Arc<str>,
+    /// How high the editor stands, as last drawn: what a page of the keys scrolls.
+    height: Pixels,
 }
 
 /// What a block is edited in: its text, or a table's cells.
@@ -324,6 +337,10 @@ pub struct Reader {
     /// read then, marked read again with it.
     replaced: Option<(Replaced, Option<String>)>,
     code: Option<CodeFile>,
+    /// The view the file is shown in, as it was left (`State::view`).
+    view: View,
+    /// The editor a raw view is shown in, while one is.
+    raw: Option<RawFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
     /// A block just edited, its marks fading out before it is read again.
@@ -420,6 +437,8 @@ impl Reader {
             whole: None,
             replaced: None,
             code: None,
+            view: View::Drawn,
+            raw: None,
             board: None,
             closing: None,
             settled: HashSet::new(),
@@ -527,6 +546,12 @@ impl Reader {
         };
         self.path = Some(path.clone());
         self.code = None;
+        self.raw = None;
+        // As it was left; a draft, never kept, is drawn.
+        self.view = match self.draft {
+            true => View::Drawn,
+            false => cx.global::<State>().view(&path),
+        };
         self.folded.clear();
         // Nothing of the file before is shown while this one is read.
         self.loading = true;
@@ -548,7 +573,12 @@ impl Reader {
         // Kept at once: a window killed rather than closed still lists it. A draft is listed
         // as one, on the start page, never among the files read.
         if !self.draft {
-            cx.global_mut::<State>().showing(&path, opening);
+            let state = cx.global_mut::<State>();
+            state.showing(&path, opening);
+            // Shown raw again: kept as long as a position is.
+            if self.view == View::Raw {
+                state.set_view(&path, View::Raw);
+            }
             timing::time("  open: state saved", || cx.global::<State>().save());
             cx.emit(ReaderEvent::Opened(path));
         }
@@ -634,9 +664,10 @@ impl Reader {
         };
         let (load, compare) = (self.loads.next(), self.compares.next());
         let (ink, baseline, cached) = (render::ink(cx), self.baseline(cx), self.old.clone());
+        let view = self.view;
         let work = cx.background_executor().spawn(async move {
             timing::mark("  file read begins, off the main thread");
-            let done = load::load(path, ink, baseline, cached);
+            let done = load::load(path, ink, view, baseline, cached);
             timing::mark("  file read ends, off the main thread");
             done
         });
@@ -784,6 +815,8 @@ impl Reader {
         // Coloured again in the new theme's colours, what was typed written first.
         self.write_code(cx);
         self.code = None;
+        // Its colours too.
+        self.raw = None;
         self.drawn.clear();
         if let Some(board) = &self.board {
             board.update(cx, |board, _| board.restyle());
@@ -837,6 +870,10 @@ impl Reader {
             }
             (_, None) => None,
         };
+        // Made again from the next raw view's text, when one comes (`sync_raw`).
+        if !matches!(content, Content::Raw { .. }) {
+            self.raw = None;
+        }
         self.content = content;
         self.prints = prints;
         self.relist(cx);
@@ -1042,15 +1079,7 @@ impl Reader {
         if let Some(board) = &self.board {
             board.update(cx, |board, cx| board.put_down(cx));
         }
-        // Not read yet: where it was read up to stays as it was.
-        if !self.loading {
-            let position = self.position();
-            cx.global_mut::<State>().set_position(&path, position);
-        }
-        let camera = self.board.as_ref().and_then(|b| b.read(cx).camera());
-        if let Some(kept) = camera.and_then(|camera| camera.kept()) {
-            cx.global_mut::<State>().set_camera(&path, kept);
-        }
+        self.keep_place(&path, cx);
         if canvas_read {
             cx.emit(ReaderEvent::MarkedRead(path.clone()));
         }
@@ -1060,10 +1089,75 @@ impl Reader {
         }
     }
 
+    /// Keeps where the file at `path` is read up to, and where its canvas is looked at.
+    fn keep_place(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // Not read yet: where it was read up to stays as it was. A raw view scrolls its editor:
+        // the place kept is the drawn view's, which it leaves as it was.
+        if !self.loading && !matches!(self.content, Content::Raw { .. }) {
+            let position = self.position();
+            cx.global_mut::<State>().set_position(path, position);
+        }
+        let camera = self.board.as_ref().and_then(|b| b.read(cx).camera());
+        if let Some(kept) = camera.and_then(|camera| camera.kept()) {
+            cx.global_mut::<State>().set_camera(path, kept);
+        }
+    }
+
+    /// Shows the file in its other view, raw or drawn, read again off the main thread, and keeps
+    /// that view for it. What is typed in it is written first and where it is read up to kept,
+    /// but nothing is marked read: back in the drawn view, what changed shows again.
+    fn toggle_view(&mut self, _: &ToggleView, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if !self.has_two_views() {
+            return self.say("This file has no other view", cx);
+        }
+        self.finish_editing(window, cx);
+        if !self.draft {
+            self.keep_place(&path, cx);
+        }
+        self.view = self.view.other();
+        // A draft is drawn whenever it opens: nothing is kept of it.
+        if !self.draft {
+            cx.global_mut::<State>().set_view(&path, self.view);
+            cx.global::<State>().save();
+        }
+        // As another file is opened: nothing of the view left is shown while the other is read.
+        // The board, if it was one, is put down there, its writes done.
+        self.loading = true;
+        self.before = None;
+        self.canvas_changes = None;
+        self.prints.clear();
+        self.set_content(Content::Empty, Vec::new(), cx);
+        self.list.reset(0);
+        self.rows = UniformListScrollHandle::new();
+        self.sideways = ScrollHandle::new();
+        self.cell = None;
+        self.reload(cx);
+        self.jump(Jump::Restore, window, cx);
+    }
+
+    /// Whether the file shown has a raw view beside the drawn one: what the bar's switch and
+    /// `r` need. While it is read, its name says; shown raw, it can always go back.
+    fn has_two_views(&self) -> bool {
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        formats::raw_language(path).is_some()
+            && (self.loading
+                || self.view == View::Raw
+                || formats::has_raw_view(path, &self.content))
+    }
+
     pub fn jump(&mut self, jump: Jump, window: &mut Window, cx: &mut Context<Self>) {
         // Once the file is read: its blocks, and its anchors, are not known before.
         if self.loading {
             self.pending_jump = Some(jump);
+            return;
+        }
+        // A raw view has no blocks nor anchors: it shows its text from the top.
+        if matches!(self.content, Content::Raw { .. }) {
             return;
         }
         let target = match jump {
@@ -1309,9 +1403,26 @@ impl Reader {
         self.refold(cx);
     }
 
+    /// Scrolls a raw view's editor to `y` (0 its top, below it negative), or by `-y` from where
+    /// it stands when `by`. The editor keeps it within its text.
+    fn scroll_raw(&mut self, y: Pixels, by: bool, cx: &mut Context<Self>) -> bool {
+        let Some(raw) = &self.raw else {
+            return false;
+        };
+        raw.field.update(cx, |field, cx| {
+            let offset = field.scroll_offset();
+            let y = if by { offset.y - y } else { y };
+            field.set_scroll_offset(point(offset.x, y.min(px(0.))), cx);
+        });
+        true
+    }
+
     fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
         if let Some(board) = &self.board {
             board.update(cx, |board, cx| board.pan_by(0., -f32::from(delta), cx));
+            return;
+        }
+        if self.scroll_raw(delta, true, cx) {
             return;
         }
         if self.in_rows() {
@@ -1331,6 +1442,9 @@ impl Reader {
         }
         if self.in_rows() {
             return self.rows.0.borrow().base_handle.bounds().size.height;
+        }
+        if let Some(raw) = &self.raw {
+            return raw.height;
         }
         self.list.viewport_bounds().size.height
     }
@@ -1354,6 +1468,9 @@ impl Reader {
         self.scroll_by(-(self.page(cx) - px(LINE)), cx);
     }
     fn top(&mut self, _: &Top, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_raw(px(0.), false, cx) {
+            return;
+        }
         if self.in_rows() {
             let rows = self.rows.0.borrow().base_handle.clone();
             rows.set_offset(point(rows.offset().x, px(0.)));
@@ -1366,6 +1483,10 @@ impl Reader {
         cx.notify();
     }
     fn bottom(&mut self, _: &Bottom, _: &mut Window, cx: &mut Context<Self>) {
+        // Below its end: the editor stops at its last line.
+        if self.scroll_raw(px(-1e9), false, cx) {
+            return;
+        }
         if self.in_rows() {
             let rows = self.rows.0.borrow().base_handle.clone();
             rows.set_offset(point(rows.offset().x, -rows.max_offset().y));
@@ -2101,6 +2222,61 @@ impl Reader {
         });
     }
 
+    /// The raw view's editor, made the first time it is drawn, read only, and given the file's
+    /// text again when another program changes it, where it was scrolled to kept.
+    fn sync_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Raw { lang, text } = &self.content else {
+            self.raw = None;
+            return;
+        };
+        if let Some(raw) = &mut self.raw {
+            // The same text read again is a new one only when it differs.
+            if !Arc::ptr_eq(&raw.text, text) {
+                if raw.text != *text {
+                    let given = text.clone();
+                    raw.field.update(cx, |field, cx| {
+                        let offset = field.scroll_offset();
+                        field.set_value(given, window, cx);
+                        field.set_scroll_offset(offset, cx);
+                    });
+                }
+                raw.text = text.clone();
+            }
+            return;
+        }
+        let (lang, text) = (*lang, text.clone());
+        let dark = render::is_dark(cx);
+        let style = InputEditorStyle {
+            background: palette(cx).bg,
+            ..field_style(cx)
+        };
+        let field = cx.new(|cx| {
+            let mut field = EditorState::new(window, cx)
+                .line_number(false)
+                .indent_guides(false)
+                .folding(false)
+                // Its long lines wrap at the window's width, as a page's do.
+                .soft_wrap(true)
+                .language(lang);
+            field.set_highlighter_factory(
+                Rc::new(move |lang: &str| {
+                    Some(Box::new(Highlighter::new(lang, dark)) as Box<dyn InputHighlighter>)
+                }),
+                cx,
+            );
+            field.set_editor_style(style);
+            field.set_value(text.clone(), window, cx);
+            // Selected and copied, never typed in: what it shows is the file.
+            field.set_readonly(true, cx);
+            field
+        });
+        self.raw = Some(RawFile {
+            field,
+            text,
+            height: px(0.),
+        });
+    }
+
     /// Writes the code editor's text into the file, once something was typed, and only over
     /// the text it was given: a file another program changed meanwhile is not written over.
     fn write_code(&mut self, cx: &mut Context<Self>) {
@@ -2141,6 +2317,8 @@ impl Reader {
         }
         match self.content {
             Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
+            // A raw view is read only: its file is formatted from the view it is drawn in.
+            Content::Raw { .. } => return self.say("The raw view is read only", cx),
             Content::Image(_) | Content::Canvas(_) | Content::Empty | Content::Message(_) => return,
         }
         if !self.editable {
@@ -2190,7 +2368,11 @@ impl Reader {
             return;
         };
         match self.content {
-            Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
+            Content::Markdown(_)
+            | Content::Code { .. }
+            | Content::Data(_)
+            | Content::Table(_)
+            | Content::Raw { .. } => {}
             _ => return self.say("Only text is saved as another file", cx),
         }
         if !self.editable {
@@ -2484,6 +2666,15 @@ impl Reader {
             .child(div().flex_1())
             .child(status)
             .children(draft_actions)
+            .when(self.has_two_views(), |d| {
+                let (glyph, tip) = match self.view {
+                    View::Drawn => (icons::RAW, "Show the raw text  r"),
+                    View::Raw => (icons::DRAWN, "Show it drawn  r"),
+                };
+                d.child(act("toggle-view", glyph, tip, |this, window, cx| {
+                    this.toggle_view(&ToggleView, window, cx)
+                }))
+            })
             .when(!self.searching && hits.is_none(), |d| {
                 d.child(act(
                     "search",
@@ -2637,8 +2828,10 @@ impl Reader {
                 }
             }
             Content::Code { lang, text } => wrap(render::code(ctx, lang, text).into_any_element()),
-            // Shown as rows, by `rows_view`, or on the board.
-            Content::Data(_) | Content::Table(_) | Content::Canvas(_) => div().into_any_element(),
+            // Shown as rows, by `rows_view`, on the board, or in the raw view's editor.
+            Content::Data(_) | Content::Table(_) | Content::Canvas(_) | Content::Raw { .. } => {
+                div().into_any_element()
+            }
             Content::Image(path) => wrap(render::image_file(path)),
             Content::Empty => notice(
                 "no-file",
@@ -2994,7 +3187,13 @@ impl Render for Reader {
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);
+        self.sync_raw(window, cx);
         let code = self.code.as_ref().map(|code| code.field.clone());
+        // Under the bar and the room above the editor: what a page of the keys scrolls.
+        let raw = self.raw.as_mut().map(|raw| {
+            raw.height = (window.viewport_size().height - px(44.) - space::XL).max(px(LINE));
+            raw.field.clone()
+        });
         let editing = self.editing.is_some()
             || code
                 .as_ref()
@@ -3092,6 +3291,7 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::zoom_in))
                     .on_action(cx.listener(Self::zoom_out))
                     .on_action(cx.listener(Self::zoom_reset))
+                    .on_action(cx.listener(Self::toggle_view))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -3108,9 +3308,9 @@ impl Render for Reader {
                         config.font_size,
                         self.zoom,
                     ))
-                    .map(|d| match code {
+                    .map(|d| match (code, raw) {
                         // The editor scrolls itself.
-                        Some(field) => d.pt(space::XL).px_8().child(
+                        (Some(field), _) => d.pt(space::XL).px_8().child(
                             div()
                                 .key_context("Editing")
                                 .on_action(cx.listener(Self::stop_editing))
@@ -3121,8 +3321,17 @@ impl Render for Reader {
                                 .line_height(render::line_height(1.5, config.font_size, self.zoom))
                                 .child(Editor::new(&field)),
                         ),
+                        // Read only, the page's keys still heard while its text is selected.
+                        (None, Some(field)) => d.pt(space::XL).px_8().child(
+                            div()
+                                .size_full()
+                                .font_family(config.code_font.clone())
+                                .text_size(px(config.font_size * 0.9 * self.zoom))
+                                .line_height(render::line_height(1.5, config.font_size, self.zoom))
+                                .child(Editor::new(&field)),
+                        ),
                         // The page scrolls its list, or its rows, itself.
-                        None => d.child(page),
+                        (None, None) => d.child(page),
                     }),
             )
     }
