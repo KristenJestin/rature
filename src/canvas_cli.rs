@@ -27,7 +27,8 @@ pub const USAGE: &str = r##"usage: rature canvas read FILE [--ids ID,...] [--sum
        rature canvas create FILE [OPS|-]
 
 Reads, changes and makes JSON Canvas files (.canvas): boards of cards (nodes of type text, file,
-link or group) joined by edges. No window opens; one open on the canvas shows each change.
+link or group) joined by edges, and the strokes Rature's pen draws over them. No window opens;
+one open on the canvas shows each change.
 FILE is relative to the current folder, or absolute. What is printed is JSON; an error goes to
 stderr, ending with its code in brackets, and the exit status is 1 (2 for a wrong command line).
 
@@ -38,19 +39,20 @@ read prints it as the file has it, edit and create take it so. A file not found 
 root is looked for from the canvas's folder, where Rature named files before 0.2.
 
 read FILE
-  Prints {"revision", "nodes", "edges"}: every node and edge with all its fields, unknown ones
-  included, in the file's order (the first node is drawn below the others). "revision" is a hash
-  of the file's text: another one means the file changed. A canvas with flaws (a duplicate id,
-  an edge to a missing node) comes with "problems", and cannot be changed until it is mended.
-  --ids ID,...  only the nodes and edges with these ids
+  Prints {"revision", "nodes", "edges", "strokes"}: every node, edge and stroke with all its
+  fields, unknown ones included, in the file's order (the first node is drawn below the others,
+  the strokes in the order they were drawn, above the cards). "revision" is a hash of the file's
+  text: another one means the file changed. A canvas with flaws (a duplicate id, an edge to a
+  missing node) comes with "problems", and cannot be changed until it is mended.
+  --ids ID,...  only the nodes, edges and strokes with these ids
   --summary     each card's text cut to its first line
 
 edit FILE OPS
   Applies OPS, a JSON array of operations (or - to read it from stdin), in order, all or none,
   in one write. Each touches only the fields it names, replayed by id on the file as it is when
   it is written: what was changed elsewhere meanwhile (in the window too) stays. Prints
-  {"revision", "created", "changed", "deleted"}: "created" gives the id of each node or edge
-  added, by its "ref" (or its place, "ops[2]").
+  {"revision", "created", "changed", "deleted"}: "created" gives the id of each node, edge or
+  stroke added, by its "ref" (or its place, "ops[2]").
   --if-revision REV  refused, as stale, if the file's revision is no longer REV
 
 create FILE [OPS]
@@ -110,6 +112,21 @@ Operations, each a JSON object with "op":
     "rature-style" field, which Obsidian keeps; another change leaves it as it is.
       {"op":"set_style","ids":["6f0c2a91d4e83b57","a41c7e09b2d5f866"],"style":"draw"}
       {"op":"set_style","ids":["0d9e17a2c5b64f38"],"style":null}
+
+  add_stroke {points, x?, y?, size?, color?, ref?}
+    A stroke of the pen through "points", [[x, y], ...], 1 to 4096 of them: on the canvas, or
+    from "x" and "y" when both are given. Kept as the window keeps a stroke drawn: from its
+    first point, to the pixel, each point to a tenth of a pixel. "size": its thickness, 4 as the
+    pen draws when left out, 64 at most; without "color", in the text's colour.
+      {"op":"add_stroke","ref":"ring","points":[[0,-20],[30,0],[0,20],[-30,0],[0,-20]],"color":"1"}
+      {"op":"add_stroke","x":400,"y":120,"points":[[0,0],[60,4],[120,0]]}
+
+  move_stroke {id, x?, y?}
+    Moves a stroke: "x" and "y" are where its points are from, as read gives them.
+      {"op":"move_stroke","id":"b72e05c9a1d4f638","x":120,"y":-80}
+
+  delete_stroke {id}
+      {"op":"delete_stroke","id":"b72e05c9a1d4f638"}
 
 "ref" names what an operation adds, for the operations after it ("id", "ids", "from", "to",
 "near"). null removes an optional field (color, label, subpath, sides, ends, style). A colour is
@@ -521,6 +538,7 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
             .iter()
             .filter_map(|node| node.id())
             .chain(canvas.edges().iter().filter_map(|edge| edge.id()))
+            .chain(canvas.strokes().iter().filter_map(|stroke| stroke.id()))
             .collect();
         let mut unknown: Vec<&str> = wanted.difference(&known).copied().collect();
         if !unknown.is_empty() {
@@ -528,7 +546,7 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
             return Err(Failure::new(
                 "not_found",
                 format!(
-                    "No node or edge of {path} has the id {}: read the canvas again without --ids to see the ids it has now.",
+                    "No node, edge or stroke of {path} has the id {}: read the canvas again without --ids to see the ids it has now.",
                     unknown.join(", ")
                 ),
             ));
@@ -557,10 +575,17 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
         .filter(|edge| kept(edge.id()))
         .map(|edge| Value::Object(edge.fields().clone()))
         .collect();
+    let strokes: Vec<Value> = canvas
+        .strokes()
+        .iter()
+        .filter(|stroke| kept(stroke.id()))
+        .map(|stroke| Value::Object(stroke.fields().clone()))
+        .collect();
     let mut output = Map::new();
     output.insert("revision".into(), revision(&text).into());
     output.insert("nodes".into(), nodes.into());
     output.insert("edges".into(), edges.into());
+    output.insert("strokes".into(), strokes.into());
     if !problems.is_empty() {
         let problems: Vec<String> = problems
             .iter()

@@ -21,6 +21,10 @@ const ODD: &str = r#"{"meta":1,"nodes":[{"id":"a","type":"text","text":"one\ntwo
 /// A text card and a file card, both wholly inside a group.
 const THREE: &str = r#"{"nodes":[{"id":"a","type":"text","text":"Alpha beta","x":0,"y":0,"width":250,"height":60,"zz":1},{"id":"f","type":"file","file":"notes.md","x":300,"y":0,"width":400,"height":400},{"id":"g","type":"group","label":"G","x":-50,"y":-50,"width":800,"height":500}],"edges":[{"id":"af","fromNode":"a","toNode":"f"},{"id":"ag","fromNode":"a","toNode":"g","label":"in"}],"meta":{"by":"test"}}"#;
 
+/// A text card, and two strokes of the pen beside another key of Rature's own: one with a field
+/// Rature does not know.
+const INKED: &str = r#"{"nodes":[{"id":"a","type":"text","text":"Alpha","x":0,"y":0,"width":250,"height":60}],"edges":[],"rature":{"later":true,"strokes":[{"id":"s1","x":10,"y":20,"size":4,"color":"1","points":[[0,0],[5.5,1],[10,0]]},{"id":"s2","x":100,"y":100,"size":4,"points":[[0,0],[0,30]],"zz":1}]}}"#;
+
 /// A folder of the test's own, removed after it: `work`, where the command runs, and
 /// `elsewhere`, outside it.
 struct Place {
@@ -297,6 +301,9 @@ fn the_help_shows_every_operation_with_an_example() {
             "to_front",
             "to_back",
             "set_style",
+            "add_stroke",
+            "move_stroke",
+            "delete_stroke",
         ] {
             assert!(ran.out.contains(&format!("{{\"op\":\"{op}\"")), "{op}");
         }
@@ -451,6 +458,31 @@ fn ids_keep_the_nodes_and_edges_named_and_an_unknown_one_is_not_found() {
     let text = place.read_error("odd.canvas", &["--ids", "a,zzz,yyy"], "not_found");
     assert!(text.contains("yyy, zzz"), "{text}");
     assert!(text.contains("read the canvas again"), "{text}");
+}
+
+#[test]
+fn read_gives_the_pens_strokes_whole_in_the_order_they_were_drawn() {
+    let place = Place::new("read-strokes");
+    place.write("work/inked.canvas", INKED);
+    let output = place.read("inked.canvas", &[]);
+    assert_eq!(ids(&output["strokes"]), ["s1", "s2"]);
+    assert_eq!(
+        output["strokes"][0],
+        json!({"id": "s1", "x": 10, "y": 20, "size": 4, "color": "1", "points": [[0, 0], [5.5, 1], [10, 0]]})
+    );
+    assert_eq!(output["strokes"][1]["zz"], 1);
+    // `--summary` cuts texts only.
+    let summary = place.read("inked.canvas", &["--summary"]);
+    assert_eq!(summary["strokes"], output["strokes"]);
+    // `--ids` names strokes as it names nodes and edges.
+    let some = place.read("inked.canvas", &["--ids", "s2,a"]);
+    assert_eq!(ids(&some["nodes"]), ["a"]);
+    assert_eq!(ids(&some["strokes"]), ["s2"]);
+    let text = place.read_error("inked.canvas", &["--ids", "s1,s9"], "not_found");
+    assert!(text.contains("s9") && !text.contains("s1"), "{text}");
+    // A canvas without strokes has none to give.
+    place.write("work/three.canvas", THREE);
+    assert_eq!(place.read("three.canvas", &[])["strokes"], json!([]));
 }
 
 #[test]
@@ -915,6 +947,367 @@ fn to_front_and_to_back_change_the_drawing_order() {
         "invalid",
     );
     assert!(text.contains("an edge, and takes a node"), "{text}");
+}
+
+#[test]
+fn add_stroke_keeps_its_points_as_the_window_keeps_them() {
+    let place = Place::new("add-stroke");
+    place.write("work/a.canvas", THREE);
+    // Points on the canvas: kept from the first one, rounded, each to a tenth of a pixel.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_stroke", "ref": "s", "points": [[12.04, 41], [20, 45.62], [30, 41]], "color": "2"}]),
+    );
+    let s = created(&output, "s").to_owned();
+    assert_eq!(s.len(), 16, "{s}");
+    assert_eq!(output["changed"], json!([]));
+    // The window's fields in the window's order, Rature's key after the keys that were there.
+    let canvas = place.canvas("a.canvas");
+    let top: Vec<&String> = canvas.as_object().unwrap().keys().collect();
+    assert_eq!(top, ["nodes", "edges", "meta", "rature"]);
+    let stroke = &canvas["rature"]["strokes"][0];
+    assert_eq!(
+        stroke,
+        &json!({"id": s, "x": 12, "y": 41, "size": 4, "color": "2", "points": [[0, 0], [8, 4.6], [18, 0]]})
+    );
+    let keys: Vec<&String> = stroke.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["id", "x", "y", "size", "color", "points"]);
+    // Points from `x` and `y`, a size of its own, no colour: the text's.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_stroke", "ref": "t", "x": 100, "y": -200, "points": [[0, 0], [10, 5]], "size": 6}]),
+    );
+    let t = created(&output, "t");
+    let strokes = &place.canvas("a.canvas")["rature"]["strokes"];
+    assert_eq!(ids(strokes), [s.as_str(), t]);
+    assert_eq!(
+        by_id(strokes, t),
+        &json!({"id": t, "x": 100, "y": -200, "size": 6, "points": [[0, 0], [10, 5]]})
+    );
+    // A dot, and a stroke moved by its ref in the call that adds it.
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "add_stroke", "ref": "dot", "points": [[5, 5]]},
+            {"op": "move_stroke", "id": "dot", "x": 50}
+        ]),
+    );
+    let dot = created(&output, "dot");
+    assert_eq!(output["changed"], json!([]));
+    let strokes = &place.canvas("a.canvas")["rature"]["strokes"];
+    assert_eq!(
+        by_id(strokes, dot),
+        &json!({"id": dot, "x": 50, "y": 5, "size": 4, "points": [[0, 0]]})
+    );
+    // As many points as the window outlines.
+    let most: Vec<Value> = (0..4096).map(|i| json!([i, i % 7])).collect();
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_stroke", "ref": "long", "points": most}]),
+    );
+    let long = created(&output, "long");
+    let strokes = &place.canvas("a.canvas")["rature"]["strokes"];
+    assert_eq!(
+        by_id(strokes, long)["points"].as_array().unwrap().len(),
+        4096
+    );
+}
+
+#[test]
+fn move_stroke_sets_its_place_and_delete_stroke_takes_it_away() {
+    let place = Place::new("move-stroke");
+    place.write("work/a.canvas", INKED);
+    let stroke = |id: &str| by_id(&place.canvas("a.canvas")["rature"]["strokes"], id).clone();
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "move_stroke", "id": "s1", "x": 40.4, "y": -3}]),
+    );
+    assert_eq!(output["changed"], json!(["s1"]));
+    // To the pixel, as a card is placed; its points and its other fields as they were.
+    assert_eq!(
+        stroke("s1"),
+        json!({"id": "s1", "x": 40, "y": -3, "size": 4, "color": "1", "points": [[0, 0], [5.5, 1], [10, 0]]})
+    );
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "move_stroke", "id": "s2", "y": 0}]),
+    );
+    assert_eq!(output["changed"], json!(["s2"]));
+    assert_eq!(
+        (stroke("s2")["x"].clone(), stroke("s2")["zz"].clone()),
+        (json!(100), json!(1))
+    );
+    // Where it is already: nothing changes.
+    let before = fs::read(place.work().join("a.canvas")).unwrap();
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "move_stroke", "id": "s2", "x": 100}]),
+    );
+    assert_eq!(output["changed"], json!([]));
+    assert_eq!(fs::read(place.work().join("a.canvas")).unwrap(), before);
+
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "move_stroke", "id": "s2", "x": 1},
+            {"op": "delete_stroke", "id": "s2"}
+        ]),
+    );
+    assert_eq!(output["changed"], json!([]));
+    assert_eq!(output["deleted"], json!(["s2"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(ids(&canvas["rature"]["strokes"]), ["s1"]);
+    assert_eq!(ids(&canvas["nodes"]), ["a"]);
+    // The last one deleted: Rature's other key stays, and so does the list.
+    place.edit("a.canvas", json!([{"op": "delete_stroke", "id": "s1"}]));
+    assert_eq!(
+        place.canvas("a.canvas")["rature"],
+        json!({"later": true, "strokes": []})
+    );
+    // A key that held strokes alone goes with the last of them, as the window's undo leaves it.
+    place.write("work/b.canvas", THREE);
+    let output = place.edit(
+        "b.canvas",
+        json!([{"op": "add_stroke", "ref": "s", "points": [[0, 0], [1, 1]]}]),
+    );
+    let s = created(&output, "s");
+    place.edit("b.canvas", json!([{"op": "delete_stroke", "id": s}]));
+    assert!(place.canvas("b.canvas").get("rature").is_none());
+}
+
+#[test]
+fn a_write_that_names_no_stroke_keeps_rature_key_as_it_was() {
+    let place = Place::new("keep-strokes");
+    place.write("work/a.canvas", INKED);
+    let before = place.canvas("a.canvas")["rature"].clone();
+    place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "a", "x": 5, "text": "Beta"},
+            {"op": "add_node", "ref": "b", "type": "text", "text": "B"},
+            {"op": "add_edge", "from": "a", "to": "b"}
+        ]),
+    );
+    let after = place.canvas("a.canvas");
+    assert_eq!(after["rature"], before);
+    assert_eq!(after["nodes"][0]["text"], "Beta");
+    // The card a stroke was drawn over deleted, the stroke stays.
+    place.edit("a.canvas", json!([{"op": "delete_node", "id": "a"}]));
+    assert_eq!(place.canvas("a.canvas")["rature"], before);
+    // A key of Rature's own without strokes is written as it was, and gets none.
+    place.write(
+        "work/b.canvas",
+        r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":10,"height":10}],"edges":[],"rature":{"other":{"k":[1]}}}"#,
+    );
+    place.edit(
+        "b.canvas",
+        json!([{"op": "update_node", "id": "a", "y": 9}]),
+    );
+    let text = fs::read_to_string(place.work().join("b.canvas")).unwrap();
+    assert!(
+        text.contains("\n\t\"rature\":{\"other\":{\"k\":[1]}}\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stroke_operations_are_refused_with_the_file_untouched() {
+    let place = Place::new("stroke-invalid");
+    place.write("work/a.canvas", INKED);
+    let too_many: Vec<Value> = (0..4097).map(|i| json!([i, 0])).collect();
+    for (ops, says) in [
+        (json!([{"op": "add_stroke"}]), "`points` is required"),
+        (
+            json!([{"op": "add_stroke", "points": "0,0 1,1"}]),
+            "`points` must be a list of [x, y]",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": []}]),
+            "`points` must hold one point at least",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": too_many}]),
+            "4096 points at most, not 4097",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0], [1]]}]),
+            "`points[1]` must be [x, y]",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0], [1, "2"]]}]),
+            "`points[1]` must be [x, y]",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0], [1, null]]}]),
+            "`points[1]` must be [x, y]",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0], [1e300, 0]]}]),
+            "`points[1]` is too far",
+        ),
+        (
+            json!([{"op": "add_stroke", "x": 1e300, "y": 0, "points": [[0, 0]]}]),
+            "`points[0]` is too far",
+        ),
+        (
+            json!([{"op": "add_stroke", "x": 1, "points": [[0, 0]]}]),
+            "both `x` and `y`",
+        ),
+        (
+            json!([{"op": "add_stroke", "x": "1", "y": 0, "points": [[0, 0]]}]),
+            "`x` must be a number",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "size": 0}]),
+            "`size` must be more than 0",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "size": 65}]),
+            "64 at most",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "size": null}]),
+            "`size` must be a number",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "color": "red"}]),
+            "`color` must be \"1\" to \"6\"",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "pressure": [1]}]),
+            "`pressure` is not a field of add_stroke",
+        ),
+        (
+            json!([{"op": "add_stroke", "points": [[0, 0]], "id": "mine"}]),
+            "`id` is not a field of add_stroke",
+        ),
+        (
+            json!([{"op": "add_stroke", "ref": "r", "points": [[0, 0]]}, {"op": "add_node", "ref": "r", "type": "text", "text": "x"}]),
+            "the ref r is given twice",
+        ),
+        (json!([{"op": "move_stroke", "x": 1}]), "`id` is required"),
+        (
+            json!([{"op": "move_stroke", "id": "s1"}]),
+            "nothing to change: give `x`, `y` or both",
+        ),
+        (
+            json!([{"op": "move_stroke", "id": "s1", "x": null}]),
+            "`x` must be a number",
+        ),
+        (
+            json!([{"op": "move_stroke", "id": "s1", "x": 1e300}]),
+            "`x` is too far",
+        ),
+        (
+            json!([{"op": "move_stroke", "id": "s1", "x": 1, "points": [[0, 0]]}]),
+            "`points` is not a field of move_stroke",
+        ),
+        (json!([{"op": "delete_stroke"}]), "`id` is required"),
+        (
+            json!([{"op": "delete_stroke", "id": "s1", "x": 1}]),
+            "`x` is not a field of delete_stroke",
+        ),
+        // Checked against the canvas: the ids it has.
+        (
+            json!([{"op": "add_stroke", "ref": "s1", "points": [[0, 0]]}]),
+            "the ref s1 is the id of a node, an edge or a stroke",
+        ),
+        (
+            json!([{"op": "add_node", "ref": "s2", "type": "text", "text": "x"}]),
+            "the ref s2 is the id of a node, an edge or a stroke",
+        ),
+        (
+            json!([{"op": "delete_stroke", "id": "a"}]),
+            "`id` names a, a node, and takes a stroke",
+        ),
+        (
+            json!([{"op": "move_stroke", "id": "s1", "x": 1}, {"op": "delete_node", "id": "s1"}]),
+            "`id` names s1, a stroke, and takes a node",
+        ),
+        (
+            json!([{"op": "add_stroke", "ref": "r", "points": [[0, 0]]}, {"op": "add_edge", "from": "a", "to": "r"}]),
+            "`to` names r, a stroke added by this call, and takes a node",
+        ),
+        (
+            json!([{"op": "add_node", "ref": "r", "type": "text", "text": "x"}, {"op": "move_stroke", "id": "r", "x": 1}]),
+            "`id` names r, a node added by this call, and takes a stroke",
+        ),
+    ] {
+        let text = place.edit_refused("a.canvas", ops.clone(), "invalid");
+        assert!(text.contains(says), "{ops}: {text}");
+        assert!(text.contains("Nothing was applied."), "{text}");
+    }
+    for ops in [
+        json!([{"op": "move_stroke", "id": "s9", "x": 1}]),
+        json!([{"op": "delete_stroke", "id": "s1"}, {"op": "delete_stroke", "id": "s1"}]),
+    ] {
+        let text = place.edit_refused("a.canvas", ops.clone(), "not_found");
+        assert!(text.contains("no stroke has the id"), "{ops}: {text}");
+    }
+    // Numbers JSON cannot hold are no numbers: never a point.
+    for ops in [
+        r#"[{"op":"add_stroke","points":[[NaN,0]]}]"#,
+        r#"[{"op":"add_stroke","points":[[Infinity,0]]}]"#,
+        r#"[{"op":"add_stroke","points":[[1e999,0]]}]"#,
+    ] {
+        let text = place.edit_text_refused("a.canvas", ops, "invalid");
+        assert!(text.contains("Nothing was applied."), "{ops}: {text}");
+    }
+    assert_eq!(
+        fs::read_to_string(place.work().join("a.canvas")).unwrap(),
+        INKED
+    );
+}
+
+#[test]
+fn stroke_edits_check_the_revision_and_wait_for_the_windows_lock() {
+    let place = Place::new("stroke-stale");
+    let file = place.write("work/a.canvas", INKED);
+    let revision = place.read("a.canvas", &[])["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let op = json!([{"op": "move_stroke", "id": "s1", "x": 0}]).to_string();
+    place.ok(&["edit", "a.canvas", &op, "--if-revision", &revision], "");
+    for op in [
+        json!([{"op": "add_stroke", "points": [[0, 0]]}]),
+        json!([{"op": "move_stroke", "id": "s1", "x": 5}]),
+        json!([{"op": "delete_stroke", "id": "s1"}]),
+    ] {
+        let before = fs::read(&file).unwrap();
+        let text = place.failed(
+            &[
+                "edit",
+                "a.canvas",
+                &op.to_string(),
+                "--if-revision",
+                &revision,
+            ],
+            "",
+            "stale",
+        );
+        assert!(text.contains("Nothing was applied"), "{text}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+    // While the window writes the canvas, an edit waits for it.
+    let lock = lock_of(&place, &file);
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let written = fs::read(&file).unwrap();
+    std::thread::scope(|scope| {
+        let edit =
+            scope.spawn(|| place.edit("a.canvas", json!([{"op": "delete_stroke", "id": "s2"}])));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            written,
+            "written while the lock is held"
+        );
+        drop(held);
+        assert_eq!(edit.join().unwrap()["deleted"], json!(["s2"]));
+    });
+    assert_eq!(ids(&place.canvas("a.canvas")["rature"]["strokes"]), ["s1"]);
 }
 
 #[test]
@@ -1765,6 +2158,57 @@ fn window_an_image_dropped_add_node_file_sized_as_the_window_sizes_it() {
     assert_eq!(card["file"], "photos/harbour.svg");
     // 400 wide, as high as the image's aspect makes it.
     assert_eq!(rect(&card), [0, 600, 400, 200]);
+}
+
+#[test]
+fn window_a_drag_with_the_pen_add_stroke() {
+    let place = Place::new("window-pen");
+    place.write("work/a.canvas", THREE);
+    // The points the pointer went through, on the canvas, in the preset chosen in the pen's tools.
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "add_stroke", "ref": "s", "points": [[0.5, 50], [5, 51.3], [10, 52]], "color": "1"}]),
+    );
+    let s = created(&output, "s");
+    assert_eq!(
+        by_id(&place.canvas("a.canvas")["rature"]["strokes"], s),
+        &json!({"id": s, "x": 1, "y": 50, "size": 4, "color": "1", "points": [[-0.5, 0], [4, 1.3], [9, 2]]})
+    );
+}
+
+#[test]
+fn window_strokes_dragged_or_nudged_with_cards_move_stroke() {
+    let place = Place::new("window-move-stroke");
+    place.write("work/a.canvas", INKED);
+    // A card and a stroke dragged together, then the stroke nudged by a pixel.
+    let output = place.edit(
+        "a.canvas",
+        json!([
+            {"op": "update_node", "id": "a", "x": 30, "y": 20},
+            {"op": "move_stroke", "id": "s1", "x": 40, "y": 40},
+            {"op": "move_stroke", "id": "s1", "x": 41}
+        ]),
+    );
+    assert_eq!(output["changed"], json!(["a", "s1"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(rect(by_id(&canvas["nodes"], "a")), [30, 20, 250, 60]);
+    let s1 = by_id(&canvas["rature"]["strokes"], "s1");
+    assert_eq!((s1["x"].clone(), s1["y"].clone()), (json!(41), json!(40)));
+    assert_eq!(s1["points"], json!([[0, 0], [5.5, 1], [10, 0]]));
+}
+
+#[test]
+fn window_strokes_deleted_with_the_cards_selected_delete_stroke() {
+    let place = Place::new("window-delete-stroke");
+    place.write("work/a.canvas", INKED);
+    let output = place.edit(
+        "a.canvas",
+        json!([{"op": "delete_node", "id": "a"}, {"op": "delete_stroke", "id": "s2"}]),
+    );
+    assert_eq!(output["deleted"], json!(["a", "s2"]));
+    let canvas = place.canvas("a.canvas");
+    assert_eq!(canvas["nodes"], json!([]));
+    assert_eq!(ids(&canvas["rature"]["strokes"]), ["s1"]);
 }
 
 #[test]

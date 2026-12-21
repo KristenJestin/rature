@@ -9,17 +9,20 @@
 //! and the command line never lose each other's changes; through the canvas's folder opened, its
 //! lock named after the path that folder has, as the window names it.
 //!
-//! An operation names a node or an edge by its `id` (`set_style` several, in `ids`), or by the
-//! `ref` an earlier operation of the call gave the one it added. It touches only the fields it
-//! names, set on the canvas as it is when it is written: what the user changed elsewhere
-//! meanwhile stays.
+//! An operation names a node, an edge or a stroke of the pen by its `id` (`set_style` several
+//! nodes and edges, in `ids`), or by the `ref` an earlier operation of the call gave the one it
+//! added. It touches only the fields it names, set on the canvas as it is when it is written:
+//! what the user changed elsewhere meanwhile stays.
+//!
+//! A stroke's points come from outside: each is checked (two numbers, not too far) and their
+//! count bounded to what the window draws a stroke through, before any file is read.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
-use crate::canvas::{self, Canvas, Color, Edge, Node, NodeKind, revision};
+use crate::canvas::{self, Canvas, Color, Edge, Node, NodeKind, Stroke, revision};
 use crate::canvas_board;
 use crate::canvas_cli::{self, Failure};
 use crate::canvas_files;
@@ -27,8 +30,9 @@ use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_sketch::{self as sketch, Style};
 use crate::formats;
 use crate::fsio::{self, Update};
+use crate::pen;
 
-const OPS: [&str; 9] = [
+const OPS: [&str; 12] = [
     "add_node",
     "update_node",
     "delete_node",
@@ -38,6 +42,9 @@ const OPS: [&str; 9] = [
     "to_front",
     "to_back",
     "set_style",
+    "add_stroke",
+    "move_stroke",
+    "delete_stroke",
 ];
 
 /// The fields an operation takes, besides `op`.
@@ -55,6 +62,14 @@ const ADD_EDGE: [&str; 9] = [
 const UPDATE_EDGE: [&str; 9] = [
     "id", "from", "to", "fromSide", "toSide", "fromEnd", "toEnd", "label", "color",
 ];
+const ADD_STROKE: [&str; 6] = ["ref", "points", "x", "y", "size", "color"];
+const MOVE_STROKE: [&str; 3] = ["id", "x", "y"];
+/// The thickest stroke taken, in canvas pixels: the pen draws [`pen::SIZE`] thick.
+const THICKEST: f64 = 64.;
+/// How far from the canvas's origin a stroke's point, or its place, may be, in canvas pixels:
+/// far past any board, and near enough that a tenth of a pixel stays exact, so that a file made
+/// to break the sums the window works out is refused here.
+const FARTHEST: f64 = 1e9;
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const ENDS: [&str; 2] = ["none", "arrow"];
 const COLOR: &str = "\"1\" to \"6\" (red, orange, yellow, green, cyan, purple) or \"#RRGGBB\"";
@@ -106,6 +121,24 @@ enum Edit {
         ids: Vec<String>,
         style: Option<String>,
     },
+    AddStroke(NewStroke),
+    MoveStroke {
+        id: String,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    DeleteStroke {
+        id: String,
+    },
+}
+
+#[derive(Debug)]
+struct NewStroke {
+    name: Option<String>,
+    /// On the canvas, each checked.
+    points: Vec<[f64; 2]>,
+    size: f64,
+    color: Option<String>,
 }
 
 #[derive(Debug)]
@@ -467,6 +500,69 @@ impl Args<'_> {
         }
     }
 
+    /// A coordinate of a stroke's place: near enough the origin.
+    fn place(&self, key: &str) -> Result<Option<f64>, Failure> {
+        match self.number(key)? {
+            Some(value) if !value.is_finite() || value.abs() > FARTHEST => Err(self.invalid(format!(
+                "`{key}` is too far: a stroke lies within {FARTHEST} canvas pixels of the origin, and {value} is not."
+            ))),
+            value => Ok(value),
+        }
+    }
+
+    /// A stroke's points, `[x, y]` pairs from `from`: where they are on the canvas, each checked.
+    fn points(&self, from: [f64; 2]) -> Result<Vec<[f64; 2]>, Failure> {
+        let list = match self.fields.get("points") {
+            None | Some(Value::Null) => {
+                return Err(self.invalid(
+                    "`points` is required: the points the stroke goes through, [[x, y], ...]."
+                        .into(),
+                ));
+            }
+            Some(Value::Array(list)) => list,
+            Some(other) => {
+                return Err(self.invalid(format!(
+                    "`points` must be a list of [x, y] pairs, not {}.",
+                    kind_of(other)
+                )));
+            }
+        };
+        if list.is_empty() {
+            return Err(
+                self.invalid("`points` must hold one point at least (one alone is a dot).".into())
+            );
+        }
+        if list.len() > pen::MOST {
+            return Err(self.invalid(format!(
+                "`points` must hold {} points at most, not {}: as many as the window draws a stroke through.",
+                pen::MOST,
+                list.len()
+            )));
+        }
+        list.iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let pair = match point.as_array().map(Vec::as_slice) {
+                    Some([x, y]) => x.as_f64().zip(y.as_f64()),
+                    _ => None,
+                };
+                let Some((x, y)) = pair else {
+                    return Err(self.invalid(format!(
+                        "`points[{index}]` must be [x, y], two numbers (canvas pixels), not {}.",
+                        shown(point)
+                    )));
+                };
+                let at = [from[0] + x, from[1] + y];
+                if at.iter().any(|v| !v.is_finite() || v.abs() > FARTHEST) {
+                    return Err(self.invalid(format!(
+                        "`points[{index}]` is too far: a stroke lies within {FARTHEST} canvas pixels of the origin."
+                    )));
+                }
+                Ok(at)
+            })
+            .collect()
+    }
+
     /// A width or a height: a whole number of pixels, one at least.
     fn size(&self, key: &str) -> Result<Option<f64>, Failure> {
         match self.number(key)? {
@@ -606,7 +702,10 @@ fn parse_op(index: usize, op: &Value, names: &mut HashSet<String>) -> Result<Ste
         "delete_edge" => Edit::DeleteEdge { id: id(&args)? },
         "to_front" => Edit::ToFront { id: id(&args)? },
         "to_back" => Edit::ToBack { id: id(&args)? },
-        _ => set_style(&args)?,
+        "set_style" => set_style(&args)?,
+        "add_stroke" => Edit::AddStroke(add_stroke(&args, names)?),
+        "move_stroke" => move_stroke(&args)?,
+        _ => Edit::DeleteStroke { id: id(&args)? },
     };
     Ok(Step { label, edit })
 }
@@ -882,6 +981,63 @@ fn set_style(args: &Args) -> Result<Edit, Failure> {
     })
 }
 
+fn add_stroke(args: &Args, names: &mut HashSet<String>) -> Result<NewStroke, Failure> {
+    args.only("add_stroke", &ADD_STROKE)?;
+    let from = match (args.number("x")?, args.number("y")?) {
+        (Some(x), Some(y)) => [x, y],
+        (None, None) => [0., 0.],
+        _ => {
+            return Err(args.invalid(
+                "give both `x` and `y` (what `points` are from), or neither (`points` are on the canvas)."
+                    .into(),
+            ));
+        }
+    };
+    let points = args.points(from)?;
+    let size = match args.number("size")? {
+        None => pen::SIZE,
+        Some(size) if !size.is_finite() || size <= 0. => {
+            return Err(args.invalid(format!(
+                "`size` must be more than 0 (canvas pixels), not {size}."
+            )));
+        }
+        Some(size) if size > THICKEST => {
+            return Err(args.invalid(format!(
+                "`size` must be {THICKEST} at most (canvas pixels), not {size}."
+            )));
+        }
+        Some(size) => size,
+    };
+    Ok(NewStroke {
+        name: args.reference(names)?,
+        points,
+        size,
+        color: args.color()?,
+    })
+}
+
+fn move_stroke(args: &Args) -> Result<Edit, Failure> {
+    args.only("move_stroke", &MOVE_STROKE)?;
+    let id = args.required("id", "the id of the stroke, or the ref of one added before")?;
+    let (x, y) = (args.place("x")?, args.place("y")?);
+    if x.is_none() && y.is_none() {
+        return Err(args.invalid(
+            "nothing to change: give `x`, `y` or both, where the stroke's points are from.".into(),
+        ));
+    }
+    Ok(Edit::MoveStroke { id, x, y })
+}
+
+/// A value as an error shows it: whole when it is short, else what it is.
+fn shown(value: &Value) -> String {
+    let text = value.to_string();
+    if text.len() <= 40 {
+        text
+    } else {
+        kind_of(value).into()
+    }
+}
+
 /// The refs of a call, with what each names.
 type Refs = HashMap<String, (Target, String)>;
 
@@ -1089,6 +1245,41 @@ fn apply(canvas: &mut Canvas, steps: &[Step]) -> Result<Applied, Failure> {
                     }
                 }
             }
+            Edit::AddStroke(new) => {
+                let id = free_ref(canvas, step, new.name.as_deref())?;
+                // The window's own stroke: kept from its first point, each point to a tenth.
+                let stroke = Stroke::new(&id, &new.points, new.size, new.color.as_deref());
+                run(canvas, step, Op::add_stroke(stroke))?;
+                added(&mut applied, &mut refs, step, &new.name, Target::Stroke, id);
+            }
+            Edit::MoveStroke { id, x, y } => {
+                let id = stroke_id(canvas, &refs, step, id)?;
+                let now = canvas.stroke(&id).expect("a stroke found").fields();
+                let kept = |key| now.get(key).and_then(Value::as_f64);
+                let op = match (x.or_else(|| kept("x")), y.or_else(|| kept("y"))) {
+                    // The window's move.
+                    (Some(x), Some(y)) => Op::move_stroke(canvas, &id, x, y),
+                    // A stroke the file gives no place: only what is given.
+                    _ => Op::set(
+                        canvas,
+                        Target::Stroke,
+                        &id,
+                        [("x", *x), ("y", *y)]
+                            .into_iter()
+                            .filter_map(|(key, value)| Some((key, Some(canvas::integer(value?))))),
+                    ),
+                };
+                if let Some(op) = op {
+                    run(canvas, step, op)?;
+                    applied.changed(&id);
+                }
+            }
+            Edit::DeleteStroke { id } => {
+                let id = stroke_id(canvas, &refs, step, id)?;
+                let op = Op::delete_stroke(canvas, &id).expect("a stroke found");
+                run(canvas, step, op)?;
+                applied.deleted(&id);
+            }
         }
     }
     Ok(applied)
@@ -1140,7 +1331,9 @@ fn free_ref(canvas: &Canvas, step: &Step, name: Option<&str>) -> Result<String, 
     {
         return Err(step.fail(
             "invalid",
-            format!("the ref {name} is the id of a node or an edge of the canvas: choose another."),
+            format!(
+                "the ref {name} is the id of a node, an edge or a stroke of the canvas: choose another."
+            ),
         ));
     }
     Ok(canvas.new_id())
@@ -1189,8 +1382,11 @@ fn run(canvas: &mut Canvas, step: &Step, op: Op) -> Result<(), Failure> {
     ))
 }
 
+/// Whether a node, an edge or a stroke of the pen has this id: they share them.
 fn is_taken(canvas: &Canvas, id: &str) -> bool {
-    canvas.node(id).is_some() || canvas.edges().iter().any(|e| e.id() == Some(id))
+    canvas.node(id).is_some()
+        || canvas.edges().iter().any(|e| e.id() == Some(id))
+        || canvas.stroke(id).is_some()
 }
 
 /// The id of the node `name` names (an id, or a ref of this call), in `field`.
@@ -1208,16 +1404,22 @@ fn node_id(
                 format!("`{field}` names {name}, an edge added by this call, and takes a node."),
             ));
         }
+        Some((Target::Stroke, _)) => {
+            return Err(step.fail(
+                "invalid",
+                format!("`{field}` names {name}, a stroke added by this call, and takes a node."),
+            ));
+        }
         Some((Target::Node, id)) => id.as_str(),
         None => name,
     };
     if canvas.node(id).is_some() {
         return Ok(id.into());
     }
-    if canvas.edges().iter().any(|e| e.id() == Some(id)) {
+    if let Some(what) = other_than(canvas, id, Target::Node) {
         return Err(step.fail(
             "invalid",
-            format!("`{field}` names {name}, an edge, and takes a node."),
+            format!("`{field}` names {name}, {what}, and takes a node."),
         ));
     }
     Err(step.fail(
@@ -1237,16 +1439,22 @@ fn edge_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<Stri
                 format!("`id` names {name}, a node added by this call, and takes an edge."),
             ));
         }
+        Some((Target::Stroke, _)) => {
+            return Err(step.fail(
+                "invalid",
+                format!("`id` names {name}, a stroke added by this call, and takes an edge."),
+            ));
+        }
         Some((Target::Edge, id)) => id.as_str(),
         None => name,
     };
     if canvas.edges().iter().any(|e| e.id() == Some(id)) {
         return Ok(id.into());
     }
-    if canvas.node(id).is_some() {
+    if let Some(what) = other_than(canvas, id, Target::Edge) {
         return Err(step.fail(
             "invalid",
-            format!("`id` names {name}, a node, and takes an edge."),
+            format!("`id` names {name}, {what}, and takes an edge."),
         ));
     }
     Err(step.fail(
@@ -1266,6 +1474,14 @@ fn any_id(
 ) -> Result<(Target, String), Failure> {
     // A ref names what this call added, node or edge: never what an id of the canvas holds.
     let (target, id) = match refs.get(name) {
+        Some((Target::Stroke, _)) => {
+            return Err(step.fail(
+                "invalid",
+                format!(
+                    "`ids` names {name}, a stroke added by this call, and takes nodes and edges."
+                ),
+            ));
+        }
         Some((target, id)) => (Some(*target), id.as_str()),
         None => (None, name),
     };
@@ -1275,12 +1491,65 @@ fn any_id(
     if target != Some(Target::Node) && canvas.edges().iter().any(|e| e.id() == Some(id)) {
         return Ok((Target::Edge, id.into()));
     }
+    if target.is_none() && canvas.stroke(id).is_some() {
+        return Err(step.fail(
+            "invalid",
+            format!("`ids` names {name}, a stroke, and takes nodes and edges."),
+        ));
+    }
     Err(step.fail(
         "not_found",
         format!(
             "`ids`: no node or edge has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
         ),
     ))
+}
+
+/// The id of the stroke `name` names (an id, or a ref of this call).
+fn stroke_id(canvas: &Canvas, refs: &Refs, step: &Step, name: &str) -> Result<String, Failure> {
+    let id = match refs.get(name) {
+        Some((Target::Stroke, id)) => id.as_str(),
+        Some((target, _)) => {
+            let what = if *target == Target::Node {
+                "a node"
+            } else {
+                "an edge"
+            };
+            return Err(step.fail(
+                "invalid",
+                format!("`id` names {name}, {what} added by this call, and takes a stroke."),
+            ));
+        }
+        None => name,
+    };
+    if canvas.stroke(id).is_some() {
+        return Ok(id.into());
+    }
+    if let Some(what) = other_than(canvas, id, Target::Stroke) {
+        return Err(step.fail(
+            "invalid",
+            format!("`id` names {name}, {what}, and takes a stroke."),
+        ));
+    }
+    Err(step.fail(
+        "not_found",
+        format!(
+            "`id`: no stroke has the id {name}, nor is it the ref of one this call added before (or it was deleted). Read the canvas again with `rature canvas read` to see its ids."
+        ),
+    ))
+}
+
+/// What has the id `id` in `canvas` besides a `wanted`, as an error names it.
+fn other_than(canvas: &Canvas, id: &str, wanted: Target) -> Option<&'static str> {
+    if wanted != Target::Node && canvas.node(id).is_some() {
+        Some("a node")
+    } else if wanted != Target::Edge && canvas.edges().iter().any(|e| e.id() == Some(id)) {
+        Some("an edge")
+    } else if wanted != Target::Stroke && canvas.stroke(id).is_some() {
+        Some("a stroke")
+    } else {
+        None
+    }
 }
 
 /// What a node is, as its `type` says.
@@ -1320,5 +1589,65 @@ mod tests {
         assert_eq!(occurrences("aaa", "aa"), 2);
         assert_eq!(occurrences("éé é", "é é"), 1);
         assert_eq!(occurrences("a b a b a", "a"), 2);
+    }
+
+    /// The canvas `ops` leave `canvas`, and what they did.
+    fn applied(canvas: &mut Canvas, ops: Value) -> Applied {
+        apply(canvas, &parse_ops(&ops.to_string(), false).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_change_the_pen_makes_in_the_window_is_an_operation() {
+        use crate::canvas_pen::Drawing;
+        let mut canvas = Canvas::read(
+            r#"{"nodes":[{"id":"a","type":"text","text":"A","x":0,"y":0,"width":200,"height":100}],"edges":[]}"#,
+        );
+        // Drawn: a drag, one point for each move of the pointer, let go in the third preset.
+        let mut drawing = Drawing::default();
+        for i in 0..30 {
+            drawing.to(i as f32 * 3.7 + 0.33, 20. + (i % 4) as f32 * 1.06);
+        }
+        let window = drawing.stroke(&canvas, Some(3)).unwrap();
+        let done = applied(
+            &mut canvas,
+            json!([{"op": "add_stroke", "ref": "s", "points": drawing.points, "color": "3"}]),
+        );
+        let id = done.created["s"].as_str().unwrap().to_owned();
+        let mut mine = canvas.stroke(&id).unwrap().fields().clone();
+        mine.insert("id".into(), window.id().unwrap().into());
+        assert_eq!(&mine, window.fields());
+
+        // Dragged with the card, by a fraction of a pixel: the window's operations, rounded alike.
+        let mut by_window = canvas.clone();
+        let ops = [
+            Op::move_node(&by_window, "a", 10.4, 0.).unwrap(),
+            Op::move_stroke(&by_window, &id, 10.4, 20.).unwrap(),
+        ];
+        for op in ops {
+            op.apply(&mut by_window, &mut Report::default());
+        }
+        applied(
+            &mut canvas,
+            json!([
+                {"op": "update_node", "id": "a", "x": 10.4},
+                {"op": "move_stroke", "id": id, "x": 10.4}
+            ]),
+        );
+        assert_eq!(canvas, by_window);
+        assert_eq!(canvas.stroke(&id).unwrap().place(), Some((10., 20.)));
+
+        // Deleted with the card, both selected.
+        for op in [
+            Op::delete_node(&by_window, "a").unwrap(),
+            Op::delete_stroke(&by_window, &id).unwrap(),
+        ] {
+            op.apply(&mut by_window, &mut Report::default());
+        }
+        applied(
+            &mut canvas,
+            json!([{"op": "delete_node", "id": "a"}, {"op": "delete_stroke", "id": id}]),
+        );
+        assert_eq!(canvas, by_window);
+        assert!(canvas.strokes().is_empty());
     }
 }

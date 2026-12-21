@@ -188,7 +188,9 @@ shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leav
 where it is.
 
 `rature canvas` reads, changes and makes canvases (`.canvas`) from the command line, without a
-window: everything the window can do to a canvas has an operation, given by id as a JSON array.
+window: everything the window can do to a canvas's cards, edges and pen strokes has an operation,
+given by id as a JSON array. A stroke's points are checked before anything is written: two
+numbers each, 4096 at most, as many as the window draws a stroke through.
 A change is merged with the file as it is on disk, under the same lock as the window's own writes,
 so an open window shows it at once and neither loses the other's changes.
 
@@ -221,6 +223,14 @@ read again at once, and the window shows where the change went:
 - `rature trip.canvas --show ID[,ID...]` frames those cards, the camera moving there, in the
   window that shows the canvas, else in a new window. An id the canvas does not have, or a card
   with no place on the board, is an error, and nothing moves or opens. It never changes the file.
+
+The pen (`p`) draws freehand on a canvas: thinner where the hand goes fast, in the preset chosen
+in its tools (red at first). A stroke is selected, moved and deleted as a card is, and lies above
+the cards. Strokes are kept in the canvas itself, in one key of their own beside `nodes` and
+`edges`, `"rature": {"strokes": [...]}`, as the points the pen recorded: Obsidian keeps that key
+when it writes the file, but does not draw it. `rature canvas` reads them, draws, moves and
+deletes them as the window does (`add_stroke`, `move_stroke`, `delete_stroke`), and keeps them
+as they are when it changes anything else.
 
 ## Keys
 
@@ -288,9 +298,10 @@ read again at once, and the window shows where the change went:
 | `Ctrl` and an arrow, `Ctrl-Shift` and an arrow | nudge them 1 or 10 pixels, off the grid |
 | arrows, with nothing selected | pan |
 | `Enter`, `Esc` | type the card's text, stop |
-| `Delete` | delete the cards or the edge selected |
+| `Delete` | delete the cards, the strokes or the edge selected |
 | a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
+| `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
 | `w` | draw the outline of the cards or the edge selected by hand, or ruled, in turn (see Config) |
 | `W` | give their outline back to the canvas's setting |
@@ -353,14 +364,18 @@ kept by any other change; `w` replaces it, `W` removes it.
 
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
 `$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, recent files
-and folders, a snapshot of each file as you last read it, which "what changed" compares to, and
-the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
+and folders, the files shown last, a snapshot of each file as you last read it, which "what
+changed" compares to, and the drafts of the blank notes not saved yet (`drafts/`, one Markdown
+file each).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
 - It does not grow for ever: snapshots are kept for the 500 most recent files and 90 days at
   most, reading positions for 1000 files and 90 days. Drafts stay until saved or discarded; an
   empty one goes.
+- The files shown last are the last 200 files shown and folders opened, however you reached
+  them: `f` lists them first, and a blank note's save dialog opens in the folder of the latest.
+  A file or folder renamed in the tree is followed; one deleted there is forgotten.
 
 ## Limits
 
@@ -380,8 +395,13 @@ the drafts of the blank notes not saved yet (`drafts/`, one Markdown file each).
   apart. The images decoded to be drawn take more: up to four bytes a pixel. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
-  SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn, and an animated WebP
-  shows its first frame.
+  SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
+- An animated GIF or WebP plays in a page and opened on its own, round and round; it shows its
+  first frame in a canvas, and with `motion = false`. A frame said to last 10 ms or less lasts
+  100 ms, as in a browser. One of more than 1000 frames, or of more than 8192 by 8192 pixels in
+  all its frames together, is not drawn, wherever it is. Its frames are decoded once read, four
+  bytes a pixel, and count as such against the 256 MiB of a page's images.
+- Obsidian does not show the pen's strokes.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is
   given: the board then shows such an image's card with the reason it is not drawn.
@@ -442,7 +462,8 @@ elements; Mermaid diagrams by [Merman](https://crates.io/crates/merman) and math
 diffs by [similar](https://crates.io/crates/similar); files followed by
 [notify](https://github.com/notify-rs/notify); the file finder matched by
 [nucleo](https://github.com/helix-editor/nucleo); Markdown formatted by
-[dprint](https://dprint.dev).
+[dprint](https://dprint.dev); the pen's strokes outlined by
+[perfect_freehand](https://crates.io/crates/perfect_freehand).
 
 ## License
 

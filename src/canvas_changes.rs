@@ -12,6 +12,9 @@
 //! Whatever the change marks, a card that a write from outside the window added or changed
 //! ([`outside`]) is fresh: lit for [`FRESH`], fading out, and a stop of `]c` when no change is
 //! marked.
+//!
+//! A stroke of the pen is marked as a card is: drawn in green when added, in yellow when changed,
+//! the place it left dashed, and its ghost in red when deleted.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -23,9 +26,12 @@ use gpui_design_system::motion::{ENTER, RISE, ease_out_cubic};
 use gpui_kit::*;
 
 // Not `self`: `canvas` is GPUI's element, painted here.
-use crate::canvas::{self as model, Canvas, Edge, EdgeChange, End, Node, NodeChange, NodeKind};
+use crate::canvas::{
+    self as model, Canvas, Edge, EdgeChange, End, Node, NodeChange, NodeKind, Stroke,
+};
 use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
+use crate::canvas_pen::{self, Paths};
 use crate::canvas_sketch::Style;
 use crate::canvas_view::{
     self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
@@ -33,6 +39,7 @@ use crate::canvas_view::{
 use crate::diff::{self, Mark};
 use crate::document::{self, Block, Document};
 use crate::load::{Entrances, fingerprint};
+use crate::pen;
 use crate::render::{self, Ctx, Host};
 use crate::state;
 
@@ -53,6 +60,10 @@ pub struct BoardChanges {
     gone: Vec<Gone>,
     /// The edges deleted, where they were.
     gone_edges: Vec<GoneEdge>,
+    /// The strokes new or changed, by id.
+    strokes: HashMap<String, NodeChange>,
+    /// The strokes deleted, where they were.
+    gone_strokes: Vec<GoneStroke>,
     /// Where each change is, top to bottom then left to right: what `]c` and `[c` frame.
     stops: Vec<Area>,
 }
@@ -86,6 +97,12 @@ struct Gone {
     area: Area,
     title: String,
     doc: Option<Arc<Document>>,
+}
+
+/// A stroke deleted: its outline on the canvas, and the box around it.
+struct GoneStroke {
+    outline: Arc<[[f64; 2]]>,
+    area: Area,
 }
 
 /// An edge deleted: its line where the board drew it, its id and its own style.
@@ -193,6 +210,43 @@ impl BoardChanges {
                 out.stops.extend(ends(edge, &rects_before));
             }
         }
+        for (id, &change) in &changes.strokes {
+            let Some(stroke) = now.stroke(id) else {
+                continue;
+            };
+            let mut stop = stroke_area(stroke);
+            if let NodeChange::Changed { moved: true, .. } = change
+                && let Some(old) = before.stroke(id).and_then(stroke_area)
+            {
+                // A stroke has no outline of its own: the place it left is a plain box.
+                out.places.push(Place {
+                    id: id.clone(),
+                    style: None,
+                    area: old,
+                });
+                stop = Some(stop.map_or(old, |stop| stop.union(old)));
+            }
+            out.stops.extend(stop);
+            out.strokes.insert(id.clone(), change);
+        }
+        for id in &changes.deleted_strokes {
+            let Some(stroke) = before.stroke(id) else {
+                continue;
+            };
+            let (Some(place), Some(points)) = (stroke_area(stroke), stroke.points()) else {
+                continue;
+            };
+            out.stops.push(place);
+            let size = stroke.size().unwrap_or(pen::SIZE);
+            let outline = pen::outline(&points, size, true);
+            // On the canvas: from its origin.
+            if canvas_pen::drawable((0., 0.), &outline) {
+                out.gone_strokes.push(GoneStroke {
+                    outline: outline.into(),
+                    area: place,
+                });
+            }
+        }
         out.stops
             .sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         out
@@ -226,6 +280,14 @@ impl BoardChanges {
         Some(match self.edges.get(id)? {
             EdgeChange::Added => p.ok,
             EdgeChange::Changed => p.wait,
+        })
+    }
+
+    /// The ink of the pen's stroke `id`, as its change has it: green added, yellow changed.
+    pub fn stroke_color(&self, id: &str, p: &Palette) -> Option<Hsla> {
+        Some(match self.strokes.get(id)? {
+            NodeChange::Added => p.ok,
+            NodeChange::Changed { .. } => p.wait,
         })
     }
 
@@ -432,11 +494,59 @@ impl BoardChanges {
         }
         out
     }
+
+    /// The ghosts of the strokes deleted, in the canvas's area `seen`, in red, to go below the
+    /// cards with the other ghosts: their paths kept among the strokes' (`paths`), so that a
+    /// frame builds none.
+    pub fn stroke_ghosts(
+        &self,
+        camera: Camera,
+        seen: &Area,
+        p: &Palette,
+        paths: &Paths,
+    ) -> Option<AnyElement> {
+        let strokes: Vec<Arc<[[f64; 2]]>> = self
+            .gone_strokes
+            .iter()
+            .filter(|gone| gone.area.meets(seen))
+            .map(|gone| Arc::clone(&gone.outline))
+            .collect();
+        if strokes.is_empty() {
+            return None;
+        }
+        let (paths, color) = (paths.clone(), p.fail.opacity(0.6));
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                // Its outline is on the canvas: from its origin.
+                for outline in &strokes {
+                    paths.paint(outline, (0., 0.), camera, bounds.origin, color, window);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        Some(layer.into_any_element())
+    }
 }
 
 /// A node's place and size as an area of the canvas; none past what the board draws.
 fn area(rect: model::Rect) -> Option<Area> {
     canvas_view::board_area(rect)
+}
+
+/// Where a stroke of the pen lies, as the board draws it; none without a place or past what
+/// the board draws.
+fn stroke_area(stroke: &Stroke) -> Option<Area> {
+    let (x, y) = stroke.place()?;
+    let size = stroke.size().unwrap_or(pen::SIZE);
+    let (bx, by, width, height) = pen::bounds(&stroke.offsets(), size)?;
+    area(model::Rect {
+        x: x + bx,
+        y: y + by,
+        width,
+        height,
+    })
 }
 
 fn area_of(rect: edges::Rect) -> Area {
@@ -751,6 +861,11 @@ fn as_read(op: &Op, canvas: &mut Canvas) {
             .iter_mut()
             .find(|edge| edge.id() == Some(id.as_str()))
             .map(Edge::fields_mut),
+        Target::Stroke => canvas
+            .strokes_mut()
+            .iter_mut()
+            .find(|stroke| stroke.id() == Some(id.as_str()))
+            .map(Stroke::fields_mut),
     };
     let Some(entry) = entry else {
         return;
@@ -854,6 +969,42 @@ mod tests {
         // An edge relabelled between two cards that stayed: a stop of its own.
         let relabelled = READ.replace(r#""toNode":"c"}"#, r#""toNode":"c","label":"x"}"#);
         assert_eq!(board(READ, &relabelled).count(), 1);
+    }
+
+    /// Three strokes: one that stays, one moved, one deleted; then one drawn.
+    const INKED: &str = r##"{"nodes":[],"edges":[],"rature":{"strokes":[
+        {"id":"s","x":0,"y":0,"size":4,"points":[[0,0],[100,0]]},
+        {"id":"m","x":0,"y":200,"size":4,"points":[[0,0],[100,0]]},
+        {"id":"g","x":0,"y":400,"size":4,"points":[[0,0],[100,0]]}
+    ]}}"##;
+
+    #[test]
+    fn a_stroke_is_marked_as_a_card_is() {
+        let now = INKED
+            .replace(r#""x":0,"y":200"#, r#""x":50,"y":200"#)
+            .replace(
+                r#",
+        {"id":"g","x":0,"y":400,"size":4,"points":[[0,0],[100,0]]}"#,
+                r#",
+        {"id":"n","x":0,"y":600,"size":4,"color":"1","points":[[0,0],[10,10]]}"#,
+            );
+        assert_ne!(now, INKED);
+        let changes = board(INKED, &now);
+        let p = Palette::own(gpui_design_system::theme::Shade::Dark);
+        assert_eq!(changes.stroke_color("n", &p), Some(p.ok));
+        assert_eq!(changes.stroke_color("m", &p), Some(p.wait));
+        assert_eq!(changes.stroke_color("s", &p), None);
+        // Where `m` was, dashed; `g`'s ghost; a stop for each, top to bottom.
+        assert_eq!(changes.places.len(), 1);
+        assert_eq!(
+            (changes.places[0].id.as_str(), changes.places[0].area.x),
+            ("m", -4.)
+        );
+        assert_eq!(changes.gone_strokes.len(), 1);
+        assert!(!changes.gone_strokes[0].outline.is_empty());
+        let tops: Vec<f32> = changes.stops().iter().map(|s| s.y).collect();
+        assert_eq!(tops, [196., 396., 596.]);
+        assert_eq!(board(INKED, INKED).count(), 0);
     }
 
     #[test]
