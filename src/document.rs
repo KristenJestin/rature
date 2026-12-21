@@ -97,7 +97,7 @@ impl ImageFile {
     /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
     /// device; reads a file whole, and parses an SVG: call it off the main thread.
     pub fn check(path: PathBuf) -> Self {
-        let draw = match canvas_files::checked_frames(&path) {
+        let draw = match canvas_files::checked(&path) {
             Ok((_, _, Some(frames))) => Draw::Frames(frames),
             Ok((image, _, None)) => Draw::Image(Arc::new(image)),
             Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
