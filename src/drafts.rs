@@ -4,9 +4,12 @@
 //! with the editor's own pause, so it outlives a crash. Saved through the desktop's dialog, it
 //! becomes that file and its draft goes; left empty, it is dropped.
 //!
-//! One Rature runs per user (`instance`): a second one hands over to it. Should two run all the
-//! same, a new draft never takes a name already there (it is made with `create_new`), and every
-//! write of one is `fsio`'s, which never writes over what the other wrote since it read.
+//! One Rature runs per user (`instance`), its windows sharing this folder: a second one hands
+//! over to it. The draft written last opens again only in the first window of a launch; picked
+//! on the start page while another window shows it, that window comes forward instead. Should two
+//! windows or two processes write one all the same, a new draft never takes a name already there
+//! (it is made with `create_new`), and every write of one is `fsio`'s, which never writes over
+//! what the other wrote since it read.
 
 use std::fs::{self, OpenOptions};
 use std::io;

@@ -22,6 +22,11 @@
 //!
 //! Compared to the canvas as it was last read ([`compare`]) by id and by value, never by text:
 //! another writer's layout, its order of keys or of nodes, change nothing.
+//!
+//! The pen's strokes are Rature's own: they live in one top-level key beside `nodes` and
+//! `edges`, `"rature": {"strokes": [...]}`, which Obsidian keeps without drawing it, never on a
+//! group, which Obsidian would move without them. Each stroke is kept whole as a node is; the
+//! other keys of `rature` are kept as they are.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +40,9 @@ use serde_json::{Map, Number, Value};
 
 const NODES: &str = "nodes";
 const EDGES: &str = "edges";
+/// Rature's own top-level key, and the list of strokes in it.
+const RATURE: &str = "rature";
+const STROKES: &str = "strokes";
 
 /// What a canvas's text is known by, the same from one process and one build to the next:
 /// another text, another revision. FNV-1a on 128 bits, in 32 hexadecimal digits: it tells one
@@ -48,14 +56,17 @@ pub fn revision(text: &str) -> String {
     format!("{hash:032x}")
 }
 
-/// A canvas: its nodes in z order, its edges, and the rest of its top-level object.
+/// A canvas: its nodes in z order, its edges, its strokes, and the rest of its top-level object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     /// The top-level keys, in the file's order, with their values; `nodes` and `edges` hold
-    /// `null` here, their entries being in `nodes` and `edges` below.
+    /// `null` here, their entries being in `nodes` and `edges` below, and so does `strokes` in
+    /// the object of `rature`.
     top: Map<String, Value>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    /// The pen's strokes, in the order they were drawn: the last one on top.
+    strokes: Vec<Stroke>,
     /// What kept the file from being read whole. A change to the canvas cannot mend it (what
     /// was not read is not in the canvas), so it stays, and the canvas is never written.
     broken: Vec<Problem>,
@@ -71,6 +82,7 @@ impl Default for Canvas {
             top,
             nodes: Vec::new(),
             edges: Vec::new(),
+            strokes: Vec::new(),
             broken: Vec::new(),
         }
     }
@@ -87,6 +99,7 @@ impl Canvas {
             top: Map::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            strokes: Vec::new(),
             broken: Vec::new(),
         };
         match serde_json::from_str::<Value>(text) {
@@ -115,6 +128,21 @@ impl Canvas {
         for key in [NODES, EDGES] {
             canvas.top.entry(key).or_insert(Value::Null);
         }
+        match canvas.top.get_mut(RATURE) {
+            None => {}
+            Some(Value::Object(rature)) => {
+                canvas.strokes = take_list(rature, STROKES, &mut canvas.broken)
+                    .into_iter()
+                    .map(|fields| Stroke { fields })
+                    .collect();
+            }
+            // Rature's own key holding something else: what Rature would write there is not
+            // known, and the file is never written.
+            Some(other) => canvas.broken.push(Problem::Shape(format!(
+                "`{RATURE}` is {} rather than an object",
+                what(other)
+            ))),
+        }
         canvas
     }
 
@@ -134,6 +162,22 @@ impl Canvas {
 
     pub(crate) fn edges_mut(&mut self) -> &mut Vec<Edge> {
         &mut self.edges
+    }
+
+    /// The pen's strokes, the first drawn below the others.
+    pub fn strokes(&self) -> &[Stroke] {
+        &self.strokes
+    }
+
+    /// The strokes, for the operations (`canvas_ops`): their order is the order they were
+    /// drawn in, never sorted.
+    pub(crate) fn strokes_mut(&mut self) -> &mut Vec<Stroke> {
+        &mut self.strokes
+    }
+
+    /// The first stroke with this id.
+    pub fn stroke(&self, id: &str) -> Option<&Stroke> {
+        self.strokes.iter().find(|stroke| stroke.id() == Some(id))
     }
 
     /// The first node with this id.
@@ -156,7 +200,7 @@ impl Canvas {
         self.edges.push(edge);
     }
 
-    /// A new id, 16 hexadecimal digits as Obsidian makes them, that no node or edge has.
+    /// A new id, 16 hexadecimal digits as Obsidian makes them, that no node, edge or stroke has.
     pub fn new_id(&self) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let taken: HashSet<&str> = self
@@ -164,6 +208,7 @@ impl Canvas {
             .iter()
             .filter_map(Node::id)
             .chain(self.edges.iter().filter_map(Edge::id))
+            .chain(self.strokes.iter().filter_map(Stroke::id))
             .collect();
         loop {
             // Keys of their own for each `RandomState`, a counter and the time: no two ids alike
@@ -185,7 +230,8 @@ impl Canvas {
     /// What is wrong with the canvas, as it is now: empty when it can be written.
     pub fn problems(&self) -> Vec<Problem> {
         let mut problems = self.broken.clone();
-        // One set of ids for the nodes and the edges together: each is unique in the file.
+        // One set of ids for the nodes, the edges and the strokes together: each is unique in
+        // the file, so that an operation by id finds one thing.
         let mut ids = HashSet::new();
         let mut nodes = HashSet::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -230,6 +276,19 @@ impl Canvas {
                 }
             }
         }
+        for (index, stroke) in self.strokes.iter().enumerate() {
+            match stroke.id() {
+                None => problems.push(Problem::NoId {
+                    what: "stroke",
+                    index,
+                }),
+                Some(id) if !ids.insert(id) => problems.push(Problem::DuplicateId {
+                    what: "stroke",
+                    id: id.into(),
+                }),
+                Some(_) => {}
+            }
+        }
         problems
     }
 
@@ -247,21 +306,75 @@ impl Canvas {
     /// the file: [`Canvas::write`] is.
     pub fn snapshot(&self) -> String {
         let mut out = String::from("{");
-        for (index, (key, value)) in self.top.iter().enumerate() {
-            out.push_str(if index == 0 { "\n\t" } else { ",\n\t" });
+        let mut any = false;
+        let mut key_of = |out: &mut String, key: &str| {
+            out.push_str(if any { ",\n\t" } else { "\n\t" });
             out.push_str(&compact(key));
             out.push(':');
-            match key.as_str() {
-                NODES => list(&mut out, self.nodes.iter().map(|node| &node.fields)),
-                EDGES => list(&mut out, self.edges.iter().map(|edge| &edge.fields)),
-                _ => out.push_str(&compact(value)),
+            any = true;
+        };
+        for (key, value) in &self.top {
+            match (key.as_str(), value) {
+                (NODES, _) => {
+                    key_of(&mut out, key);
+                    list(&mut out, self.nodes.iter().map(|node| &node.fields));
+                }
+                (EDGES, _) => {
+                    key_of(&mut out, key);
+                    list(&mut out, self.edges.iter().map(|edge| &edge.fields));
+                }
+                (RATURE, Value::Object(rature)) => {
+                    // Left out once it holds no stroke and nothing else: the last stroke undone
+                    // leaves the file as it was before the first.
+                    let only_strokes = rature.keys().eq([STROKES]);
+                    if self.strokes.is_empty() && only_strokes {
+                        continue;
+                    }
+                    key_of(&mut out, key);
+                    // Never given strokes: written as it was, as any key Rature does not know.
+                    if self.strokes.is_empty() && !rature.contains_key(STROKES) {
+                        out.push_str(&compact(value));
+                    } else {
+                        self.rature(&mut out, rature);
+                    }
+                }
+                _ => {
+                    key_of(&mut out, key);
+                    out.push_str(&compact(value));
+                }
             }
         }
-        if !self.top.is_empty() {
+        // The first stroke of a canvas without the key: it goes last.
+        if !self.top.contains_key(RATURE) && !self.strokes.is_empty() {
+            key_of(&mut out, RATURE);
+            self.rature(&mut out, &Map::new());
+        }
+        if any {
             out.push('\n');
         }
         out.push('}');
         out
+    }
+
+    /// Writes the object of `rature`, its other keys as they are and its strokes one a line,
+    /// as nodes are; `strokes` last when it was not there.
+    fn rature(&self, out: &mut String, rature: &Map<String, Value>) {
+        let strokes = Value::Null;
+        let last = (!rature.contains_key(STROKES)).then_some((STROKES, &strokes));
+        let keys = rature.iter().map(|(key, value)| (key.as_str(), value));
+        out.push('{');
+        for (index, (key, value)) in keys.chain(last).enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&compact(key));
+            out.push(':');
+            match key {
+                STROKES => list(out, self.strokes.iter().map(|stroke| &stroke.fields)),
+                _ => out.push_str(&compact(value)),
+            }
+        }
+        out.push('}');
     }
 
     /// Where a new card of this size goes when nobody says: right of `near` (or of all the
@@ -382,6 +495,18 @@ pub fn image_card_size(width: f64, height: f64) -> (f64, f64) {
     }
     let height = (IMAGE_CARD_WIDTH * height / width).round().max(1.);
     (IMAGE_CARD_WIDTH, height)
+}
+
+/// The images a file card shows, and an image dropped onto the board makes a card of: an
+/// animated gif or webp plays there ([`crate::canvas_animation`]).
+const CARD_IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "svg", "gif", "webp"];
+
+/// Whether a file card showing `path` may show it as an image, by its name alone: the window and
+/// `rature canvas` read only such a file as one, and show it as one, or give its card a caption,
+/// only when its content is one they draw ([`crate::canvas_files::picture`]).
+pub fn is_card_image(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    extension.is_some_and(|e| CARD_IMAGES.contains(&e.as_str()))
 }
 
 /// Takes the entries of the list at `key` out of `top`, leaving `null` in its place; what is
@@ -616,6 +741,24 @@ impl Node {
         node
     }
 
+    /// A new group without a label, its keys in the order Obsidian writes them; its place and
+    /// size rounded.
+    pub fn new_group(id: &str, rect: Rect) -> Self {
+        let mut fields = Map::new();
+        fields.insert("id".into(), id.into());
+        fields.insert("type".into(), "group".into());
+        let mut node = Self { fields };
+        for (key, value) in [
+            ("x", rect.x),
+            ("y", rect.y),
+            ("width", rect.width),
+            ("height", rect.height),
+        ] {
+            node.fields.insert(key.into(), integer(value));
+        }
+        node
+    }
+
     /// A node of this object: what it holds is not checked.
     pub(crate) fn from_fields(fields: Map<String, Value>) -> Self {
         Self { fields }
@@ -693,6 +836,17 @@ impl Node {
     /// How a group's background image fills it: `cover`, `ratio` or `repeat`.
     pub fn background_style(&self) -> Option<&str> {
         string(&self.fields, "backgroundStyle")
+    }
+
+    /// Rature's own style for its outline ([`crate::canvas_sketch::FIELD`]), when it is a string.
+    pub fn style(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_sketch::FIELD)
+    }
+
+    /// A file card's caption, Rature's own ([`crate::canvas_caption::FIELD`]), when it is a
+    /// string.
+    pub fn caption(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_caption::FIELD)
     }
 
     /// Moves the node. Each coordinate that changes is rounded to an integer; one that does
@@ -800,6 +954,117 @@ impl Edge {
     pub fn label(&self) -> Option<&str> {
         string(&self.fields, "label")
     }
+
+    /// Rature's own style for its line ([`crate::canvas_sketch::FIELD`]), when it is a string.
+    pub fn style(&self) -> Option<&str> {
+        string(&self.fields, crate::canvas_sketch::FIELD)
+    }
+}
+
+/// A stroke of the pen: its object in `rature.strokes`, whole, and the typed view of it. Its
+/// points are kept from its place (`x`, `y`), so that moving it sets two numbers, merged as a
+/// card's place is; they are the points the pen recorded, never an outline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    fields: Map<String, Value>,
+}
+
+impl Stroke {
+    /// A new stroke through `points`, in the canvas's pixels: placed at its first point rounded,
+    /// its points kept from there; `size` thick, in `color` (a preset or `#RRGGBB`) or none.
+    pub fn new(id: &str, points: &[[f64; 2]], size: f64, color: Option<&str>) -> Self {
+        let [x, y] = points
+            .first()
+            .map_or([0., 0.], |[x, y]| [x.round(), y.round()]);
+        let mut fields = Map::new();
+        fields.insert("id".into(), id.into());
+        fields.insert("x".into(), integer(x));
+        fields.insert("y".into(), integer(y));
+        fields.insert("size".into(), number(size));
+        if let Some(color) = color {
+            fields.insert("color".into(), color.into());
+        }
+        // To a tenth, as the pen keeps them: `16.3 - 3.` is not `13.3` in binary.
+        let from = |v: f64, origin: f64| number(((v - origin) * 10.).round() / 10.);
+        let points = points
+            .iter()
+            .map(|&[px, py]| Value::Array(vec![from(px, x), from(py, y)]))
+            .collect();
+        fields.insert("points".into(), Value::Array(points));
+        Self { fields }
+    }
+
+    /// A stroke of this object: what it holds is not checked.
+    pub(crate) fn from_fields(fields: Map<String, Value>) -> Self {
+        Self { fields }
+    }
+
+    /// The stroke's object, as the file has it.
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.fields
+    }
+
+    /// The stroke's object, for the operations (`canvas_ops`).
+    pub(crate) fn fields_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.fields
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        string(&self.fields, "id")
+    }
+
+    /// Where its points are kept from, when both are numbers.
+    pub fn place(&self) -> Option<(f64, f64)> {
+        let number = |key| self.fields.get(key).and_then(Value::as_f64);
+        Some((number("x")?, number("y")?))
+    }
+
+    /// How thick it is at an even speed, when the file says.
+    pub fn size(&self) -> Option<f64> {
+        self.fields
+            .get("size")
+            .and_then(Value::as_f64)
+            .filter(|size| size.is_finite() && *size > 0.)
+    }
+
+    pub fn color(&self) -> Option<Color<'_>> {
+        string(&self.fields, "color").map(Color::parse)
+    }
+
+    /// Its points from its place, as the file keeps them: those that are not two numbers left
+    /// out. What its outline is drawn from, wherever it is moved.
+    pub fn offsets(&self) -> Vec<[f64; 2]> {
+        let Some(points) = self.fields.get("points").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        points
+            .iter()
+            .filter_map(|point| match point.as_array()?.as_slice() {
+                [x, y] => Some([x.as_f64()?, y.as_f64()?]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Its points on the canvas, its place added; none without a place.
+    pub fn points(&self) -> Option<Vec<[f64; 2]>> {
+        let (x, y) = self.place()?;
+        Some(
+            self.offsets()
+                .into_iter()
+                .map(|[dx, dy]| [x + dx, y + dy])
+                .collect(),
+        )
+    }
+}
+
+/// A number as a stroke keeps it: a whole one without a fraction, as Obsidian writes them.
+fn number(value: f64) -> Value {
+    if value.fract() == 0. && value.abs() < 1e15 {
+        integer(value)
+    } else {
+        Number::from_f64(value).map_or(Value::Null, Value::Number)
+    }
 }
 
 fn string<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -841,8 +1106,111 @@ fn set_number(fields: &mut Map<String, Value>, key: &str, value: f64) {
 /// The fields of a node that say where it is and how large it is.
 const PLACE: [&str; 4] = ["x", "y", "width", "height"];
 
-/// The file a file card's `file` names, from `folder`, the canvas's own: the JSON Canvas
-/// specification is the reference, and Obsidian's vault root is not looked for. `.` and `..` are
+/// Where the file cards of a canvas are found from. Obsidian writes a card's path from the root of
+/// its vault, the nearest folder from the canvas's upward that holds a `.obsidian` folder; outside
+/// any vault, the path starts from the canvas's folder, as the JSON Canvas specification leaves it.
+/// A new card is named from the root ([`relative`]). Cards Rature wrote before it knew of vaults
+/// name their file from the canvas's folder: such a file is still found there.
+///
+/// The folders are taken as the canvas's path names them, links not followed, as Obsidian takes
+/// them from the vault it opened: a canvas reached through a link from a vault is in that vault.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardRoot {
+    /// The vault's root, else the canvas's folder: what a card's path starts from, read and
+    /// written.
+    pub root: PathBuf,
+    /// The canvas's folder, as it was given.
+    pub folder: PathBuf,
+    /// The files [`CardRoot::find`] found beside the canvas rather than from the root, by the
+    /// path the card names them by: what [`CardRoot::known`] gives without looking on disk.
+    beside: HashMap<String, PathBuf>,
+}
+
+impl CardRoot {
+    /// The root of the canvas in `folder`, looked for on disk: call it off the main thread.
+    pub fn new(folder: &Path) -> Self {
+        Self::within(folder, Path::new("/"))
+    }
+
+    /// As [`CardRoot::new`], the vault looked for no higher than `top`, a folder above `folder`:
+    /// a test's own folder, whatever lies above it on the machine.
+    pub fn within(folder: &Path, top: &Path) -> Self {
+        Self {
+            root: vault_root(folder, top).unwrap_or_else(|| folder.to_path_buf()),
+            folder: folder.to_path_buf(),
+            beside: HashMap::new(),
+        }
+    }
+
+    /// The file a card's `file` names: from the root; when it is not there and is from the
+    /// canvas's folder (a card Rature wrote before it read paths from the vault's root), from
+    /// there, and kept for [`CardRoot::known`]. Looked for on disk, once or twice: call it off
+    /// the main thread.
+    pub fn find(&mut self, file: &str) -> PathBuf {
+        let path = resolve(&self.root, file);
+        if self.root == self.folder || path.exists() {
+            self.beside.remove(file);
+            return path;
+        }
+        let near = resolve(&self.folder, file);
+        if !near.exists() {
+            return path;
+        }
+        self.beside.insert(file.to_string(), near.clone());
+        near
+    }
+
+    /// The file a card's `file` names, nothing looked for on disk: where [`CardRoot::find`] found
+    /// it, else from the root, where Rature names a card it adds.
+    pub fn known(&self, file: &str) -> PathBuf {
+        match self.beside.get(file) {
+            Some(near) => near.clone(),
+            None => resolve(&self.root, file),
+        }
+    }
+}
+
+/// The root of the vault the folder `folder` is in, no higher than `top`; none outside a vault.
+/// Looked for up the folder's absolute path, `..` taken out on its text and links not followed;
+/// `folder` itself when it is the vault's root, as it was given. A page's wikilinks are found
+/// from it too ([`crate::wikilink::Finder`]).
+pub(crate) fn vault_root(folder: &Path, top: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let start = match folder.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => folder,
+    };
+    let absolute = resolve(&std::path::absolute(start).ok()?, "");
+    // Whose the canvas's folder is: a vault of theirs, under `sudo` or on a disk mounted as
+    // root, is one too.
+    let owner = std::fs::metadata(&absolute).ok().map(|meta| meta.uid());
+    let top = resolve(&std::path::absolute(top).ok()?, "");
+    for (up, at) in absolute.ancestors().enumerate() {
+        if is_vault(at, owner) {
+            return Some(match up {
+                0 => folder.to_path_buf(),
+                _ => at.to_path_buf(),
+            });
+        }
+        if at == top {
+            break;
+        }
+    }
+    None
+}
+
+/// Whether `folder` holds a `.obsidian` folder, itself and not a link to one, of the user's own or
+/// of `owner`'s, the canvas folder's: one another account made in a shared folder (`/tmp`) makes no
+/// vault of it, nor does its link to a folder of the user's.
+fn is_vault(folder: &Path, owner: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no precondition and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(folder.join(".obsidian"))
+        .is_ok_and(|meta| meta.is_dir() && (meta.uid() == me || Some(meta.uid()) == owner))
+}
+
+/// The file a file card's `file` names, from `folder`. `.` and `..` are
 /// worked out on the path's text, so that the path shown, watched and opened is the file's own,
 /// even when a folder on the way is not there; an absolute path stays one. Nothing is looked for
 /// on disk.
@@ -866,10 +1234,9 @@ pub fn resolve(folder: &Path, file: &str) -> PathBuf {
     out
 }
 
-/// The path a file card names `file` by, from `folder`, the canvas's own: [`resolve`]'s reverse,
-/// worked out on the paths' text (`.` and `..` taken out first), `/` between its parts. Both are
-/// absolute, or both relative to the same place; otherwise, or when `file` is not UTF-8 (the file
-/// is JSON), none.
+/// The path a file card names `file` by, from `folder`: [`resolve`]'s reverse, worked out on the
+/// paths' text (`.` and `..` taken out first), `/` between its parts. Both are absolute, or both
+/// relative to the same place; otherwise, or when `file` is not UTF-8 (the file is JSON), none.
 pub fn relative(folder: &Path, file: &Path) -> Option<String> {
     if folder.is_absolute() != file.is_absolute() {
         return None;
@@ -924,6 +1291,9 @@ pub struct Changes {
     pub deleted_nodes: Vec<String>,
     pub edges: HashMap<String, EdgeChange>,
     pub deleted_edges: Vec<String>,
+    /// The strokes new or changed, as a card is: `moved` when its place changed.
+    pub strokes: HashMap<String, NodeChange>,
+    pub deleted_strokes: Vec<String>,
 }
 
 impl Changes {
@@ -933,6 +1303,8 @@ impl Changes {
             && self.deleted_nodes.is_empty()
             && self.edges.is_empty()
             && self.deleted_edges.is_empty()
+            && self.strokes.is_empty()
+            && self.deleted_strokes.is_empty()
     }
 }
 
@@ -971,6 +1343,21 @@ pub fn compare(before: &Canvas, now: &Canvas) -> Changes {
         }
     }
     changes.deleted_edges = gone(&old.1, &new.0);
+    let old = by_id(before.strokes.iter().map(|s| (s.id(), &s.fields)));
+    let new = by_id(now.strokes.iter().map(|s| (s.id(), &s.fields)));
+    for (id, fields) in &new.1 {
+        let change = match old.0.get(id) {
+            None => Some(NodeChange::Added),
+            Some(was) => {
+                let (content, moved) = differences(was, fields);
+                (content || moved).then_some(NodeChange::Changed { content, moved })
+            }
+        };
+        if let Some(change) = change {
+            changes.strokes.insert((*id).into(), change);
+        }
+    }
+    changes.deleted_strokes = gone(&old.1, &new.0);
     changes
 }
 
@@ -1078,8 +1465,8 @@ mod tests {
             resolve(Path::new("plans"), "../../c.md"),
             Path::new("../c.md")
         );
-        // No vault root is looked for: a file that is not beside the canvas is not found
-        // elsewhere (`canvas_files` says it is missing).
+        // It looks for no vault root ([`CardRoot`] does): a file that is not from the folder
+        // given is not found elsewhere (`canvas_files` says it is missing).
         assert_eq!(
             resolve(folder, "Inbox/x.md"),
             Path::new("/notes/plans/Inbox/x.md")
@@ -1094,6 +1481,37 @@ mod tests {
         // The file has the layout this relies on, as fetched: tabs, and no newline at its end.
         assert!(SAMPLE.starts_with("{\n\t\"nodes\":[\n\t\t{\"id\":"));
         assert!(SAMPLE.ends_with("}\n\t]\n}"));
+    }
+
+    /// The example's canvas, which the README's image shows: as Rature and Obsidian write it,
+    /// every kind of card, Rature's own fields, and the files its cards show, but the one it
+    /// shows missing.
+    #[test]
+    fn the_examples_canvas_is_written_back_byte_for_byte() {
+        let text = include_str!("../examples/weather-station/station.canvas");
+        let canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(canvas.write().unwrap(), text);
+        let kinds: Vec<NodeKind> = canvas.nodes().iter().filter_map(Node::kind).collect();
+        for kind in [
+            NodeKind::Text,
+            NodeKind::File,
+            NodeKind::Link,
+            NodeKind::Group,
+        ] {
+            assert!(kinds.contains(&kind), "{kind:?}");
+        }
+        assert!(canvas.nodes().iter().any(|node| node.caption().is_some()));
+        let drawn = |style: Option<&str>| style == Some("draw");
+        assert!(canvas.nodes().iter().any(|node| drawn(node.style())));
+        assert!(canvas.edges().iter().any(|edge| drawn(edge.style())));
+        assert_eq!(canvas.strokes().len(), 1);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let folder = root.join("examples/weather-station");
+        for file in canvas.nodes().iter().filter_map(Node::file) {
+            let there = resolve(&folder, file).is_file();
+            assert_eq!(there, file != "calibration.md", "{file}");
+        }
     }
 
     #[test]
@@ -1149,6 +1567,62 @@ mod tests {
                 "\t\"after\":null\n",
                 "}"
             )
+        );
+    }
+
+    #[test]
+    fn a_style_is_read_from_its_string_field_and_kept_when_the_card_is_written() {
+        let text = concat!(
+            "{\n",
+            "\t\"nodes\":[\n",
+            "\t\t{\"id\":\"a\",\"type\":\"text\",\"text\":\"A\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":10,\"height\":10},\n",
+            "\t\t{\"id\":\"b\",\"type\":\"text\",\"text\":\"B\",\"rature-style\":2,\"x\":20,\"y\":0,\"width\":10,\"height\":10}\n",
+            "\t],\n",
+            "\t\"edges\":[\n",
+            "\t\t{\"id\":\"e\",\"fromNode\":\"a\",\"toNode\":\"b\",\"rature-style\":\"clean\"}\n",
+            "\t]\n",
+            "}"
+        );
+        let mut canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(canvas.node("a").unwrap().style(), Some("draw"));
+        // Anything but a string is no style: kept as it is, never read.
+        assert_eq!(canvas.node("b").unwrap().style(), None);
+        assert_eq!(canvas.edges()[0].style(), Some("clean"));
+        assert_eq!(canvas.write().unwrap(), text);
+        // The card moved, its style stays where it was.
+        canvas.node_mut("a").unwrap().set_position(5., 0.);
+        assert_eq!(
+            canvas.write().unwrap(),
+            text.replace("\"x\":0,", "\"x\":5,")
+        );
+    }
+
+    #[test]
+    fn a_caption_is_read_from_its_string_field_and_written_back_unchanged() {
+        let text = concat!(
+            "{\n",
+            "\t\"nodes\":[\n",
+            "\t\t{\"id\":\"p\",\"type\":\"file\",\"file\":\"photos/harbour.png\",\"rature-caption\":\"The harbour at dawn\",\"rature-style\":\"draw\",\"x\":0,\"y\":0,\"width\":400,\"height\":300,\"zz\":1},\n",
+            "\t\t{\"id\":\"q\",\"type\":\"file\",\"file\":\"photos/quay.png\",\"rature-caption\":7,\"x\":420,\"y\":0,\"width\":400,\"height\":300}\n",
+            "\t],\n",
+            "\t\"edges\":[]\n",
+            "}"
+        );
+        let mut canvas = Canvas::read(text);
+        assert_eq!(canvas.problems(), Vec::<Problem>::new());
+        assert_eq!(
+            canvas.node("p").unwrap().caption(),
+            Some("The harbour at dawn")
+        );
+        // Anything but a string is no caption: kept as it is, never read.
+        assert_eq!(canvas.node("q").unwrap().caption(), None);
+        assert_eq!(canvas.write().unwrap(), text);
+        // The card moved, its caption, its style and the field nobody knows stay where they were.
+        canvas.node_mut("p").unwrap().set_position(5., 0.);
+        assert_eq!(
+            canvas.write().unwrap(),
+            text.replacen("\"x\":0,", "\"x\":5,", 1)
         );
     }
 
@@ -1546,6 +2020,121 @@ mod tests {
         assert_eq!(relative(Path::new("../x"), Path::new("y.png")), None);
     }
 
+    /// A folder of the test `name`'s own, empty, in the temporary folder, links followed: the
+    /// vault is looked for no higher than it.
+    fn scratch(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("rature-canvas-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::canonicalize(folder).unwrap()
+    }
+
+    /// In `top`, a vault `v` with a canvas's folder `v/boards`.
+    fn vault(top: &Path) -> (PathBuf, PathBuf) {
+        let vault = top.join("v");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(vault.join("boards/deep")).unwrap();
+        (vault.clone(), vault.join("boards"))
+    }
+
+    #[test]
+    fn in_a_vault_a_file_cards_path_starts_from_its_root() {
+        let top = scratch("vault");
+        let (vault, boards) = vault(&top);
+        let mut cards = CardRoot::within(&boards, &top);
+        assert_eq!(cards.root, vault);
+        assert_eq!(cards.folder, boards);
+        assert_eq!(cards.find("notes/a.md"), vault.join("notes/a.md"));
+        // Found before anything above `top`: the search to `/` stops at it too.
+        assert_eq!(CardRoot::new(&boards), cards);
+        // The nearest vault upward, however deep the canvas is; one at the vault's top.
+        let root = |folder: &Path| CardRoot::within(folder, &top).root;
+        assert_eq!(root(&boards.join("deep")), vault);
+        assert_eq!(root(&vault), vault);
+        // `..` is taken out before going up.
+        assert_eq!(root(&boards.join("deep/..")), vault);
+        // Links are not followed, as Obsidian takes the folders from the vault it opened: a
+        // folder linked into the vault from outside is in it...
+        let outside = top.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("ext")).unwrap();
+        assert_eq!(root(&vault.join("ext")), vault);
+        // ...and a vault reached through a link is found by the link's path, which a file
+        // dropped there is named from.
+        std::os::unix::fs::symlink(&vault, top.join("link")).unwrap();
+        let linked = top.join("link");
+        assert_eq!(root(&linked.join("boards")), linked);
+        assert_eq!(
+            relative(&root(&linked.join("boards")), &linked.join("img/x.png")).as_deref(),
+            Some("img/x.png")
+        );
+        // A `.obsidian` that is a link to a folder makes no vault.
+        std::os::unix::fs::symlink(vault.join(".obsidian"), outside.join(".obsidian")).unwrap();
+        let inner = outside.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(CardRoot::within(&inner, &outside).root, inner);
+        // A vault inside a vault: the nearest.
+        std::fs::create_dir_all(boards.join(".obsidian")).unwrap();
+        assert_eq!(root(&boards.join("deep")), boards);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn outside_a_vault_a_file_cards_path_starts_from_the_canvass_folder() {
+        let top = scratch("no-vault");
+        let boards = top.join("boards");
+        std::fs::create_dir_all(&boards).unwrap();
+        let mut cards = CardRoot::within(&boards, &top);
+        assert_eq!(cards.root, boards);
+        assert_eq!(cards.find("notes/a.md"), boards.join("notes/a.md"));
+        // A `.obsidian` that is a file makes no vault.
+        std::fs::write(top.join(".obsidian"), "").unwrap();
+        assert_eq!(CardRoot::within(&boards, &top).root, boards);
+        // A folder that is not there is its own root.
+        let gone = top.join("gone");
+        assert_eq!(CardRoot::within(&gone, &top).root, gone);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn in_a_vault_a_card_named_from_the_canvass_folder_is_still_found() {
+        let top = scratch("vault-before");
+        let (vault, boards) = vault(&top);
+        let mut cards = CardRoot::within(&boards, &top);
+        // Written by Rature before it read paths from the vault's root: only beside the canvas.
+        std::fs::create_dir_all(boards.join("notes")).unwrap();
+        std::fs::write(boards.join("notes/old.md"), "# Old").unwrap();
+        assert_eq!(cards.known("notes/old.md"), vault.join("notes/old.md"));
+        assert_eq!(cards.find("notes/old.md"), boards.join("notes/old.md"));
+        // Kept: found again without looking on disk.
+        assert_eq!(cards.known("notes/old.md"), boards.join("notes/old.md"));
+        // There from both: the vault's root, as Obsidian reads it.
+        std::fs::create_dir_all(vault.join("notes")).unwrap();
+        std::fs::write(vault.join("notes/old.md"), "# Root").unwrap();
+        assert_eq!(cards.find("notes/old.md"), vault.join("notes/old.md"));
+        assert_eq!(cards.known("notes/old.md"), vault.join("notes/old.md"));
+        // Nowhere: from the vault's root, where it would be made.
+        assert_eq!(cards.find("notes/none.md"), vault.join("notes/none.md"));
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn a_card_rature_adds_is_named_from_the_vaults_root() {
+        let top = scratch("vault-named");
+        let (vault, boards) = vault(&top);
+        let note = vault.join("notes/c.md");
+        let mut cards = CardRoot::within(&boards, &top);
+        let named = relative(&cards.root, &note);
+        assert_eq!(named.as_deref(), Some("notes/c.md"));
+        assert_eq!(cards.find(named.as_deref().unwrap()), note);
+        // Outside a vault, from the canvas's folder, as before.
+        std::fs::remove_dir(vault.join(".obsidian")).unwrap();
+        let named = relative(&CardRoot::within(&boards, &top).root, &note);
+        assert_eq!(named.as_deref(), Some("../notes/c.md"));
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
     #[test]
     fn a_new_file_card_has_its_keys_in_obsidians_order() {
         let rect = Rect {
@@ -1732,5 +2321,197 @@ mod tests {
         let changes = compare(&kept, &Canvas::read(&text.replacen("\"1\"", "\"9\"", 1)));
         assert_eq!(changes.nodes.len(), 1);
         assert!(compare(&kept, &Canvas::read(&text.replace("\"2\"", "\"9\""))).is_empty());
+    }
+
+    /// A canvas with what Rature does not know: a plugin's top-level key before the lists, a
+    /// node's unknown field, and another key of Rature's own beside its strokes.
+    const WITH_STROKES: &str = r##"{
+	"plugin":{"zoom":2},
+	"nodes":[
+		{"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50,"meta":1}
+	],
+	"edges":[],
+	"rature":{"later":true,"strokes":[
+		{
+			"id":"s1",
+			"x":10,
+			"y":20,
+			"size":4,
+			"color":"1",
+			"points":[[0,0],[2.5,1],[6,-3.5]],
+			"by":"pen"
+		}
+	]}
+}"##;
+
+    #[test]
+    fn a_stroke_written_and_read_back_is_the_same() {
+        let points = [[12.3, 40.7], [15.3, 41.1], [16.3, 39.9], [30.1, 20.]];
+        let stroke = Stroke::new("s", &points, crate::pen::SIZE, Some("1"));
+        // Placed at its first point rounded, its points kept from there to a tenth.
+        assert_eq!(stroke.place(), Some((12., 41.)));
+        assert_eq!(
+            compact(&stroke.fields()["points"]),
+            "[[0.3,-0.3],[3.3,0.1],[4.3,-1.1],[18.1,-21]]"
+        );
+        let mut canvas = Canvas::default();
+        canvas.strokes_mut().push(stroke.clone());
+        let text = canvas.write().unwrap();
+        assert!(
+            text.contains("\n\t\"rature\":{\"strokes\":[\n\t\t{"),
+            "{text}"
+        );
+        let read = Canvas::read(&text);
+        assert_eq!(read.strokes(), std::slice::from_ref(&stroke));
+        let back = read.stroke("s").unwrap();
+        assert_eq!(back.size(), Some(crate::pen::SIZE));
+        assert_eq!(back.color(), Some(Color::Preset(1)));
+        // The points read back are those written: the same outline.
+        let (now, was) = (back.points().unwrap(), stroke.points().unwrap());
+        assert_eq!(now, was);
+        for (a, b) in now.iter().zip(points) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+        }
+        assert_eq!(
+            crate::pen::outline(&now, crate::pen::SIZE, true),
+            crate::pen::outline(&was, crate::pen::SIZE, true)
+        );
+        assert_eq!(Canvas::read(&text).write().unwrap(), text);
+    }
+
+    #[test]
+    fn strokes_keep_everything_rature_does_not_know_around_them() {
+        let canvas = Canvas::read(WITH_STROKES);
+        assert!(canvas.problems().is_empty(), "{:?}", canvas.problems());
+        assert_eq!(canvas.nodes().len(), 1);
+        let stroke = canvas.stroke("s1").unwrap();
+        assert_eq!(
+            stroke.points(),
+            Some(vec![[10., 20.], [12.5, 21.], [16., 16.5]])
+        );
+        // Written back byte for byte: the plugin's key, the node's field, `later`, `by`.
+        assert_eq!(canvas.write().unwrap(), WITH_STROKES);
+        // A stroke added keeps them all, the last on top.
+        let mut more = canvas.clone();
+        more.strokes_mut()
+            .push(Stroke::new("s2", &[[0., 0.], [5., 5.]], 4., None));
+        let text = more.write().unwrap();
+        let read = Canvas::read(&text);
+        let ids: Vec<_> = read.strokes().iter().filter_map(Stroke::id).collect();
+        assert_eq!(ids, ["s1", "s2"]);
+        assert!(text.starts_with("{\n\t\"plugin\":{\"zoom\":2},"));
+        assert!(text.contains("\"rature\":{\"later\":true,\"strokes\":["));
+        assert!(text.contains("\"meta\":1") && text.contains("\"by\":\"pen\""));
+        // Both deleted: what else `rature` holds stays.
+        more.strokes_mut().clear();
+        let text = more.write().unwrap();
+        assert!(
+            text.contains("\"rature\":{\"later\":true,\"strokes\":[]}"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_last_stroke_deleted_leaves_the_file_as_it_was_before_the_first() {
+        let before = Canvas::read(SAMPLE);
+        let mut canvas = before.clone();
+        let id = canvas.new_id();
+        canvas
+            .strokes_mut()
+            .push(Stroke::new(&id, &[[1., 2.], [3., 4.]], 4., Some("4")));
+        let drawn = canvas.write().unwrap();
+        assert!(drawn.ends_with("\n\t]}\n}"), "{drawn}");
+        let mut canvas = Canvas::read(&drawn);
+        canvas.strokes_mut().clear();
+        assert_eq!(canvas.write().unwrap(), before.write().unwrap());
+    }
+
+    #[test]
+    fn a_rature_key_without_strokes_is_written_as_it_was() {
+        for rature in [r#"{"v":2}"#, "{}"] {
+            let text = format!("{{\n\t\"nodes\":[],\n\t\"edges\":[],\n\t\"rature\":{rature}\n}}");
+            assert_eq!(Canvas::read(&text).write().unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_stroke_shares_its_ids_with_the_nodes_and_edges() {
+        let shared = WITH_STROKES.replace(r#""id":"s1""#, r#""id":"a""#);
+        assert_eq!(
+            Canvas::read(&shared).problems(),
+            [Problem::DuplicateId {
+                what: "stroke",
+                id: "a".into()
+            }]
+        );
+        let nameless = WITH_STROKES.replace(r#""id":"s1","#, "");
+        assert_eq!(
+            Canvas::read(&nameless).problems(),
+            [Problem::NoId {
+                what: "stroke",
+                index: 0
+            }]
+        );
+        // Rature's key holding anything but an object, or strokes not a list: never written.
+        for broken in [
+            WITH_STROKES.replace(
+                r#""rature":{"later":true,"strokes":["#,
+                r#""rature":3,"x":{"strokes":["#,
+            ),
+            WITH_STROKES
+                .replace(r#""strokes":["#, r#""strokes":{"s":["#)
+                .replace("]}\n}", "]}}\n}"),
+        ] {
+            let canvas = Canvas::read(&broken);
+            assert!(
+                canvas
+                    .problems()
+                    .iter()
+                    .any(|p| matches!(p, Problem::Shape(_))),
+                "{broken}"
+            );
+            assert!(canvas.write().is_err());
+        }
+        // A new id is no stroke's.
+        let canvas = Canvas::read(WITH_STROKES);
+        assert!(canvas.stroke(&canvas.new_id()).is_none());
+    }
+
+    #[test]
+    fn a_stroke_drawn_moved_recoloured_or_deleted_is_a_change() {
+        let before = Canvas::read(WITH_STROKES);
+        let changes = compare(
+            &before,
+            &Canvas::read(&WITH_STROKES.replace("\"x\":10,", "\"x\":30,")),
+        );
+        assert_eq!(
+            changes.strokes["s1"],
+            NodeChange::Changed {
+                content: false,
+                moved: true
+            }
+        );
+        assert!(changes.nodes.is_empty());
+        let changes = compare(
+            &before,
+            &Canvas::read(&WITH_STROKES.replace("\"color\":\"1\"", "\"color\":\"3\"")),
+        );
+        assert_eq!(
+            changes.strokes["s1"],
+            NodeChange::Changed {
+                content: true,
+                moved: false
+            }
+        );
+        let mut drawn = before.clone();
+        drawn
+            .strokes_mut()
+            .push(Stroke::new("s2", &[[0., 0.]], 4., None));
+        let changes = compare(&before, &drawn);
+        assert_eq!(changes.strokes["s2"], NodeChange::Added);
+        assert_eq!(changes.strokes.len(), 1);
+        let changes = compare(&drawn, &before);
+        assert_eq!(changes.deleted_strokes, ["s2"]);
+        assert!(compare(&before, &Canvas::read(WITH_STROKES)).is_empty());
     }
 }

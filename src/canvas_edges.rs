@@ -1,11 +1,108 @@
 //! The geometry of a canvas's edges, free of GPUI: where an edge leaves and reaches its cards,
 //! the cubic Bézier curve it follows, the arrows at its ends, and how far a point is from it.
-//! In the canvas's pixels; the board scales it by its camera.
+//! The edges attached to one side of one card fan out from its middle. In the canvas's pixels;
+//! the board scales it by its camera.
+
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use crate::canvas;
 
 /// The segments a curve is sampled in, for the pointer's distance to it.
 pub const SEGMENTS: usize = 16;
+/// One end of an edge to lay: the card it is attached to (`card` tells the cards apart), where
+/// that card is, the side the canvas gives (`None` when it leaves it out), and whether an arrow
+/// is drawn there.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor<K> {
+    pub card: K,
+    pub rect: Rect,
+    pub side: Option<Side>,
+    pub arrow: bool,
+}
+
+/// The lines of `edges`, each from its first anchor to its second, in their order. The ends
+/// attached to one side of one card meet at its middle and fan out from it, each turned across
+/// the side towards its other end, in the order of those ends; an end alone on its side leaves
+/// it along its normal, as `Line::new` draws it.
+pub fn fan<K: Copy + Eq + Hash>(edges: &[(Anchor<K>, Anchor<K>)]) -> Vec<Line> {
+    let faces: Vec<(Side, Side)> = edges
+        .iter()
+        .map(|(a, b)| sides(a.rect, a.side, b.rect, b.side))
+        .collect();
+    // Each side of each card, the ends on it.
+    let mut shared: HashMap<(K, Side), Vec<Tie>> = HashMap::new();
+    for (i, ((a, b), &(from, to))) in edges.iter().zip(&faces).enumerate() {
+        let (start, end) = (from.middle(a.rect), to.middle(b.rect));
+        let ends = [
+            (
+                a.card,
+                from,
+                false,
+                from.bearing(start, end),
+                from.backwards(start, end),
+            ),
+            (
+                b.card,
+                to,
+                true,
+                to.bearing(end, start),
+                to.backwards(end, start),
+            ),
+        ];
+        for (card, side, target, bearing, backwards) in ends {
+            shared.entry((card, side)).or_default().push(Tie {
+                edge: i,
+                target,
+                bearing,
+                backwards,
+            });
+        }
+    }
+    let mut spreads = vec![(0., 0.); edges.len()];
+    for ends in shared.values_mut().filter(|ends| ends.len() > 1) {
+        // Ties (edges to one place) by the canvas's order, so that a redraw keeps them still.
+        ends.sort_by(|x, y| {
+            let order = (x.edge, x.target).cmp(&(y.edge, y.target));
+            let order = if x.backwards { order.reverse() } else { order };
+            x.bearing.total_cmp(&y.bearing).then(order)
+        });
+        let last = (ends.len() - 1) as f32;
+        let step = FAN.min(2. * MAX_FAN / last);
+        for (rank, tie) in ends.iter().enumerate() {
+            let spread = (rank as f32 - last / 2.) * step;
+            if tie.target {
+                spreads[tie.edge].1 = spread;
+            } else {
+                spreads[tie.edge].0 = spread;
+            }
+        }
+    }
+    edges
+        .iter()
+        .zip(faces)
+        .zip(spreads)
+        .map(|(((a, b), (from, to)), (out, into))| {
+            let start = (from.middle(a.rect), from.way(out));
+            let end = (to.middle(b.rect), to.way(into));
+            Line::between(start, end, a.arrow, b.arrow)
+        })
+        .collect()
+}
+
+/// One end of an edge on a side shared with others.
+struct Tie {
+    /// The edge's place in what `fan` lays.
+    edge: usize,
+    /// Whether it is the edge's target end.
+    target: bool,
+    /// Where its other end lies, as `Side::bearing` has it.
+    bearing: f32,
+    /// Whether a tie with another edge between the same places is ordered backwards here, as
+    /// `Side::backwards` has it.
+    backwards: bool,
+}
+
 /// An arrow, from its base to its tip, in the canvas's pixels: drawn with a line 2 wide.
 pub const ARROW_LENGTH: f32 = 12.;
 /// An arrow's base, across.
@@ -17,6 +114,11 @@ const BEND: f32 = 0.5;
 const MIN_BEND: f32 = 24.;
 /// ...and no further than this, so that two far cards are not joined by a wide loop.
 const MAX_BEND: f32 = 160.;
+/// How far apart two neighbours of a fan leave their side: the step between their ways out, as a
+/// slope across the side's normal...
+const FAN: f32 = 0.5;
+/// ...closer when many share it, so that the outermost leaves no steeper than this.
+const MAX_FAN: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -41,6 +143,16 @@ impl Point {
         self.x.hypot(self.y)
     }
 
+    fn dot(self, other: Point) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    /// The same way, of length 1.
+    fn unit(self) -> Point {
+        let length = self.length();
+        Point::new(self.x / length, self.y / length)
+    }
+
     pub fn distance(self, other: Point) -> f32 {
         self.minus(other).length()
     }
@@ -56,7 +168,7 @@ pub struct Rect {
 }
 
 /// The side of a card an edge leaves or reaches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Top,
     Right,
@@ -106,6 +218,45 @@ impl Side {
             Side::Right => Point::new(1., 0.),
             Side::Bottom => Point::new(0., 1.),
             Side::Left => Point::new(-1., 0.),
+        }
+    }
+
+    /// Along this side, the normal turned a quarter: what a fan spreads across.
+    fn across(self) -> Point {
+        let out = self.normal();
+        Point::new(-out.y, out.x)
+    }
+
+    /// The way out through this side, turned across it by `spread` (a slope), of length 1.
+    fn way(self, spread: f32) -> Point {
+        self.normal().plus(self.across(), spread).unit()
+    }
+
+    /// The angle at which `towards` lies seen from `at` on this side, from its normal: what
+    /// orders a fan, so that its edges leave towards their other ends without crossing.
+    fn bearing(self, at: Point, towards: Point) -> f32 {
+        let gap = towards.minus(at);
+        gap.dot(self.across()).atan2(gap.dot(self.normal()))
+    }
+
+    /// Whether edges tied at `at` on this side, all going to `other`, are spread in the reverse
+    /// of their order: so that the later one is turned to the same side of the line between the
+    /// two places at both ends, the line taken one way whichever end it is seen from, and the
+    /// two curves never swap sides, which would cross them. A side along that line turns the
+    /// later one towards the other place.
+    fn backwards(self, at: Point, other: Point) -> bool {
+        let (low, high) = if (at.x, at.y) <= (other.x, other.y) {
+            (at, other)
+        } else {
+            (other, at)
+        };
+        let line = high.minus(low);
+        let across = self.across();
+        let turn = line.x * across.y - line.y * across.x;
+        if turn.abs() > 1e-3 * line.length() {
+            turn < 0.
+        } else {
+            other.minus(at).dot(across) < 0.
         }
     }
 }
@@ -197,13 +348,28 @@ impl Line {
         to_arrow: bool,
     ) -> Self {
         let (from_side, to_side) = sides(from, from_side, to, to_side);
-        let (start, end) = (from_side.middle(from), to_side.middle(to));
+        Self::between(
+            (from_side.middle(from), from_side.normal()),
+            (to_side.middle(to), to_side.normal()),
+            from_arrow,
+            to_arrow,
+        )
+    }
+
+    /// The edge from the point `start` to the point `end`, leaving the one along `out` and
+    /// reaching the other against `into`, each of length 1, with an arrow at each end that has
+    /// one.
+    fn between(
+        (start, out): (Point, Point),
+        (end, into): (Point, Point),
+        from_arrow: bool,
+        to_arrow: bool,
+    ) -> Self {
         let bend = (start.distance(end) * BEND).clamp(MIN_BEND, MAX_BEND);
-        let (out, into) = (from_side.normal(), to_side.normal());
         let (mut from, mut c1) = (start, start.plus(out, bend));
         let (mut to, mut c2) = (end, end.plus(into, bend));
         // The curve stops at an arrow's base, its control point moved as far: the curve's last
-        // tangent stays along the side's normal, which the arrow follows.
+        // tangent stays along its way out, which the arrow follows.
         let from_arrow = from_arrow.then(|| {
             from = start.plus(out, ARROW_LENGTH);
             c1 = c1.plus(out, ARROW_LENGTH);
@@ -485,6 +651,190 @@ mod tests {
         assert_eq!(plain.samples().len(), SEGMENTS + 1);
         assert_eq!(line.samples().len(), SEGMENTS + 3);
         assert_eq!(line.samples()[0], Side::Right.middle(a));
+    }
+
+    fn anchor(card: usize, rect: Rect, side: Option<Side>, arrow: bool) -> Anchor<usize> {
+        Anchor {
+            card,
+            rect,
+            side,
+            arrow,
+        }
+    }
+
+    /// Whether the segments `a`-`b` and `c`-`d` cross, each strictly inside the other.
+    fn crossing(a: Point, b: Point, c: Point, d: Point) -> bool {
+        let turn =
+            |p: Point, q: Point, r: Point| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+        turn(c, d, a) * turn(c, d, b) < 0. && turn(a, b, c) * turn(a, b, d) < 0.
+    }
+
+    /// The curve of `line` finely sampled, as far as it stays within `reach` of `from`.
+    fn near(line: &Line, from: Point, reach: f32) -> Vec<Point> {
+        (0..=400)
+            .map(|i| line.point(i as f32 / 400.))
+            .take_while(|p| p.distance(from) <= reach)
+            .collect()
+    }
+
+    #[test]
+    fn edges_leaving_one_side_fan_out_from_its_middle_without_crossing() {
+        // A storyboard: one card, three variants to its right, above, level and below; listed
+        // out of their order down the board, and the sides left out.
+        let a = card(0., 0.);
+        let variants = [card(300., 200.), card(300., -200.), card(300., 0.)];
+        let edges: Vec<_> = variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (anchor(0, a, None, false), anchor(i + 1, *v, None, false)))
+            .collect();
+        let lines = fan(&edges);
+        assert_eq!(lines.len(), 3);
+        let start = Side::Right.middle(a);
+        for line in &lines {
+            assert_eq!(line.from, start, "one shared point");
+        }
+        // They leave it each its own way, ordered as their variants, the highest first...
+        let ways: Vec<Point> = lines.iter().map(|line| unit(line.tangent(0.))).collect();
+        assert!(ways.iter().all(|way| way.x > 0.), "{ways:?}");
+        assert!(
+            ways[1].y < ways[2].y - 0.1 && ways[2].y < ways[0].y - 0.1,
+            "{ways:?}"
+        );
+        // ...and never cross within the source's first 40 units, where they stand apart.
+        let reach = 40.;
+        let curves: Vec<Vec<Point>> = lines.iter().map(|l| near(l, start, reach)).collect();
+        for (i, one) in curves.iter().enumerate() {
+            for other in &curves[i + 1..] {
+                for p in one.windows(2).skip(1) {
+                    for q in other.windows(2).skip(1) {
+                        assert!(!crossing(p[0], p[1], q[0], q[1]), "{p:?} {q:?}");
+                    }
+                }
+                let (p, q) = (one[one.len() - 1], other[other.len() - 1]);
+                assert!(p.distance(q) > 8., "{p:?} {q:?}");
+            }
+        }
+        // Each still reaches its variant's facing side.
+        for (line, v) in lines.iter().zip(&variants) {
+            assert_eq!(line.to, Side::Left.middle(*v));
+        }
+    }
+
+    #[test]
+    fn edges_reaching_one_side_fan_in_and_their_arrows_follow() {
+        let target = card(400., 0.);
+        let sources = [card(0., -250.), card(0., 0.), card(0., 250.)];
+        let edges: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let to = anchor(0, target, Some(Side::Left), true);
+                (anchor(i + 1, *s, Some(Side::Right), false), to)
+            })
+            .collect();
+        let lines = fan(&edges);
+        let end = Side::Left.middle(target);
+        let mut ways = Vec::new();
+        for line in &lines {
+            let [tip, l, r] = line.to_arrow.unwrap();
+            assert_eq!(tip, end, "the arrows meet at the side's middle");
+            let base = Point::new((l.x + r.x) / 2., (l.y + r.y) / 2.);
+            assert!(close(line.to.x, base.x) && close(line.to.y, base.y));
+            // Each arrow along its own curve's last tangent.
+            let along = unit(tip.minus(base));
+            let last = unit(line.tangent(1.));
+            assert!(close(last.x, along.x) && close(last.y, along.y), "{last:?}");
+            ways.push(along);
+        }
+        // Coming each from its source's side: downwards from above, upwards from below.
+        assert!(
+            ways[0].y > 0.1 && close(ways[1].y, 0.) && ways[2].y < -0.1,
+            "{ways:?}"
+        );
+    }
+
+    #[test]
+    fn two_edges_between_the_same_sides_keep_apart() {
+        let (a, b) = (card(0., 0.), card(300., 0.));
+        let pairs = [
+            // There and back, then twice the same way, then down a column.
+            (
+                (anchor(0, a, None, false), anchor(1, b, None, false)),
+                (anchor(1, b, None, false), anchor(0, a, None, false)),
+            ),
+            (
+                (anchor(0, a, None, false), anchor(1, b, None, true)),
+                (anchor(0, a, None, false), anchor(1, b, None, true)),
+            ),
+            (
+                (
+                    anchor(0, a, None, false),
+                    anchor(2, card(0., 300.), None, false),
+                ),
+                (
+                    anchor(2, card(0., 300.), None, false),
+                    anchor(0, a, None, false),
+                ),
+            ),
+            // Diagonally: a's right to the top of a card below and to the right.
+            (
+                (
+                    anchor(0, a, None, false),
+                    anchor(3, card(150., 200.), None, false),
+                ),
+                (
+                    anchor(3, card(150., 200.), None, false),
+                    anchor(0, a, None, false),
+                ),
+            ),
+            // The same side of both: right to right.
+            (
+                (
+                    anchor(0, a, Some(Side::Right), false),
+                    anchor(1, b, Some(Side::Right), false),
+                ),
+                (
+                    anchor(1, b, Some(Side::Right), false),
+                    anchor(0, a, Some(Side::Right), false),
+                ),
+            ),
+        ];
+        for (one, other) in pairs {
+            let lines = fan(&[one, other]);
+            let curve = |line: &Line| -> Vec<Point> {
+                (0..=200).map(|i| line.point(i as f32 / 200.)).collect()
+            };
+            let (p, q) = (curve(&lines[0]), curve(&lines[1]));
+            // Apart but at their shared ends: no crossing between them.
+            let inner = |c: &[Point]| c[1..c.len() - 1].to_vec();
+            for s in inner(&p).windows(2) {
+                for t in inner(&q).windows(2) {
+                    assert!(!crossing(s[0], s[1], t[0], t[1]), "{s:?} {t:?}");
+                }
+            }
+            let (m, n) = (lines[0].middle(), lines[1].middle());
+            assert!(m.distance(n) > 20., "{m:?} {n:?}");
+        }
+    }
+
+    #[test]
+    fn an_edge_alone_on_its_sides_is_drawn_as_before() {
+        let (a, b, c) = (card(0., 0.), card(300., 20.), card(10., 300.));
+        let edges = [
+            (anchor(0, a, None, false), anchor(1, b, None, true)),
+            (
+                anchor(0, a, Some(Side::Bottom), true),
+                anchor(2, c, None, false),
+            ),
+        ];
+        let lines = fan(&edges);
+        assert_eq!(lines[0], Line::new(a, None, b, None, false, true));
+        assert_eq!(
+            lines[1],
+            Line::new(a, Some(Side::Bottom), c, None, true, false)
+        );
+        assert!(fan::<usize>(&[]).is_empty());
     }
 
     #[test]

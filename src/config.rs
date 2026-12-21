@@ -10,11 +10,13 @@
 //! font_size = 16
 //! changes = false     # true: a file or canvas read again shows what changed since
 //! motion = true       # false: nothing animates, everything shows in its final state at once
+//! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
+//! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
 //! ```
 //!
 //! With `motion` left on, the desktop's own wish for reduced motion is followed.
 //!
-//! The settings page changes a key by editing the file where it stands: its comments, the order
+//! The settings change a key by editing the file where it stands: its comments, the order
 //! of its keys and the keys Rature does not know stay as they are. The file is read again when it
 //! changes; it is read and written off the main thread, one write after the other.
 
@@ -30,6 +32,7 @@ use gpui_design_system::{identity, typography};
 use gpui_kit::{App, Global, SharedString};
 use serde::Deserialize;
 
+use crate::canvas_sketch::Style;
 use crate::fsio::{self, Update};
 use crate::watch;
 
@@ -53,6 +56,11 @@ pub struct Config {
     /// Whether anything animates: a new page, the tree's highlight, blocks and cards arriving,
     /// fades and slides. Off, everything shows in its final state at once.
     pub motion: bool,
+    /// The grid drawn on a canvas, whose step cards snap to when moved, resized and nudged.
+    pub canvas_grid: Grid,
+    /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
+    /// its own [`crate::canvas_sketch::FIELD`].
+    pub canvas_style: Style,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -60,6 +68,15 @@ pub struct Config {
 pub enum Side {
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grid {
+    Dots,
+    Lines,
+    /// No grid, and nothing snaps.
+    None,
 }
 
 /// The window's colours: the desktop's theme, followed as it changes, or one of the kit's own
@@ -104,22 +121,25 @@ impl Default for Config {
             font_size: 16.,
             changes: false,
             motion: true,
+            canvas_grid: Grid::Dots,
+            canvas_style: Style::Clean,
         }
     }
 }
 
 impl Global for Config {}
 
-/// Why `config.toml` was last not read whole, if it was not: the settings page says it.
+/// Why `config.toml` was last not read whole, if it was not: the settings say it.
 #[derive(Default)]
 pub struct Problem(pub Option<SharedString>);
 
 impl Global for Problem {}
 
 impl Config {
-    /// A file's text, its widths and text size numbers Rature can draw: a text size of 1 px at
-    /// least (a canvas's zoom divides by it), a width that is not a number or not above nothing is
-    /// the default one.
+    /// A file's text, its widths and text size numbers Rature can draw: a text size within the
+    /// settings' bounds (a canvas's zoom divides by it, and a huge one lays nothing out), one
+    /// that is not a number the smallest; a width that is not a number or not above nothing is the
+    /// default one.
     pub(crate) fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         let fallback = Self::default();
@@ -129,9 +149,11 @@ impl Config {
         if !(config.column.is_finite() && config.column > 0.) {
             config.column = fallback.column;
         }
-        config.font_size = match config.font_size.is_finite() {
-            true => config.font_size.max(1.),
-            false => 1.,
+        let (low, high) = Key::FontSize.bounds().unwrap_or((1., f64::MAX));
+        let (low, high) = (low as f32, high as f32);
+        config.font_size = match config.font_size.is_nan() {
+            true => low,
+            false => config.font_size.clamp(low, high),
         };
         Ok(config)
     }
@@ -161,6 +183,21 @@ impl Config {
             Key::FontSize => Value::Number(self.font_size.into()),
             Key::Changes => Value::Switch(self.changes),
             Key::Motion => Value::Switch(self.motion),
+            Key::CanvasGrid => Value::Text(
+                match self.canvas_grid {
+                    Grid::Dots => "dots",
+                    Grid::Lines => "lines",
+                    Grid::None => "none",
+                }
+                .into(),
+            ),
+            Key::CanvasStyle => Value::Text(
+                match self.canvas_style {
+                    Style::Clean => "clean",
+                    Style::Draw => "draw",
+                }
+                .into(),
+            ),
         }
     }
 
@@ -188,7 +225,7 @@ impl Config {
     }
 }
 
-/// A key of the file, as the settings page changes it.
+/// A key of the file, as the settings change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Theme,
@@ -200,10 +237,12 @@ pub enum Key {
     FontSize,
     Changes,
     Motion,
+    CanvasGrid,
+    CanvasStyle,
 }
 
 impl Key {
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 11] = [
         Key::Theme,
         Key::Tree,
         Key::TreeWidth,
@@ -213,6 +252,8 @@ impl Key {
         Key::FontSize,
         Key::Changes,
         Key::Motion,
+        Key::CanvasGrid,
+        Key::CanvasStyle,
     ];
 
     /// Its name in the file.
@@ -227,11 +268,13 @@ impl Key {
             Key::FontSize => "font_size",
             Key::Changes => "changes",
             Key::Motion => "motion",
+            Key::CanvasGrid => "canvas_grid",
+            Key::CanvasStyle => "canvas_style",
         }
     }
 
-    /// The bounds of a number, in pixels: what the settings page accepts. A file written by hand
-    /// may hold another, which is used as it is.
+    /// The bounds of a number, in pixels: what the settings accept. A file written by hand
+    /// may hold another: a width is used as it is, a text size brought within them.
     pub fn bounds(self) -> Option<(f64, f64)> {
         match self {
             Key::TreeWidth => Some((120., 800.)),
@@ -264,26 +307,11 @@ impl Value {
     }
 }
 
-/// The value typed for `key`, or why it is refused: a number outside its bounds or not one, a
-/// font that is not installed. `fonts` are the font families installed, once listed; a font named
-/// in another case is the family's own name.
-pub fn check(key: Key, typed: &str, fonts: Option<&[String]>) -> Result<Value, String> {
+/// The value typed for `key`, or why it is refused: a number outside its bounds or not one. The
+/// other keys are chosen among what they can be, never typed.
+pub fn check(key: Key, typed: &str) -> Result<Value, String> {
     let typed = typed.trim();
     match key {
-        Key::Font | Key::CodeFont => {
-            if typed.is_empty() {
-                return Err("A font is needed: Reset gives the default one back.".into());
-            }
-            let Some(fonts) = fonts else {
-                return Err("The fonts installed are still being listed: try again.".into());
-            };
-            fonts
-                .iter()
-                .find(|font| font.as_str() == typed)
-                .or_else(|| fonts.iter().find(|font| font.eq_ignore_ascii_case(typed)))
-                .map(|font| Value::Text(font.clone()))
-                .ok_or_else(|| format!("No font named “{typed}” is installed."))
-        }
         Key::TreeWidth | Key::Column | Key::FontSize => {
             let Ok(number) = typed.parse::<f64>() else {
                 return Err(format!("“{typed}” is not a number of pixels."));
@@ -294,9 +322,7 @@ pub fn check(key: Key, typed: &str, fonts: Option<&[String]>) -> Result<Value, S
             }
             Ok(Value::Number(number))
         }
-        Key::Theme | Key::Tree | Key::Changes | Key::Motion => {
-            Err(format!("`{}` is chosen, not typed.", key.name()))
-        }
+        _ => Err(format!("`{}` is chosen, not typed.", key.name())),
     }
 }
 
@@ -342,6 +368,18 @@ fn unreadable(text: &str, message: &str, span: Option<std::ops::Range<usize>>) -
         Some(line) => format!("config.toml does not read as TOML (line {line}): {message}"),
         None => format!("config.toml does not read as TOML: {message}"),
     }
+}
+
+/// The folder of `config.toml` for the test running on this thread: its own, never the user's.
+#[cfg(test)]
+pub fn use_folder(folder: &Path) {
+    TEST_FOLDER.set(Some(folder.to_path_buf()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOLDER: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The file's path.
@@ -571,7 +609,7 @@ impl Global for Following {}
 
 /// Reads the file again each time it changes, off the main thread, and puts what it gives in
 /// place. Its folder is watched, so an editor's rename over it is seen; with no folder yet,
-/// nothing is, until the settings page makes it (`follow` is asked again then).
+/// nothing is, until the settings make it (`follow` is asked again then).
 pub fn follow(cx: &mut App) {
     if cx.try_global::<Following>().is_some_and(|f| f.0) {
         return;
@@ -606,6 +644,10 @@ pub fn follow(cx: &mut App) {
 }
 
 fn folder() -> PathBuf {
+    #[cfg(test)]
+    if let Some(folder) = TEST_FOLDER.with_borrow(Clone::clone) {
+        return folder;
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
@@ -632,11 +674,14 @@ mod tests {
     }
 
     #[test]
-    fn a_text_size_of_nothing_is_one_pixel() {
-        assert_eq!(Config::parse("font_size = 0\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = -4\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = nan\n").unwrap().font_size, 1.);
-        assert_eq!(Config::parse("font_size = inf\n").unwrap().font_size, 1.);
+    fn a_text_size_written_by_hand_is_brought_within_the_settings_bounds() {
+        assert_eq!(Config::parse("font_size = 1e30\n").unwrap().font_size, 48.);
+        assert_eq!(Config::parse("font_size = inf\n").unwrap().font_size, 48.);
+        assert_eq!(Config::parse("font_size = 4\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = 0\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = -4\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = -inf\n").unwrap().font_size, 8.);
+        assert_eq!(Config::parse("font_size = nan\n").unwrap().font_size, 8.);
         assert_eq!(Config::parse("font_size = 15\n").unwrap().font_size, 15.);
     }
 
@@ -674,6 +719,27 @@ mod tests {
         assert!(!config.motion);
         assert_eq!(config.column, 760.);
         assert!(Config::parse("motion = true\n").unwrap().motion);
+    }
+
+    #[test]
+    fn a_canvas_has_a_grid_of_dots_unless_set() {
+        assert_eq!(Config::parse("").unwrap().canvas_grid, Grid::Dots);
+        for (text, grid) in [("lines", Grid::Lines), ("none", Grid::None)] {
+            let config = Config::parse(&format!("canvas_grid = \"{text}\"\n")).unwrap();
+            assert_eq!(config.canvas_grid, grid);
+        }
+        assert!(Config::parse("canvas_grid = \"squares\"\n").is_err());
+    }
+
+    #[test]
+    fn a_canvas_is_outlined_clean_unless_drawn_by_hand() {
+        assert_eq!(Config::parse("").unwrap().canvas_style, Style::Clean);
+        let config = Config::parse("canvas_style = \"draw\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Draw);
+        assert_eq!(config.canvas_grid, Grid::Dots);
+        let config = Config::parse("canvas_style = \"clean\"\n").unwrap();
+        assert_eq!(config.canvas_style, Style::Clean);
+        assert!(Config::parse("canvas_style = \"sketch\"\n").is_err());
     }
 
     #[test]
@@ -749,6 +815,8 @@ mod tests {
             Key::FontSize => Value::Number(18.5),
             Key::Changes => Value::Switch(true),
             Key::Motion => Value::Switch(false),
+            Key::CanvasGrid => Value::Text("lines".into()),
+            Key::CanvasStyle => Value::Text("draw".into()),
         }
     }
 
@@ -839,7 +907,6 @@ mod tests {
         let folder = Folder::new("refused");
         let path = folder.0.join("config.toml");
         std::fs::write(&path, WRITTEN).unwrap();
-        let fonts = ["Geist".to_string(), "Geist Mono".into(), "Noto Sans".into()];
         let refused = [
             (Key::TreeWidth, "5000"),
             (Key::TreeWidth, "20"),
@@ -848,32 +915,19 @@ mod tests {
             (Key::FontSize, "nan"),
             (Key::FontSize, "inf"),
             (Key::FontSize, "-16"),
+            // Chosen in a list, never typed.
             (Key::Font, "Comic Neue"),
-            (Key::CodeFont, "   "),
+            (Key::CanvasGrid, "dots"),
         ];
         for (key, typed) in refused {
-            let why = check(key, typed, Some(&fonts)).unwrap_err();
+            let why = check(key, typed).unwrap_err();
             assert!(!why.is_empty(), "{key:?} {typed:?}");
         }
         assert_eq!(
-            check(Key::TreeWidth, "5000", Some(&fonts)).unwrap_err(),
+            check(Key::TreeWidth, "5000").unwrap_err(),
             "From 120 to 800 pixels."
         );
-        assert_eq!(
-            check(Key::Font, "Comic Neue", Some(&fonts)).unwrap_err(),
-            "No font named “Comic Neue” is installed."
-        );
-        // Not listed yet: refused, never taken for installed.
-        assert!(check(Key::Font, "Geist", None).is_err());
-        // What is accepted: a font in another case is the family's own name.
-        assert_eq!(
-            check(Key::Font, " noto sans ", Some(&fonts)),
-            Ok(Value::Text("Noto Sans".into()))
-        );
-        assert_eq!(
-            check(Key::FontSize, "17.5", Some(&fonts)),
-            Ok(Value::Number(17.5))
-        );
+        assert_eq!(check(Key::FontSize, " 17.5 "), Ok(Value::Number(17.5)));
         // Nothing reached the file: what is refused is never asked to be written.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), WRITTEN);
         // A file that does not read as TOML is not edited, and says where it stops.
