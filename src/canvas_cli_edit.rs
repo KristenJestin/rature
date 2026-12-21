@@ -488,8 +488,10 @@ pub(crate) fn create(asked: &Path, ops: Option<&str>) -> Result<Value, Failure> 
 #[cfg(test)]
 pub(crate) fn replayed(now: &str, ops: &str, folder: &Path) -> Result<(String, Value), Failure> {
     let mut steps = parse_ops(ops, false)?;
-    size_images(&mut steps, &mut canvas::CardRoot::new(folder));
-    let (applied, text) = edit_text(now, "the canvas", None, &steps)?;
+    let mut images = Images::new(canvas::CardRoot::new(folder));
+    images.look(&steps);
+    size_images(&mut steps, &mut images);
+    let (applied, text) = edit_text(now, "the canvas", None, &steps, &mut images)?;
     let text = text.unwrap_or_else(|| now.to_owned());
     let output = applied.output(&text);
     Ok((text, output))
