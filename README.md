@@ -377,6 +377,11 @@ Cards moved, resized or nudged on the board snap to it (`Alt` held while draggin
 with the arrows, places them freely); with `canvas_grid = "none"` nothing snaps. The grid is the
 window's alone: `rature canvas` writes positions as they are given.
 
+Whatever the theme, dark or light, a card, a group or a link with no colour of its own is
+outlined at a contrast of at least 3:1 against the board (WCAG's for the parts of an interface),
+its fill a step above the board's, and the grid stays fainter than that outline. A card with a
+colour of its own keeps it.
+
 With `canvas_style = "draw"`, the outlines of a canvas's cards, groups and edges are drawn by
 hand: a small wobble along each side, corners that do not quite meet, an edge's curve and its
 arrows wobbling likewise; so are the green and yellow outlines and the ghosts of what changed
