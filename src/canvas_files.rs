@@ -2,8 +2,9 @@
 //! canvas's folder ([`crate::canvas::CardRoot`]); its file is read off the main thread, a
 //! Markdown file parsed
 //! with its links checked from its own folder, and cut to the heading the card's `subpath`
-//! names; of an image (png, jpeg, svg), its bytes, read once and checked as a page's images are
-//! ([`checked`]), and its size: GPUI is only ever given those bytes, never the path. The board
+//! names; of an image (png, jpeg, svg, gif, webp), its bytes, read once and checked as a page's
+//! images are ([`checked`]), and its size, with an animation's frames decoded from them: GPUI is
+//! only ever given those bytes or frames, never the path. The board
 //! keeps what was read by path, and reads and checks a file again when the watch on its folder
 //! says it changed.
 
@@ -32,8 +33,9 @@ pub enum Preview {
     /// A Markdown file, parsed.
     Markdown(Arc<Document>),
     /// An image: its size, and its bytes as they were read and checked ([`checked`]), which GPUI
-    /// draws in the card, its aspect kept, or behind a group.
-    Image(Picture, Arc<Image>),
+    /// draws in the card, its aspect kept, or behind a group; an animated gif's or webp's frames
+    /// decoded from them, bounded ([`animation::frames`]), which the card plays instead.
+    Image(Picture, Arc<Image>, Option<Arc<RenderImage>>),
     /// Any other file: its icon and its name.
     Other,
     /// A file that is not shown, and why: a Markdown file too large, not text or not readable;
@@ -75,7 +77,7 @@ pub fn read(path: &Path, ink: &str) -> Preview {
             return Preview::Unread(format!("It is {what}: only regular files are read here."));
         }
         return match checked(path) {
-            Ok((image, picture)) => Preview::Image(picture, Arc::new(image)),
+            Ok((image, picture, frames)) => Preview::Image(picture, Arc::new(image), frames),
             Err(error) if gone(error.kind()) => Preview::Missing,
             // Said as a page says an image it does not draw.
             Err(error) => Preview::Unread(format!("It cannot be drawn: {error}.")),
@@ -145,15 +147,10 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
 /// path: it would read the file again when it first draws it, whatever it has become by then (a
 /// pipe, `/dev/zero`). A page's images and a canvas's are checked here alike, an animated gif or
 /// webp decoded too, and refused past its bounds ([`animation::frames`]): GPUI, given a gif's
-/// bytes, would decode every one of its frames. Reads, parses and decodes: call it off the main
-/// thread.
-pub fn checked(path: &Path) -> io::Result<(Image, Picture)> {
-    checked_frames(path).map(|(image, picture, _)| (image, picture))
-}
-
-/// As [`checked`], with the frames of an animated gif or webp, decoded ([`animation::frames`]),
-/// which GPUI plays: none for any other image.
-pub fn checked_frames(path: &Path) -> io::Result<(Image, Picture, Option<Arc<RenderImage>>)> {
+/// bytes, would decode every one of its frames. With the bytes and the size, the frames of an
+/// animated gif or webp, which GPUI is given to play instead: none for any other image. Reads,
+/// parses and decodes: call it off the main thread.
+pub fn checked(path: &Path) -> io::Result<(Image, Picture, Option<Arc<RenderImage>>)> {
     let bytes = fsio::read_regular(path, formats::LARGEST)?;
     let mut frames = None;
     let (format, picture) = match image::guess_format(&bytes) {
@@ -496,7 +493,7 @@ mod tests {
         let mark = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/brand/png/mark-512.png");
         std::fs::copy(mark, root.join("mark.PNG")).unwrap();
         let image = |name: &str| match read(&root.join(name), INK) {
-            Preview::Image(picture, _) => picture,
+            Preview::Image(picture, ..) => picture,
             _ => panic!("{name} not read as an image"),
         };
         assert_eq!(
@@ -567,7 +564,7 @@ mod tests {
         std::fs::write(root.join("own.svg"), own).unwrap();
         assert!(matches!(
             read(&root.join("own.svg"), INK),
-            Preview::Image(Picture { svg: true, .. }, _)
+            Preview::Image(Picture { svg: true, .. }, ..)
         ));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -597,7 +594,7 @@ mod tests {
             let path = root.join(format!("turned-{orientation}.jpg"));
             std::fs::write(&path, jpeg(4, 2, orientation)).unwrap();
             match read(&path, INK) {
-                Preview::Image(picture, _) => (picture.width, picture.height),
+                Preview::Image(picture, ..) => (picture.width, picture.height),
                 _ => panic!("orientation {orientation} not read as an image"),
             }
         };
@@ -622,7 +619,7 @@ mod tests {
         unread(&root.join("tall.png"));
         assert!(matches!(
             read(&root.join("most.png"), INK),
-            Preview::Image(Picture { width: 8192., .. }, _)
+            Preview::Image(Picture { width: 8192., .. }, ..)
         ));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -644,7 +641,7 @@ mod tests {
     /// The size and the bytes `read` gives of a file it shows as an image.
     fn drawn(path: &Path) -> (Picture, Arc<Image>) {
         match read(path, INK) {
-            Preview::Image(picture, image) => (picture, image),
+            Preview::Image(picture, image, _) => (picture, image),
             _ => panic!("{} not read as an image", path.display()),
         }
     }
@@ -733,6 +730,31 @@ mod tests {
         assert_eq!((picture.width, picture.height), (3., 2.));
         assert_eq!(image.format, ImageFormat::Gif);
         assert_eq!(image.bytes(), three.as_slice());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_animated_gif_or_webp_keeps_its_frames_to_play_and_a_still_one_none() {
+        use crate::animation::samples::*;
+        let root = folder("frames");
+        let frames = |name: &str| match read(&root.join(name), INK) {
+            Preview::Image(_, _, frames) => frames,
+            _ => panic!("{name} not read as an image"),
+        };
+        std::fs::write(root.join("pump.gif"), gif(3, 2, &[(RED, 100), (BLUE, 200)])).unwrap();
+        std::fs::write(
+            root.join("pump.WEBP"),
+            webp(3, 2, &[(RED, 100), (BLUE, 200)]),
+        )
+        .unwrap();
+        std::fs::write(root.join("still.gif"), gif(3, 2, &[(RED, 100)])).unwrap();
+        std::fs::write(root.join("still.webp"), still_webp(3, 2, RED)).unwrap();
+        for name in ["pump.gif", "pump.WEBP"] {
+            let played = frames(name).unwrap_or_else(|| panic!("{name} not played"));
+            assert_eq!(played.frame_count(), 2, "{name}");
+        }
+        assert!(frames("still.gif").is_none());
+        assert!(frames("still.webp").is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

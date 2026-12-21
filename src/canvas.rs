@@ -497,8 +497,9 @@ pub fn image_card_size(width: f64, height: f64) -> (f64, f64) {
     (IMAGE_CARD_WIDTH, height)
 }
 
-/// The images a file card shows, and an image dropped onto the board makes a card of.
-const CARD_IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "svg"];
+/// The images a file card shows, and an image dropped onto the board makes a card of: an
+/// animated gif or webp plays there ([`crate::canvas_animation`]).
+const CARD_IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "svg", "gif", "webp"];
 
 /// Whether a file card showing `path` shows it as an image, by its name alone: the window and
 /// `rature canvas` decide by it which file cards are images, and which take a caption.

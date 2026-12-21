@@ -326,7 +326,7 @@ as they are when it changes anything else.
 | `Enter`, `Esc` | type the card's text, stop |
 | `Enter` on an image card, a double click on its caption | type its caption (a click on it selects the card); `Enter` or `Esc` stops, a blank caption is removed |
 | `Delete` | delete the cards, the strokes or the edge selected |
-| a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg or svg shows its image, 400 wide; another file from the tree is a file card |
+| a file dragged from the tree, an image from the file manager | a card where it is dropped: a png, jpeg, gif, webp or svg shows its image, 400 wide; another file from the tree is a file card |
 | `Ctrl-z`, `Ctrl-Shift-z` | undo, redo |
 | `p`, `Esc` | the pen on, off: a drag draws a stroke in the colour of its tools |
 | `f` | follow the changes written from outside, or stop (`Ctrl-p` finds a file) |
@@ -392,7 +392,7 @@ kept by any other change; `w` replaces it, `W` removes it.
 An image card may have a caption: one line under the image, small, centred, in the card's
 colour, cut by "…" at the card's width, shown close up. It is a field of its own in the canvas,
 `"rature-caption": "The harbour at dawn"`, a string that Obsidian keeps as it is and does not
-show. Only a file card whose file is a png, jpeg or svg image, by its name, takes one:
+show. Only a file card whose file is a png, jpeg, gif, webp or svg image, by its name, takes one:
 `rature canvas edit` refuses to give it to any other card. It removes it with `""` or `null` from
 a file card, whatever its file, and refuses to name it on a text, link or group card. Spaces and
 line breaks in it show as one space, and no more than its first 200 characters are drawn. Typed
@@ -439,11 +439,15 @@ file each).
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
-- An animated GIF or WebP plays in a page and opened on its own, round and round; it shows its
-  first frame in a canvas, and with `motion = false`. A frame said to last 10 ms or less lasts
-  100 ms, as in a browser. One of more than 1000 frames, or of more than 8192 by 8192 pixels in
-  all its frames together, is not drawn, wherever it is. Its frames are decoded once read, four
-  bytes a pixel, and count as such against the 256 MiB of a page's images.
+- An animated GIF or WebP plays in a page and opened on its own, round and round, and on a
+  canvas in an image card or a Markdown card, close up. On a canvas it plays only while it is in
+  sight and at least 24 pixels a side on screen (a Markdown card's image counted at its own size,
+  no wider than its card, and in sight with its card), and only while the window draws: it shows
+  its first frame otherwise, further out, behind a group, and with `motion = false`. A frame said
+  to last 10 ms or less lasts 100 ms, as in a browser. One of more than 1000 frames, or of more
+  than 8192 by 8192 pixels in all its frames together, is not drawn, wherever it is. Its frames
+  are decoded once read, four bytes a pixel, and count as such against the 256 MiB of a page's
+  images, or of a canvas's image cards and groups.
 - Obsidian does not show the pen's strokes.
 - An image dropped onto a canvas that would not be drawn makes no card, and the window says why
   (too large, not a regular file...). `rature canvas edit` adds a file card for any file it is

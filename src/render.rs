@@ -52,10 +52,15 @@ pub trait Host: Sized + 'static {
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
     /// Puts `text` in the clipboard, and says so with `what`.
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>);
-    /// Whether an animated image plays here, or shows its first frame: each frame it shows has
-    /// the whole view drawn again.
+    /// Whether an animated image plays here by itself, or shows its first frame unless
+    /// [`Ctx::animations`] gives what plays it: each frame GPUI plays has the whole view drawn
+    /// again.
     const PLAYS: bool = true;
 }
+
+/// What a view gives for the frames of an animation it plays itself, in its place; none shows
+/// its first frame.
+pub type Animations<'a> = &'a dyn Fn(&Arc<RenderImage>) -> Option<AnyElement>;
 
 pub struct Ctx<'a, 'b, H: Host> {
     pub theme: &'a Palette,
@@ -68,6 +73,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub cx: &'a Context<'b, H>,
     /// The colour of links in this theme.
     pub link: Hsla,
+    /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
+    pub animations: Option<Animations<'a>>,
     ids: Cell<u64>,
 }
 
@@ -88,6 +95,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             query,
             cx,
             link: crate::kit::link(theme),
+            animations: None,
             ids: Cell::new(0),
         }
     }
@@ -871,7 +879,7 @@ fn image<H: Host>(
 ) -> AnyElement {
     let address = || format!("[{alt}] {url}");
     let (shown, drawn) = match file {
-        Some(file) => match drawn_file::<H>(file) {
+        Some(file) => match drawn_file(ctx, file) {
             Ok(element) => (centered(element), true),
             Err(why) => (broken_image(ctx, address(), why).into_any_element(), false),
         },
@@ -912,7 +920,7 @@ fn image<H: Host>(
 
 /// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
 /// or an animation's frames decoded from them, never its path ([`Draw`]).
-fn drawn_file<H: Host>(file: &ImageFile) -> Result<AnyElement, &str> {
+fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
     match &file.draw {
         Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
         // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one
@@ -921,7 +929,10 @@ fn drawn_file<H: Host>(file: &ImageFile) -> Result<AnyElement, &str> {
             .id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
             .max_w_full()
             .into_any_element()),
-        Draw::Frames(frames) => Ok(img(frames.clone()).max_w_full().into_any_element()),
+        Draw::Frames(frames) => Ok(ctx
+            .animations
+            .and_then(|play| play(frames))
+            .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
         Draw::Refused(why) => Err(why),
     }
 }
@@ -1909,7 +1920,7 @@ pub fn marked<H: Host>(
 
 /// An image file opened on its own: drawn as a page's image is, or why it is not.
 pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
-    match drawn_file::<H>(file) {
+    match drawn_file(ctx, file) {
         Ok(element) => centered(element),
         Err(why) => {
             let name = file.path.file_name().unwrap_or(file.path.as_os_str());
