@@ -1923,6 +1923,7 @@ impl CanvasView {
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Asked at every press, so that a later one is never taken for this one.
         let on_link = render::link_pressed(event.position);
+        new_click(&mut self.clicked_link);
         if self.pen.on && !self.space {
             self.press_pen(event, cx);
             return;
@@ -6831,6 +6832,13 @@ fn followed(clicked: Option<String>, modifiers: Modifiers) -> Option<String> {
     clicked.filter(|_| modifiers.secondary())
 }
 
+/// A press on the board starts a new click: the link an earlier click fell on, which no card's
+/// Markdown took, is dropped. A deleted card's ghost has no click of its own to take the link
+/// of its text: kept, the next Ctrl-click on a card, off any link, would follow it.
+fn new_click(clicked: &mut Option<String>) {
+    *clicked = None;
+}
+
 impl Host for CanvasView {
     /// A Markdown card's animated image is not played by GPUI, which would have the whole board
     /// drawn again at each frame: by its own view instead ([`crate::canvas_animation`]).
@@ -10548,7 +10556,7 @@ mod contrast_tests {
 
 #[cfg(test)]
 mod link_tests {
-    use super::{CanvasFile, CanvasView, CardKind, followed, opens_card};
+    use super::{CanvasFile, CanvasView, CardKind, followed, new_click, opens_card};
     use crate::canvas_files::{self, Preview};
     use crate::document::{Block, Document, Inline};
     use crate::render::{self, Host};
@@ -10722,6 +10730,21 @@ mod link_tests {
         assert_eq!(followed(Some("plan.md".into()), Modifiers::default()), None);
         assert!(!opens_card(false, false, false));
         assert_eq!(followed(None, ctrl()), None);
+    }
+
+    #[test]
+    fn a_link_of_a_deleted_card_s_ghost_is_never_followed_by_a_later_click() {
+        // A Ctrl-click on a link of a ghost's text: the link is noted, and no card's click
+        // takes it.
+        let mut clicked = Some("gone.md".to_string());
+        // The next Ctrl-click, on a text card off any link: its press drops the link, its
+        // click follows nothing.
+        new_click(&mut clicked);
+        assert_eq!(followed(clicked.take(), ctrl()), None);
+        // A Ctrl-click on a card's own link still follows it: noted after the press.
+        new_click(&mut clicked);
+        clicked = Some("plan.md".to_string());
+        assert_eq!(followed(clicked.take(), ctrl()).as_deref(), Some("plan.md"));
     }
 }
 
