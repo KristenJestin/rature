@@ -303,6 +303,10 @@ fn now() -> u64 {
 }
 
 pub(crate) fn folder() -> PathBuf {
+    // Never the user's own from a test, which may open files in a window of GPUI's test platform.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("rature-state-{}", std::process::id()));
+    }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state"))
