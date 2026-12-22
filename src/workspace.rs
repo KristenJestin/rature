@@ -2368,6 +2368,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn m_clears_the_dot_of_a_canvas_changed_while_it_was_closed(cx: &mut TestAppContext) {
+        let root = notes("dot-closed");
+        let (workspace, cx) = canvas(&root, cx);
+        let file = root.join("board.canvas");
+        // Change marks on: without them, what is shown is read at once.
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                changes: true,
+                ..Config::default()
+            });
+        });
+        draw(cx);
+        let open = |name: &str, cx: &mut VisualTestContext| {
+            let open = TreeEvent::Open(root.join(name));
+            cx.update(|_, cx| {
+                let tree = workspace.read(cx).tree.clone().unwrap();
+                tree.update(cx, |_, cx| cx.emit(open));
+            });
+            draw(cx);
+        };
+        open("README.md", cx);
+        assert_eq!(shown(&workspace, cx), Some(root.join("README.md")));
+        assert!(!dotted(&workspace, &file, cx), "closed");
+        let edited = BOARD.replace(r#""text":"B""#, r#""text":"C""#);
+        std::fs::write(&file, &edited).unwrap();
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            tree.update(cx, |tree, cx| tree.told_of(&file, cx));
+        });
+        draw(cx);
+        assert!(dotted(&workspace, &file, cx), "changed while closed");
+        open("board.canvas", cx);
+        assert_eq!(shown(&workspace, cx), Some(file.clone()));
+        assert!(dotted(&workspace, &file, cx), "opened, not marked read");
+        assert_eq!(holds(&workspace, cx), PAGE);
+        cx.simulate_keystrokes("m");
+        draw(cx);
+        assert!(!dotted(&workspace, &file, cx), "marked read");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_canvas_with_a_card_changed_has_the_dot_until_it_is_marked_read(cx: &mut TestAppContext) {
         let root = notes("dot-changed");
         let (workspace, cx) = canvas(&root, cx);

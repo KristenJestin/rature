@@ -3724,6 +3724,7 @@ impl CanvasView {
         let (ops, path) = (writing.ops().to_vec(), edits.path.clone());
         edits.writing = true;
         let work = cx.background_executor().spawn(async move {
+            let _own = canvas_changes::own_write(&path);
             let written = writing.run();
             // The user's own change is read already: what shows as changed is what others did.
             if written.as_ref().is_ok_and(Written::is_done) {
@@ -3759,6 +3760,7 @@ impl CanvasView {
             .as_ref()
             .map(|board| board.pending().to_vec())
             .unwrap_or_default();
+        let _own = canvas_changes::own_write(&self.edits.path);
         let Some(saved) = self.edits.board.as_mut().and_then(write_now) else {
             return;
         };

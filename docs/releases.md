@@ -10,7 +10,7 @@ Flottille's (KristenJestin/flottille, `docs/releases.md`).
 | `dev` | beta | `0.2.0-beta.12` | pre-release `v0.2.0-beta.12`, the last ten of a version kept |
 | `stable/X.Y` | rc (no channel of `install.sh` offers it: `--version`) | `0.2.1-rc.1`, then `0.2.1` | a pre-release per push; its release on a tag, latest when above the latest (see "Stable lines") |
 | `next/X.Y` | next (no channel of `install.sh` offers it: `--version`) | `0.3.0-next.7` | a pre-release per push and per merge of `dev` (see "The next version") |
-| `feat/*`, `fix/*` | alpha | `0.2.0-alpha.feat-12-search.4` | a pre-release per push to its pull request, once that run's `verify` passed, all deleted with the branch |
+| `feat/*`, `fix/*` | alpha | `0.2.0-alpha.feat-12-search.4` | a pre-release per push to its pull request, once that run's `verify` and `window` passed, all deleted with the branch |
 
 Nothing is published anywhere but GitHub's releases of the repository. A published version is
 never replaced, its tag never moved nor its files changed: each build is its own release, an
@@ -71,7 +71,7 @@ fast-forward), and is then that very commit.
   succeeds only when its `verify` passed). Found, `verify` is skipped on `main`. Not found (no such
   run, a failed one, an error of the API), `verify` runs on `main` itself. `publish` runs only
   when `verify` passed in the run, or was skipped because that run on `dev` was found: never on a
-  commit no `verify` passed on.
+  commit no `verify` passed on. `window` always runs, on the binary to publish, and must pass too.
 - **A stable line's commit** (`gh workflow run release.yml --ref dev -f branch=stable/0.2 -f
   commit=stable/0.2`, or a full SHA of the line) **is tagged, and `main` does not move**. The
   version is the one of that commit's release candidate, which CI published on its push once its
@@ -196,16 +196,46 @@ build, and the newer run publishes the tip.
   alone is checked: its commits were judged on their way into `next/X.Y`, and its squash alone
   enters `dev`. A fork's branch of that name has its commits checked as any other.
 - **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
-  -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
-  runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy
-  --all-targets` compiles whole already, tests included, so running only the tests a pull request
+  -D warnings` and `cargo test --locked`, on Rust 1.95, then an HTML page rendered by Servo without
+  a window (`crates/gpui-servo/examples/headless.rs`). No test opens a window. **A pull request
+  runs the same `verify` as a push, the whole test suite**: Rature is one crate, with the HTML
+  view's beside it, which `clippy --all-targets` compiles whole already, tests included, so running only the tests a pull request
   touches would save the tests' run, not their build. Flottille's selection of tests
   (`.github/scripts/pr-tests.sh`) serves its many crates and test binaries, which Rature has not.
   A pull request reads the caches the pushes write and writes none (`save-if`): its own would be
   read by it alone and evict theirs from the repository's 10 GB.
+- **`window`**, once `build` packaged a binary: that binary's window on an HTML file, in a nested
+  headless Weston, clicked, typed in, turned to its source and back by `r` and by the bar's
+  button, then quit with exit code 0 (`tools/html-window.py`). Its screenshots are the run's
+  `window` artifact, for 3 days. `publish` waits for it: when it fails, nothing is published.
 - **`verified-on-dev`**, on `main` and on a line's release tag only (see "Releasing"): `verify` is
   skipped there when the same commit's push run on `dev` (or on `stable/X.Y`, for its tag)
   succeeded.
+
+### The caches
+
+Servo is most of a cold build, and costs little once cached. Measured on `next/0.3`, compilation
+and the tests' run only, before `verify` was built without debug info:
+
+| | `verify` | `build` |
+|---|---|---|
+| cold | about 14 min | about 20 min |
+| warm | 1 min 40 s to 3 min 45 s | 1 min 30 s to 2 min |
+
+The same build takes up to 1.5 times longer from one run to another, and the wait for a free
+runner comes on top.
+
+- **What keeps a build warm is the cache's survival.** GitHub keeps 10 GB of caches for the whole
+  repository and evicts the least recently read past them. Each line (`dev`, `stable/*`, `next/*`)
+  has two, `verify`'s and `build`'s, that no other line reads but `dev`'s, the default branch's.
+  A line whose caches are gone compiles Servo again on every pull request until its next push.
+- **`verify` is built without debug info** (`CARGO_PROFILE_DEV_DEBUG: 0`), which makes its cache
+  less than half as large, and quicker to restore. The binaries published are built by `build`,
+  which this does not touch.
+- **A change of `Cargo.lock` does not build Servo again**: `rust-cache` starts from the line's
+  last cache and compiles what changed, and what depends on it. A new Rust version, or a new
+  `prefix-key`, starts from nothing.
+- To see them: `gh cache list --limit 100`.
 
 ### What CI publishes
 
@@ -229,9 +259,9 @@ base moved since is not exactly the code verified.
   published: the name goes as it is into the notes and the API's addresses. On a line's release
   tag `vX.Y.Z`, it checks that the commit is on `stable/X.Y` and holds a release candidate of
   `X.Y.Z`, and its changelog lists the line's commits since the line's previous tag.
-- **`publish`**, the only job that writes, once `build` passed and `verify` passed in the run, or
-  was skipped because `verified-on-dev` found the commit's successful push run: **never on a
-  commit no `verify` passed on**; for an alpha, the pull request's own `verify`. It runs no code of
+- **`publish`**, the only job that writes, once `build` and `window` passed, and `verify` passed in the
+  run, or was skipped because `verified-on-dev` found the commit's successful push run: **never on
+  a commit no `verify` passed on**; for an alpha, the pull request's own `verify`. It runs no code of
   the repository, no git, only `gh`. It reads the branch's tip (or the tag's commit) again first:
   a branch that moved or was deleted publishes nothing. A version already published stays as it
   is; a draft left by a failed upload is made again. `main`'s release is marked latest; **a line's
