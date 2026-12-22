@@ -34,6 +34,7 @@ mod format;
 mod formats;
 mod fsio;
 mod highlight;
+mod html;
 mod icons;
 mod image_kind;
 mod instance;
@@ -64,12 +65,14 @@ mod windows;
 mod workspace;
 mod writing;
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::IsTerminal as _;
 use std::io::Write as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::*;
@@ -79,6 +82,9 @@ use instance::Ask;
 /// Set on the copy of Rature that runs the window, so it does not leave the terminal again.
 const FOREGROUND: &str = "RATURE_FOREGROUND";
 
+/// How long Servo is waited for as Rature ends.
+const SERVO_STOPS: Duration = Duration::from_secs(5);
+
 const USAGE: &str = "usage: rature [file or folder]
        rature FILE.canvas --show ID[,ID...]
        rature --new
@@ -86,7 +92,7 @@ const USAGE: &str = "usage: rature [file or folder]
        rature --help-writing
        rature --version
 
-Reads Markdown (and canvases, JSON, YAML, CSV, images, code) and follows its changes.
+Reads Markdown (and canvases, HTML pages, JSON, YAML, CSV, images, code) and follows its changes.
 `rt` is the same. While Rature runs, each `rature` opens a new window in it, or brings forward
 the window that shows the file already; `Ctrl-Shift-n` opens one from the window. Keys: see the README, or `f` `s` `o` `t` `Ctrl-f` `]c` `m` `i` `e` `q` in the
 window.
@@ -209,6 +215,8 @@ fn main() {
         });
     let application = gpui_kit::application().with_assets(icons::Assets);
     timing::mark("application created (platform up)");
+    let serving = Rc::new(Cell::new(false));
+    let (served, at) = (serving.clone(), socket.clone());
     application.run(move |cx| {
         timing::mark("application running");
         let desktop = timing::time("Omarchy theme read", || {
@@ -274,10 +282,13 @@ fn main() {
             workspace.read(cx).reader().read(cx).path().is_some() || workspace.read(cx).launching();
         timing::expect(1 + usize::from(reading));
         let (tell, mut asked) = futures::channel::mpsc::unbounded();
-        if let Err(error) = instance::serve(&socket, move |ask| {
+        match instance::serve(&at, move |ask| {
             let _ = tell.unbounded_send(ask);
         }) {
-            eprintln!("rature: another `rature` will open a process of its own: {error}");
+            Ok(()) => served.set(true),
+            Err(error) => {
+                eprintln!("rature: another `rature` will open a process of its own: {error}")
+            }
         }
         cx.spawn(async move |cx| {
             while let Some(ask) = asked.next().await {
@@ -286,6 +297,16 @@ fn main() {
         })
         .detach();
     });
+    // A `rature` started while Servo stops opens a process of its own: this one shows nothing more.
+    if serving.get() {
+        let _ = std::fs::remove_file(&socket);
+    }
+    // Servo, if a page was shown, stopped before the exit's handlers run: left going, its script
+    // thread crashes in them. What Rature keeps was written before it quit.
+    if !gpui_servo::shutdown(SERVO_STOPS) {
+        eprintln!("rature: Servo did not stop in time: leaving without the exit handlers");
+        gpui_servo::exit_now(0);
+    }
 }
 
 /// The path as the running Rature routes it: absolute, its links followed.
