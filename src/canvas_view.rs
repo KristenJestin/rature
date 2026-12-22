@@ -13836,6 +13836,25 @@ pub(crate) mod zoom_tests {
         boxes.expect("the board")
     }
 
+    /// The images and the formulas painted in the card `a` by the last frame, as [`boxes`] has them.
+    fn images(board: &mut Board, camera: Camera) -> Vec<[f32; 4]> {
+        let images = board.handle.update(&mut board.cx, |view, window, _| {
+            let at = camera.on_screen(view.file.cards[0].area);
+            let scale = window.scale_factor();
+            let scenes = scenes(window.painted_scene());
+            let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+            let images = images.filter(|image| within(&image.bounds, at, scale));
+            images
+                .map(|image| {
+                    let (from, size) = (image.bounds.origin, image.bounds.size);
+                    let end = (from.x.0 + size.width.0, from.y.0 + size.height.0);
+                    [from.x.0, from.y.0, end.0, end.1]
+                })
+                .collect::<Vec<_>>()
+        });
+        images.expect("the board")
+    }
+
     thread_local! {
         /// The last link a board followed.
         pub(crate) static FOLLOWED: std::cell::RefCell<Option<String>> =
@@ -13851,7 +13870,7 @@ pub(crate) mod zoom_tests {
 
     /// The Markdown a card shows from its picture, by what is told of it; `mast.svg` and `plan.md`
     /// are beside its canvas.
-    const PAINTED_KINDS: [(&str, &str); 16] = [
+    const PAINTED_KINDS: [(&str, &str); 18] = [
         (
             "a table",
             r"| z | y |\n|---|---|\n| one | `two` |\n| three | four |",
@@ -13876,6 +13895,14 @@ pub(crate) mod zoom_tests {
         ),
         ("a formula in a text", r"so $x^2 + 1$ is more"),
         ("a formula alone", r"$$x^2 + 1$$"),
+        (
+            "a tall formula in a text",
+            r"so $\\begin{pmatrix}a\\\\b\\\\c\\end{pmatrix}$ and $\\dfrac{a}{\\dfrac{b}{c}}$ then\n\nafter",
+        ),
+        (
+            "a tall formula alone",
+            r"$\\begin{pmatrix}a\\\\b\\\\c\\end{pmatrix}$\n\nafter",
+        ),
         ("tasks", r"- [x] lit\n- [ ] mended\n  - [x] seen"),
         (
             "code wider than its card",
@@ -13952,12 +13979,14 @@ pub(crate) mod zoom_tests {
                 ASKED.take();
                 let boxes = boxes(&mut board, AFAR);
                 let glyphs = ASKED.take();
+                let drawn = images(&mut board, AFAR);
                 let frame = board.frame();
                 LAID_OUT.set(false);
-                (boxes, glyphs, frame.letters.len(), frame.images)
+                (boxes, glyphs, frame.letters.len(), frame.images, drawn)
             };
             let (painted, laid) = (seen(false), seen(true));
             are_near(what, &painted.0, &laid.0);
+            are_near(what, &painted.4, &laid.4);
             assert!(!painted.1.is_empty() || painted.3 > 0, "{what}");
             assert_eq!(painted.1.len(), laid.1.len(), "{what}");
             for (one, other) in painted.1.iter().zip(&laid.1) {
@@ -13982,26 +14011,33 @@ pub(crate) mod zoom_tests {
     }
 
     #[test]
-    fn a_long_table_and_long_code_stay_as_the_board_goes_past_half_its_size() {
+    fn long_tables_long_code_and_tall_formulas_stay_as_the_board_goes_past_half_its_size() {
         let rows = "| v | w |\\n".repeat(10);
         let table = format!("| a | b |\\n|---|---|\\n{rows}");
         let code = format!("```\\n{}```", "v = 1\\n".repeat(30));
-        for text in [table, code] {
+        let formula = r"$\\begin{pmatrix}a\\\\b\\\\c\\end{pmatrix}$";
+        let formulas = format!("so {formula} then\\n\\n{formula}\\n\\nv");
+        for (text, drawn) in [(table, 0), (code, 0), (formulas, 2)] {
             let mut board = opened(&one_card(&text, 400, ""));
             without_grid(&mut board);
             let at = |zoom| Camera { zoom, ..AFAR };
             let mut seen = |zoom| {
                 // From afar, laid out once more before it is painted from its picture.
                 boxes(&mut board, at(zoom));
+                // Its formulas are drawn off the main thread.
+                board.cx.run_until_parked();
                 PAINTED.take();
                 let boxes = boxes(&mut board, at(zoom));
                 assert_eq!(PAINTED.take() > 0, zoom < 0.5, "{text}");
+                let images = images(&mut board, at(zoom));
+                assert_eq!(images.len(), drawn, "{text}");
                 let written = board.seen_at(zoom);
                 let last = *written.letters[&'v'].last().expect("its last line");
-                (boxes, last, written.scale)
+                (boxes, last, written.scale, images)
             };
             let (close, far) = (seen(0.5), seen(0.4998));
             are_near(&text, &close.0, &far.0);
+            are_near(&text, &close.3, &far.3);
             let ((x, y), (to_x, to_y)) = (close.1, far.1);
             let moved = (x - to_x).abs().max((y - to_y).abs()) / close.2;
             assert!(moved <= 1., "{text}: {moved}");
