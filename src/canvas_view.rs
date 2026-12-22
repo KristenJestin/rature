@@ -12905,6 +12905,11 @@ pub(crate) mod zoom_tests {
             self.cx
                 .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
                 .expect("the window");
+            self.left()
+        }
+
+        /// The one the window last drew by itself.
+        fn left(&mut self) -> Frame {
             let frame = self.handle.update(&mut self.cx, |view, window, _| {
                 let camera = view.camera().unwrap_or(Camera::origin(1., 1.));
                 let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
@@ -13749,7 +13754,7 @@ pub(crate) mod zoom_tests {
             mark(&mut fresh, Some(&was));
             // The very first frame, to the part of a pixel: a text put at the place of another is
             // put right at the next one.
-            let mut first = board.frame().painted;
+            let mut first = board.left().painted;
             // Its words marked, it is laid out at every frame.
             let marked = from_afar(&mut board);
             assert_eq!(marked, from_afar(&mut fresh), "{what}");
