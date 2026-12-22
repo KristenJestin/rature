@@ -1413,10 +1413,11 @@ mod tests {
 
     #[test]
     fn each_html_element_known_is_read_as_what_it_means() {
+        type Marked = fn(&Marks) -> bool;
         fn leads(marks: &Marks) -> bool {
             marks.link.as_deref() == Some("b.md")
         }
-        let known: [(&str, fn(&Marks) -> bool); 7] = [
+        let known: [(&str, Marked); 7] = [
             ("a <kbd>x</kbd> b", |m| m.code),
             ("a <sub>x</sub> b", |m| m.script == Some(Script::Sub)),
             ("a <sup>x</sup> b", |m| m.script == Some(Script::Sup)),
