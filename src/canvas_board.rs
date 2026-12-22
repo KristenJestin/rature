@@ -8,8 +8,8 @@
 //! the other, before they are written (a drag, keys typed), are one operation, undone at once.
 //!
 //! The lock is a file of Rature's own, `$XDG_RUNTIME_DIR/rature/canvas-<hash of the path>.lock`
-//! (`/run/user/<uid>` without the variable), never one beside the canvas: it keeps the window and `rature mcp` from writing the same
-//! canvas at once. Against another program (Obsidian, an editor), `fsio::update`'s look just
+//! (`/run/user/<uid>` without the variable), never one beside the canvas: it keeps the window and
+//! `rature canvas` from writing the same canvas at once. Against another program (Obsidian, an editor), `fsio::update`'s look just
 //! before its rename stays the only guard.
 
 use std::ffi::OsStr;
@@ -37,6 +37,11 @@ pub struct Board {
     canvas: Canvas,
     /// The operations not yet written, in the order they were made.
     pending: Vec<Op>,
+    /// The operations pending when the file was last read from outside ([`Board::refreshed`]),
+    /// then those done since, written or not: replayed on that read, what the window would
+    /// show had no other program written since. A write's own text taken back
+    /// ([`Board::written`]) may hold another program's change: it is no read.
+    since_read: Vec<Op>,
     /// What undo undoes, an action (one or more operations) at a time; redo the same.
     undo: Vec<Vec<Op>>,
     redo: Vec<Vec<Op>>,
@@ -107,6 +112,7 @@ impl Board {
             locks,
             canvas,
             pending: Vec::new(),
+            since_read: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             joinable: false,
@@ -128,6 +134,11 @@ impl Board {
         &self.pending
     }
 
+    /// The operations pending when the file was last read, then those done since.
+    pub fn since_read(&self) -> &[Op] {
+        &self.since_read
+    }
+
     /// Does an operation, made against [`Board::canvas`]. One that sets the same fields of the
     /// same node or edge as the one before it, not yet written, joins it.
     pub fn edit(&mut self, op: Op) {
@@ -141,9 +152,16 @@ impl Board {
         {
             last.join(&op);
             action.join(&op);
+            // The same operation, unless the file was read meanwhile, which made it
+            // the last of both anyway.
+            match self.since_read.last_mut() {
+                Some(done) if done.joins(&op) => done.join(&op),
+                _ => self.since_read.push(op),
+            }
             return;
         }
         self.joinable = matches!(op, Op::Set { .. });
+        self.since_read.push(op.clone());
         self.pending.push(op.clone());
         self.undo.push(vec![op]);
     }
@@ -173,6 +191,16 @@ impl Board {
         }
     }
 
+    /// Whether there is an action to undo, and one undone to do again: the toolbar's buttons
+    /// are greyed otherwise.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Undoes the last action; false when there is none.
     pub fn undo(&mut self) -> bool {
         let Some(action) = self.undo.pop() else {
@@ -199,17 +227,25 @@ impl Board {
             op.apply(&mut self.canvas, &mut Report::default());
         }
         self.pending.extend_from_slice(ops);
+        self.since_read.extend_from_slice(ops);
         self.joinable = false;
     }
 
     /// Takes the file's new text, read after another program wrote it: what the window shows is
     /// it, with the operations not yet written replayed on it.
+    #[cfg(test)]
     pub fn refresh(&mut self, text: &str) {
         self.refreshed(Canvas::read(text));
     }
 
     /// As [`Board::refresh`], the file's new text read already.
     pub fn refreshed(&mut self, canvas: Canvas) {
+        self.replay_on(canvas);
+        self.since_read = self.pending.clone();
+    }
+
+    /// What the window shows is `canvas` with the operations not yet written replayed on it.
+    fn replay_on(&mut self, canvas: Canvas) {
         self.canvas = canvas;
         for op in &self.pending {
             op.apply(&mut self.canvas, &mut Report::default());
@@ -264,7 +300,7 @@ impl Board {
         {
             let count = written.count.min(taken).min(self.pending.len());
             self.pending.drain(..count);
-            self.refresh(&text);
+            self.replay_on(Canvas::read(&text));
         }
         written.saved
     }
@@ -392,7 +428,7 @@ pub fn create_in(folder: &File, name: &OsStr, locks: &Path, text: &str) -> io::R
 
 /// The folder of the canvases' locks: `rature` in the user's runtime folder, beside the
 /// socket of the window: the same folder whether `XDG_RUNTIME_DIR` is set or not, so that the
-/// window and `rature mcp` take the same locks (`instance::runtime_folder`).
+/// window and `rature canvas` take the same locks (`instance::runtime_folder`).
 pub fn runtime_locks() -> PathBuf {
     let socket = crate::instance::socket();
     socket.parent().unwrap_or(Path::new("/")).join("rature")

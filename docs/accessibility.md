@@ -144,7 +144,7 @@ Since #172, read on a private bus from an alpha of its pull request:
 |---|---|---|
 | a setting typed in a field | `entry`: its name, its text, its hint, and why a value is refused | focus; set, for the three numbers, and written at once |
 | any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
-| the finder's field, the search in the file, a name typed in the tree | `entry`: its name and its text | focus |
+| the finder's field, the search in the file, a name typed in the tree, the search in a list of fonts | `entry`: its name and its text | focus |
 | the finder's rows | `list item`: the file, its folder, the one selected | click |
 
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)

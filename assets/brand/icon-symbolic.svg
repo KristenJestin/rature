@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <title>Rature</title>
+  <g fill="currentColor" transform="translate(-1.6 -2.15) scale(.075)">
+    <path d="M54 76.8H106A7.2 7.2 0 0 1 113.2 84V94A16 16 0 1 1 81.4 91.2H54A7.2 7.2 0 0 1 54 76.8Z"/>
+    <path d="M150 76.8H202A7.2 7.2 0 0 1 209.2 84V94A16 16 0 1 1 177.4 91.2H150A7.2 7.2 0 0 1 150 76.8Z"/>
+    <path fill-rule="evenodd" d="M38 122H115.8A13 13 0 0 1 140.2 122H218A10 10 0 0 1 228 132A52 54 0 0 1 128 152.8A52 54 0 0 1 28 132A10 10 0 0 1 38 122ZM49.4 142A32 34 0 0 0 110.6 142ZM145.4 142A32 34 0 0 0 206.6 142Z"/>
+  </g>
+</svg>

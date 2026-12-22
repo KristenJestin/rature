@@ -85,7 +85,7 @@ make_archive() {
   local version=$1 channel=$2 how=${3:-}
   local folder="$tmp/build/rature-$version" out="$tmp/www/dl/releases/download/v$version"
   local name="rature-$version-x86_64-linux.tar.gz"
-  mkdir -p "$folder/share/applications" "$folder/share/icons/hicolor/scalable/apps" "$out"
+  mkdir -p "$folder/share/applications" "$out"
   if [ "$how" = broken ]; then
     printf '#!/bin/sh\necho "rature: error while loading shared libraries: libfake.so.1" >&2\nexit 127\n' >"$folder/rature"
   else
@@ -95,8 +95,7 @@ make_archive() {
   chmod 0755 "$folder/rature"
   cp "$root/LICENSE" "$folder/LICENSE"
   cp "$root/packaging/linux/rature.desktop" "$folder/share/applications/"
-  cp "$root/packaging/linux/icons/hicolor/scalable/apps/rature.svg" \
-    "$folder/share/icons/hicolor/scalable/apps/"
+  cp -R "$root/packaging/linux/icons" "$folder/share/"
   tar -C "$tmp/build" -czf "$out/$name" "rature-$version"
   (cd "$out" && sha256sum "$name" >"$name.sha256")
   if [ "$how" = wrong-sum ]; then
@@ -235,7 +234,12 @@ exec_line() {
   real="$(cd "$bin" && pwd -P)/rature"
   grep -qxF "Exec=\"$real\" %f" "$data/applications/rature.desktop"
 }
-icon() { cmp -s "$data/icons/hicolor/scalable/apps/rature.svg" "$root/packaging/linux/icons/hicolor/scalable/apps/rature.svg"; }
+icons() {
+  local file
+  for file in scalable/apps/rature.svg symbolic/apps/rature-symbolic.svg; do
+    cmp -s "$data/icons/hicolor/$file" "$root/packaging/linux/icons/hicolor/$file" || return 1
+  done
+}
 
 echo "# install.sh under ${shell[*]}, against $base"
 
@@ -266,7 +270,7 @@ check "install: --version's answer is printed" said "rature 0.1.0 (stable, 01234
 check "install: rt is a relative link to rature" ours
 check "install: the desktop entry runs the real path, quoted" exec_line
 check "install: the entry keeps the package's other lines" grep -qx "StartupWMClass=rature" "$data/applications/rature.desktop"
-check "install: the icon is in the data folder" icon
+check "install: the icons are in the data folder" icons
 check "install: ~/.local/bin not in PATH is said" said "Add $bin to your PATH"
 check "install: nothing left beside the binary" eval '[ ! -e "$bin/.rature.new" ] && [ ! -e "$data/applications/.rature.desktop.new" ]'
 check "install: the download folder is removed" temp_removed
@@ -428,13 +432,13 @@ check "--uninstall beside a foreign rt: removes Rature's files, keeps that rt" \
 fresh_home uninstall
 api_root=api
 install_sh
-check "an install to remove" eval 'exited 0 && ours && exec_line && icon'
+check "an install to remove" eval 'exited 0 && ours && exec_line && icons'
 api_root=$nowhere
 install_sh --uninstall
 check "--uninstall: exit 0" exited 0
 check "--uninstall: rature and its rt removed" eval '[ ! -e "$bin/rature" ] && [ ! -e "$bin/rt" ] && [ ! -L "$bin/rt" ]'
-check "--uninstall: the entry and the icon removed" \
-  eval '[ ! -e "$data/applications/rature.desktop" ] && [ ! -e "$data/icons/hicolor/scalable/apps/rature.svg" ]'
+check "--uninstall: the entry and the icons removed" \
+  eval '[ ! -e "$data/applications/rature.desktop" ] && [ -z "$(find "$data/icons" -type f)" ]'
 install_sh --uninstall
 check "--uninstall again: nothing to remove, exit 0" exited 0
 api_root=api
