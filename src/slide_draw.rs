@@ -185,21 +185,31 @@ pub struct Plain;
 
 impl Dress for Plain {}
 
+/// The size of a field's text, and its line's height, in Marp's pixels.
+fn lettering(part: Part, layout: Layout) -> (f32, f32) {
+    let (size, line) = match (part, layout) {
+        (Part::Title, Layout::Title) => (themes::BIG_TITLE, TITLE_LINE),
+        (Part::Title, Layout::Image) => (themes::CAPTION, TITLE_LINE),
+        (Part::Title, _) => (themes::TITLE, TITLE_LINE),
+        (_, Layout::Title) => (themes::SUBTITLE, LINE),
+        _ => (themes::TEXT, LINE),
+    };
+    (size, size * line)
+}
+
 /// The text of a field, as it is typed too: its size, its font, its weight and its line.
 pub fn styled(part: Part, layout: Layout, file: &DeckFile, scale: f32, cx: &App) -> Div {
     let (head, text) = file.face().families(cx.text_system());
-    let (font, size, line) = match (part, layout) {
-        (Part::Title, Layout::Title) => (head, themes::BIG_TITLE, TITLE_LINE),
-        (Part::Title, Layout::Image) => (head, themes::CAPTION, TITLE_LINE),
-        (Part::Title, _) => (head, themes::TITLE, TITLE_LINE),
-        (_, Layout::Title) => (text, themes::SUBTITLE, LINE),
-        _ => (text, themes::TEXT, LINE),
+    let font = match part {
+        Part::Title => head,
+        _ => text,
     };
+    let (size, line) = lettering(part, layout);
     div()
         .w_full()
         .font_family(font)
         .text_size(px(size * scale))
-        .line_height(px(size * line * scale))
+        .line_height(px(line * scale))
         .when(part == Part::Title, |d| d.font_weight(FontWeight::SEMIBOLD))
 }
 
@@ -220,8 +230,13 @@ pub fn slide<H: Host>(
     let layout = slide.layout();
     let (width, height) = file.size();
     let at = |v: f32| px(v * scale);
+    let set_as = |part: Part| {
+        let (size, line) = lettering(part, layout);
+        ctx.set_in(size, line);
+    };
 
     let title = (!doc.title.blocks.is_empty()).then(|| {
+        set_as(Part::Title);
         styled(Part::Title, layout, file, scale, cx)
             .children(doc.title.blocks.iter().map(|block| match block {
                 Block::Heading(_, inlines) => {
@@ -234,6 +249,7 @@ pub fn slide<H: Host>(
     });
     let text = |part: Part, page: &Document| {
         let content = (!page.blocks.is_empty()).then(|| {
+            set_as(part);
             styled(part, layout, file, scale, cx)
                 .flex()
                 .flex_col()
@@ -244,6 +260,7 @@ pub fn slide<H: Host>(
                         other => return render::block(&ctx, other),
                     };
                     let element = self::headline(&ctx, file, headline.0, headline.1, cx);
+                    set_as(part);
                     render::tell(&ctx, block, None, element)
                 }))
                 .into_any_element()
@@ -347,6 +364,7 @@ pub fn slide<H: Host>(
             Block::Paragraph(inlines) | Block::Heading(_, inlines) => Some(inlines),
             _ => None,
         })?;
+        ctx.set_in(themes::FOOTER, themes::FOOTER * LINE);
         Some(render::flow(&ctx, line))
     };
     let number = slide
@@ -420,6 +438,7 @@ fn headline<H: Host>(
     cx: &App,
 ) -> AnyElement {
     let size = if level == 1 { 42. } else { 34. };
+    ctx.set_in(size, size * 1.2);
     render::flow(ctx, inlines)
         .font_family(file.face().families(cx.text_system()).0)
         .font_weight(FontWeight::SEMIBOLD)

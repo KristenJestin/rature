@@ -99,6 +99,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
+    /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
+    /// follow them.
+    set: Cell<Option<(f32, f32)>>,
     ids: Cell<u64>,
     /// Whether what is drawn is told to assistive technology, and how many nodes were.
     telling: bool,
@@ -124,6 +127,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             link: crate::kit::link(theme),
             boards: None,
             animations: None,
+            set: Cell::new(None),
             ids: Cell::new(0),
             telling: false,
             told: Cell::new(0),
@@ -157,6 +161,16 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
 
     pub fn size(&self, scale: f32) -> Pixels {
         px(self.config.font_size * self.zoom * scale)
+    }
+
+    /// What follows is drawn in a text `size` px high at zoom 1, on lines `line` px high.
+    pub fn set_in(&self, size: f32, line: f32) {
+        self.set.set(Some((size, line)));
+    }
+
+    /// The zoom of a formula: larger in a text set larger than a page's.
+    fn formula_zoom(&self) -> f32 {
+        formula_zoom(self.zoom, self.set.get())
     }
 
     /// `v` px at zoom 1, at the page's zoom: a length the rem does not carry, so that it
@@ -1876,9 +1890,11 @@ pub(crate) fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
 /// Text with formulas: laid out word by word, a formula kept on the line of what follows it.
 fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
     let mut row = div().flex().flex_wrap().items_baseline();
-    let size = f32::from(ctx.size(1.));
     // The page's line, as set around it: in or out of a `Scaled`, the same px.
-    let line = f32::from(ctx.line_height(LINE));
+    let (size, line) = match ctx.set.get() {
+        Some((size, line)) => (size * ctx.zoom, line * ctx.zoom),
+        None => (f32::from(ctx.size(1.)), f32::from(ctx.line_height(LINE))),
+    };
     let below = formula_drop(size, line);
     // A formula waits for what follows: punctuation right after it stays on its line.
     let mut formula: Option<Div> = None;
@@ -1896,7 +1912,7 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                     div().flex().items_baseline().child(
                         div()
                             .relative()
-                            .top(ctx.px(picture.depth) - px(below))
+                            .top(px(picture.depth * ctx.formula_zoom() - below))
                             .child(picture_element(ctx, picture)),
                     ),
                 );
@@ -1937,6 +1953,12 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
 /// leading is split above and below.
 fn formula_drop(size: f32, line: f32) -> f32 {
     (line - 1.362 * size) / 2. + 0.293 * size
+}
+
+/// The zoom formulas are drawn at in a text `set` in a size of its own: they are made for one of
+/// 16 px.
+fn formula_zoom(zoom: f32, set: Option<(f32, f32)>) -> f32 {
+    zoom * set.map_or(1., |(size, _)| size / 16.)
 }
 
 /// The words of a paragraph or a heading that changed, the old ones struck.
@@ -2484,15 +2506,15 @@ fn one_line(text: &str) -> String {
 
 /// A formula or a diagram, drawn for zoom 1, at the page's zoom.
 pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
-    let (width, height) = (ctx.px(picture.width), ctx.px(picture.height));
     if picture.sharp.is_none() {
         return img(picture.image.clone())
-            .w(width)
-            .h(height)
+            .w(ctx.px(picture.width))
+            .h(ctx.px(picture.height))
             .max_w_full()
             .into_any_element();
     }
-    let (picture, zoom) = (picture.clone(), ctx.zoom);
+    let (picture, zoom) = (picture.clone(), ctx.formula_zoom());
+    let (width, height) = (px(picture.width * zoom), px(picture.height * zoom));
     let ratio = picture.width / picture.height;
     canvas(
         |_, _, _| (),
@@ -2565,7 +2587,7 @@ mod tests {
     use super::{
         ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
         address_tip, address_under, block_cursor, click, click_in_page, data_lines,
-        forget_link_press, formula_drop, hand_at, icon_after, icon_box, image_cursor,
+        forget_link_press, formula_drop, formula_zoom, hand_at, icon_after, icon_box, image_cursor,
         image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node, link_pressed,
         link_ranges, link_under, next_word, node, node_at, note_press, one_line, redraws,
         sheet_column, shown_address,
@@ -3426,6 +3448,14 @@ mod depth_tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    /// On a slide, whose text is larger, formulas are larger as much.
+    #[test]
+    fn a_formula_follows_the_size_of_its_text() {
+        assert_eq!(formula_zoom(1.5, None), 1.5);
+        assert_eq!(formula_zoom(1., Some((16., 24.))), 1.);
+        assert_eq!(formula_zoom(0.5, Some((32., 45.))), 1.);
     }
 
     /// A formula of a page is drawn at the very size it is seen at, once it was.
