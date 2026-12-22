@@ -23,6 +23,7 @@ use crate::document::{self, Block, Document, Links};
 use crate::formats::{self, Content, Loaded, View};
 use crate::fsio::{self, Update};
 use crate::highlight::Highlighter;
+use crate::html_page::{self, Leads};
 use crate::icons;
 use crate::kit::{focus_frame, placeholder, text_input};
 use crate::list::{self, ListEdit};
@@ -42,6 +43,7 @@ use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Button, Icon, Palette, Type, enter, icon, palette, space, toast};
+use gpui_servo::{HtmlView, HtmlViewEvent};
 
 /// What `j` and `k` move.
 const LINE: f32 = 64.;
@@ -395,6 +397,8 @@ pub struct Reader {
     view: View,
     /// The editor a raw view is shown in, while one is.
     raw: Option<RawFile>,
+    /// An HTML file's page, rendered by Servo, while one is shown.
+    html: Option<(Entity<HtmlView>, Subscription)>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
     /// The slides a deck is shown and built on, while one is.
@@ -520,6 +524,7 @@ impl Reader {
             code: None,
             view: View::Drawn,
             raw: None,
+            html: None,
             board: None,
             deck: None,
             shown: None,
@@ -653,6 +658,7 @@ impl Reader {
             return;
         }
         self.finish_editing(window, cx);
+        self.take_keys_from_page(window, cx);
         self.put_down(cx);
         self.replaced = None;
         self.draft = drafts::is_draft(&path);
@@ -963,6 +969,11 @@ impl Reader {
         let embedded = self.boards.values().map(|(_, board)| board);
         for board in self.board.iter().chain(embedded) {
             board.update(cx, |board, _| board.restyle());
+        }
+        // A page is told whether the theme is dark; its colours stay its own.
+        if let Some((view, _)) = &self.html {
+            let dark = render::is_dark(cx);
+            view.update(cx, |view, _| view.set_dark(dark));
         }
         // Only a file read is shown: read again, its formulas in the new ink.
         self.reload(cx);
@@ -1379,6 +1390,10 @@ impl Reader {
             return self.say("This file has no other view", cx);
         }
         self.finish_editing(window, cx);
+        self.take_keys_from_page(window, cx);
+        // An HTML file's source, the one raw view typed in.
+        self.write_code(cx);
+        self.code = None;
         if !self.draft {
             self.keep_place(&path, cx);
         }
@@ -1430,8 +1445,9 @@ impl Reader {
             };
             return deck.update(cx, |deck, cx| deck.select(slide, cx));
         }
-        // A raw view has no blocks nor anchors: it shows its text from the top.
-        if matches!(self.content, Content::Raw { .. }) {
+        // A raw view has no blocks nor anchors: it shows its text from the top. An HTML page
+        // scrolls itself.
+        if matches!(self.content, Content::Raw { .. } | Content::Html) {
             return;
         }
         let looked_for = matches!(jump, Jump::Anchor(_) | Jump::Line(_));
@@ -2089,6 +2105,11 @@ impl Reader {
             let focus = code.field.read(cx).focus_handle(cx);
             return window.focus(&focus, cx);
         }
+        // An HTML page's own keys, until `Esc`, as a click in it gives them.
+        if let Some((page, _)) = &self.html {
+            let focus = page.read(cx).focus_handle(cx);
+            return window.focus(&focus, cx);
+        }
         let (top, within) = self.position(cx);
         // A block more than half gone above is not the one being read.
         let block = if within > 40. { top + 1 } else { top };
@@ -2650,6 +2671,82 @@ impl Reader {
         });
     }
 
+    /// The page of the HTML file shown, made the first time it is drawn: Servo starts at the first
+    /// one. The same file read again keeps it: it follows the files it read itself.
+    fn sync_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = match (&self.content, &self.path) {
+            (Content::Html, Some(path)) => path.clone(),
+            _ => {
+                self.html = None;
+                return;
+            }
+        };
+        if let Some((view, _)) = &self.html
+            && view.read(cx).file() == path
+        {
+            return;
+        }
+        let dark = render::is_dark(cx);
+        let view = cx.new(|cx| {
+            let mut view = HtmlView::new(&path, html_page::SITE, window, cx);
+            view.set_dark(dark);
+            view
+        });
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &HtmlViewEvent, window, cx| match event {
+                HtmlViewEvent::ReleaseKeyboard => {
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+                HtmlViewEvent::Navigate {
+                    url,
+                    file,
+                    fragment,
+                    own,
+                    ctrl,
+                } => {
+                    let (file, fragment) = (file.as_deref(), fragment.as_deref());
+                    let to = html_page::leads(url, file, fragment, *own, *ctrl);
+                    this.page_leads(url, to, window, cx);
+                }
+                HtmlViewEvent::Refused(what) => eprintln!("rature: the page was refused {what}"),
+                HtmlViewEvent::Console(line) => eprintln!("rature: page: {line}"),
+                HtmlViewEvent::Title(_) => {}
+            },
+        );
+        self.html = Some((view, events));
+    }
+
+    /// A link of the page followed: a file of its folder opens here, the back key returning to
+    /// the page.
+    fn page_leads(&mut self, url: &str, to: Leads, window: &mut Window, cx: &mut Context<Self>) {
+        match to {
+            Leads::File(file, anchor) => {
+                let jump = anchor.map_or(Jump::Top, Jump::Anchor);
+                self.open_linked(file, jump, window, cx);
+            }
+            Leads::Browser => cx.open_url(url),
+            Leads::Hint(why) => self.say(why, cx),
+            Leads::Refused(why) => self.fail(why, cx),
+        }
+    }
+
+    /// Whether the HTML page shown has the keyboard: every key is then its own, but `Esc`.
+    fn page_has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.html
+            .as_ref()
+            .is_some_and(|(view, _)| view.read(cx).focus_handle(cx).contains_focused(window, cx))
+    }
+
+    /// The HTML page is about to go: the keys it has, if it has them, come back to the reader.
+    fn take_keys_from_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_has_keys(window, cx) {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     /// Writes the code editor's text into the file, once something was typed, and only over
     /// the text it was given: a file another program changed meanwhile is not written over.
     fn write_code(&mut self, cx: &mut Context<Self>) {
@@ -2697,7 +2794,11 @@ impl Reader {
             Content::Slides(_) => return,
             // A raw view is read only: its file is formatted from the view it is drawn in.
             Content::Raw { .. } => return self.say("The raw view is read only", cx),
-            Content::Image(_) | Content::Canvas(_) | Content::Empty | Content::Message(_) => return,
+            Content::Image(_)
+            | Content::Canvas(_)
+            | Content::Html
+            | Content::Empty
+            | Content::Message(_) => return,
         }
         if !self.editable {
             return self.say(NOT_UTF8, cx);
@@ -3090,9 +3191,12 @@ impl Reader {
                 ))
             })
             .when(self.has_two_views(), |d| {
-                let (glyph, tip) = match self.view {
-                    View::Drawn => (icons::RAW, "Show the raw text  r"),
-                    View::Raw => (icons::DRAWN, "Show it drawn  r"),
+                let html = self.path.as_deref().is_some_and(formats::is_html);
+                let (glyph, tip) = match (self.view, html) {
+                    (View::Drawn, false) => (icons::RAW, "Show the raw text  r"),
+                    (View::Raw, false) => (icons::DRAWN, "Show it drawn  r"),
+                    (View::Drawn, true) => (icons::RAW, "Show the source  r"),
+                    (View::Raw, true) => (icons::DRAWN, "Show the page  r"),
                 };
                 d.child(act("toggle-view", glyph, tip, |this, window, cx| {
                     this.toggle_view(&ToggleView, window, cx)
@@ -3267,11 +3371,13 @@ impl Reader {
             Content::Code { lang, text, why } => {
                 wrap(render::code_file(ctx, lang, text, why.as_deref()))
             }
-            // Shown as rows, by `rows_view`, on the board, or in the raw view's editor.
+            // Shown as rows, by `rows_view`, on the board, as slides, by Servo, or in the raw view's
+            // editor.
             Content::Data(_)
             | Content::Table(_)
             | Content::Canvas(_)
             | Content::Slides(_)
+            | Content::Html
             | Content::Raw { .. } => div().into_any_element(),
             Content::Image(file) => wrap(render::image_file(ctx, file)),
             Content::Empty => notice(
@@ -3711,6 +3817,7 @@ impl Render for Reader {
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);
         self.sync_raw(window, cx);
+        self.sync_html(window, cx);
         let code = self.code.as_ref().map(|code| code.field.clone());
         let why = match &self.content {
             Content::Code { why, .. } => why.clone(),
@@ -3730,7 +3837,8 @@ impl Render for Reader {
             || self
                 .deck
                 .as_ref()
-                .is_some_and(|deck| deck.read(cx).holds_keys(window, cx));
+                .is_some_and(|deck| deck.read(cx).holds_keys(window, cx))
+            || self.page_has_keys(window, cx);
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
             self.zoomed = self.zoom;
@@ -3745,6 +3853,8 @@ impl Render for Reader {
             board.clone().into_any_element()
         } else if let Some(deck) = &deck {
             deck.clone().into_any_element()
+        } else if let Some((page, _)) = &self.html {
+            page.clone().into_any_element()
         } else if self.in_rows() {
             self.rows_view(&config, cx)
         } else {

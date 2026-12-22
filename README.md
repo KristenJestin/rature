@@ -9,7 +9,8 @@
 Rature is a small native Markdown reader for Linux that you can also edit in place. It is made
 for proofreading what someone else wrote, an AI agent most of all: it follows the file as it is
 rewritten, shows what changed since you last read it, and lets you correct a word right where
-you read it. Keyboard first, no webview.
+you read it. Keyboard first, no webview: the window is native, and only an HTML file's page is
+drawn by a browser engine.
 
 <table>
   <tr>
@@ -100,7 +101,9 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
   board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
   100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
-  hidden. A nested group's label never lies over its parent's. Each file keeps its camera.
+  hidden. A nested group's label never lies over its parent's. An edge's label its two cards
+  would hide is wrapped to the gap between them, or drawn whole above them when the gap is
+  narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
   Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
@@ -257,8 +260,27 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   in the bar, switches between the two views, and each file opens in the one it was left in. The
   raw view is read only, and reads the file within the same bounds. A binary image has none; code,
   TOML and plain text are shown as their text already.
+- An HTML file (`.html`, `.htm`) opens as its page: see below.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
+
+**HTML pages**
+
+- A local HTML file is rendered with its CSS and its JavaScript, by [Servo](https://servo.org)
+  inside the window. `r`, or the button in the bar, switches between the page and its source, which
+  is edited in place as code is; each file opens in the view it was left in.
+- The page is offline, and closed in: it reads the files of its own folder and of the folders in
+  it, and nothing else, a symbolic link that leads out refused; never the network, never a
+  `file://` address, no camera, microphone or place. It has an address of its own
+  (`https://page-1.rature.invalid/`), so its storage works; nothing of it is kept once the page is
+  left.
+- A click in it, or `i`, gives it the keyboard, every key then being its own; `Esc` gives the keys
+  back to Rature.
+- It is told whether Rature's theme is dark or light (`prefers-color-scheme`), as it changes.
+- A link to a file of its folder opens that file in Rature, at its heading, and back returns to
+  the page. A web link opens in the browser with `Ctrl`-click.
+- A file the page read (itself, its scripts, its styles, its images) rewritten loads it again: its
+  fields, its scroll, its `localStorage` and `sessionStorage` are kept.
 
 **Navigation and search**
 
@@ -351,7 +373,7 @@ Requirements:
 
 - Linux x86_64, with `curl`, `tar`, `sha256sum` and GNU `sort`.
 - The window's system libraries: fontconfig, freetype, xkbcommon (and xkbcommon-x11),
-  wayland-client or libxcb, and a Vulkan loader with a driver.
+  wayland-client or libxcb, and a Vulkan loader with a driver. For HTML pages, libEGL (Mesa).
 - Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) to search a folder, and
   `nvim` with `xdg-terminal-exec` for the `e` key.
 
@@ -498,7 +520,8 @@ Rature, but Obsidian does not find it.
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node, or every `<details>` section of a note |
 | `za` | open or close the first `<details>` section in sight |
-| `r` | the file's raw text, or back to the view it is drawn in (a canvas too) |
+| `r` | the file's raw text, or back to the view it is drawn in (a canvas too); an HTML file's source, or its page |
+| on an HTML page: a click or `i`, `Esc` | give the page the keyboard, take it back |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
 
@@ -772,6 +795,20 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- An HTML page is drawn by Servo 0.8, which is not a whole browser: what it does not support yet
+  is missing or drawn otherwise. Without libEGL, the page is not shown; its source is.
+- Rature's own keys do not scroll an HTML page, search it (`Ctrl-f`) or zoom it: the wheel scrolls
+  it, and so do its own keys once it has the keyboard. It has no outline and no change marks, and
+  keeps no reading position once left. A link to an anchor of another HTML file opens it at its
+  top. A page has no clipboard and plays no video, its frames and the forms it sends are refused,
+  and a file over 64 MiB is not given to it (the page itself: 10 MB). An input method's window
+  stands at the page's corner, not at its caret.
+- An SVG written in an HTML page takes the page's colours one frame late, so an icon made again by
+  a script may flash black; its colour does not follow `:hover`
+  ([#29](https://github.com/KristenJestin/rature/issues/29)).
+- Assistive technology is told the name of an HTML page's file, and nothing of what it holds: its
+  source has to be read from the file.
+- On a canvas, an HTML file's card shows its source.
 - Italic text in a font that has no italic is drawn in Geist's (Geist Mono's for inline code). In
   a script Geist does not have (Chinese, Arabic...), it may stay upright.
 - Code is coloured up to 4 KB of each line, in a raw view, a code file or a code block: the rest
@@ -779,8 +816,10 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 
 ## Development
 
-Building from source needs a Rust toolchain, 1.95 or later, and the window's system libraries
-with their headers:
+Building from source needs a Rust toolchain, 1.95 or later, the window's system libraries with
+their headers, and what Servo's build takes: clang with libclang, cmake, python3 and the libraries
+`.github/workflows/ci.yml` installs. Servo makes a first build long (about 20 minutes more) and
+needs several gigabytes of disk:
 
 ```sh
 cargo test
@@ -820,6 +859,9 @@ Xwayland), `weston-screenshooter`, `dbus-daemon` and ImageMagick.
 [`tools/a11y-tree.py`](tools/a11y-tree.py) prints what assistive technology is told of the window,
 isolated the same way: see [docs/accessibility.md](docs/accessibility.md), "Testing it again".
 
+[`tools/html-window.py`](tools/html-window.py) drives the window on an HTML page and checks each
+step, isolated the same way; CI runs it on the binary it packages.
+
 [`tools/screenshots.sh`](tools/screenshots.sh) makes the images of this README again from the
 example, through `capture.sh`. It needs a release build.
 
@@ -837,7 +879,8 @@ diffs by [similar](https://crates.io/crates/similar); files followed by
 [notify](https://github.com/notify-rs/notify); the file finder matched by
 [nucleo](https://github.com/helix-editor/nucleo); Markdown formatted by
 [dprint](https://dprint.dev); the pen's strokes outlined by
-[perfect_freehand](https://crates.io/crates/perfect_freehand).
+[perfect_freehand](https://crates.io/crates/perfect_freehand); HTML pages rendered by
+[Servo](https://servo.org), shown by [`crates/gpui-servo`](crates/gpui-servo) (MPL-2.0).
 
 ## License
 
