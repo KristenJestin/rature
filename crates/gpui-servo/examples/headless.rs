@@ -523,7 +523,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&folder);
 
     match file.parent().and_then(|folder| folder.parent()) {
-        Some(pages) => icons(&pages.join("icons/index.html")),
+        Some(pages) => look_at_icons(&pages.join("icons/index.html")),
         None => check("icons", false, "their page was not found"),
     }
 
@@ -551,7 +551,7 @@ fn main() {
 
 /// The page whose clicks rebuild its icons, and whose cards change their icon's colour under the
 /// pointer, looked at frame by frame: none shows an icon black, or missing.
-fn icons(file: &std::path::Path) {
+fn look_at_icons(file: &std::path::Path) {
     const REBUILT: [u32; 4] = [20, 100, 360, 40];
     let (page, events) = Engine::get("rature").open(file, 400, 300, 1.0);
     let mut run = Run::new(page, events);
@@ -568,7 +568,9 @@ fn icons(file: &std::path::Path) {
     );
 
     // The mark at the page's corner changes with each rebuild, in the same change of the DOM.
-    let mark = |frame: &Frame| Ink::of(frame, [5, 5, 10, 10]).red > 0;
+    fn mark(frame: &Frame) -> bool {
+        Ink::of(frame, [5, 5, 10, 10]).red > 0
+    }
     for (button, how) in [
         ((60., 45.), "innerHTML"),
         ((150., 45.), "insertAdjacentHTML"),
