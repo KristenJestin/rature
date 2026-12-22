@@ -1244,7 +1244,10 @@ mod tests {
     use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
     use crate::canvas_view::CanvasView;
     use crate::config::{Config, Side};
+    use crate::live::Caret;
     use crate::reader::{Jump, settings_button};
+    use crate::render::Host as _;
+    use crate::spoken::NODES;
     use crate::state::{Opening, State};
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
@@ -1416,6 +1419,98 @@ mod tests {
         // Another file renamed: not the one shown.
         assert_eq!(rename("docs/plan.md", "aims.md", cx), "about.md — Rature");
         assert!(root.join("docs/aims.md").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The names of the nodes of `role` the window tells, from the top.
+    fn named(role: Role, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let nodes = window.find_all_by_role(role);
+            let name = |node: &ElementSnapshot| node.label().unwrap_or_default().to_string();
+            nodes.iter().map(name).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_page_is_a_document_of_the_blocks_it_shows(cx: &mut TestAppContext) {
+        let root = notes("told-page");
+        let plan = root.join("docs/plan.md");
+        let text = "# Plan\n\nSee [the tasks](tasks.md) and [gone](gone.md).\n\n\
+                    - one, [too](tasks.md)\n  - inside\n- two\n\n> Said.\n\n\
+                    ```rust\nlet a;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                    ![A box](box.svg)\n";
+        std::fs::write(&plan, text).unwrap();
+        let (_workspace, cx) = window(&plan, cx);
+        for (role, names) in [
+            (Role::Document, vec!["plan.md"]),
+            (Role::Heading, vec!["Plan"]),
+            (Role::Paragraph, vec!["See the tasks and gone."]),
+            (Role::Link, vec!["the tasks", "gone", "too"]),
+            (Role::ListItem, vec!["one, too", "inside", "two"]),
+            (Role::List, vec!["", ""]),
+            (Role::Blockquote, vec!["Said."]),
+            (Role::Code, vec!["let a;"]),
+            (Role::Table, vec![""]),
+            (Role::Row, vec!["", ""]),
+            (Role::ColumnHeader, vec!["a", "b"]),
+            (Role::Cell, vec!["1", "2"]),
+            (Role::Image, vec!["A box"]),
+        ] {
+            assert_eq!(named(role, cx), names, "{role:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_link_asked_for_is_followed_even_from_a_block_being_edited(cx: &mut TestAppContext) {
+        let root = notes("told-link");
+        let plan = root.join("docs/plan.md");
+        let (workspace, cx) = window(&plan, cx);
+        let reader = workspace.read_with(cx, |workspace, _| workspace.reader.clone());
+        let ask = |link: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                reader.update(cx, |reader, cx| reader.asked(link, window, cx));
+            });
+            cx.run_until_parked();
+        };
+        // One that leads nowhere is said, and the page stays.
+        ask("gone.md", cx);
+        assert_eq!(shown(&workspace, cx), Some(plan.clone()));
+
+        cx.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.edit_block(0, Caret::End, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(named(Role::MultilineTextInput, cx), ["Text being edited"]);
+        assert!(named(Role::Heading, cx).is_empty(), "told as its source");
+        cx.update(|window, _| {
+            assert_eq!(window.find("live-block").value(), Some("# Title"));
+        });
+
+        ask("tasks.md", cx);
+        assert_eq!(shown(&workspace, cx), Some(root.join("docs/tasks.md")));
+        assert_eq!(named(Role::Document, cx), ["tasks.md"]);
+        assert!(named(Role::MultilineTextInput, cx).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_long_note_tells_only_what_is_near_the_screen(cx: &mut TestAppContext) {
+        let root = notes("told-long");
+        let plan = root.join("docs/plan.md");
+        std::fs::write(&plan, "Text.\n\n".repeat(3_000)).unwrap();
+        let tasks = root.join("docs/tasks.md");
+        std::fs::write(&tasks, "- task\n".repeat(NODES + 100)).unwrap();
+        let (workspace, cx) = window(&plan, cx);
+        let told = named(Role::Paragraph, cx).len();
+        assert!((1..300).contains(&told), "{told}");
+        // One block longer than the screen is built whole: what is told of it is bounded.
+        title_of(Some(tasks), &workspace, cx);
+        assert_eq!(named(Role::ListItem, cx).len(), NODES);
+        assert_eq!(named(Role::List, cx).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
