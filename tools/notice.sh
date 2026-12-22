@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# The third-party notice of a build, on the standard output (docs/releases.md, "The archive"): the
+# The notices of a build, on the standard output (docs/releases.md, "The archive"). The first: the
 # crates under the MPL-2.0 built into the binary, Servo and its own most of them, the version and
 # the source of each, where Rature's own changes are, and the licence's text. The crates are those
 # Cargo.lock builds for Linux x86_64, each with the licence its own manifest names: nothing here
-# is a list to keep.
-#   tools/notice.sh <version>
+# is a list to keep. With --dependencies, the second: every crate built in and Rust's own library,
+# with their licences' texts (tools/licences.py). With --crates, the crates alone, as `cargo tree`
+# gives them.
+#   tools/notice.sh [--dependencies] <version>
+#   tools/notice.sh --crates
 set -euo pipefail
 
-version=${1:?notice.sh: the version}
+what=mpl
+case "${1:-}" in --dependencies | --crates) what=${1#--} && shift ;; esac
+[ "$what" = crates ] || version=${1:?notice.sh: the version}
 root=$(cd "$(dirname "$0")/.." && pwd)
 repository=https://github.com/KristenJestin/rature
 
@@ -23,6 +28,17 @@ if [ -n "$unnamed" ]; then
   exit 1
 fi
 
+case "$what" in
+  crates)
+    printf '%s\n' "$crates"
+    exit
+    ;;
+  dependencies)
+    # Its own failure is this script's: `exec` leaves nothing to run after it.
+    exec python3 -I "$root/tools/licences.py" "$version" <<<"$crates"
+    ;;
+esac
+
 # Under the MPL: not a crate that only offers it as one of several (`MIT OR Apache-2.0 OR
 # MPL-2.0`), which is taken under another.
 covered=$(awk -F '|' '$2 ~ /MPL/ && ($2 ~ / AND / || $2 !~ / OR |\//)' <<<"$crates")
@@ -36,7 +52,8 @@ THIRD-PARTY NOTICE: RATURE $version
 
 Rature is under the GNU Affero General Public License, version 3 only (LICENSE). Its binary also
 holds the components below, which are under the Mozilla Public License, version 2.0 (MPL-2.0),
-whose text ends this file. Servo, the engine that draws HTML pages, is most of them.
+whose text ends this file. Servo, the engine that draws HTML pages, is most of them. The components
+under other licences are in LICENSE-dependencies.txt.
 
 The MPL-2.0 gives you the right to the source code of these components. It is available, free of
 charge, at the address given for each: the very version built into this binary, as published on

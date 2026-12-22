@@ -71,6 +71,7 @@ fn the_archive_holds_the_licences_the_desktop_entry_and_the_icons() {
     let files: Vec<&str> = listed.lines().filter(|l| !l.ends_with('/')).collect();
     let mut expected: Vec<String> = [
         "LICENSE",
+        "LICENSE-dependencies.txt",
         "LICENSE-fonts.txt",
         "LICENSE-third-party.txt",
         "rature",
@@ -81,10 +82,13 @@ fn the_archive_holds_the_licences_the_desktop_entry_and_the_icons() {
     expected.extend(ICONS.map(|(icon, _)| format!("rature-1.2.3/share/{icon}")));
     assert_eq!(files, expected);
 
-    let notice = ran(Command::new("tar")
-        .arg("-xzOf")
-        .arg(archive)
-        .arg("rature-1.2.3/LICENSE-third-party.txt"));
+    let held = |file: &str| {
+        ran(Command::new("tar")
+            .arg("-xzOf")
+            .arg(archive)
+            .arg(format!("rature-1.2.3/{file}")))
+    };
+    let notice = held("LICENSE-third-party.txt");
     let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
     for name in ["servo", "stylo", "webrender", "mozjs_sys", "nucleo-matcher"] {
         let version = lock
@@ -102,6 +106,23 @@ fn the_archive_holds_the_licences_the_desktop_entry_and_the_icons() {
     assert!(!notice.contains("surfman"));
     let licence = fs::read_to_string(root().join("packaging/MPL-2.0.txt")).unwrap();
     assert!(notice.ends_with(&licence), "the licence's text is missing");
+
+    // The others: each with the licence it is taken under, and its texts once.
+    let licences = held("LICENSE-dependencies.txt");
+    let (components, texts) = licences.split_once("\nTEXTS\n").expect("the texts");
+    for name in ["Rust's standard library", "serde", "syntect", "mozjs_sys"] {
+        assert!(components.contains(&format!("\n{name} ")), "{name}");
+    }
+    let (_, surfman) = components.split_once("\nsurfman ").expect("surfman");
+    assert_eq!(surfman.lines().nth(1), Some("  taken under: MIT"));
+    // The code carried from elsewhere, a syntax of two-face's, and a text its crate lacks.
+    for carried in [
+        ": freetype2/docs/FTL.TXT\n",
+        ": syntaxes/02_Extra/",
+        "Copyright (c) 2018 Visly Inc.",
+    ] {
+        assert!(texts.contains(carried), "{carried}");
+    }
     fs::remove_dir_all(folder).unwrap();
 }
 
