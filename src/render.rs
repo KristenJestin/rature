@@ -467,11 +467,12 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             .flex()
             .flex_col()
             .children(pairs.iter().map(|(key, value)| {
+                let (value, color) = front_value(t, key, value);
                 div()
                     .flex()
                     .gap_3()
                     .child(div().w(ctx.px(110.)).flex_none().child(key.clone()))
-                    .child(div().flex_1().text_color(t.text).child(value.clone()))
+                    .child(div().flex_1().text_color(color).child(value.to_string()))
             }))
             .into_any_element(),
         Block::Footnote { label, blocks } => div()
@@ -491,6 +492,16 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
         Block::Embed(embed) => embedded(ctx, embed),
+    }
+}
+
+/// What is drawn beside a front matter's `key`, and its colour: its value, or a dimmed dash when it
+/// holds nothing, since `…` says there is more. Without a key, the text is the front matter whole.
+fn front_value<'a>(theme: &Palette, key: &str, value: &'a str) -> (&'a str, Hsla) {
+    if value.is_empty() && !key.is_empty() {
+        ("—", theme.mute)
+    } else {
+        (value, theme.text)
     }
 }
 
@@ -2854,6 +2865,19 @@ mod tests {
             let drop = formula_drop(16. * zoom, line_px(zoom));
             assert!((drop - at_1 * zoom).abs() < 1e-3, "zoom {zoom}");
         }
+    }
+
+    #[test]
+    fn an_empty_front_matter_value_is_a_dimmed_dash_and_no_other_is() {
+        let theme = gpui_design_system::Palette::base();
+        assert_ne!(theme.mute, theme.text);
+        let shown = |key, value| super::front_value(&theme, key, value);
+        assert_eq!(shown("tags", ""), ("—", theme.mute));
+        for value in ["Garden", "…", "—"] {
+            assert_eq!(shown("tags", value), (value, theme.text));
+        }
+        // Front matter with nothing in it has no key to put a dash beside.
+        assert_eq!(shown("", ""), ("", theme.text));
     }
 
     fn scalar(key: Option<&str>, text: &str) -> Node {

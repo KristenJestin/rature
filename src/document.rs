@@ -54,7 +54,8 @@ pub enum Block {
     /// A GitHub alert, `> [!NOTE]` and its kin.
     Alert(Alert, Vec<Block>),
     Table(Vec<Vec<Vec<Inline>>>),
-    /// The YAML at the top of the file, as its keys and values when it is that flat.
+    /// The YAML or TOML at the top of the file, as its keys and values when it is that flat: a
+    /// deeper value is `…`, one that holds nothing is empty.
     FrontMatter(Vec<(String, String)>),
     Footnote {
         label: String,
@@ -704,6 +705,8 @@ fn alert(children: &[Node]) -> Option<(Alert, Vec<Node>)> {
     Some((kind, rest))
 }
 
+/// `---` front matter as its keys and values: a list of plain values joined, a deeper value `…`,
+/// one that holds nothing (null, `""`, `[]`, `{}`) empty, and the whole text when it is no mapping.
 fn front_matter(yaml: &str) -> Vec<(String, String)> {
     use yaml_rust2::{Yaml, YamlLoader};
     fn scalar(value: &Yaml) -> Option<String> {
@@ -711,6 +714,8 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
             Yaml::String(s) | Yaml::Real(s) => Some(s.clone()),
             Yaml::Integer(i) => Some(i.to_string()),
             Yaml::Boolean(b) => Some(b.to_string()),
+            Yaml::Null => Some(String::new()),
+            Yaml::Hash(hash) if hash.is_empty() => Some(String::new()),
             Yaml::Array(items) => items
                 .iter()
                 .map(|item| match item {
@@ -742,7 +747,8 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
 }
 
 /// `+++` front matter, read as [`front_matter`] reads YAML's: its keys in their order, a list of
-/// plain values joined, a deeper value `…`, and the whole text when it does not parse.
+/// plain values joined, a deeper value `…`, one that holds nothing empty, and the whole text when
+/// it does not parse.
 fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
     use toml_edit::{DocumentMut, Item, Value};
     fn scalar(value: &Value) -> Option<String> {
@@ -760,6 +766,7 @@ fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(|parts| parts.join(", ")),
+            Value::InlineTable(table) if table.is_empty() => Some(String::new()),
             Value::InlineTable(_) => None,
         }
     }
@@ -769,6 +776,7 @@ fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
             .map(|(key, item)| {
                 let value = match item {
                     Item::Value(value) => scalar(value),
+                    Item::Table(table) if table.is_empty() => Some(String::new()),
                     Item::None | Item::Table(_) | Item::ArrayOfTables(_) => None,
                 };
                 (key.to_string(), value.unwrap_or_else(|| "…".into()))
@@ -1783,6 +1791,45 @@ mod tests {
         };
         assert_eq!(pairs[0], ("title".into(), "Gardening".into()));
         assert_eq!(pairs[1], ("tags".into(), "seeds, soil".into()));
+    }
+
+    /// The value of each key of the front matter `text` starts with, in order.
+    fn front_values(text: &str) -> Vec<String> {
+        let doc = parse(text, INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("no front matter")
+        };
+        pairs.iter().map(|(_, value)| value.clone()).collect()
+    }
+
+    #[test]
+    fn a_yaml_value_that_holds_nothing_is_empty_not_a_deeper_one() {
+        for empty in ["", " \"\"", " ''", " ~", " null", " []", " {}", "\n  -"] {
+            let text = format!("---\ntitle: Garden\nkey:{empty}\nlast: 1\n---\n");
+            assert_eq!(front_values(&text), ["Garden", "", "1"], "key:{empty}");
+        }
+        let nested = "---\nnested:\n  a: 1\nkey:\n---\n";
+        assert_eq!(front_values(nested), ["…", ""]);
+        assert_eq!(front_values("---\nkey: [[a], b]\n---\n"), ["…"]);
+    }
+
+    #[test]
+    fn a_toml_value_that_holds_nothing_is_empty_not_a_deeper_one() {
+        for empty in ["\"\"", "''", "[]", "{}"] {
+            let text = format!("+++\nkey = {empty}\nlast = 1\n+++\n");
+            assert_eq!(front_values(&text), ["", "1"], "key = {empty}");
+        }
+        let tables = "+++\ninline = { a = 1 }\n[none]\n[deep]\na = 1\n+++\n";
+        assert_eq!(front_values(tables), ["…", "", "…"]);
+    }
+
+    #[test]
+    fn a_long_front_matter_value_and_a_written_ellipsis_are_kept_whole() {
+        let long = "beans ".repeat(200).trim_end().to_string();
+        let yaml = format!("---\nlong: {long}\ndots: …\n---\n");
+        assert_eq!(front_values(&yaml), [long.as_str(), "…"]);
+        let toml = format!("+++\nlong = \"{long}\"\ndots = \"…\"\n+++\n");
+        assert_eq!(front_values(&toml), [long.as_str(), "…"]);
     }
 
     #[test]
