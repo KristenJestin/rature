@@ -206,8 +206,8 @@ See `docs/releases.md`, "Branches", "First publication", "Releasing" and "Stable
   checks it in CI, on the new commits and the pull request's title.
 - Types: `feat`, `fix`, `refactor`, `perf`, `style`, `test`, `docs`, `chore`, `build`, `ci`.
 - Scopes: `reader`, `edit`, `changes`, `files`, `state`, `theme`, `ui`, `start`, `workspace`,
-  `tree`, `picker`, `render`, `code`, `highlight`, `diagram`, `math`, `images`, `canvas`, `mcp`,
-  `drafts`, `instance`, `watch`, `fsio`, `config`, `timing`, `robustness`, `tools`, `install`,
+  `tree`, `picker`, `render`, `code`, `highlight`, `diagram`, `math`, `images`, `canvas`, `slides`,
+  `mcp`, `drafts`, `instance`, `watch`, `fsio`, `config`, `timing`, `robustness`, `tools`, `install`,
   `release`, `ci`, `repo`, `brand`, `readme`, `assets`.
 - **The list of scopes is closed**: the commit-message check reads it from the line above. A new
   scope is added to it in the same pull request as its first commit.

@@ -50,6 +50,12 @@ mod picker;
 mod reader;
 mod render;
 mod settings;
+#[allow(dead_code)]
+mod slide_format;
+#[allow(dead_code)]
+mod slide_themes;
+#[allow(dead_code)]
+mod slides;
 mod spoken;
 mod start;
 mod state;
