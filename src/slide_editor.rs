@@ -2614,10 +2614,8 @@ impl Render for SlidesView {
         let thumbs = self.thumbs(&p, cx);
         let stage = self.stage(width, height, &p, cx);
         let notes = self.notes(drawn_width, &p, cx);
-        let panel = match self.source {
-            Some(_) => Some(self.panel(&p, window, cx)),
-            None => None,
-        };
+        let sourced = self.source.is_some();
+        let panel = sourced.then(|| self.panel(&p, window, cx));
         let overlay = self.overlay(&p, window, cx);
         let view = cx.entity().downgrade();
         let measure = canvas(
@@ -2677,7 +2675,9 @@ mod tests {
     use crate::state::State;
     use crate::workspace::Workspace;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, ElementId, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext,
+    };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
