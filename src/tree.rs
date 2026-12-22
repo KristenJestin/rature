@@ -954,9 +954,12 @@ fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -
                 Some(why) => toast(Toast::failure(why), cx),
             },
         )
-        .entry("settings", "Settings", Some(Icon::Settings), |window, cx| {
-            window.dispatch_action(settings_button().1, cx)
-        })
+        .entry(
+            "settings",
+            "Settings",
+            Some(Icon::Settings),
+            |window, cx| window.dispatch_action(settings_button().1, cx),
+        )
 }
 
 /// The folder's path as it is copied: whole, as plain text.
@@ -1557,10 +1560,11 @@ impl Render for Tree {
                             .when(self.open_menu.is_some() && header.gear, |d| {
                                 let (tip, _) = settings_button();
                                 d.child(
-                                    Button::icon("tree-settings", Icon::Settings, tip)
-                                        .on_click(|_, window, cx| {
+                                    Button::icon("tree-settings", Icon::Settings, tip).on_click(
+                                        |_, window, cx| {
                                             window.dispatch_action(settings_button().1, cx)
-                                        }),
+                                        },
+                                    ),
                                 )
                             })
                             .when(header.add, |d| d.child(self.add.clone()))
