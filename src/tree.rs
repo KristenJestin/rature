@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use std::f32::consts::FRAC_PI_2;
 
+use crate::canvas::same_canvas;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
@@ -528,7 +529,8 @@ impl Tree {
                 .into_iter()
                 .map(|path| {
                     let changed = state::last_read(&path).is_some_and(|old| {
-                        std::fs::read_to_string(&path).is_ok_and(|now| now != old)
+                        let now = std::fs::read_to_string(&path);
+                        now.is_ok_and(|now| differs(&path, &old, &now))
                     });
                     (path, changed)
                 })
@@ -1093,6 +1095,16 @@ fn shown_folders(
         }
     }
     shown
+}
+
+/// Whether the file at `path`, last read as `read`, holds something else `now`. A canvas is kept
+/// as Rature writes it, whatever its file's layout: it is compared by what it holds, any other
+/// file by its text.
+fn differs(path: &Path, read: &str, now: &str) -> bool {
+    match formats::is_canvas(path) {
+        true => !same_canvas(read, now),
+        false => read != now,
+    }
 }
 
 /// Goes through `folder` as the tree shows it, without hidden files nor what `.gitignore` ignores:
@@ -1749,6 +1761,11 @@ impl Tree {
         self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
     }
 
+    /// Whether `path` has the dot of a file changed since it was last read.
+    pub fn is_changed(&self, path: &Path) -> bool {
+        self.changed.contains(path)
+    }
+
     /// Where the row of `path` is drawn, in the window.
     pub fn row_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
         let key = path.display().to_string();
@@ -1766,6 +1783,8 @@ mod tests {
         CLICK_SLOP, Entry, Header, ROW, Tree, TreeEvent, TreeFile, list, not_openable,
         opens_as_click, path_text, shown_folders,
     };
+    use crate::canvas::Canvas;
+    use crate::state;
     use gpui_design_system::motion::PANEL;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Entity, Point, TestAppContext, VisualTestContext, px};
@@ -2041,6 +2060,46 @@ mod tests {
             tree.update(cx, |tree, cx| tree.touched(vec![root.join("new.txt")], cx));
         });
         assert_eq!(told.get(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_changed_outside_has_the_dot_a_canvas_laid_out_again_none(cx: &mut TestAppContext) {
+        const BOARD: &str = r#"{"nodes":[
+            {"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50}
+        ],"edges":[]}"#;
+        let root = notes("dot", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        // Whether `name` has the dot, last read as `read` and holding `now`.
+        let mut dotted = |name: &str, read: &str, now: &str| {
+            let file = root.join(name);
+            state::mark_read(&file, read);
+            std::fs::write(&file, now).unwrap();
+            cx.update(|_, cx| {
+                tree.update(cx, |tree, cx| tree.recheck(file.clone(), cx));
+            });
+            cx.run_until_parked();
+            tree.read_with(cx, |tree, _| tree.is_changed(&file))
+        };
+        // What is kept of a canvas read is Rature's own writing of it.
+        let read = Canvas::read(BOARD).snapshot();
+        assert_ne!(read, BOARD);
+        let one_line = BOARD.replace('\n', "");
+        let spaced = BOARD.replace(':', ": ").replace(',', ",\n  ");
+        for same in [BOARD, &read, &one_line, &spaced, &format!("{BOARD}\n")] {
+            assert!(!dotted("board.canvas", &read, same), "{same}");
+        }
+        for other in [
+            BOARD.replace(r#""text":"A""#, r#""text":"B""#),
+            BOARD.replace(r#""x":0"#, r#""x":20"#),
+            r#"{"nodes":[],"edges":[]}"#.into(),
+            "{broken".into(),
+        ] {
+            assert!(dotted("board.canvas", &read, &other), "{other}");
+        }
+        // A note's text is what it holds: a line break more is a change.
+        assert!(!dotted("note.md", "# A\n", "# A\n"));
+        assert!(dotted("note.md", "# A\n", "# A\n\n"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

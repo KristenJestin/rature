@@ -1413,6 +1413,32 @@ fn differences(a: &Map<String, Value>, b: &Map<String, Value>) -> (bool, bool) {
     (content, moved)
 }
 
+/// Whether two texts hold the same canvas, whatever their layout, the order of their keys and the
+/// way a number is written; the order of the nodes, which is the z order, and that of the edges
+/// and the strokes count, and so does any key Rature does not know. A text that is no JSON object
+/// is the same as itself only.
+pub fn same_canvas(before: &str, now: &str) -> bool {
+    if before == now {
+        return true;
+    }
+    match (kept(before), kept(now)) {
+        (Some(before), Some(now)) => same_value(&before, &now),
+        _ => false,
+    }
+}
+
+/// What [`Canvas::snapshot`] keeps of the canvas `text` holds: a canvas marked read is kept as
+/// its snapshot, so one just read is compared through its own (a list left out is an empty one
+/// there). None when the text holds no JSON object.
+fn kept(text: &str) -> Option<Value> {
+    let canvas = Canvas::read(text);
+    // Any canvas read has its two lists; a text that is none has no key at all.
+    if canvas.top.is_empty() {
+        return None;
+    }
+    serde_json::from_str(&canvas.snapshot()).ok()
+}
+
 /// Whether two values are the same: numbers by their value, objects whatever the order of
 /// their keys.
 fn same_value(a: &Value, b: &Value) -> bool {
@@ -2200,6 +2226,53 @@ mod tests {
         assert!(changed(READ).is_empty());
         // Read back from what is kept of it, the canvas is the same.
         assert!(compare(&canvas, &Canvas::read(&canvas.snapshot())).is_empty());
+    }
+
+    #[test]
+    fn a_canvas_is_the_same_text_by_text_whatever_its_layout() {
+        let kept = Canvas::read(READ).snapshot();
+        assert_ne!(kept, READ);
+        let one_line = READ.replace('\n', "");
+        let spaced = READ.replace(':', " : ").replace(',', ",\r\n    ");
+        let value: Value = serde_json::from_str(READ).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        let number = READ.replace(r#""x":200"#, r#""x":200.0"#);
+        let keys = READ.replace(
+            r#"{"id":"ab","fromNode":"a","toNode":"b"}"#,
+            r#"{"toNode":"b","id":"ab","fromNode":"a"}"#,
+        );
+        for same in [READ, &one_line, &spaced, &pretty, &number, &keys] {
+            assert!(same_canvas(&kept, same), "{same}");
+        }
+        // A list left out, an empty file and an empty canvas are one.
+        let empty = Canvas::default().snapshot();
+        for same in ["", "{}", r#"{"nodes":[]}"#, r#"{"edges":[]}"#] {
+            assert!(same_canvas(&empty, same), "{same}");
+        }
+    }
+
+    #[test]
+    fn a_canvas_that_holds_something_else_is_not_the_same() {
+        let kept = Canvas::read(READ).snapshot();
+        let text = READ.replace(r#""text":"A""#, r#""text":"A ""#);
+        let moved = READ.replace(r#""x":200"#, r#""x":201"#);
+        let label = READ.replace("then", "next");
+        let plugin = READ.replacen('{', r#"{"plugin":1,"#, 1);
+        // The z order is seen on the board.
+        let mut raised = Canvas::read(READ);
+        raised.nodes.swap(0, 1);
+        let raised = raised.snapshot();
+        for other in [&text, &moved, &label, &plugin, &raised] {
+            assert_ne!(other, READ);
+            assert!(!same_canvas(&kept, other), "{other}");
+        }
+        for broken in ["", "{}", "[]", "{broken"] {
+            assert!(!same_canvas(&kept, broken), "{broken}");
+        }
+        // No canvas either side: only its own text is the same.
+        assert!(same_canvas("{broken", "{broken"));
+        assert!(!same_canvas("{broken", "{broken "));
+        assert!(!same_canvas("{broken", "[]"));
     }
 
     #[test]

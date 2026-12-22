@@ -123,6 +123,10 @@ pub fn is_markdown(path: &Path) -> bool {
     )
 }
 
+pub fn is_canvas(path: &Path) -> bool {
+    extension(path) == "canvas"
+}
+
 /// The icon a file or a folder is listed with. It looks at the disk: drawing a file known to be
 /// one takes `file_icon`.
 pub fn icon(path: &Path) -> Icon {
