@@ -4,12 +4,16 @@
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
+//!
+//! Assistive technology sees it as a tree of items (`docs/accessibility.md`), which it can click,
+//! expand and collapse.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use futures::StreamExt as _;
+use gpui_kit::accesskit::ActionData;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -46,6 +50,9 @@ const NEW: [(&str, &str, Icon, Kind); 3] = [
     ("new-canvas", "New canvas", icons::NEW_CANVAS, Kind::Canvas),
     ("new-folder", "New folder", icons::NEW_FOLDER, Kind::Folder),
 ];
+
+/// What the dot of a changed file says to who does not see it.
+const CHANGED: &str = "Changed since it was last read";
 
 /// A row's height, which the highlight of the file being read is placed by.
 const ROW: f32 = 28.;
@@ -412,6 +419,25 @@ impl Tree {
         cx.notify();
     }
 
+    /// What assistive technology asks of `path`'s row, wherever it is scrolled to: a click, or its
+    /// folder open (`Some(true)`) or closed. As a click does, it gives the tree the keys, closes a
+    /// right click's menu, and only ends the typing of a name.
+    fn asked(
+        &mut self,
+        path: &Path,
+        open: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+        let done = open.is_some_and(|open| open == self.open.contains(path));
+        if self.naming.is_none() && !done {
+            self.activate(path.to_path_buf(), cx);
+        }
+    }
+
     fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
         let Some(selected) = self.selected.clone() else {
             return;
@@ -689,6 +715,13 @@ impl Tree {
     }
 }
 
+/// The last part of `path`, as a row shows it.
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// What a write of the tree that failed is said as, under the name typed.
 fn failure(name: &str, error: &std::io::Error) -> String {
     match error.kind() {
@@ -799,10 +832,50 @@ fn list(folder: &Path) -> Vec<Entry> {
 }
 
 impl Tree {
+    /// `row` as assistive technology sees it: an item of the tree, its path from the folder shown,
+    /// its name, how deep it is, whether its folder is open, whether it is the file being read and
+    /// whether it changed; and what can be asked of it.
+    fn tree_item(
+        &self,
+        row: Stateful<Div>,
+        entry: &Entry,
+        depth: usize,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let open = entry.dir && self.open.contains(&entry.path);
+        let changed = self.changed.contains(&entry.path);
+        // Only what would change something is offered.
+        let fold = match open {
+            true => AccessibleAction::Collapse,
+            false => AccessibleAction::Expand,
+        };
+        let inside = entry.path.strip_prefix(&self.root).unwrap_or(&entry.path);
+        let ask = |open: Option<bool>| {
+            let (tree, path) = (cx.entity().downgrade(), entry.path.clone());
+            move |_: Option<&ActionData>, window: &mut Window, cx: &mut App| {
+                tree.update(cx, |tree, cx| tree.asked(&path, open, window, cx))
+                    .ok();
+            }
+        };
+        row.role(Role::TreeItem)
+            // Two files of the same name are told apart by it, and AT-SPI is not given the level.
+            .accessibility_id(inside.to_string_lossy().into_owned())
+            .aria_label(name_of(&entry.path))
+            .aria_level(depth + 1)
+            .aria_selected(self.current.as_ref() == Some(&entry.path))
+            .when(entry.dir, |d| d.aria_expanded(open))
+            .when(changed, |d| d.aria_description(CHANGED))
+            // By its path: a click at its middle would miss a row scrolled out of sight.
+            .on_a11y_action(AccessibleAction::Click, ask(None))
+            .when(entry.dir, |d| d.on_a11y_action(fold, ask(Some(!open))))
+    }
+
+    /// A row, `leaving` while it folds away.
     fn row(
         &self,
         entry: &Entry,
         depth: usize,
+        leaving: bool,
         focused: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -814,11 +887,7 @@ impl Tree {
         let open_ink = readable(crate::kit::link(&p), p.sel, TEXT_CONTRAST);
         let changed = self.changed.contains(&entry.path);
         let open = entry.dir && self.open.contains(&entry.path);
-        let name = entry
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = name_of(&entry.path);
         let id = ElementId::Path(entry.path.clone().into());
         // A folder's chevron turns as it opens; a file has the room of one, empty.
         let chevron = entry.dir.then(|| {
@@ -902,6 +971,15 @@ impl Tree {
                     cx.notify();
                 }),
             );
+        // A row folding away is gone already for who does not see it go. The tree holds the keys
+        // for the row they are on.
+        let on = self.focus.is_focused(window) && self.selected.as_ref() == Some(&entry.path);
+        let element = match leaving {
+            true => element,
+            false => self
+                .tree_item(element, entry, depth, cx)
+                .when(on, |d| d.aria_active_descendant()),
+        };
         // While it is renamed, the row is its field: under it, why the name is refused.
         if let Some(error) = renaming.and_then(|n| n.error.clone()) {
             return div()
@@ -979,14 +1057,29 @@ impl Tree {
         let (at, on) = self.context.clone()?;
         let p = palette(cx);
         let tree = cx.entity().downgrade();
-        let item = |id: &'static str, label: &'static str, glyph: Icon, act: Act| {
-            let tree = tree.clone();
-            MenuItem::new(id, label)
-                .leading(glyph)
-                .on_click(move |window, cx| {
-                    tree.update(cx, |tree, cx| tree.act(act.clone(), window, cx))
-                        .ok();
-                })
+        let pick = |act: &Act| {
+            let (tree, act) = (tree.clone(), act.clone());
+            move |window: &mut Window, cx: &mut App| {
+                tree.update(cx, |tree, cx| tree.act(act.clone(), window, cx))
+                    .ok();
+            }
+        };
+        type Dress = fn(MenuItem) -> MenuItem;
+        let item = |id: &'static str, label: &'static str, glyph: Icon, dress: Dress, act: Act| {
+            let (click, go) = (pick(&act), pick(&act));
+            let entry = MenuItem::new(id, label).leading(glyph).on_click(click);
+            // The kit's entry has no role: the frame around it says it.
+            div()
+                .id(ElementId::Name(format!("tree-menu-{id}").into()))
+                .role(Role::MenuItem)
+                .aria_label(label)
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| go(window, cx))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(dress(entry))
+                .test_support()
+                .into_any_element()
         };
         let folder = match &on {
             None => Some(self.root.clone()),
@@ -997,21 +1090,18 @@ impl Tree {
             .into_iter()
             .flat_map(|folder| {
                 NEW.map(|(id, label, glyph, kind)| {
-                    item(id, label, glyph, Act::New(kind, folder.clone())).into_any_element()
+                    item(id, label, glyph, |e| e, Act::New(kind, folder.clone()))
                 })
             })
             .collect();
         if let Some(entry) = &on {
-            items.push(
-                item(
-                    "rename",
-                    "Rename",
-                    Icon::Edit,
-                    Act::Rename(entry.path.clone()),
-                )
-                .note("F2")
-                .into_any_element(),
-            );
+            items.push(item(
+                "rename",
+                "Rename",
+                Icon::Edit,
+                |e| e.note("F2"),
+                Act::Rename(entry.path.clone()),
+            ));
             items.push(
                 div()
                     .h(px(1.))
@@ -1020,18 +1110,15 @@ impl Tree {
                     .bg(p.line)
                     .into_any_element(),
             );
-            items.push(
-                item(
-                    "delete",
-                    "Delete",
-                    Icon::Trash,
-                    Act::Delete(entry.path.clone()),
-                )
-                .note("Delete")
-                .danger()
-                .into_any_element(),
-            );
+            items.push(item(
+                "delete",
+                "Delete",
+                Icon::Trash,
+                |e| e.note("Delete").danger(),
+                Act::Delete(entry.path.clone()),
+            ));
         }
+        let of = name_of(on.as_ref().map_or(self.root.as_path(), |on| &on.path));
         let viewport = window.viewport_size();
         let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
             this.context = None;
@@ -1053,6 +1140,8 @@ impl Tree {
         );
         let panel = div()
             .id("tree-context-menu")
+            .role(Role::Menu)
+            .aria_label(format!("{of} actions"))
             .occlude()
             .min_w(px(180.))
             .p(px(4.))
@@ -1071,7 +1160,8 @@ impl Tree {
             .text_color(p.text)
             .flex()
             .flex_col()
-            .children(items);
+            .children(items)
+            .test_support();
         Some(
             deferred(
                 div()
@@ -1239,7 +1329,7 @@ impl Render for Tree {
             if aim && !placement.is_gone() && self.selected.as_ref() == Some(&entry.path) {
                 self.scroll.scroll_to_item(before + items.len());
             }
-            let row = self.row(&entry, depth, focused, window, cx);
+            let row = self.row(&entry, depth, placement.is_gone(), focused, window, cx);
             let id = ElementId::Name(format!("tree-{key}").into());
             let item = Item::new(id, placement, row);
             let item = match self.first.contains(&key) {
@@ -1291,7 +1381,7 @@ impl Render for Tree {
                                     .text_ellipsis()
                                     .medium()
                                     .text_color(p.text)
-                                    .child(name),
+                                    .child(name.clone()),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.actions.update(cx, |menu, cx| menu.toggle(window, cx));
@@ -1318,6 +1408,8 @@ impl Render for Tree {
             .child(
                 div()
                     .id("tree")
+                    .role(Role::Tree)
+                    .aria_label(name)
                     // While a name is typed, the keys are the field's: `f` is a letter of it.
                     .when(!naming, |d| d.key_context("Tree"))
                     .track_focus(&self.focus)
@@ -1350,7 +1442,8 @@ impl Render for Tree {
                     .overflow_y_scroll()
                     .py(space::SM)
                     .children(highlight)
-                    .children(items),
+                    .children(items)
+                    .test_support(),
             )
             .children(context)
     }
@@ -1359,11 +1452,17 @@ impl Render for Tree {
 #[cfg(test)]
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
-    use super::{Entry, ROW, Tree, TreeEvent, list, not_openable, path_text, shown_folders};
+    use super::{
+        CHANGED, Entry, Named, ROW, Tree, TreeEvent, list, not_openable, path_text, shown_folders,
+    };
     use gpui_design_system::motion::PANEL;
-    use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-    use std::cell::Cell;
+    use gpui_kit::accesskit::Node;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AccessibleAction, ElementId, Entity, InteractiveElement as _, Role, TestAppContext,
+        VisualTestContext, div, point, px,
+    };
+    use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -1442,6 +1541,36 @@ mod tests {
                 .map(|(top, height)| (f32::from(top), f32::from(height)))
                 .collect()
         })
+    }
+
+    /// What each row tells assistive technology, from the top.
+    fn told(tree: &Entity<Tree>, cx: &mut VisualTestContext) -> Vec<Node> {
+        tree.update(cx, |tree, cx| {
+            let said = |(entry, depth): &(Entry, usize)| {
+                crate::kit::told(&tree.tree_item(div().id("row"), entry, *depth, cx))
+            };
+            tree.rows().iter().map(said).collect()
+        })
+    }
+
+    /// The rows drawn as items of the tree, from the top: each one's name, and whether its folder
+    /// is open.
+    fn items(cx: &mut VisualTestContext) -> Vec<(String, Option<bool>)> {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let rows = window.find_all_by_role(Role::TreeItem);
+            rows.iter()
+                .map(|row| (row.label().unwrap().to_string(), row.expanded()))
+                .collect()
+        })
+    }
+
+    /// Asks `file`'s row for a click, or its folder open or closed, as assistive technology does.
+    fn ask(tree: &Entity<Tree>, file: &Path, open: Option<bool>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| tree.asked(file, open, window, cx));
+        });
+        cx.run_until_parked();
     }
 
     /// The height `docs` takes open: that of all the rows but its own and the two files'.
@@ -1634,6 +1763,176 @@ mod tests {
             tree.update(cx, |tree, cx| tree.touched(vec![root.join("new.txt")], cx));
         });
         assert_eq!(told.get(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn each_row_says_its_path_its_name_its_level_and_its_state(cx: &mut TestAppContext) {
+        let root = notes("told-rows", 1);
+        let (tree, cx) = tree(&root, true, cx);
+        let rows = told(&tree, cx);
+        let names: Vec<_> = rows.iter().map(|row| row.label().unwrap()).collect();
+        assert_eq!(names, ["docs", "y.txt", "z.txt"]);
+        for row in &rows {
+            assert_eq!(row.role(), Role::TreeItem);
+            assert_eq!(row.level(), Some(1));
+            assert_eq!(row.is_selected(), Some(false));
+            assert_eq!(row.description(), None);
+            assert!(row.supports_action(AccessibleAction::Click));
+        }
+        let folds = |row: &Node| {
+            let can = |action| row.supports_action(action);
+            (
+                row.is_expanded(),
+                can(AccessibleAction::Expand),
+                can(AccessibleAction::Collapse),
+            )
+        };
+        assert_eq!(folds(&rows[0]), (Some(false), true, false));
+        assert_eq!(folds(&rows[1]), (None, false, false));
+
+        // A file read in the folder, and another changed.
+        reveal(&tree, &root.join("docs/00.txt"), cx);
+        tree.update(cx, |tree, _| tree.changed.insert(root.join("z.txt")));
+        let rows = told(&tree, cx);
+        let paths: Vec<_> = rows.iter().map(|row| row.author_id().unwrap()).collect();
+        assert_eq!(paths, ["docs", "docs/00.txt", "y.txt", "z.txt"]);
+        let levels: Vec<_> = rows.iter().map(|row| row.level().unwrap()).collect();
+        assert_eq!(levels, [1, 2, 1, 1]);
+        assert_eq!(folds(&rows[0]), (Some(true), false, true));
+        let selected: Vec<_> = rows.iter().map(|row| row.is_selected().unwrap()).collect();
+        assert_eq!(selected, [false, true, false, false]);
+        assert_eq!(rows[3].description(), Some(CHANGED));
+        assert_eq!(rows[2].description(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_rows_drawn_are_the_items_of_a_tree_named_after_its_folder(cx: &mut TestAppContext) {
+        let root = notes("items", 2);
+        let (tree, cx) = tree(&root, false, cx);
+        let row = |name: &str, open| (name.to_string(), open);
+        let closed = [
+            row("docs", Some(false)),
+            row("y.txt", None),
+            row("z.txt", None),
+        ];
+        let path = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let id = ElementId::Path(root.join("z.txt").into());
+                window.find(id).path().to_vec()
+            })
+        };
+        assert_eq!(items(cx), closed);
+        let before = path(cx);
+        cx.update(|window, _| {
+            let drawn = window.find("tree");
+            assert_eq!(drawn.role(), Some(Role::Tree));
+            assert_eq!(drawn.label(), root.file_name().unwrap().to_str());
+        });
+
+        press(&tree, cx);
+        advance(cx, PANEL * 2);
+        let open = [
+            row("docs", Some(true)),
+            row("00.txt", None),
+            row("01.txt", None),
+            row("y.txt", None),
+            row("z.txt", None),
+        ];
+        assert_eq!(items(cx), open);
+        assert_eq!(path(cx), before, "the same node");
+
+        // The rows of a folder closed are gone at once, though they are still folding away.
+        press(&tree, cx);
+        advance(cx, PANEL / 4);
+        assert!(room(&tree, cx) > 0.);
+        assert_eq!(items(cx), closed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_row_asked_for_an_action_does_what_a_click_and_the_keys_do(cx: &mut TestAppContext) {
+        let root = notes("asked", 1);
+        let (tree, cx) = tree(&root, true, cx);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&tree, move |_, event: &TreeEvent, _| {
+                if let TreeEvent::Open(path) = event {
+                    seen.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        let (docs, y, z) = (root.join("docs"), root.join("y.txt"), root.join("z.txt"));
+        let is_open = |cx: &mut VisualTestContext| items(cx)[0].1 == Some(true);
+
+        // A file, by a click of the mouse, then by the action.
+        let row = ElementId::Path(y.clone().into());
+        cx.update(|window, cx| window.click(row, cx));
+        ask(&tree, &z, None, cx);
+        assert_eq!(*opened.borrow(), [y, z.clone()]);
+        cx.update(|window, cx| {
+            let tree = tree.read(cx);
+            assert_eq!(tree.selected.as_ref(), Some(&z));
+            assert!(tree.focus.is_focused(window));
+        });
+
+        // A folder, by a click, then by each action, which asked again changes nothing.
+        ask(&tree, &docs, None, cx);
+        assert!(is_open(cx));
+        ask(&tree, &docs, None, cx);
+        assert!(!is_open(cx));
+        for open in [true, true, false, false] {
+            ask(&tree, &docs, Some(open), cx);
+            assert_eq!(is_open(cx), open);
+        }
+        assert_eq!(opened.borrow().len(), 2, "no folder is opened as a file");
+
+        // While a name is typed, it only ends the typing.
+        let naming = Named::Rename(z);
+        cx.update(|window, cx| {
+            tree.update(cx, |tree, cx| tree.start_naming(naming, window, cx));
+        });
+        ask(&tree, &docs, Some(true), cx);
+        assert!(!is_open(cx));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_a_right_click_says_its_entries(cx: &mut TestAppContext) {
+        let root = notes("menu", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let mut menu = |on: Option<Entry>| {
+            tree.update(cx, |tree, cx| {
+                tree.context = Some((point(px(10.), px(60.)), on));
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let menu = window.find("tree-context-menu");
+                assert_eq!(menu.role(), Some(Role::Menu));
+                let entries = window.find_all_by_role(Role::MenuItem);
+                let labels = entries.iter().map(|e| e.label().unwrap().to_string());
+                (
+                    menu.label().unwrap().to_string(),
+                    labels.collect::<Vec<_>>(),
+                )
+            })
+        };
+        let entry = |name: &str, dir| Entry {
+            path: root.join(name),
+            dir,
+        };
+        let (name, entries) = menu(Some(entry("y.txt", false)));
+        assert_eq!(name, "y.txt actions");
+        assert_eq!(entries, ["Rename", "Delete"]);
+        let (name, entries) = menu(Some(entry("docs", true)));
+        assert_eq!(name, "docs actions");
+        let new = ["New note", "New canvas", "New folder"];
+        assert_eq!(entries, [&new[..], &["Rename", "Delete"]].concat());
+        assert_eq!(menu(None).1, new);
         std::fs::remove_dir_all(root).unwrap();
     }
 
