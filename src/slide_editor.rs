@@ -3268,6 +3268,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_deck_opens_as_slides_from_the_tree(cx: &mut TestAppContext) {
         let folder = folder("tree", DECK);
+        // With another note, the folder does not open on its only page: the click opens it.
+        std::fs::write(folder.0.join("other.md"), "# Other\n").unwrap();
         let (workspace, cx) = window(&folder.0, cx);
         rest(cx);
         assert!(view(&workspace, cx).is_none());
