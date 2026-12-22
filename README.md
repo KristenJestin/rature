@@ -234,6 +234,9 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   bold, italic, a headline, a list, code and a link, each unavailable, with why, where Markdown has
   no form for it or where Marp would show no difference. A click on the picture's place, or an
   image dropped on the slide, sets it.
+- "Image or canvas" puts an image or a canvas of the folder on the slide. A canvas is drawn as its
+  board draws it, whole, and follows its file; it is stored as an image's link
+  (`![bg right:42%](plan.canvas)`), so elsewhere, Marp included, it is a broken image.
 - Speaker notes are typed under the slide. The theme and the font are chosen in the bar; page
   numbers, footer and transitions (none, fade, slide, and how long), for the deck or for one slide,
   in the source panel (`Ctrl-Shift-u`), beside the slide's Markdown and the whole file's.
@@ -721,6 +724,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A deck's layouts are Rature's own: elsewhere, Marp included, a slide shows its content in one
   column. Marp's CSS themes are not drawn, and there is no export: see
   [docs/slides.md](docs/slides.md#limits).
+- A canvas on a slide is drawn by Rature alone: elsewhere, Marp included, its link shows as a broken
+  image, or as nothing.
 - A deck's transitions are none, fade and slide. Another of Marp's is kept in the file and shown by
   its name, but played as a fade, where Marp plays it as written.
 - The slide goes to a second screen by itself only on a Wayland compositor with layer surfaces

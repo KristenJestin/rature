@@ -1060,15 +1060,44 @@ fn check_links(block: &mut Block, links: &Links) {
     }
 }
 
+/// Reads, within `page`, the canvases `blocks` embed, which [`parse_card`] found and only named: a
+/// slide's, where a note embedded stays its name. `seen` is told of each file before it is read;
+/// of none for one that was not found, or was refused.
+pub fn read_canvases(
+    blocks: &mut [Block],
+    ink: &str,
+    page: &Page,
+    seen: &mut dyn FnMut(Option<&Path>),
+) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner)
+            | Block::Alert(_, inner)
+            | Block::Footnote { blocks: inner, .. }
+            | Block::Details { blocks: inner, .. } => read_canvases(inner, ink, page, seen),
+            Block::List { items, .. } => items
+                .iter_mut()
+                .for_each(|item| read_canvases(&mut item.blocks, ink, page, seen)),
+            Block::Embed(embed) => match &embed.path {
+                Some(path) if formats::is_canvas(path) => {
+                    seen(Some(path));
+                    embed.shown = embed::read(path, None, ink, page);
+                }
+                Some(_) => {}
+                None => seen(None),
+            },
+            _ => {}
+        }
+    }
+}
+
 /// Whether an image's `url` names a canvas of this disk: a lone `![](board.canvas)` embeds it.
 fn shows_canvas(url: &str) -> bool {
     if target(url) != Target::Local {
         return false;
     }
     let file = url.split(['#', '?']).next().unwrap_or_default();
-    Path::new(&decode(file))
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("canvas"))
+    formats::is_canvas(Path::new(&decode(file)))
 }
 
 /// What a document's links are checked against. Each file is looked for once, and each image

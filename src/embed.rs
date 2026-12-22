@@ -7,7 +7,8 @@
 //! deeper than [`MOST_DEPTH`], and never one that holds it. One whose real file, symbolic links
 //! followed, is out of the vault is refused before it comes here ([`crate::wikilink::Finder`]);
 //! so is what the cards of a canvas embedded show ([`crate::wikilink::Bounds`]).
-//! What is not shown says why.
+//! What is not shown says why. A slide's canvases are read here too, each slide a page of its own
+//! ([`crate::slide_draw`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -171,9 +172,7 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
         ));
     }
     shared.files.set(shared.files.get() + 1);
-    let canvas = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("canvas"));
+    let canvas = formats::is_canvas(path);
     if !canvas && !formats::is_markdown(path) {
         return Embedded::Broken(
             "Not shown: only a note, a canvas or an image is embedded in a page.".into(),

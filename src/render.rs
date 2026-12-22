@@ -77,6 +77,8 @@ pub trait Host: Sized + 'static {
     /// [`Ctx::animations`] gives what plays it: each frame GPUI plays has the whole view drawn
     /// again.
     const PLAYS: bool = true;
+    /// Whether a click on a canvas drawn here does nothing at all: a deck being presented.
+    const STILL: bool = false;
 }
 
 /// What a view gives for the frames of an animation it plays itself, in its place; none shows
@@ -848,35 +850,8 @@ fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
         }
         Embedded::Canvas { file, board } => {
             let height = ctx.px(canvas_view::embedded_height(file.all, ctx.config.column));
-            let board = ctx
-                .boards
-                .and_then(|boards| boards.get(board))
-                .filter(|(path, _)| embed.path.as_ref() == Some(path))
-                .map(|(_, board)| board);
-            let drawn = div()
-                .id(ctx.id("embedded-board"))
-                .h(height)
-                .w_full()
-                .rounded_md()
-                .overflow_hidden()
-                .cursor(CursorStyle::PointingHand);
-            let drawn = match board {
-                Some(board) => drawn.child(board.clone()),
-                None => drawn
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.card)
-                    .text_color(t.mute)
-                    .child(embed.name()),
-            };
-            let host = ctx.cx.entity().downgrade();
-            let drawn = drawn.when_some(link, |drawn, link| {
-                drawn.on_click(move |_, _, cx| {
-                    host.update(cx, |this, _| this.embed_clicked(link.clone(), true))
-                        .ok();
-                })
-            });
+            let drawn = self::board(ctx, embed, *board, height)
+                .when(!H::STILL, |d| d.cursor(CursorStyle::PointingHand));
             embed_frame(
                 ctx,
                 crate::icons::NEW_CANVAS,
@@ -887,6 +862,54 @@ fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
             .into_any_element()
         }
     }
+}
+
+/// The canvas `embed` shows, the `nth` of the page's, on its board, `height` high.
+pub fn board<H: Host>(ctx: &Ctx<H>, embed: &Embed, nth: usize, height: Pixels) -> Stateful<Div> {
+    let board = ctx
+        .boards
+        .and_then(|boards| boards.get(&nth))
+        .filter(|(path, _)| embed.path.as_ref() == Some(path))
+        .map(|(_, board)| board);
+    let drawn = div()
+        .id(ctx.id("embedded-board"))
+        .relative()
+        .h(height)
+        .w_full()
+        .rounded_md()
+        .overflow_hidden();
+    let drawn = match board {
+        Some(board) => drawn.child(board.clone()),
+        None => drawn
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(ctx.theme.card)
+            .text_color(ctx.theme.mute)
+            .child(embed.name()),
+    };
+    if H::STILL {
+        return drawn.child(still());
+    }
+    let host = ctx.cx.entity().downgrade();
+    drawn.when_some(embed.link(), |drawn, link| {
+        drawn.on_click(move |_, _, cx| {
+            host.update(cx, |this, _| this.embed_clicked(link.clone(), true))
+                .ok();
+        })
+    })
+}
+
+/// Laid over what is drawn, keeps the clicks on it from it and from what holds it. The pointer's
+/// moves go through.
+pub fn still() -> AnyElement {
+    div()
+        .id("still")
+        .absolute()
+        .inset_0()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .test_support()
+        .into_any_element()
 }
 
 /// The frame a note or a canvas embedded in the page is drawn in: its name and kind above what
