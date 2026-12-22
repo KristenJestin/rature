@@ -18,6 +18,7 @@
 //! count bounded to what the window draws a stroke through, before any file is read.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -319,6 +320,36 @@ pub(crate) fn outside_file(
         "The {said} {} shows {file:?}, which the window refuses to show: {}, symbolic links followed.",
         node.id().unwrap_or_default(),
         bounds.outside()
+    ))
+}
+
+/// What is said of `node`, a group whose background image the window looks for and does not draw,
+/// saying why at the group's foot: not there, a folder, or an image that cannot be read or drawn.
+/// Reads the image: one out of the vault is [`outside_file`]'s to say, and is not to come here.
+pub(crate) fn undrawn_background(node: &Node, root: &mut canvas::CardRoot) -> Option<String> {
+    let file = match node.kind()? {
+        NodeKind::Group => node.background()?,
+        _ => return None,
+    };
+    if file.trim().is_empty() {
+        return None;
+    }
+    let gone = |kind: ErrorKind| matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let path = root.find(file);
+    let why: String = match std::fs::metadata(&path) {
+        Err(error) if gone(error.kind()) => "it is not there".into(),
+        Err(error) => format!("it cannot be read: {error}"),
+        Ok(meta) if meta.is_dir() => "it is a folder, not a file".into(),
+        // A file not named as an image: the group says nothing of it on the board either.
+        Ok(_) if !canvas::is_card_image(&path) => return None,
+        Ok(_) => {
+            let error = canvas_files::picture(&path).err()?;
+            format!("it cannot be drawn: {error}")
+        }
+    };
+    Some(format!(
+        "The background image of the group {} shows {file:?}, which the window does not draw: {why}.",
+        node.id().unwrap_or_default()
     ))
 }
 

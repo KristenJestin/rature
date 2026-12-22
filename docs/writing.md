@@ -463,7 +463,8 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
 - `link`: `url`, shown as its address; a double click or a `Ctrl`-click opens it.
 - `group`: `label`, and `background`, an image found as a file card's is, drawn to cover the
   group, below the edges and the cards, when `backgroundStyle` is `cover` or left out (`ratio`
-  and `repeat` are not drawn). It is refused as a file card's file is, the group saying why at its foot.
+  and `repeat` are not drawn). It is refused as a file card's file is. Refused, not there, or an
+  image that cannot be drawn, the group says why at its foot.
 - A node of another `type` is drawn as a card bearing its type's name.
 - Every edge: `id`, `fromNode` and `toNode`; `fromSide` and `toSide` (`top`, `right`, `bottom`,
   `left`; the facing sides when left out); `fromEnd` and `toEnd` (`none` or `arrow`; when left
@@ -524,7 +525,8 @@ rature canvas --help                                  # every operation, with an
 
 - `read` prints `revision` (a hash of the file's text), `nodes`, `edges` and `strokes`, and
   `problems` when the canvas has flaws, or, in a vault, when a file card's file or a group's
-  background is outside it, which the window refuses to show.
+  background is outside it, which the window refuses to show; also when a group's background is
+  not there or cannot be drawn.
 - `edit` applies a JSON array of operations, in order, all or none, in one write, replayed by id
   on the file as it is then: what changed meanwhile, in the window too, stays. With
   `--if-revision`, it is refused as stale if the file changed since that revision; with `[]`
