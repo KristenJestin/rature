@@ -235,4 +235,160 @@ mod tests {
         let error = render(&huge, &colors()).err().expect("too long");
         assert!(error.contains("too long"), "{error}");
     }
+
+    /// Device pixels per pixel a diagram is seen at: shrunk to the page or in a card zoomed out,
+    /// at its size, zoomed in, on a scaled screen.
+    const SIZES: [f32; 10] = [0.4, 0.5, 0.66, 0.75, 0.9, 1., 1.25, 1.5, 2., 3.];
+    /// The grey of the page and of the lines on it, from 0 to 1: the dark theme's.
+    const PAGE: f32 = 20. / 255.;
+    const LINE: f32 = 163. / 255.;
+    /// How much of a line's contrast with the page it is seen at, at least.
+    const SEEN: f32 = 0.35;
+
+    /// A diagram as the screen shows it, and its edges.
+    struct Shown {
+        picture: Picture,
+        tree: usvg::Tree,
+    }
+
+    impl Shown {
+        fn new(source: &str) -> Self {
+            let colors = Colors {
+                dark: true,
+                background: "#141414".into(),
+                fill: "#1b1b1b".into(),
+                border: "#2e2e2e".into(),
+                text: "#ffffff".into(),
+                line: "#a3a3a3".into(),
+                ..colors()
+            };
+            let picture = render(source, &colors).unwrap();
+            let options = usvg::Options::default();
+            let tree = usvg::Tree::from_data(picture.image.bytes(), &options).unwrap();
+            Self { picture, tree }
+        }
+
+        /// The points each edge goes through, in pixels of the diagram at its size: none of its
+        /// arrow's, which has no id.
+        fn edges(&self) -> Vec<Vec<(f32, f32)>> {
+            fn walk(group: &usvg::Group, edges: &mut Vec<Vec<(f32, f32)>>) {
+                for node in group.children() {
+                    match node {
+                        usvg::Node::Group(group) => walk(group, edges),
+                        usvg::Node::Path(path) if path.id().contains("L_") => {
+                            use usvg::tiny_skia_path::PathSegment::*;
+                            let points = path.data().segments().filter_map(|s| match s {
+                                MoveTo(p) | LineTo(p) | QuadTo(_, p) | CubicTo(_, _, p) => Some(p),
+                                Close => None,
+                            });
+                            let placed = points.map(|mut p| {
+                                path.abs_transform().map_point(&mut p);
+                                (p.x / SCALE, p.y / SCALE)
+                            });
+                            edges.push(placed.collect());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut edges = Vec::new();
+            walk(self.tree.root(), &mut edges);
+            edges
+        }
+
+        /// How much of a line's contrast with the page is seen around each of `points`, the
+        /// diagram shown at `size`.
+        fn contrasts(&self, size: f32, points: &[(f32, f32)]) -> Vec<f32> {
+            let (width, pixels) = crate::math::on_screen(&self.picture, size);
+            let around = |at: f32| {
+                let at = (at * size).floor() as usize;
+                at.saturating_sub(1)..at + 2
+            };
+            let contrast = |x: usize, y: usize| {
+                let [grey, _, _, alpha] = pixels.get(y * width + x).copied().unwrap_or_default();
+                (grey - PAGE) * alpha / (LINE - PAGE)
+            };
+            let seen = |(x, y): &(f32, f32)| {
+                around(*y)
+                    .flat_map(|y| around(*x).map(move |x| (x, y)))
+                    .map(|(x, y)| contrast(x, y))
+                    .fold(0., f32::max)
+            };
+            points.iter().map(seen).collect()
+        }
+    }
+
+    /// The straight edge of two boxes, joined by `arrow`, is seen along its whole length at every
+    /// size, but for the gaps of a dotted one.
+    fn is_seen(direction: &str, arrow: &str) {
+        let source = format!("flowchart {direction}\nA[One] {arrow} B[Two]");
+        let shown = Shown::new(&source);
+        let svg = std::str::from_utf8(shown.picture.image.bytes()).unwrap();
+        let edges = shown.edges();
+        assert_eq!(edges.len(), 1, "{svg}");
+        let (from, to) = (edges[0][0], *edges[0].last().unwrap());
+        let (across, down) = (to.0 - from.0, to.1 - from.1);
+        assert!(across.abs().min(down.abs()) < 0.01, "not straight: {svg}");
+        assert!(across.max(down) > 20., "short: {svg}");
+        // Away from the boxes and from the arrow.
+        let points: Vec<(f32, f32)> = (10..=70)
+            .map(|part| part as f32 / 100.)
+            .map(|t| (from.0 + across * t, from.1 + down * t))
+            .collect();
+        let mut lost = Vec::new();
+        for size in SIZES {
+            let contrasts = shown.contrasts(size, &points);
+            let seen = contrasts.iter().filter(|c| **c >= SEEN).count();
+            let wanted = if arrow == "-.->" {
+                points.len() / 3
+            } else {
+                points.len()
+            };
+            if seen < wanted {
+                let most = contrasts.iter().copied().fold(0., f32::max);
+                lost.push(format!("at {size}: {seen} of {wanted}, {most:.2} at most"));
+            }
+        }
+        assert!(lost.is_empty(), "{source}: {lost:#?}\n{svg}");
+    }
+
+    #[test]
+    fn a_horizontal_arrow_has_its_line() {
+        is_seen("LR", "-->");
+    }
+
+    #[test]
+    fn a_vertical_arrow_has_its_line() {
+        is_seen("TD", "-->");
+    }
+
+    #[test]
+    fn a_dotted_arrow_has_its_line() {
+        is_seen("LR", "-.->");
+        is_seen("TD", "-.->");
+    }
+
+    #[test]
+    fn a_thick_arrow_has_its_line() {
+        is_seen("LR", "==>");
+        is_seen("TD", "==>");
+    }
+
+    #[test]
+    fn slanted_and_curved_edges_stay_where_they_are() {
+        let shown = Shown::new("flowchart LR\nA --> B\nA --> C\nB --> D\nC --> D");
+        let edges = shown.edges();
+        assert_eq!(edges.len(), 4);
+        for edge in edges {
+            let points = &edge[1..edge.len() - 1];
+            assert!(points.iter().any(|p| (p.1 - edge[0].1).abs() > 1.));
+            for size in SIZES {
+                let contrasts = shown.contrasts(size, points);
+                assert!(
+                    contrasts.iter().all(|c| *c >= SEEN),
+                    "at {size}: {contrasts:?}"
+                );
+            }
+        }
+    }
 }

@@ -268,6 +268,53 @@ fn rasterize(
     Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
 }
 
+/// What the screen shows of `picture` seen at `seen` device pixels per pixel: its width, and its
+/// pixels from 0 to 1, blue first, the colour apart from the alpha. With no drawing of its own,
+/// it is GPUI's, shrunk as the graphics card does: the four pixels around the middle of each one
+/// shown, and no other.
+#[cfg(test)]
+pub fn on_screen(picture: &Picture, seen: f32) -> (usize, Vec<[f32; 4]>) {
+    let renderer = SvgRenderer::new(Arc::new(()));
+    let (width, height) = drawn_size(picture.width * seen, picture.height * seen);
+    let image = match &picture.sharp {
+        Some(sharp) => {
+            let em = sharp.em * seen;
+            rasterize(&renderer, picture.image.bytes(), width, height, em).unwrap()
+        }
+        None => renderer
+            .render_single_frame(picture.image.bytes(), 1.)
+            .unwrap(),
+    };
+    let (across, down) = (
+        i32::from(image.size(0).width) as usize,
+        i32::from(image.size(0).height) as usize,
+    );
+    let from = image.as_bytes(0).unwrap();
+    let near = |i: usize, to: usize, from: usize| {
+        let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).max(0.);
+        let low = (at as usize).min(from - 1);
+        (low, (low + 1).min(from - 1), at - low as f32)
+    };
+    let (width, height) = (width as usize, height as usize);
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let (top, bottom, lower) = near(y, height, down);
+        for x in 0..width {
+            let (left, right, along) = near(x, width, across);
+            pixels.push(std::array::from_fn(|part| {
+                let at = |x: usize, y: usize| f32::from(from[(y * across + x) * 4 + part]) / 255.;
+                let mix = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
+                mix(
+                    mix(at(left, top), at(right, top), along),
+                    mix(at(left, bottom), at(right, bottom), along),
+                    lower,
+                )
+            }));
+        }
+    }
+    (width, pixels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
