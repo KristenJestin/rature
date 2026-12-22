@@ -13,8 +13,8 @@ GPUI stack (see "What this says of Flottille").
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
-   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 and #173
-   gave some of them one ("What has a role"), and #171 gave the frame its name.
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172, #173 and
+   #174 gave some of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -158,6 +158,36 @@ level nor whether a folder is open (see the traps above): the accessible id give
 (`docs/plan.md`), and a folder's rows are there only while it is open. The menu of a right click in
 the tree (`Menu`, `MenuItem`) has roles too, tested without a bus.
 
+### The open note
+
+Since #174 (`src/spoken.rs`), the page is a `Document` named after the file, whatever the file but
+a canvas. In a note, each block in sight is a node in it:
+
+| Block | Role | Name | Description |
+|---|---|---|---|
+| heading | `Heading`, its level | its text | |
+| paragraph | `Paragraph` | its text | |
+| list, its items | `List`, `ListItem` | an item's own text; its task done or not | |
+| quote, alert | `Blockquote` | its text, after `Warning:` and its kin for an alert | |
+| code | `Code` | its text | its language |
+| table | `Table`, `Row`, `ColumnHeader`, `Cell` | a cell's text | |
+| image | `Image` | its alt text, else its address | its address, when it is not shown |
+| diagram, formula | `Image`, `Math` | what it is: a formula's source is not kept | a diagram's source |
+| front matter, footnote | `Section`, `DocFootnote` | its text | |
+| link, inside its block | `Link` | its text | where it leads, and whether that is not there |
+| the block being edited | `MultilineTextInput`, or `TextInput` for a cell or a list's line | `Text being edited`; its Markdown as its text | |
+
+- **A block's text is its name**, not its value: AT-SPI does not read the value of these roles.
+- **`Click` on a link follows it**, without `Ctrl`. A link's bounds are those of the text it is in: a
+  click of the pointer there edits the block, as anywhere on the page.
+- **What changed** comes first in a block's description: `Added`, `Changed`, or `Deleted` for a
+  block shown struck.
+- **Only the blocks in sight are told**, as only they are built: an agent scrolls to read on. A text
+  is cut at 10,000 characters, and one block tells 2,000 nodes at most, then says so.
+- Nothing is worked out while no program reads the tree.
+
+JSON, YAML and CSV files, and the editors of code and of the raw view, tell only the `Document`.
+
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
 dialogs) has none yet.
@@ -218,4 +248,5 @@ accessibility bus cannot start there. What made it work:
 - That GPUI's own answer to a `Click`, a press on the element's centre, works in Rature: the
   finder's rows, clicked from AT-SPI in #172, answer it themselves.
 - `Shift-Tab` with a focus handle tracked twice: read in GPUI's code, not tried.
-- The cost of the tree on a long note or a large canvas.
+- The cost of the tree on a large canvas, and of a note's in milliseconds: what is told of a note is
+  bounded instead ("The open note").
