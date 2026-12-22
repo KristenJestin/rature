@@ -12402,6 +12402,7 @@ mod zoom_tests {
     impl Board {
         fn new(text: &str, folder: Option<&Path>, embedded: bool, window: (f32, f32)) -> Self {
             let fonts = gpui_kit::platform::current_platform(true).text_system();
+            let probe = fonts.clone();
             let mut cx = HeadlessAppContext::with_asset_source(fonts, Arc::new(Assets));
             // A folder of images is watched on a thread of the system's.
             cx.allow_parking();
@@ -12410,6 +12411,30 @@ mod zoom_tests {
                 cx.set_global(Config::default());
                 cx.set_reduce_motion(true);
                 set_palette(Palette::own(Shade::Dark), cx);
+            });
+            cx.update(|cx| {
+                let id = cx.text_system().resolve_font(&gpui_kit::font("Geist"));
+                let run = gpui_kit::FontRun {
+                    len: 7,
+                    font_id: id,
+                };
+                let line = probe.layout_line("Harbour", px(16.), &[run]);
+                eprintln!("probe font {id:?}, line {line:?}");
+                for run in &line.runs {
+                    for glyph in run.glyphs.iter().take(2) {
+                        let params = gpui_kit::RenderGlyphParams {
+                            font_id: run.font_id,
+                            glyph_id: glyph.id,
+                            font_size: px(16.),
+                            subpixel_variant: point(0, 0),
+                            scale_factor: 2.,
+                            is_emoji: false,
+                            subpixel_rendering: false,
+                            dilation: 0,
+                        };
+                        eprintln!("probe glyph {:?}", probe.glyph_raster_bounds(&params));
+                    }
+                }
             });
             let file = Arc::new(CanvasFile::read(text, "#000000", folder).expect("a canvas"));
             let path = folder.unwrap_or(Path::new("")).join("board.canvas");
@@ -12505,6 +12530,15 @@ mod zoom_tests {
                     }
                 }
                 painted.extend(scene.underlines.iter().map(|line| format!("{line:?}")));
+                eprintln!(
+                    "probe frame: scale {scale}, card {at:?}, {} quads, {} mono, {} subpixel, {} inside; {:?} {:?}",
+                    scene.quads.len(),
+                    scene.monochrome_sprites.len(),
+                    scene.subpixel_sprites.len(),
+                    card.len(),
+                    scene.monochrome_sprites.first(),
+                    scene.subpixel_sprites.first(),
+                );
                 // Painted in another order among those that do not meet, it is the same picture.
                 card.sort();
                 Frame {
