@@ -540,7 +540,8 @@ fn picture(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: gpui_kit's own `test` attribute would come with it.
+    use super::{Arc, DeckFile, Draw};
 
     fn folder(name: &str) -> std::path::PathBuf {
         let folder =

@@ -99,6 +99,11 @@ pub fn load(
             content: Content::Canvas(file),
             ..
         }) => (compare_canvas(&path, file, &ink, baseline), Vec::new()),
+        // Slides show no change marks: read as they are now.
+        Ok(Loaded {
+            content: Content::Slides(_),
+            ..
+        }) => (Against::Latest, Vec::new()),
         _ => (Against::Nothing, Vec::new()),
     };
     Done {

@@ -1,0 +1,2669 @@
+//! A deck shown in the reader, and built there: its slides in a list, the current one large and
+//! typed in place, its speaker notes under it, its layout, theme and font chosen from menus, and
+//! its Markdown a key away. No syntax is ever typed: each change is an operation on the deck's text
+//! ([`crate::slides`]), worked out off the main thread, one after the other, then drawn again from
+//! that text and written. What another program writes meanwhile is merged slide by slide.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::config::Config;
+use crate::document::Links;
+use crate::fsio::{self, Update};
+use crate::kit::{self, focus_frame};
+use crate::live::{Caret, LiveBlock, LiveEvent};
+use crate::load::fingerprint;
+use crate::reader::{self, Reader};
+use crate::render::{Drawn, Host};
+use crate::slide_draw::{self, DeckFile, Dress};
+use crate::slide_format::{self as format, Format, Kind};
+use crate::slide_show::{self, Show, ShowEvent, Stage};
+use crate::slide_themes::{FACES, THEMES, Theme};
+use crate::slides::{self, Layout, Paginate, Part, Play, Transition};
+use crate::{canvas, formats, icons, state, tree};
+use gpui_design_system::field::follow_theme;
+use gpui_design_system::toast::{Toast, toast};
+use gpui_design_system::{
+    Button, Dropdown, Icon, MenuItem, Palette, Type, icon, layer, palette, space, typography,
+};
+
+/// How long typing rests before the deck is written.
+const AUTOSAVE: Duration = Duration::from_millis(800);
+/// How many changes are undone.
+const UNDONE: usize = 200;
+/// How many of its own writes a deck knows when the watch tells of them.
+const ECHOES: usize = 8;
+/// The list's width, a thumbnail's, and the room around it in its row.
+const LIST: f32 = 212.;
+const THUMB: f32 = 160.;
+const THUMB_ROOM: f32 = 12.;
+/// The widest the slide edited is drawn, and the room its notes keep under it.
+const WIDEST: f32 = 1060.;
+const NOTES: f32 = 176.;
+/// The source panel's width.
+const PANEL: f32 = 400.;
+/// How many images of the folder the menu lists, and how deep they are looked for.
+const IMAGES: usize = 12;
+const DEEP: usize = 4;
+/// The durations a transition is given, in seconds.
+const DURATIONS: [f32; 4] = [0.3, 0.5, 0.8, 1.2];
+
+actions!(
+    slides,
+    [
+        NextSlide,
+        PreviousSlide,
+        FirstSlide,
+        LastSlide,
+        NewSlide,
+        DuplicateSlide,
+        DeleteSlide,
+        MoveUp,
+        MoveDown,
+        TypeTitle,
+        UndoSlide,
+        RedoSlide,
+        ToggleSource,
+        Present,
+        PresentWithNotes,
+        /// The field typed is left.
+        StopTyping,
+        Bold,
+        Italic,
+        LinkText,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(keys());
+}
+
+/// The deck's keys, in the reader's `Slides` context, and those of a field being typed.
+pub fn keys() -> Vec<KeyBinding> {
+    let (at, field) = (Some("Slides"), Some("SlideField"));
+    let mut keys = vec![
+        KeyBinding::new("down", NextSlide, at),
+        KeyBinding::new("j", NextSlide, at),
+        KeyBinding::new("right", NextSlide, at),
+        KeyBinding::new("space", NextSlide, at),
+        KeyBinding::new("pagedown", NextSlide, at),
+        KeyBinding::new("up", PreviousSlide, at),
+        KeyBinding::new("k", PreviousSlide, at),
+        KeyBinding::new("left", PreviousSlide, at),
+        KeyBinding::new("shift-space", PreviousSlide, at),
+        KeyBinding::new("pageup", PreviousSlide, at),
+        KeyBinding::new("home", FirstSlide, at),
+        KeyBinding::new("g g", FirstSlide, at),
+        KeyBinding::new("end", LastSlide, at),
+        KeyBinding::new("shift-g", LastSlide, at),
+        KeyBinding::new("ctrl-d", DuplicateSlide, at),
+        KeyBinding::new("delete", DeleteSlide, at),
+        KeyBinding::new("alt-up", MoveUp, at),
+        KeyBinding::new("alt-down", MoveDown, at),
+        KeyBinding::new("enter", TypeTitle, at),
+        KeyBinding::new("i", TypeTitle, at),
+        KeyBinding::new("ctrl-z", UndoSlide, at),
+        KeyBinding::new("ctrl-shift-z", RedoSlide, at),
+        KeyBinding::new("ctrl-y", RedoSlide, at),
+        KeyBinding::new("escape", StopTyping, field),
+        KeyBinding::new("ctrl-enter", StopTyping, field),
+        KeyBinding::new("ctrl-b", Bold, field),
+        KeyBinding::new("ctrl-i", Italic, field),
+        KeyBinding::new("ctrl-k", LinkText, field),
+        KeyBinding::new("ctrl-s", reader::Save, field),
+        KeyBinding::new("ctrl-shift-s", reader::SaveAs, field),
+    ];
+    for at in [at, field] {
+        keys.extend([
+            KeyBinding::new("ctrl-m", NewSlide, at),
+            KeyBinding::new("ctrl-shift-u", ToggleSource, at),
+            KeyBinding::new("f5", Present, at),
+            KeyBinding::new("shift-f5", PresentWithNotes, at),
+        ]);
+    }
+    keys
+}
+
+/// The deck's keys on `element`, the reader's page, which holds the focus.
+pub fn on_keys<E: InteractiveElement>(element: E, view: &Entity<SlidesView>) -> E {
+    fn run<A: Action>(
+        view: &Entity<SlidesView>,
+        does: fn(&mut SlidesView, &mut Window, &mut Context<SlidesView>),
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        let view = view.clone();
+        move |_, window, cx| view.update(cx, |view, cx| does(view, window, cx))
+    }
+    element
+        .on_action(run::<NextSlide>(view, |v, _, cx| v.select(v.at + 1, cx)))
+        .on_action(run::<PreviousSlide>(view, |v, _, cx| {
+            v.select(v.at.saturating_sub(1), cx)
+        }))
+        .on_action(run::<FirstSlide>(view, |v, _, cx| v.select(0, cx)))
+        .on_action(run::<LastSlide>(view, |v, _, cx| v.select(usize::MAX, cx)))
+        .on_action(run::<NewSlide>(view, |v, window, cx| {
+            let at = point(px(LIST), px(80.));
+            v.show_over(Over::Add(v.at, at), window, cx)
+        }))
+        .on_action(run::<DuplicateSlide>(view, |v, _, cx| {
+            v.act(Op::Duplicate(v.at), cx)
+        }))
+        .on_action(run::<DeleteSlide>(view, |v, _, cx| v.delete(v.at, cx)))
+        .on_action(run::<MoveUp>(view, |v, _, cx| v.shift(v.at, false, cx)))
+        .on_action(run::<MoveDown>(view, |v, _, cx| v.shift(v.at, true, cx)))
+        .on_action(run::<TypeTitle>(view, |v, window, cx| {
+            v.start_typing(Part::Title, Caret::End, window, cx)
+        }))
+        .on_action(run::<UndoSlide>(view, |v, _, cx| v.undo(false, cx)))
+        .on_action(run::<RedoSlide>(view, |v, _, cx| v.undo(true, cx)))
+        .on_action(run::<ToggleSource>(view, |v, _, cx| v.toggle_source(cx)))
+        .on_action(run::<Present>(view, |v, window, cx| {
+            v.present(false, window, cx)
+        }))
+        .on_action(run::<PresentWithNotes>(view, |v, window, cx| {
+            v.present(true, window, cx)
+        }))
+        .on_action(run::<StopTyping>(view, |v, window, cx| {
+            v.stop_typing(cx);
+            window.focus(&v.page.clone(), cx);
+        }))
+        .on_action(run::<Bold>(view, |v, window, cx| {
+            v.format(Format::Bold, window, cx)
+        }))
+        .on_action(run::<Italic>(view, |v, window, cx| {
+            v.format(Format::Italic, window, cx)
+        }))
+        .on_action(run::<LinkText>(view, |v, window, cx| {
+            v.format(Format::Link, window, cx)
+        }))
+}
+
+/// A change of the deck.
+#[derive(Clone)]
+enum Op {
+    /// `value` typed in a field of the deck as it was when the typing began, so that a field
+    /// emptied and typed again finds its place.
+    Type {
+        slide: usize,
+        part: Part,
+        base: Arc<DeckFile>,
+        value: String,
+    },
+    Set(&'static str, Option<String>),
+    SetOwn(usize, &'static str, Option<String>),
+    Layout(usize, Layout),
+    Image(usize, Option<String>),
+    Add(usize, Layout),
+    Duplicate(usize),
+    Delete(usize),
+    Move(usize, usize),
+    /// A text undone or done again, and the slide it is seen on.
+    Restore(String, usize),
+}
+
+impl Op {
+    /// The text after it and the slide to show; none when it cannot be written.
+    fn apply(&self, deck: &slides::Deck, at: usize) -> Option<(String, usize)> {
+        Some(match self {
+            Self::Type {
+                slide,
+                part,
+                base,
+                value,
+            } => (base.deck.typed(*slide, *part, value)?, *slide),
+            Self::Set(key, value) => (deck.set(key, value.as_deref()), at),
+            Self::SetOwn(ix, key, value) => (deck.set_own(*ix, key, value.as_deref()), *ix),
+            Self::Layout(ix, layout) => (deck.set_layout(*ix, *layout), *ix),
+            Self::Image(ix, url) => (deck.set_media(*ix, url.as_deref()), *ix),
+            Self::Add(ix, layout) => (deck.add(*ix, *layout), ix + 1),
+            Self::Duplicate(ix) => (deck.duplicate(*ix), ix + 1),
+            Self::Delete(ix) => (deck.delete(*ix), *ix),
+            Self::Move(from, to) => (deck.move_slide(*from, *to), *to),
+            Self::Restore(text, at) => (text.clone(), *at),
+        })
+    }
+}
+
+/// A field being typed.
+struct Typing {
+    slide: usize,
+    part: Part,
+    field: Entity<LiveBlock>,
+    base: Arc<DeckFile>,
+    /// What it held once last taken: only a change is an operation.
+    value: String,
+    /// Its first change was kept to be undone: the others are undone with it.
+    kept: bool,
+    _events: Subscription,
+}
+
+/// A list a button opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Layout,
+    Theme,
+    Font,
+    Image,
+    PanelTheme,
+    PanelFont,
+    DeckTransition,
+    PanelLayout,
+    PanelImage,
+    Paginate,
+    Transition,
+}
+
+/// A menu opened where it was asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    /// The layout of a slide to add after this one.
+    Add(usize, Point<Pixels>),
+    Slide(usize, Point<Pixels>),
+    SlideLayout(usize, Point<Pixels>),
+    Image(Point<Pixels>),
+    /// The address of a link to put on what is selected.
+    Link(Point<Pixels>),
+}
+
+/// A slide dragged in the list.
+#[derive(Clone)]
+struct Dragged {
+    from: usize,
+    of: EntityId,
+}
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(7.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line2)
+            .ui_text()
+            .text_color(p.text)
+            .child(format!("Slide {}", self.from + 1))
+    }
+}
+
+pub struct SlidesView {
+    file: Arc<DeckFile>,
+    path: PathBuf,
+    /// The folder shown beside the reader, which no image leads out of.
+    shown: Option<PathBuf>,
+    /// The file is UTF-8 text, which may be written back.
+    editable: bool,
+    reader: WeakEntity<Reader>,
+    /// The reader's page, which holds the keys while no field is typed.
+    page: FocusHandle,
+    at: usize,
+    drawn: Drawn,
+    /// The text as the file holds it: as read, or as last written.
+    on_disk: String,
+    /// The texts last written, by their fingerprints: the watch tells of each.
+    written: VecDeque<u64>,
+    queue: VecDeque<Op>,
+    /// The operation being worked out.
+    working: Option<(Op, Task<()>)>,
+    autosave: Option<Task<()>>,
+    undos: Vec<(String, usize)>,
+    redos: Vec<(String, usize)>,
+    typing: Option<Typing>,
+    /// A field was let go without its keys: the page takes them at the next frame.
+    refocus: bool,
+    list: Option<List>,
+    over: Option<Over>,
+    /// The images of the deck's folder, once looked for.
+    images: Vec<String>,
+    link: Entity<InputState>,
+    footer: Entity<InputState>,
+    source: Option<Source>,
+    deck_open: bool,
+    thumbs: UniformListScrollHandle,
+    /// The room the slide edited has, as last laid out.
+    room: Size<Pixels>,
+    /// The transition to the next slide, played over the slide.
+    preview: Option<(Stage, Task<()>)>,
+    show: Option<(WeakEntity<Show>, Subscription)>,
+    clicked_link: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The source panel: the slide's Markdown, or the whole file's.
+struct Source {
+    whole: bool,
+    /// Its editor, and the text it was given.
+    field: Option<(Entity<EditorState>, String)>,
+}
+
+impl SlidesView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        file: Arc<DeckFile>,
+        path: PathBuf,
+        shown: Option<PathBuf>,
+        editable: bool,
+        at: usize,
+        reader: WeakEntity<Reader>,
+        page: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = |hint: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut field = InputState::new(window, cx).placeholder(hint);
+                follow_theme(&mut field, cx);
+                field
+            })
+        };
+        let link = input("https://example.org/ or a file of the folder", cx);
+        let footer = input("On every slide", cx);
+        let subscriptions = vec![
+            cx.subscribe_in(&link, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.put_link(window, cx);
+                }
+            }),
+            cx.subscribe(&footer, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.put_footer(cx);
+                }
+            }),
+        ];
+        let (theme, known) = Theme::of(&file.deck.settings.theme);
+        if !known {
+            let named = &file.deck.settings.theme;
+            toast(
+                Toast::success(format!("The theme {named} is not Rature's"))
+                    .detail(format!("Drawn in {}; the file keeps its own", theme.name)),
+                cx,
+            );
+        }
+        let last = file.deck.slides.len() - 1;
+        let mut view = Self {
+            on_disk: file.deck.text.clone(),
+            written: VecDeque::new(),
+            file,
+            path,
+            shown,
+            editable,
+            reader,
+            page,
+            at: at.min(last),
+            drawn: Drawn::default(),
+            queue: VecDeque::new(),
+            working: None,
+            autosave: None,
+            undos: Vec::new(),
+            redos: Vec::new(),
+            typing: None,
+            refocus: false,
+            list: None,
+            over: None,
+            images: Vec::new(),
+            link,
+            footer,
+            source: None,
+            deck_open: false,
+            thumbs: UniformListScrollHandle::new(),
+            room: size(px(900.), px(760.)),
+            preview: None,
+            show: None,
+            clicked_link: None,
+            _subscriptions: subscriptions,
+        };
+        view.refreshed(cx);
+        view.sight();
+        view
+    }
+
+    /// The slide shown, for the reading position.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Whether a field holds the keys.
+    pub fn typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    /// Whether a field or a menu holds the keys: the deck's own stay off them.
+    pub fn holds_keys(&self, window: &Window, cx: &App) -> bool {
+        let focused =
+            |field: &Entity<InputState>| field.read(cx).focus_handle(cx).is_focused(window);
+        self.typing() || focused(&self.link) || focused(&self.footer)
+    }
+
+    fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    fn read(&self, text: String) -> Arc<DeckFile> {
+        Arc::new(DeckFile::read(
+            text,
+            Some(self.folder()),
+            self.shown.as_deref(),
+            Some(&self.file),
+        ))
+    }
+
+    /// The deck changed: what it shows is drawn, and the show follows.
+    fn refreshed(&mut self, cx: &mut Context<Self>) {
+        let file = self.file.clone();
+        file.fill(&mut self.drawn, |this: &mut Self| &mut this.drawn, cx);
+        if let Some(show) = self.show.as_ref().and_then(|(show, _)| show.upgrade()) {
+            show.update(cx, |show, cx| show.set_file(file, cx));
+        }
+        cx.notify();
+    }
+
+    /// The colours changed: the code's and the diagrams' follow the deck's theme, not the window's.
+    pub fn restyle(&mut self, cx: &mut Context<Self>) {
+        if let Some(source) = &mut self.source {
+            source.field = None;
+        }
+        cx.notify();
+    }
+
+    fn sight(&self) {
+        self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+    }
+
+    pub fn select(&mut self, at: usize, cx: &mut Context<Self>) {
+        let at = at.min(self.file.deck.slides.len() - 1);
+        if at != self.at {
+            self.stop_typing(cx);
+            self.at = at;
+            self.preview = None;
+            self.sight();
+            cx.notify();
+        }
+    }
+
+    fn say(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        toast(Toast::success(message), cx);
+    }
+
+    fn fail(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        toast(Toast::failure(message), cx);
+    }
+
+    fn refuses(&self, cx: &mut Context<Self>) -> bool {
+        if !self.editable {
+            self.fail(reader::NOT_UTF8, cx);
+        }
+        !self.editable
+    }
+
+    /// Does `op`, the field being typed left first.
+    fn act(&mut self, op: Op, cx: &mut Context<Self>) {
+        if self.refuses(cx) {
+            return;
+        }
+        self.stop_typing(cx);
+        self.push(op, cx);
+    }
+
+    fn push(&mut self, op: Op, cx: &mut Context<Self>) {
+        // Typed again before the last was worked out: only what the field holds now counts.
+        if let (
+            Op::Type { slide, part, .. },
+            Some(Op::Type {
+                slide: s, part: p, ..
+            }),
+        ) = (&op, self.queue.back())
+            && (slide, part) == (s, p)
+        {
+            self.queue.pop_back();
+        }
+        self.queue.push_back(op);
+        self.work(cx);
+    }
+
+    /// Works out the next operation, off the main thread, unless one is.
+    fn work(&mut self, cx: &mut Context<Self>) {
+        if self.working.is_some() {
+            return;
+        }
+        let Some(op) = self.queue.pop_front() else {
+            return;
+        };
+        let (file, at) = (self.file.clone(), self.at);
+        let (folder, shown) = (self.folder().to_path_buf(), self.shown.clone());
+        let work = cx.background_executor().spawn({
+            let op = op.clone();
+            async move {
+                let (text, at) = op.apply(&file.deck, at)?;
+                let read = match text == file.deck.text {
+                    true => file,
+                    false => Arc::new(DeckFile::read(
+                        text,
+                        Some(&folder),
+                        shown.as_deref(),
+                        Some(&file),
+                    )),
+                };
+                Some((read, at))
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let done = work.await;
+            this.update(cx, |this, cx| {
+                if let Some((op, _)) = this.working.take() {
+                    this.worked(&op, done, cx);
+                }
+                this.work(cx);
+            })
+            .ok();
+        });
+        self.working = Some((op, task));
+    }
+
+    /// The deck as it is, kept to be undone before `op` changes it: what is typed in a field is
+    /// undone at once.
+    fn keep(&mut self, op: &Op) {
+        let kept = match (op, &mut self.typing) {
+            (Op::Type { .. }, Some(typing)) => std::mem::replace(&mut typing.kept, true),
+            (Op::Restore(..), _) => true,
+            _ => false,
+        };
+        if !kept {
+            self.undos.push((self.file.deck.text.clone(), self.at));
+            if self.undos.len() > UNDONE {
+                self.undos.remove(0);
+            }
+            self.redos.clear();
+        }
+    }
+
+    fn worked(&mut self, op: &Op, done: Option<(Arc<DeckFile>, usize)>, cx: &mut Context<Self>) {
+        let Some((file, at)) = done else {
+            return self.fail("That cannot be written on this slide alone: not kept", cx);
+        };
+        let typed = matches!(op, Op::Type { .. });
+        if file.deck.text != self.file.deck.text {
+            self.keep(op);
+            self.file = file;
+            self.refreshed(cx);
+            self.write_later(typed, cx);
+        }
+        // What was typed on a slide left since does not bring it back.
+        if !typed && self.typing.is_none() {
+            self.at = at.min(self.file.deck.slides.len() - 1);
+            self.sight();
+        }
+        cx.notify();
+    }
+
+    /// What is asked and not worked out yet, done now: the deck is about to be left or written.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        let working = self.working.take().map(|(op, _)| op);
+        let ops: Vec<Op> = working.into_iter().chain(self.queue.drain(..)).collect();
+        for op in ops {
+            if let Some((text, at)) = op.apply(&self.file.deck, self.at)
+                && text != self.file.deck.text
+            {
+                self.keep(&op);
+                self.file = self.read(text);
+                if !matches!(op, Op::Type { .. }) {
+                    self.at = at.min(self.file.deck.slides.len() - 1);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.refreshed(cx);
+            self.write_later(false, cx);
+        }
+    }
+
+    fn undo(&mut self, again: bool, cx: &mut Context<Self>) {
+        self.stop_typing(cx);
+        self.settle(cx);
+        let now = (self.file.deck.text.clone(), self.at);
+        let (from, to) = match again {
+            false => (&mut self.undos, &mut self.redos),
+            true => (&mut self.redos, &mut self.undos),
+        };
+        let Some((text, at)) = from.pop() else {
+            let what = if again { "redo" } else { "undo" };
+            return self.say(format!("Nothing to {what}"), cx);
+        };
+        to.push(now);
+        self.push(Op::Restore(text, at), cx);
+    }
+
+    fn write_later(&mut self, typed: bool, cx: &mut Context<Self>) {
+        let rest = if typed { AUTOSAVE } else { Duration::ZERO };
+        self.autosave = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(rest).await;
+            this.update(cx, |this, cx| this.write(cx)).ok();
+        }));
+    }
+
+    /// Writes the deck, over the text it was read from only: what another program wrote meanwhile
+    /// is merged with it.
+    fn write(&mut self, cx: &mut Context<Self>) {
+        self.autosave = None;
+        let mine = self.file.deck.text.clone();
+        if mine == self.on_disk || !self.editable {
+            return;
+        }
+        let base = self.on_disk.clone();
+        match fsio::update(&self.path, |now| slides::merged(&base, &mine, now)) {
+            Ok(Update::Written { before, after }) => {
+                // The user's own change is read already.
+                if state::last_read(&self.path).as_deref() == Some(before.as_str()) {
+                    state::mark_read(&self.path, &after);
+                }
+                self.on_disk = after.clone();
+                self.written.push_back(fingerprint(&after));
+                if self.written.len() > ECHOES {
+                    self.written.pop_front();
+                }
+                if after != mine {
+                    self.take(after, cx);
+                }
+            }
+            Ok(Update::Left(now)) => self.conflict(mine, now, cx),
+            Ok(Update::Busy) => self.fail("The file kept changing: not written yet", cx),
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
+    }
+
+    /// The same slide changed here and on disk: the disk's stays, this one is not lost.
+    fn conflict(&mut self, mine: String, theirs: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(mine));
+        self.fail(
+            "This slide changed on disk too: your deck is in the clipboard",
+            cx,
+        );
+        self.on_disk = theirs.clone();
+        self.take(theirs, cx);
+    }
+
+    /// Shows `text`, another program's changes in it.
+    fn take(&mut self, text: String, cx: &mut Context<Self>) {
+        let file = self.read(text);
+        self.put(file, cx);
+    }
+
+    fn put(&mut self, file: Arc<DeckFile>, cx: &mut Context<Self>) {
+        self.file = file;
+        self.at = self.at.min(self.file.deck.slides.len() - 1);
+        // They would bring back a text without what the other program wrote.
+        self.undos.clear();
+        self.redos.clear();
+        if let Some(typing) = &mut self.typing {
+            let (slide, part) = (typing.slide, typing.part);
+            let there = slide < self.file.deck.slides.len()
+                && self.file.deck.field(slide, part) == typing.value.trim_end();
+            if there {
+                typing.base = self.file.clone();
+                typing.kept = false;
+            } else {
+                self.typing = None;
+                self.refocus = true;
+            }
+        }
+        self.refreshed(cx);
+    }
+
+    /// The file was read again: `file`, beside the folder `shown`.
+    pub fn set_file(
+        &mut self,
+        file: Arc<DeckFile>,
+        shown: Option<PathBuf>,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.editable = editable;
+        self.shown = shown;
+        let theirs = file.deck.text.clone();
+        // This deck's own write, told by the watch; an earlier one maybe, read while the next was
+        // being made.
+        if theirs == self.on_disk || self.written.contains(&fingerprint(&theirs)) {
+            return;
+        }
+        self.settle(cx);
+        let mine = self.file.deck.text.clone();
+        let base = std::mem::replace(&mut self.on_disk, theirs.clone());
+        match slides::merged(&base, &mine, &theirs) {
+            Some(text) if text == theirs => self.put(file, cx),
+            Some(text) => {
+                self.take(text, cx);
+                self.write_later(false, cx);
+            }
+            None => self.conflict(mine, theirs, cx),
+        }
+    }
+
+    /// Writes all that was typed: `Ctrl-s`.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
+        self.write(cx);
+        if self.file.deck.text == self.on_disk {
+            self.say("Saved", cx);
+        }
+    }
+
+    /// The deck is left: what was typed is written, and its show ends.
+    pub fn put_down(&mut self, cx: &mut Context<Self>) {
+        self.stop_typing(cx);
+        self.settle(cx);
+        self.write(cx);
+        if let Some(show) = self.show.take().and_then(|(show, _)| show.upgrade()) {
+            show.update(cx, |show, cx| show.leave(cx));
+        }
+    }
+
+    /// What the field `part` holds: a title is one line, and so is the line under a title slide's.
+    fn kind(&self, slide: usize, part: Part) -> Kind {
+        let layout = self.file.deck.slides[slide].layout();
+        match (part, layout) {
+            (Part::Title, _) => Kind::Heading,
+            (Part::Body, Layout::Title) if !self.file.deck.field(slide, part).contains("\n\n") => {
+                Kind::Line
+            }
+            _ => Kind::Blocks,
+        }
+    }
+
+    fn start_typing(
+        &mut self,
+        part: Part,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuses(cx) {
+            return;
+        }
+        self.stop_typing(cx);
+        self.settle(cx);
+        let slide = self.at;
+        let text = self.file.deck.field(slide, part);
+        let kind = self.kind(slide, part);
+        let links = Rc::new(Links::new(self.folder().to_path_buf(), Vec::new()));
+        let theme = self.file.palette(slide);
+        let field = cx.new(|cx| {
+            let field = LiveBlock::new(text.clone(), caret, links, window, cx);
+            if part == Part::Notes {
+                return field;
+            }
+            // The marks fainter than the text, not in the accent of its markers.
+            let ink = Palette {
+                faint: theme.mute,
+                ..theme
+            };
+            let field = field.dressed(ink, typography::MONO.into());
+            match kind {
+                Kind::Blocks => field.entering(|text, selected| {
+                    let typed = format::enter(text, selected);
+                    (typed.text, typed.selected)
+                }),
+                Kind::Heading | Kind::Line => field.single_line(),
+            }
+        });
+        let events =
+            cx.subscribe_in(
+                &field,
+                window,
+                |this, _, event: &LiveEvent, window, cx| match event {
+                    LiveEvent::Change => this.typed(cx),
+                    // The address of a link takes the keys for a moment.
+                    LiveEvent::Blur if matches!(this.over, Some(Over::Link(_))) => {}
+                    LiveEvent::Blur => this.stop_typing(cx),
+                    LiveEvent::Follow(link) => this.follow(link, window, cx),
+                    // Enter in a title: on to the text under it.
+                    LiveEvent::Break(_) => {
+                        let part = this.typing.as_ref().map(|typing| typing.part);
+                        let next = this.file.deck.slides[this.at].layout().fields();
+                        let next = next
+                            .iter()
+                            .skip_while(|field| Some(**field) != part)
+                            .nth(1)
+                            .copied();
+                        match next {
+                            Some(next) => this.start_typing(next, Caret::End, window, cx),
+                            None => {
+                                this.stop_typing(cx);
+                                window.focus(&this.page.clone(), cx);
+                            }
+                        }
+                    }
+                    LiveEvent::Leave(_)
+                    | LiveEvent::Join
+                    | LiveEvent::SelectNote
+                    | LiveEvent::Note(_)
+                    | LiveEvent::NothingToUndo => {}
+                },
+            );
+        let focus = field.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.typing = Some(Typing {
+            slide,
+            part,
+            field,
+            base: self.file.clone(),
+            value: text,
+            kept: false,
+            _events: events,
+        });
+        self.preview = None;
+        self.tell_reader(cx);
+        cx.notify();
+    }
+
+    /// The reader's keys follow whether a field is typed: it is drawn again.
+    fn tell_reader(&self, cx: &mut Context<Self>) {
+        let reader = self.reader.clone();
+        cx.defer(move |cx| {
+            reader.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        let Some(typing) = &mut self.typing else {
+            return;
+        };
+        let value = typing.field.read(cx).value().to_string();
+        if value == typing.value {
+            return;
+        }
+        typing.value = value.clone();
+        let op = Op::Type {
+            slide: typing.slide,
+            part: typing.part,
+            base: typing.base.clone(),
+            value,
+        };
+        self.push(op, cx);
+    }
+
+    fn stop_typing(&mut self, cx: &mut Context<Self>) {
+        if self.typing.is_none() {
+            return;
+        }
+        self.typed(cx);
+        // The operation still in hand is undone with the ones before it.
+        self.settle(cx);
+        self.typing = None;
+        self.over = None;
+        self.refocus = true;
+        self.tell_reader(cx);
+        cx.notify();
+    }
+
+    fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (reader, link) = (self.reader.clone(), link.to_string());
+        // The reader may open another file and let this deck go: not while it is updated.
+        window.defer(cx, move |window, cx| {
+            reader
+                .update(cx, |reader, cx| reader.follow_link(&link, window, cx))
+                .ok();
+        });
+    }
+
+    /// Why the button of `format` does nothing now, none when it works.
+    fn blocked(&self, format: Format, cx: &App) -> Option<&'static str> {
+        let Some(typing) = &self.typing else {
+            return Some("click a title or a text on the slide first");
+        };
+        if typing.part == Part::Notes {
+            return Some("speaker notes are plain text");
+        }
+        let field = typing.field.read(cx);
+        let kind = self.kind(typing.slide, typing.part);
+        format::blocked(format, kind, field.value(), &field.selection())
+    }
+
+    fn is_on(&self, format: Format, cx: &App) -> bool {
+        self.typing.as_ref().is_some_and(|typing| {
+            let field = typing.field.read(cx);
+            typing.part != Part::Notes && format::is_on(format, field.value(), &field.selection())
+        })
+    }
+
+    fn format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(why) = self.blocked(format, cx) {
+            return self.say(format!("{} unavailable: {why}", format.name()), cx);
+        }
+        if format == Format::Link && !self.is_on(format, cx) {
+            let at = window.mouse_position();
+            return self.show_over(Over::Link(at), window, cx);
+        }
+        let Some(typing) = &self.typing else {
+            return;
+        };
+        typing.field.clone().update(cx, |field, cx| {
+            if let Some(now) = format::apply(format, field.value(), &field.selection()) {
+                field.rewrite(now.text, now.selected, cx);
+            }
+        });
+    }
+
+    /// The address typed, put on what is selected.
+    fn put_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.link.read(cx).value().to_string();
+        self.over = None;
+        let Some(typing) = &self.typing else {
+            return;
+        };
+        let field = typing.field.clone();
+        let focus = field.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        field.update(cx, |field, cx| {
+            if let Some(now) = format::link(field.value(), &field.selection(), &url) {
+                field.rewrite(now.text, now.selected, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn put_footer(&mut self, cx: &mut Context<Self>) {
+        let footer = self.footer.read(cx).value().to_string();
+        if footer != self.file.deck.settings.look.footer {
+            let footer = Some(footer).filter(|footer| !footer.trim().is_empty());
+            self.act(Op::Set("footer", footer), cx);
+        }
+    }
+
+    fn delete(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.file.deck.slides.len() < 2 {
+            return self.say("The last slide stays", cx);
+        }
+        self.act(Op::Delete(ix), cx);
+        self.say(
+            format!("Slide {} deleted  ·  Ctrl-Z brings it back", ix + 1),
+            cx,
+        );
+    }
+
+    fn shift(&mut self, ix: usize, down: bool, cx: &mut Context<Self>) {
+        let to = match down {
+            true if ix + 1 < self.file.deck.slides.len() => ix + 1,
+            false if ix > 0 => ix - 1,
+            _ => return,
+        };
+        self.act(Op::Move(ix, to), cx);
+    }
+
+    fn toggle_source(&mut self, cx: &mut Context<Self>) {
+        self.source = match self.source {
+            Some(_) => None,
+            None => Some(Source {
+                whole: false,
+                field: None,
+            }),
+        };
+        cx.notify();
+    }
+
+    fn present(&mut self, presenter: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_typing(cx);
+        self.settle(cx);
+        self.write(cx);
+        if let Some(show) = self.show.take().and_then(|(show, _)| show.upgrade()) {
+            show.update(cx, |show, cx| show.leave(cx));
+        }
+        let Some(show) = slide_show::start(self.file.clone(), self.at, presenter, window, cx)
+        else {
+            return self.fail("The slides could not be shown", cx);
+        };
+        // Left on another slide: that one is edited.
+        let left = cx.subscribe(&show, |this, _, event: &ShowEvent, cx| {
+            let ShowEvent::Left(at) = event;
+            this.select(*at, cx);
+        });
+        // Each window of the show holds it.
+        self.show = Some((show.downgrade(), left));
+    }
+
+    /// Plays the transition to the next slide over the one edited.
+    fn play(&mut self, cx: &mut Context<Self>) {
+        let deck = &self.file.deck;
+        if self.at + 1 >= deck.slides.len() {
+            return;
+        }
+        let transition = &deck.slides[self.at].look.transition;
+        if transition.play() == Play::Cut {
+            return self.say("No transition: the next slide cuts straight in", cx);
+        }
+        if cx.reduce_motion() {
+            return self.say("Motion is off: slides change without a transition", cx);
+        }
+        let mut stage = Stage::at(self.at);
+        stage.go(self.at + 1, deck, cx.background_executor().now(), false);
+        let rest = Duration::from_secs_f32(transition.seconds) + Duration::from_millis(700);
+        let ends = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(rest).await;
+            this.update(cx, |this, cx| {
+                this.preview = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.preview = Some((stage, ends));
+        cx.notify();
+    }
+
+    fn show_over(&mut self, over: Over, window: &mut Window, cx: &mut Context<Self>) {
+        self.list = None;
+        self.over = Some(over);
+        match over {
+            Over::Link(_) => {
+                let focus = self.link.read(cx).focus_handle(cx);
+                self.link
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+                window.focus(&focus, cx);
+            }
+            Over::Image(_) => self.look_for_images(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn close_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(Over::Link(_)), Some(typing)) = (self.over, &self.typing) {
+            let focus = typing.field.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        }
+        self.over = None;
+        cx.notify();
+    }
+
+    fn toggle_list(&mut self, list: List, cx: &mut Context<Self>) {
+        self.list = match self.list == Some(list) {
+            true => None,
+            false => Some(list),
+        };
+        if matches!(self.list, Some(List::Image | List::PanelImage)) {
+            self.look_for_images(cx);
+        }
+        cx.notify();
+    }
+
+    /// The images of the deck's folder, those `.gitignore` hides left out, off the main thread.
+    fn look_for_images(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder().to_path_buf();
+        let found = cx.background_executor().spawn(async move {
+            tree::walker(&folder)
+                .max_depth(Some(DEEP))
+                .build()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+                .filter(|entry| formats::is_image(entry.path()))
+                .filter_map(|entry| canvas::relative(&folder, entry.path()))
+                .take(IMAGES)
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let images = found.await;
+            this.update(cx, |this, cx| {
+                this.images = images;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks the desktop for an image, and puts it on the slide.
+    fn choose_image(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            this.update(cx, |this, cx| this.put_file(paths.first(), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn put_file(&mut self, path: Option<&PathBuf>, cx: &mut Context<Self>) {
+        let Some(path) = path else {
+            return;
+        };
+        if !formats::is_image(path) {
+            return self.fail("Only an image goes on a slide", cx);
+        }
+        let folder = std::fs::canonicalize(self.folder());
+        let folder = folder.unwrap_or(self.folder().to_path_buf());
+        match canvas::relative(&folder, path) {
+            Some(file) => self.act(Op::Image(self.at, Some(address(&file))), cx),
+            None => self.fail("The image has no path from the deck", cx),
+        }
+    }
+
+    // What is drawn.
+
+    /// What a click runs, the view found again then.
+    fn run(
+        cx: &Context<Self>,
+        does: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&mut Window, &mut App) + 'static {
+        let view = cx.entity().downgrade();
+        move |window, cx| {
+            view.update(cx, |this, cx| {
+                this.list = None;
+                this.over = None;
+                does(this, window, cx);
+                cx.notify();
+            })
+            .ok();
+        }
+    }
+
+    /// What a click in a list does: `op`.
+    fn does(cx: &Context<Self>, op: Op) -> impl Fn(&mut Window, &mut App) + 'static {
+        Self::run(cx, move |this, _, cx| this.act(op.clone(), cx))
+    }
+
+    fn layouts(
+        &self,
+        current: Option<Layout>,
+        p: &Palette,
+        cx: &Context<Self>,
+        op: impl Fn(Layout) -> Op,
+    ) -> AnyElement {
+        let cell = |layout: Layout| {
+            let pick = Self::does(cx, op(layout));
+            let view = cx.entity().downgrade();
+            let adds = matches!(op(layout), Op::Add(..));
+            div()
+                .id(ElementId::Name(format!("layout-{}", layout.name()).into()))
+                .w(px(124.))
+                .p(px(6.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(match current == Some(layout) {
+                    true => p.acc,
+                    false => transparent_black(),
+                })
+                .hover(|d| d.bg(p.hover))
+                .cursor_pointer()
+                .role(Role::MenuItem)
+                .aria_label(layout.name())
+                .child(sketch(layout, 110., p))
+                .child(div().pt(px(4.)).text_size(px(12.)).child(layout.name()))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(13.))
+                        .text_color(p.faint)
+                        .child(layout.hint()),
+                )
+                .on_click(move |_, window, cx| {
+                    pick(window, cx);
+                    // A slide added is typed at once.
+                    if adds {
+                        view.update(cx, |this, cx| {
+                            this.finish_add(window, cx);
+                        })
+                        .ok();
+                    }
+                })
+                .test_support()
+        };
+        div()
+            .p(px(4.))
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(Layout::ALL.map(cell))
+            .into_any_element()
+    }
+
+    fn finish_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(cx);
+        self.sight();
+        self.start_typing(Part::Title, Caret::End, window, cx);
+    }
+
+    fn theme_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let now = self.file.theme().id;
+        THEMES
+            .iter()
+            .map(|theme| {
+                let pick = Self::does(cx, Op::Set("theme", Some(theme.id.into())));
+                let lead = swatch(theme, p);
+                choice(theme.name, Some(lead), theme.hint, now == theme.id, p, pick)
+            })
+            .collect()
+    }
+
+    fn font_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let now = self.file.face().id;
+        FACES
+            .iter()
+            .map(|face| {
+                let pick = Self::does(cx, Op::Set(slides::FONT, Some(face.id.into())));
+                let lead = div()
+                    .w(px(34.))
+                    .text_size(px(17.))
+                    .font_family(face.families(cx.text_system()).0)
+                    .child("Aa")
+                    .into_any_element();
+                choice(face.name, Some(lead), face.hint, now == face.id, p, pick)
+            })
+            .collect()
+    }
+
+    fn image_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let now = self.file.deck.slides[self.at]
+            .media
+            .first()
+            .map(|media| crate::document::decode(&media.url));
+        let mut items = Vec::new();
+        if self.images.is_empty() {
+            items.push(caption("No image in the deck's folder", p));
+        } else {
+            items.push(caption("Images of the folder", p));
+        }
+        for (ix, file) in self.images.iter().enumerate() {
+            let pick = Self::does(cx, Op::Image(self.at, Some(address(file))));
+            items.push(
+                MenuItem::new(("image", ix), file.clone())
+                    .leading(icons::IMAGE)
+                    .selected(now.as_deref() == Some(file.as_str()))
+                    .on_click(pick)
+                    .into_any_element(),
+            );
+        }
+        items.push(rule(p));
+        items.push(
+            MenuItem::new("image-file", "Choose a file…")
+                .leading(Icon::Folder)
+                .on_click(Self::run(cx, |this, _, cx| this.choose_image(cx)))
+                .into_any_element(),
+        );
+        if now.is_some() {
+            items.push(
+                MenuItem::new("image-remove", "Remove the image")
+                    .leading(Icon::Trash)
+                    .on_click(Self::does(cx, Op::Image(self.at, None)))
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    /// The transitions, for the whole deck or for the slide shown.
+    fn transition_items(&self, deck: bool, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let settings = &self.file.deck.settings.look.transition;
+        let slide = &self.file.deck.slides[self.at];
+        let own = slide.own("transition").is_some();
+        let now = if deck {
+            settings
+        } else {
+            &slide.look.transition
+        };
+        let at = self.at;
+        let set = move |value: Option<String>| match deck {
+            true => Op::Set("transition", value),
+            false => Op::SetOwn(at, "transition", value),
+        };
+        let mut items = Vec::new();
+        if !deck {
+            let hint = said(settings);
+            let pick = Self::does(cx, set(None));
+            items.push(choice("As the deck", None, hint, !own, p, pick));
+            items.push(rule(p));
+        }
+        for (name, label, hint) in [
+            ("none", "None", "The next slide cuts straight in"),
+            ("fade", "Fade", "A cross-fade"),
+            ("slide", "Slide", "The next pushes this one off to the side"),
+        ] {
+            let written = Transition::new(name, now.seconds).written();
+            let chosen = (deck || own) && now.name == name;
+            let pick = Self::does(cx, set(Some(written)));
+            items.push(choice(label, None, hint, chosen, p, pick));
+        }
+        items.push(rule(p));
+        let durations = DURATIONS.map(|seconds| {
+            let written = Transition::new(&now.name, seconds).written();
+            let pick = Self::does(cx, set(Some(written)));
+            let chosen = (now.seconds - seconds).abs() < 0.001;
+            Button::choice(
+                ElementId::Name(format!("duration-{seconds}").into()),
+                format!("{seconds} s"),
+                chosen,
+            )
+            .disabled(now.play() == Play::Cut)
+            .on_click(move |_, window, cx| pick(window, cx))
+        });
+        items.push(
+            div()
+                .px(px(9.))
+                .py(px(4.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.))
+                .text_color(p.mute)
+                .child("Duration")
+                .children(durations)
+                .into_any_element(),
+        );
+        let why = match deck {
+            true => "Every slide's, unless a slide says otherwise.",
+            false => "Played when leaving this slide, and backwards when coming back to it.",
+        };
+        items.push(caption(why, p));
+        items
+    }
+
+    fn paginate_items(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let slide = &self.file.deck.slides[self.at];
+        let own = slide.own("paginate").is_some();
+        let shows = slide.look.paginate.shows();
+        let deck = match self.file.deck.settings.look.paginate.shows() {
+            true => "The deck shows them",
+            false => "The deck hides them",
+        };
+        [
+            ("As the deck", deck, None, !own),
+            (
+                "Shown",
+                "The number in the corner",
+                Some("true"),
+                own && shows,
+            ),
+            (
+                "Hidden",
+                "No number on this slide",
+                Some("false"),
+                own && !shows,
+            ),
+        ]
+        .into_iter()
+        .map(|(label, hint, value, chosen)| {
+            let op = Op::SetOwn(self.at, "paginate", value.map(str::to_string));
+            choice(label, None, hint, chosen, p, Self::does(cx, op))
+        })
+        .collect()
+    }
+
+    /// A button and the list it opens.
+    fn dropdown(
+        &self,
+        list: List,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        items: impl FnOnce() -> Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Dropdown {
+        let open = self.list == Some(list);
+        let view = cx.entity().downgrade();
+        // Built only while it is open: a list is not drawn at every frame for nothing.
+        let items = if open { items() } else { Vec::new() };
+        Dropdown::new(id, label)
+            .open(open)
+            .items(items)
+            .on_toggle(move |_, cx| {
+                view.update(cx, |this, cx| this.toggle_list(list, cx)).ok();
+            })
+    }
+
+    fn toolbar(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let slide = &self.file.deck.slides[self.at];
+        let layout = slide.layout();
+        let at = self.at;
+        let formats = Format::ALL.map(|format| {
+            let why = self.blocked(format, cx);
+            let glyph = match format {
+                Format::Bold => icons::BOLD,
+                Format::Italic => icons::ITALIC,
+                Format::Heading => icons::HEADING,
+                Format::List => icons::LIST,
+                Format::Code => icons::RAW,
+                Format::Link => icons::LINK,
+            };
+            let tip = match why {
+                Some(why) => format!("{} unavailable: {why}", format.name()),
+                None => format.tip().to_string(),
+            };
+            let does = cx
+                .listener(move |this, _: &ClickEvent, window, cx| this.format(format, window, cx));
+            div()
+                .rounded(px(7.))
+                .when(why.is_none() && self.is_on(format, cx), |d| d.bg(p.sel))
+                .child(
+                    Button::icon(
+                        ElementId::Name(format!("format-{}", format.name()).into()),
+                        glyph,
+                        tip,
+                    )
+                    .disabled(why.is_some())
+                    .on_click(does),
+                )
+        });
+        let formats = div()
+            .flex_none()
+            .flex()
+            .gap(px(2.))
+            // The field typed keeps the keys, and its selection, under the press.
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .children(formats);
+        let act = |id: &'static str,
+                   glyph: Icon,
+                   tip: &'static str,
+                   does: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            Button::icon(id, glyph, tip).on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| does(this, window, cx)),
+            )
+        };
+        div()
+            .flex_none()
+            .px(space::LG)
+            .py(px(6.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(p.line)
+            .ui_text()
+            .child(formats)
+            .child(
+                self.dropdown(
+                    List::Image,
+                    "slide-image",
+                    "Image",
+                    || self.image_items(p, cx),
+                    cx,
+                )
+                .leading(icons::IMAGE),
+            )
+            .child(div().flex_none().w(px(1.)).h(px(18.)).mx(px(4.)).bg(p.line))
+            .child(
+                self.dropdown(
+                    List::Layout,
+                    "slide-layout",
+                    layout.name(),
+                    || vec![self.layouts(Some(layout), p, cx, move |l| Op::Layout(at, l))],
+                    cx,
+                )
+                .leading(icons::SLIDE_LAYOUT)
+                .width(px(404.)),
+            )
+            .child(
+                self.dropdown(
+                    List::Theme,
+                    "deck-theme",
+                    self.file.theme().name,
+                    || self.theme_items(p, cx),
+                    cx,
+                )
+                .leading(icons::LOOK),
+            )
+            .child(
+                self.dropdown(
+                    List::Font,
+                    "deck-font",
+                    self.file.face().name,
+                    || self.font_items(p, cx),
+                    cx,
+                )
+                .leading(icons::TEXT_CARD),
+            )
+            .child(div().flex_1())
+            .child(act(
+                "slide-source",
+                icons::SOURCE,
+                "The slide's Markdown and its settings  Ctrl-Shift-U",
+                |this, _, cx| this.toggle_source(cx),
+            ))
+            .child(act(
+                "present-notes",
+                icons::PRESENTER,
+                "Present with the presenter's view  Shift-F5",
+                |this, window, cx| this.present(true, window, cx),
+            ))
+            .child(
+                Button::primary("present", "Present")
+                    .leading(Icon::Play)
+                    .tooltip("Present from this slide  F5")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.present(false, window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn thumbs(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.file.deck.slides.len();
+        let head = div()
+            .flex_none()
+            .h(px(36.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .ui_text()
+            .text_size(px(12.))
+            .text_color(p.mute)
+            .child(match count {
+                1 => "1 slide".to_string(),
+                _ => format!("{count} slides"),
+            })
+            .child(
+                Button::icon(
+                    "add-slide",
+                    Icon::Plus,
+                    "Add a slide after this one  Ctrl-M",
+                )
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    this.show_over(Over::Add(this.at, event.position()), window, cx)
+                })),
+            );
+        div()
+            .flex_none()
+            .w(px(LIST))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(p.line)
+            .bg(p.side)
+            .child(head)
+            .child(
+                uniform_list(
+                    "slides",
+                    count,
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .map(|ix| this.thumb(ix, window, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .track_scroll(&self.thumbs),
+            )
+            .into_any_element()
+    }
+
+    fn thumb(&self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let current = ix == self.at;
+        let (width, height) = self.file.size();
+        let scale = THUMB / width;
+        let slide = slide_draw::slide(
+            &self.file,
+            ix,
+            scale,
+            &self.drawn,
+            &slide_draw::Plain,
+            false,
+            cx,
+        );
+        let of = cx.entity_id();
+        let (acc, line) = (p.acc, p.line);
+        let title = self.file.deck.field(ix, Part::Title);
+        let row = div()
+            .id(("thumb", ix))
+            .w_full()
+            .h(px(height * scale + THUMB_ROOM))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .border_y_2()
+            .border_color(transparent_black())
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_none()
+                    .self_start()
+                    .pt(px(6.))
+                    .text_size(px(11.))
+                    .text_right()
+                    .text_color(if current { acc } else { p.faint })
+                    .child((ix + 1).to_string()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(THUMB))
+                    .h(px(height * scale))
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .child(slide)
+                    // Over the slide: its texts take no click, and its frame is whole.
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(5.))
+                            .map(|d| match current {
+                                true => d.border_2().border_color(acc),
+                                false => d.border_1().border_color(line),
+                            }),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(ix, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.select(ix, cx);
+                    this.show_over(Over::Slide(ix, event.position), window, cx);
+                }),
+            )
+            .on_drag(Dragged { from: ix, of }, |dragged, _, _, cx| {
+                let dragged = dragged.clone();
+                cx.new(|_| dragged)
+            })
+            // A line where it would go: above when it goes up, under when it goes down.
+            .drag_over::<Dragged>(move |style, dragged, _, _| {
+                match dragged.of == of && dragged.from != ix {
+                    true => style.border_color(acc),
+                    false => style,
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
+                if dragged.of == cx.entity_id() && dragged.from != ix {
+                    this.act(Op::Move(dragged.from, ix), cx);
+                }
+            }));
+        kit::list_option(row, format!("Slide {}", ix + 1), title, current)
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The slide edited, its fields typed in place.
+    fn stage(&self, width: f32, height: f32, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let scale = self.file.fit(width, height);
+        let (wide, high) = self.file.size();
+        let dress = Editing {
+            view: self,
+            scale,
+            p: self.file.palette(self.at),
+            cx,
+        };
+        let slide = slide_draw::slide(&self.file, self.at, scale, &self.drawn, &dress, true, cx);
+        let (width, height) = (wide * scale, high * scale);
+        let preview = self.preview.as_ref().map(|(stage, _)| {
+            let now = cx.background_executor().now();
+            div().absolute().inset_0().occlude().child(stage.draw(
+                &self.file,
+                width,
+                height,
+                &self.drawn,
+                now,
+                cx,
+            ))
+        });
+        div()
+            .id("slide-stage")
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.line)
+            .child(slide)
+            .children(preview)
+            // An image let go on the slide.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.put_file(paths.paths().first(), cx)
+            }))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn notes(&self, width: f32, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let typing = self
+            .typing
+            .as_ref()
+            .filter(|typing| typing.part == Part::Notes);
+        let text = self.file.deck.field(self.at, Part::Notes);
+        let content = match typing {
+            Some(typing) => div()
+                .key_context("SlideField")
+                .child(typing.field.clone())
+                .into_any_element(),
+            None if text.is_empty() => div()
+                .text_color(p.faint)
+                .child("What to say on this slide…")
+                .into_any_element(),
+            None => div().child(text).into_any_element(),
+        };
+        div()
+            .w(px(width))
+            .pt(px(14.))
+            .pb(px(26.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .ui_text()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .text_color(p.mute)
+                    .child("Speaker notes")
+                    .child("Shown in the presenter's view, never on the slide"),
+            )
+            .child(
+                div()
+                    .id("slide-notes")
+                    .min_h(px(84.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(if typing.is_some() { p.acc } else { p.line })
+                    .cursor(CursorStyle::IBeam)
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(p.text)
+                    .child(content)
+                    .when(typing.is_none(), |d| {
+                        d.on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            let caret = Caret::At(event.position());
+                            this.start_typing(Part::Notes, caret, window, cx)
+                        }))
+                    })
+                    .test_support(),
+            )
+            .into_any_element()
+    }
+
+    /// The source panel: the slide's settings as controls, and its Markdown; or the whole file.
+    fn panel(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let whole = self.source.as_ref().is_some_and(|source| source.whole);
+        let deck = &self.file.deck;
+        let text = match whole {
+            true => deck.text.clone(),
+            false => deck.content(self.at),
+        };
+        let field = self.source.as_mut().map(|source| match &mut source.field {
+            Some((field, was)) => {
+                if *was != text {
+                    let given = text.clone();
+                    field.update(cx, |field, cx| field.set_value(given, window, cx));
+                    *was = text;
+                }
+                field.clone()
+            }
+            none => {
+                let field = reader::read_only("md", &text, p.side, window, cx);
+                *none = Some((field.clone(), text));
+                field
+            }
+        });
+        let deck = &self.file.deck;
+        let slide = &deck.slides[self.at];
+        let (at, count) = (self.at, deck.slides.len());
+        let config = cx.global::<Config>();
+        let editor = div()
+            .flex_1()
+            .min_h(px(120.))
+            .px(px(12.))
+            .py(px(8.))
+            .font_family(config.code_font.clone())
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .children(field.map(|field| Editor::new(&field)));
+        let head = div()
+            .flex_none()
+            .h(px(40.))
+            .pl(px(12.))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(p.line)
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(p.mute)
+                    .child(match whole {
+                        true => "Whole file, as stored".to_string(),
+                        false => format!("Slide {} of {count}", at + 1),
+                    }),
+            )
+            .child(
+                Button::quiet(
+                    "source-whole",
+                    match whole {
+                        true => format!("Slide {}", at + 1),
+                        false => "Whole file".to_string(),
+                    },
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(source) = &mut this.source {
+                        source.whole = !source.whole;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::icon("source-close", Icon::Close, "Close  Ctrl-Shift-U")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_source(cx))),
+            );
+        let panel = div()
+            .flex_none()
+            .w(px(PANEL))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(p.line)
+            .bg(p.side)
+            .ui_text()
+            .text_color(p.text)
+            .child(head);
+        if whole {
+            return panel.child(editor).into_any_element();
+        }
+        let row = |label: &'static str, control: AnyElement| {
+            div()
+                .min_h(px(34.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(124.))
+                        .text_size(px(12.))
+                        .text_color(p.mute)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .child(control),
+                )
+        };
+        let settings = &deck.settings;
+        let paginate = settings.look.paginate.shows();
+        let summary = format!(
+            "{} · {} · {} · {}",
+            self.file.theme().name,
+            self.file.face().name,
+            if paginate {
+                "page numbers"
+            } else {
+                "no page numbers"
+            },
+            said(&settings.look.transition)
+        );
+        let open = self.deck_open;
+        let deck_rows = open.then(|| {
+            let toggled = if paginate { "false" } else { "true" };
+            let numbers =
+                Button::secondary("deck-paginate", if paginate { "Shown" } else { "Hidden" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.act(Op::Set("paginate", Some(toggled.into())), cx)
+                    }));
+            let focused = self.footer.read(cx).focus_handle(cx).is_focused(window);
+            let frame = div()
+                .id("deck-footer")
+                .w_full()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .bg(p.field)
+                .flex()
+                .items_center();
+            let frame = kit::text_input(frame, &self.footer, "Footer", window, cx);
+            let footer = focus_frame("deck-footer", frame, focused, window, cx)
+                .child(Input::new(&self.footer));
+            div()
+                .px(px(12.))
+                .pb(px(10.))
+                .child(row(
+                    "Theme",
+                    self.dropdown(
+                        List::PanelTheme,
+                        "panel-theme",
+                        self.file.theme().name,
+                        || self.theme_items(p, cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+                .child(row(
+                    "Font",
+                    self.dropdown(
+                        List::PanelFont,
+                        "panel-font",
+                        self.file.face().name,
+                        || self.font_items(p, cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+                .child(row("Page numbers", numbers.into_any_element()))
+                .child(row("Footer", footer.into_any_element()))
+                .child(row(
+                    "Transition",
+                    self.dropdown(
+                        List::DeckTransition,
+                        "deck-transition",
+                        said(&settings.look.transition),
+                        || self.transition_items(true, p, cx),
+                        cx,
+                    )
+                    .width(px(300.))
+                    .into_any_element(),
+                ))
+        });
+        let deck_box = div()
+            .flex_none()
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .id("deck-settings")
+                    .px(px(12.))
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .role(Role::Button)
+                    .aria_label("Deck")
+                    .aria_expanded(open)
+                    .child(if open { "▾" } else { "▸" })
+                    .child(div().flex_none().medium().child("Deck"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(p.faint)
+                            .child(summary),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.deck_open = !this.deck_open;
+                        cx.notify();
+                    }))
+                    .test_support(),
+            )
+            .children(deck_rows);
+
+        let layout = slide.layout();
+        let image = slide.media.first().map_or("None".to_string(), |media| {
+            crate::document::decode(&media.url)
+        });
+        let number = match (slide.own("paginate"), slide.look.paginate) {
+            (None, now) => match now.shows() {
+                true => "As the deck: shown",
+                false => "As the deck: hidden",
+            },
+            (Some(_), Paginate::Shown | Paginate::Hold) => "Shown",
+            (Some(_), _) => "Hidden",
+        };
+        let transition = match at + 1 < count {
+            false => div()
+                .text_size(px(12.))
+                .text_color(p.faint)
+                .child("None: the last slide")
+                .into_any_element(),
+            true => {
+                let now = said(&slide.look.transition);
+                let label = match slide.own("transition") {
+                    Some(_) => now,
+                    None => format!("As the deck: {now}"),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        self.dropdown(
+                            List::Transition,
+                            "slide-transition",
+                            label,
+                            || self.transition_items(false, p, cx),
+                            cx,
+                        )
+                        .width(px(300.)),
+                    )
+                    .child(
+                        Button::icon("play-transition", Icon::Play, "Play it on the slide")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.play(cx))),
+                    )
+                    .into_any_element()
+            }
+        };
+        let slide_box = div()
+            .flex_none()
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(p.line)
+            .child(row(
+                "Layout",
+                self.dropdown(
+                    List::PanelLayout,
+                    "panel-layout",
+                    layout.name(),
+                    || vec![self.layouts(Some(layout), p, cx, move |l| Op::Layout(at, l))],
+                    cx,
+                )
+                .width(px(404.))
+                .into_any_element(),
+            ))
+            .when(layout.shows_image(), |d| {
+                d.child(row(
+                    "Image",
+                    self.dropdown(
+                        List::PanelImage,
+                        "panel-image",
+                        image,
+                        || self.image_items(p, cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+            })
+            .child(row(
+                "Page number",
+                self.dropdown(
+                    List::Paginate,
+                    "slide-paginate",
+                    number,
+                    || self.paginate_items(p, cx),
+                    cx,
+                )
+                .into_any_element(),
+            ))
+            .child(row("Transition to next", transition));
+        panel
+            .child(deck_box)
+            .child(slide_box)
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .flex()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(p.faint)
+                    .child("MARKDOWN")
+                    .child("read only"),
+            )
+            .child(editor)
+            .into_any_element()
+    }
+
+    /// The menu opened under the pointer, over the window.
+    fn overlay(&self, p: &Palette, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let over = self.over?;
+        let (at, width, items) = match over {
+            Over::Add(ix, at) => {
+                let title = format!("New slide after {}: its layout", ix + 1);
+                let layouts = self.layouts(None, p, cx, move |layout| Op::Add(ix, layout));
+                (at, 404., vec![caption(title, p), layouts])
+            }
+            Over::SlideLayout(ix, at) => {
+                let title = format!("Layout of slide {}", ix + 1);
+                let now = self.file.deck.slides.get(ix)?.layout();
+                let layouts = self.layouts(Some(now), p, cx, move |layout| Op::Layout(ix, layout));
+                (at, 404., vec![caption(title, p), layouts])
+            }
+            Over::Image(at) => (at, 300., self.image_items(p, cx)),
+            Over::Link(at) => {
+                let frame = div()
+                    .id("link-address")
+                    .flex_1()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(p.field)
+                    .border_1()
+                    .border_color(p.focus_line)
+                    .flex()
+                    .items_center();
+                let field = kit::text_input(frame, &self.link, "Address", window, cx)
+                    .child(Input::new(&self.link));
+                let put = Button::primary("put-link", "Link").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.put_link(window, cx)),
+                );
+                let row = div()
+                    .p(px(4.))
+                    .flex()
+                    .gap(px(6.))
+                    .child(field)
+                    .child(put)
+                    .into_any_element();
+                (at, 360., vec![row])
+            }
+            Over::Slide(ix, at) => {
+                let count = self.file.deck.slides.len();
+                let item =
+                    |id: &'static str, label: &'static str, glyph: Icon, key: &'static str| {
+                        let item = MenuItem::new(id, label).leading(glyph);
+                        match key {
+                            "" => item,
+                            key => item.note(key),
+                        }
+                    };
+                let layout = Self::run(cx, move |this, window, cx| {
+                    this.show_over(Over::SlideLayout(ix, at), window, cx)
+                });
+                let add = Self::run(cx, move |this, window, cx| {
+                    this.show_over(Over::Add(ix, at), window, cx)
+                });
+                let up = item("move-up", "Move up", Icon::ChevronUp, "Alt-↑");
+                let up = match ix > 0 {
+                    true => {
+                        up.on_click(Self::run(cx, move |this, _, cx| this.shift(ix, false, cx)))
+                    }
+                    false => up,
+                };
+                let down = item("move-down", "Move down", Icon::Chevron, "Alt-↓");
+                let down = match ix + 1 < count {
+                    true => {
+                        down.on_click(Self::run(cx, move |this, _, cx| this.shift(ix, true, cx)))
+                    }
+                    false => down,
+                };
+                let delete = item("delete-slide", "Delete", Icon::Trash, "Delete");
+                let delete = match count > 1 {
+                    true => delete
+                        .danger()
+                        .on_click(Self::run(cx, move |this, _, cx| this.delete(ix, cx))),
+                    false => delete,
+                };
+                let items = vec![
+                    item("duplicate-slide", "Duplicate", icons::DUPLICATE, "Ctrl-D")
+                        .on_click(Self::does(cx, Op::Duplicate(ix)))
+                        .into_any_element(),
+                    item("change-layout", "Change layout…", icons::SLIDE_LAYOUT, "")
+                        .on_click(layout)
+                        .into_any_element(),
+                    item("slide-after", "New slide after", Icon::Plus, "Ctrl-M")
+                        .on_click(add)
+                        .into_any_element(),
+                    rule(p),
+                    up.into_any_element(),
+                    down.into_any_element(),
+                    rule(p),
+                    delete.into_any_element(),
+                ];
+                (at, 220., items)
+            }
+        };
+        let viewport = window.viewport_size();
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                window.prevent_default();
+                this.close_over(window, cx)
+            };
+        let backdrop = anchored().position(point(px(0.), px(0.))).child(
+            div()
+                .id("slides-backdrop")
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close)),
+        );
+        let panel = div()
+            .id("slides-menu")
+            .role(Role::Menu)
+            .occlude()
+            .w(px(width))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line2)
+            .shadow(vec![BoxShadow {
+                color: p.shadow.opacity(0.5),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(32.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .ui_text()
+            .text_color(p.text)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_over(window, cx);
+                }
+            }))
+            .children(items)
+            .test_support();
+        Some(
+            deferred(
+                div()
+                    .child(backdrop)
+                    .child(anchored().position(at).snap_to_window().child(panel)),
+            )
+            .priority(layer::LIST)
+            .into_any_element(),
+        )
+    }
+}
+
+/// A file's path as an address in a slide: what would end it, or start its anchor, escaped.
+fn address(file: &str) -> String {
+    file.replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+}
+
+/// A transition as it is said.
+fn said(transition: &Transition) -> String {
+    let name = match transition.name.as_str() {
+        "none" | "" => return "None".to_string(),
+        "fade" => "Fade",
+        "slide" => "Slide",
+        other => other,
+    };
+    format!("{name}, {} s", transition.seconds)
+}
+
+/// A line of a list that says something, and is not chosen.
+fn caption(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
+    div()
+        .px(px(9.))
+        .py(px(5.))
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(p.faint)
+        .child(text.into())
+        .into_any_element()
+}
+
+fn rule(p: &Palette) -> AnyElement {
+    div()
+        .h(px(1.))
+        .mx(px(2.))
+        .my(px(4.))
+        .bg(p.line)
+        .into_any_element()
+}
+
+/// A choice of a list: what it looks like, its name, a line about it, and a mark when it is the one.
+fn choice(
+    name: &'static str,
+    lead: Option<AnyElement>,
+    hint: impl Into<SharedString>,
+    chosen: bool,
+    p: &Palette,
+    pick: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let hint = hint.into();
+    let row = div()
+        .id(ElementId::Name(format!("choice-{name}").into()))
+        .px(px(9.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .cursor_pointer()
+        .hover(|d| d.bg(p.hover))
+        .children(lead)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_color(p.text).child(name))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(p.faint)
+                        .child(hint.clone()),
+                ),
+        )
+        .children(chosen.then(|| icon(Icon::Check).size(px(14.)).text_color(p.acc)))
+        .on_click(move |_, window, cx| pick(window, cx));
+    kit::list_option(row, name, hint, chosen)
+        .test_support()
+        .into_any_element()
+}
+
+/// A theme in small: its background, a line of its text and one of its accent.
+fn swatch(theme: &Theme, p: &Palette) -> AnyElement {
+    let line = |top: f32, width: f32, color: Hsla| {
+        div()
+            .absolute()
+            .left(px(5.))
+            .top(px(top))
+            .w(px(width))
+            .h(px(2.))
+            .rounded(px(1.))
+            .bg(color)
+    };
+    div()
+        .relative()
+        .flex_none()
+        .w(px(34.))
+        .h(px(20.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.line2)
+        .bg(theme.background())
+        .child(line(5., 17., theme.text()))
+        .child(line(11., 11., theme.accent()))
+        .into_any_element()
+}
+
+/// A layout in small, `width` wide.
+fn sketch(layout: Layout, width: f32, p: &Palette) -> AnyElement {
+    let k = width / 108.;
+    let (ink, soft, image) = (p.mute, p.mute.opacity(0.45), p.mute.opacity(0.28));
+    let block = |(x, y, w, h): (f32, f32, f32, f32), color: Hsla| {
+        div()
+            .absolute()
+            .left(px(x * k))
+            .top(px(y * k))
+            .w(px(w * k))
+            .h(px(h * k))
+            .rounded(px(1.5 * k))
+            .bg(color)
+    };
+    let lines = |x: f32, w: f32| [22., 30., 38.].map(|y| block((x, y, w, 3.), soft));
+    let mut blocks = Vec::new();
+    match layout {
+        Layout::Title => {
+            blocks.push(block((14., 22., 60., 7.), ink));
+            blocks.push(block((14., 34., 40., 4.), soft));
+        }
+        Layout::Text => {
+            blocks.push(block((10., 9., 50., 6.), ink));
+            blocks.extend(lines(10., 80.));
+        }
+        Layout::Columns => {
+            blocks.push(block((10., 9., 50., 6.), ink));
+            blocks.extend(lines(10., 38.));
+            blocks.extend(lines(58., 38.));
+        }
+        Layout::ImageText => {
+            blocks.push(block((8., 12., 40., 5.), ink));
+            blocks.extend(lines(8., 40.));
+            blocks.push(block((62., 0., 46., 61.), image));
+        }
+        Layout::Image => {
+            blocks.push(block((0., 0., 108., 61.), image));
+            blocks.push(block((10., 46., 44., 5.), ink));
+        }
+    }
+    div()
+        .relative()
+        .w(px(width))
+        .h(px(61. * k))
+        .rounded(px(4.))
+        .overflow_hidden()
+        .bg(p.card2)
+        .children(blocks)
+        .into_any_element()
+}
+
+/// What the editor puts around the pieces of the slide: a frame that shows where they are typed,
+/// their placeholder while they are empty, and the field itself while it is typed.
+struct Editing<'a, 'b> {
+    view: &'a SlidesView,
+    scale: f32,
+    p: Palette,
+    cx: &'a Context<'b, SlidesView>,
+}
+
+impl Dress for Editing<'_, '_> {
+    fn field(&self, part: Part, drawn: Option<AnyElement>) -> Option<AnyElement> {
+        let (view, cx, p) = (self.view, self.cx, self.p);
+        let layout = view.file.deck.slides[view.at].layout();
+        let typing = view
+            .typing
+            .as_ref()
+            .filter(|typing| typing.part == part && typing.slide == view.at);
+        let content = match (typing, drawn) {
+            (Some(typing), _) => slide_draw::styled(part, layout, &view.file, self.scale, cx)
+                .key_context("SlideField")
+                .child(typing.field.clone())
+                .into_any_element(),
+            (None, Some(drawn)) => drawn,
+            (None, None) => slide_draw::styled(part, layout, &view.file, self.scale, cx)
+                .text_color(p.mute.opacity(0.7))
+                .child(match (part, layout) {
+                    (Part::Title, Layout::Image) => "Caption (optional)",
+                    (Part::Title, _) => "Title",
+                    (Part::Body, Layout::Title) => "A line under it",
+                    (Part::Body, Layout::Columns) => "Left column",
+                    (Part::Body, Layout::ImageText) => "Text beside the picture",
+                    (Part::Right, _) => "Right column",
+                    _ => "Text, a list, code…",
+                })
+                .into_any_element(),
+        };
+        let group = SharedString::from(format!("slide-field-{part:?}"));
+        let around = px(-6. * self.scale);
+        let ring = div()
+            .absolute()
+            .top(around)
+            .bottom(around)
+            .left(around)
+            .right(around)
+            .rounded(px(8. * self.scale))
+            .border_2()
+            .map(|d| match typing.is_some() {
+                true => d.border_color(p.acc.opacity(0.55)),
+                false => d
+                    .border_color(transparent_black())
+                    .group_hover(group.clone(), |s| s.border_color(p.line)),
+            });
+        Some(
+            div()
+                .id(ElementId::Name(group.clone()))
+                .group(group)
+                .relative()
+                .w_full()
+                .when(part != Part::Title && layout != Layout::Title, |d| {
+                    d.min_h(px(120. * self.scale))
+                })
+                .cursor(CursorStyle::IBeam)
+                .child(content)
+                .child(ring)
+                .when(typing.is_none(), |d| {
+                    d.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        // The picture under it is not asked for.
+                        cx.stop_propagation();
+                        let link = this.clicked_link.take();
+                        match link.filter(|_| event.modifiers().secondary()) {
+                            Some(link) => this.follow(&link, window, cx),
+                            None => {
+                                let caret = Caret::At(event.position());
+                                this.start_typing(part, caret, window, cx)
+                            }
+                        }
+                    }))
+                })
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    fn image(&self, drawn: Option<AnyElement>) -> Option<AnyElement> {
+        let p = self.p;
+        let empty = drawn.is_none();
+        let content = drawn.unwrap_or_else(|| {
+            div()
+                .absolute()
+                .inset(px(24. * self.scale))
+                .rounded(px(14. * self.scale))
+                .border_2()
+                .border_dashed()
+                .border_color(p.line)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(24. * self.scale))
+                .line_height(px(34. * self.scale))
+                .text_color(p.mute)
+                .child("Click to choose a picture")
+                .into_any_element()
+        });
+        let opens = self.cx.listener(|this, event: &ClickEvent, window, cx| {
+            if !this.refuses(cx) {
+                this.show_over(Over::Image(event.position()), window, cx)
+            }
+        });
+        Some(
+            div()
+                .id("slide-picture")
+                .map(|d| match empty {
+                    true => d.relative().size_full(),
+                    false => d.absolute().inset_0(),
+                })
+                .child(content)
+                // The slide's own image: under its text, which is clicked to be typed.
+                .on_click(opens)
+                .test_support()
+                .into_any_element(),
+        )
+    }
+}
+
+impl Host for SlidesView {
+    fn link_clicked(&mut self, link: String) {
+        self.clicked_link = Some(link);
+    }
+
+    fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        SlidesView::follow(self, link, window, cx);
+    }
+
+    fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.clicked_link = None;
+        self.drawn.toggle(key);
+        cx.notify();
+    }
+
+    fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.say(what.to_string(), cx);
+    }
+}
+
+impl Render for SlidesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Unless something else took them: the tree, the footer's field.
+        if std::mem::take(&mut self.refocus) && window.focused(cx).is_none() {
+            window.focus(&self.page.clone(), cx);
+        }
+        // The footer changed by another program, or undone.
+        let footer = self.file.deck.settings.look.footer.clone();
+        let field = self.footer.read(cx);
+        let shown = field.focus_handle(cx).is_focused(window) || *field.value() == *footer;
+        if !shown {
+            self.footer
+                .update(cx, |field, cx| field.set_value(footer, window, cx));
+        }
+        let now = cx.background_executor().now();
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|(stage, _)| stage.is_running(now))
+        {
+            window.request_animation_frame();
+        }
+        let p = palette(cx);
+        let (width, height) = (f32::from(self.room.width), f32::from(self.room.height));
+        let width = (width - 56.).clamp(160., WIDEST);
+        let height = (height - NOTES).max(120.);
+        let scale = self.file.fit(width, height);
+        let drawn_width = self.file.size().0 * scale;
+        let toolbar = self.toolbar(&p, cx);
+        let thumbs = self.thumbs(&p, cx);
+        let stage = self.stage(width, height, &p, cx);
+        let notes = self.notes(drawn_width, &p, cx);
+        let panel = match self.source {
+            Some(_) => Some(self.panel(&p, window, cx)),
+            None => None,
+        };
+        let overlay = self.overlay(&p, window, cx);
+        let view = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                view.update(cx, |this, cx| {
+                    if this.room != bounds.size {
+                        this.room = bounds.size;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .id("slide-editor")
+            .size_full()
+            .flex()
+            .bg(p.bg)
+            .child(thumbs)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(
+                        div().flex_1().min_h_0().relative().child(measure).child(
+                            div()
+                                .id("slide-center")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .pt(px(22.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .child(stage)
+                                .child(notes),
+                        ),
+                    ),
+            )
+            .children(panel)
+            .children(overlay)
+    }
+}

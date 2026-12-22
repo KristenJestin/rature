@@ -44,6 +44,15 @@ pub const LAYOUT: Icon = Icon::Lucide("panel-left");
 pub const READING: Icon = Icon::Lucide("book-open");
 pub const CANVAS: Icon = Icon::Lucide("workflow");
 pub const RESET: Icon = Icon::Lucide("rotate-ccw");
+/// The slide editor's bar, and a new deck.
+pub const BOLD: Icon = Icon::Lucide("bold");
+pub const ITALIC: Icon = Icon::Lucide("italic");
+pub const HEADING: Icon = Icon::Lucide("heading");
+pub const LIST: Icon = Icon::Lucide("list");
+pub const SLIDE_LAYOUT: Icon = Icon::Lucide("layout-template");
+pub const SOURCE: Icon = Icon::Lucide("file-text");
+pub const PRESENTER: Icon = Icon::Lucide("monitor");
+pub const NEW_DECK: Icon = Icon::Lucide("presentation");
 /// After a link that leaves Rature: the kit's arrow out of a box.
 pub const EXTERNAL: Icon = Icon::OpenInEditor;
 
@@ -84,7 +93,15 @@ gpui_kit::assets::icon_assets!(
         PanelLeft,
         BookOpen,
         Workflow,
-        RotateCcw
+        RotateCcw,
+        Bold,
+        Italic,
+        Heading,
+        List,
+        LayoutTemplate,
+        FileText,
+        Monitor,
+        Presentation
     ]
 );
 
@@ -149,6 +166,14 @@ mod tests {
             READING,
             CANVAS,
             RESET,
+            BOLD,
+            ITALIC,
+            HEADING,
+            LIST,
+            SLIDE_LAYOUT,
+            SOURCE,
+            PRESENTER,
+            NEW_DECK,
         ] {
             assert!(Assets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
         }

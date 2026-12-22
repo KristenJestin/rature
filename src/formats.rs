@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::canvas_view::CanvasFile;
 use crate::delimited::{self, Sheet};
 use crate::document::{self, Document, ImageFile};
-use crate::{fsio, icons, nesting};
+use crate::slide_draw::DeckFile;
+use crate::{fsio, icons, nesting, slides};
 use gpui_design_system::Icon;
 
 /// Larger than this, a file is not read: Rature is for reading, not for logs.
@@ -30,6 +31,8 @@ pub enum Content {
     Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
+    /// A Markdown file whose front matter says it is a deck, shown as slides.
+    Slides(Arc<DeckFile>),
     /// A file's text as it is written, read only, coloured as `lang`: its raw view. Shared, so
     /// that the same text read again is known without being compared.
     Raw {
@@ -112,6 +115,7 @@ pub fn has_raw_view(path: &Path, content: &Content) -> bool {
                 | Content::Data(_)
                 | Content::Table(_)
                 | Content::Canvas(_)
+                | Content::Slides(_)
                 // An image with a raw language is an SVG.
                 | Content::Image(_)
                 | Content::Raw { .. }
@@ -262,6 +266,10 @@ fn load_in(
             lang,
             text: text.into(),
         },
+        // A deck is read as slides on the page the reader shows; embedded or on a card, as a note.
+        (None, true) if is_markdown(path) && slides::is_deck(&text) => {
+            Content::Slides(Arc::new(DeckFile::read(text, path.parent(), shown, None)))
+        }
         (None, true) if is_markdown(path) => {
             Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
         }

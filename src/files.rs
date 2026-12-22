@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::formats::is_markdown;
-use crate::{fsio, trash};
+use crate::{fsio, slides, trash};
 
 /// What a new canvas holds: JSON Canvas 1.0 with nothing on it.
 pub const EMPTY_CANVAS: &str = "{\"nodes\":[],\"edges\":[]}\n";
@@ -22,6 +22,8 @@ const NAME_MAX: usize = 255;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Note,
+    /// A Markdown file shown as slides ([`crate::slides`]).
+    Deck,
     Canvas,
     Folder,
 }
@@ -31,6 +33,7 @@ impl Kind {
     pub fn noun(self) -> &'static str {
         match self {
             Kind::Note => "note",
+            Kind::Deck => "presentation",
             Kind::Canvas => "canvas",
             Kind::Folder => "folder",
         }
@@ -50,11 +53,11 @@ pub fn check_name(typed: &str) -> Result<&str, &'static str> {
     }
 }
 
-/// The file's name a new `kind` called `name` gets: a note's ends in `.md` and a canvas's in
-/// `.canvas`, added when the name does not.
+/// The file's name a new `kind` called `name` gets: a note's and a deck's end in `.md`, a canvas's
+/// in `.canvas`, added when the name does not.
 pub fn file_name(kind: Kind, name: &str) -> String {
     match kind {
-        Kind::Note if !is_markdown(Path::new(name)) => format!("{name}.md"),
+        Kind::Note | Kind::Deck if !is_markdown(Path::new(name)) => format!("{name}.md"),
         Kind::Canvas if Path::new(name).extension().is_none_or(|e| e != "canvas") => {
             format!("{name}.canvas")
         }
@@ -100,6 +103,7 @@ pub fn create(root: &Path, folder: &Path, kind: Kind, name: &str) -> io::Result<
     let opened = inside(root, folder)?;
     match kind {
         Kind::Note => fsio::create_in(&opened, name, b"")?,
+        Kind::Deck => fsio::create_in(&opened, name, slides::blank().as_bytes())?,
         // Made where nothing is, it is no canvas another write could be writing: no lock.
         Kind::Canvas => fsio::create_in(&opened, name, EMPTY_CANVAS.as_bytes())?,
         Kind::Folder => fsio::create_dir_in(&opened, name)?,
@@ -262,6 +266,7 @@ mod tests {
         assert_eq!(file_name(Kind::Note, "plan.md"), "plan.md");
         assert_eq!(file_name(Kind::Note, "plan.markdown"), "plan.markdown");
         assert_eq!(file_name(Kind::Note, "v1.2"), "v1.2.md");
+        assert_eq!(file_name(Kind::Deck, "talk"), "talk.md");
         assert_eq!(file_name(Kind::Canvas, "board"), "board.canvas");
         assert_eq!(file_name(Kind::Canvas, "board.canvas"), "board.canvas");
         assert_eq!(file_name(Kind::Folder, "specs.md"), "specs.md");
@@ -303,6 +308,8 @@ mod tests {
                 .problems()
                 .is_empty()
         );
+        let deck = create(&root.0, &root.0, Kind::Deck, "talk.md").unwrap();
+        assert!(slides::is_deck(&fs::read_to_string(&deck).unwrap()));
         let folder = create(&root.0, &root.0, Kind::Folder, "specs").unwrap();
         assert!(folder.is_dir());
         let inner = create(&root.0, &folder, Kind::Note, "a.md").unwrap();

@@ -54,8 +54,9 @@ actions!(
 );
 
 /// What the "+" button and a right click on a folder make, in that order.
-const NEW: [(&str, &str, Icon, Kind); 3] = [
+const NEW: [(&str, &str, Icon, Kind); 4] = [
     ("new-note", "New note", icons::NEW_NOTE, Kind::Note),
+    ("new-deck", "New presentation", icons::NEW_DECK, Kind::Deck),
     ("new-canvas", "New canvas", icons::NEW_CANVAS, Kind::Canvas),
     ("new-folder", "New folder", icons::NEW_FOLDER, Kind::Folder),
 ];
@@ -1423,6 +1424,7 @@ impl Tree {
         let p = palette(cx);
         let glyph = match kind {
             Kind::Note => Icon::Text,
+            Kind::Deck => icons::NEW_DECK,
             Kind::Canvas => icons::NEW_CANVAS,
             Kind::Folder => Icon::Folder,
         };
@@ -2400,7 +2402,7 @@ mod tests {
         assert_eq!(entries, ["Rename", "Delete"]);
         let (name, entries) = menu(Some(entry("docs", true)));
         assert_eq!(name, "docs actions");
-        let new = ["New note", "New canvas", "New folder"];
+        let new = ["New note", "New presentation", "New canvas", "New folder"];
         assert_eq!(entries, [&new[..], &["Rename", "Delete"]].concat());
         assert_eq!(menu(None).1, new);
         std::fs::remove_dir_all(root).unwrap();
