@@ -9,7 +9,8 @@
 //! keeps what was read by path, and reads and checks a file again when the watch on its folder
 //! says it changed.
 
-use std::io::{self, Cursor, ErrorKind, Read as _};
+use std::ffi::OsStr;
+use std::io::{self, Cursor, ErrorKind};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use crate::animation;
 use crate::document::{Document, Heading};
 use crate::formats::{self, Content, Loaded};
 use crate::fsio;
+use crate::image_kind;
 use crate::nesting;
 use crate::wikilink::Bounds;
 
@@ -129,67 +131,79 @@ fn read_held(path: &Path, ink: &str, shown: Option<&Path>) -> Preview {
 /// ([`animation::MOST_PIXELS`]).
 pub const MOST_PIXELS: u32 = 8192;
 
-/// How much of a png or a jpeg is read for its size: its header and the metadata before it. The
-/// jpeg decoder would otherwise read the whole file.
-const HEADER: u64 = 1024 * 1024;
-
 fn invalid(error: String) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
 }
 
-/// The size of the image at `path`, decided by its content as [`checked`] decides it, never by
-/// its name, without decoding it: a regular file of at most [`formats::LARGEST`] bytes, opened
-/// without waiting; a png, a jpeg... read from its header and turned as its EXIF orientation
-/// turns it, refused past [`MOST_PIXELS`] a side ([`raster_size`]); anything else read whole as
-/// an SVG, from its `width`, `height` and `viewBox`, parsed but never drawn ([`svg_size`]). A
-/// gif or a webp is read whole, and refused past the bounds of an animation
-/// ([`animation::check`]): its frames counted from its blocks, never decoded, as [`checked`]
-/// decodes them. Reads and parses: call it off the main thread.
-pub fn picture(path: &Path) -> io::Result<Picture> {
-    let file = fsio::open_regular(path)?;
-    let too_large = || invalid("it is too large".into());
-    if file.metadata()?.len() > formats::LARGEST {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    (&file).take(HEADER).read_to_end(&mut bytes)?;
-    // The rest of it, read as `checked` reads it: it may have grown since its size was looked at.
-    let whole = |bytes: &mut Vec<u8>| -> io::Result<()> {
-        let more = formats::LARGEST + 1 - bytes.len() as u64;
-        (&file).take(more).read_to_end(bytes)?;
-        if bytes.len() as u64 > formats::LARGEST {
-            return Err(too_large());
-        }
-        Ok(())
+/// Why the file at `path`, whose bytes are no known image, is not drawn, with the extension its
+/// name claims. Only a plain one: a file's name may hold anything.
+fn not_an_image(path: &Path) -> io::Error {
+    let plain = |extension: &&str| {
+        extension.len() <= 16 && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
     };
-    if let Ok(known) = image::guess_format(&bytes) {
-        raster(known)
-            .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
-        let (width, height) = raster_size(&bytes)?;
-        if matches!(known, image::ImageFormat::Gif | image::ImageFormat::WebP) {
-            whole(&mut bytes)?;
-            animation::check(&bytes, (width, height))?;
-        }
-        return Ok(Picture {
-            width: width as f32,
-            height: height as f32,
-            svg: false,
-        });
-    }
-    // What GPUI would try as an SVG, read whole.
-    whole(&mut bytes)?;
-    let (width, height) = svg_size(&bytes)?;
-    Ok(Picture {
-        width,
-        height,
-        svg: true,
+    let claimed = path.extension().and_then(OsStr::to_str).filter(plain);
+    invalid(match claimed {
+        Some(extension) => format!("it is not an image, its name ending in .{extension}"),
+        None => "it is not an image".into(),
     })
+}
+
+/// The bytes of the image at `path`, its kind and its size, decided by its content, never by its
+/// name, without decoding it: a regular file of at most [`formats::LARGEST`] bytes, opened
+/// without waiting; a png, a jpeg... that is not cut short ([`image_kind::cut_short`]), its size
+/// read from its header and turned as its EXIF orientation turns it, refused past
+/// [`MOST_PIXELS`] a side ([`raster_size`]); anything else read as an SVG, from its `width`,
+/// `height` and `viewBox`, parsed but never drawn ([`svg_size`]). What is no image is said to be
+/// none, rather than an SVG that does not parse. Reads and parses: call it off the main thread.
+fn examined(path: &Path) -> io::Result<(Vec<u8>, ImageFormat, Picture)> {
+    let bytes = fsio::read_regular(path, formats::LARGEST)?;
+    if bytes.is_empty() {
+        return Err(invalid("it is empty".into()));
+    }
+    let Ok(known) = image::guess_format(&bytes) else {
+        // What GPUI would try as an SVG.
+        let (width, height) = match svg_size(&bytes) {
+            Err(_) if !bytes.starts_with(GZIP) && !image_kind::is_svg(&bytes) => {
+                return Err(not_an_image(path));
+            }
+            size => size?,
+        };
+        let picture = Picture {
+            width,
+            height,
+            svg: true,
+        };
+        return Ok((bytes, ImageFormat::Svg, picture));
+    };
+    let format = raster(known)
+        .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
+    if let Some(kind) = image_kind::cut_short(&bytes) {
+        return Err(invalid(format!("it is a damaged {kind}, its end missing")));
+    }
+    let (width, height) = raster_size(&bytes)?;
+    let picture = Picture {
+        width: width as f32,
+        height: height as f32,
+        svg: false,
+    };
+    Ok((bytes, format, picture))
+}
+
+/// The size of the image at `path`, refused as [`checked`] refuses it ([`examined`]), without
+/// decoding it: a gif or a webp past the bounds of an animation is refused by its frames counted
+/// from its blocks ([`animation::check`]), which [`checked`] decodes. Reads and parses: call it
+/// off the main thread.
+pub fn picture(path: &Path) -> io::Result<Picture> {
+    let (bytes, _, picture) = examined(path)?;
+    animation::check(&bytes, (picture.width as u32, picture.height as u32))?;
+    Ok(picture)
 }
 
 /// The image at `path`, read once and checked as GPUI will draw it, by its content and never by
 /// its name, with its size: a regular file of at most [`formats::LARGEST`] bytes, opened without
 /// waiting; a png, a jpeg... of at most [`MOST_PIXELS`] a side ([`raster_size`]), or else an SVG
-/// that names no file and is not compressed ([`svg_size`]). GPUI is given these bytes, never the
+/// that names no file and is not compressed ([`svg_size`]), either looked at by [`examined`],
+/// which says what is wrong with what is neither. GPUI is given these bytes, never the
 /// path: it would read the file again when it first draws it, whatever it has become by then (a
 /// pipe, `/dev/zero`). A page's images and a canvas's are checked here alike, an animated gif or
 /// webp decoded too, and refused past its bounds ([`animation::frames`]): GPUI, given a gif's
@@ -197,33 +211,8 @@ pub fn picture(path: &Path) -> io::Result<Picture> {
 /// animated gif or webp, which GPUI is given to play instead: none for any other image. Reads,
 /// parses and decodes: call it off the main thread.
 pub fn checked(path: &Path) -> io::Result<(Image, Picture, Option<Arc<RenderImage>>)> {
-    let bytes = fsio::read_regular(path, formats::LARGEST)?;
-    let mut frames = None;
-    let (format, picture) = match image::guess_format(&bytes) {
-        Ok(known) => {
-            let format = raster(known)
-                .ok_or_else(|| invalid(format!("{known:?} is not a kind of image drawn here")))?;
-            // GPUI decodes it whole, four bytes a pixel.
-            let (width, height) = raster_size(&bytes)?;
-            frames = animation::frames(&bytes)?;
-            let picture = Picture {
-                width: width as f32,
-                height: height as f32,
-                svg: false,
-            };
-            (format, picture)
-        }
-        // What GPUI would try as an SVG.
-        Err(_) => {
-            let (width, height) = svg_size(&bytes)?;
-            let picture = Picture {
-                width,
-                height,
-                svg: true,
-            };
-            (ImageFormat::Svg, picture)
-        }
-    };
+    let (bytes, format, picture) = examined(path)?;
+    let frames = animation::frames(&bytes)?;
     Ok((Image::from_bytes(format, bytes), picture, frames))
 }
 
@@ -339,8 +328,8 @@ pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
             image
         }
     });
-    let tree =
-        usvg::Tree::from_data(bytes, &options).map_err(|error| invalid(error.to_string()))?;
+    let tree = usvg::Tree::from_data(bytes, &options)
+        .map_err(|error| invalid(format!("it is a broken SVG ({error})")))?;
     if deep.load(Ordering::Relaxed) {
         return Err(refused());
     }
@@ -804,6 +793,86 @@ mod tests {
         assert!(why.contains("names an image outside itself"), "{why}");
         // Each said as a page says it.
         assert!(why.starts_with("It cannot be drawn: "), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a card says of a file `name` holding `bytes`, which `rature canvas` refuses alike.
+    fn said_of(folder: &Path, name: &str, bytes: &[u8]) -> String {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let why = unread(&path);
+        let refused = picture(&path).unwrap_err();
+        assert_eq!(why, format!("It cannot be drawn: {refused}."), "{name}");
+        why
+    }
+
+    #[test]
+    fn a_cards_empty_image_is_said_to_be_empty() {
+        let root = folder("empty");
+        for name in ["a.gif", "a.png", "a.svg"] {
+            let why = said_of(&root, name, b"");
+            assert_eq!(why, "It cannot be drawn: it is empty.", "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_file_that_is_no_image_is_said_to_be_none() {
+        let root = folder("no-image");
+        let files: [(&str, &[u8]); 4] = [
+            ("a.gif", b"# Notes\n"),
+            ("a.svg", b"not a picture"),
+            ("a.png", b"\x00\x01\x02\xff"),
+            ("a.webp", b"<!DOCTYPE html><html><svg></svg></html>"),
+        ];
+        for (name, bytes) in files {
+            let why = said_of(&root, name, bytes);
+            let extension = name.strip_prefix('a').unwrap();
+            assert!(why.contains("it is not an image"), "{name}: {why}");
+            assert!(why.contains(extension), "{name}: {why}");
+            assert!(!why.contains("SVG"), "{name}: {why}");
+        }
+        // An extension that is not plain is not repeated.
+        let odd = not_an_image(Path::new("a.\u{202e}gnp")).to_string();
+        assert_eq!(odd, "it is not an image");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_broken_svg_is_said_to_be_a_broken_svg() {
+        let root = folder("broken-svg");
+        // By what it holds, whatever its name.
+        for name in ["a.svg", "a.png"] {
+            let why = said_of(&root, name, image_kind::samples::BROKEN_SVG.as_bytes());
+            assert!(why.contains("it is a broken SVG ("), "{name}: {why}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_image_cut_short_is_said_to_be_damaged() {
+        let root = folder("cut");
+        for (kind, extension, bytes) in image_kind::samples::cut() {
+            let why = said_of(&root, &format!("a.{extension}"), &bytes);
+            assert!(why.contains(&format!("it is a damaged {kind}")), "{why}");
+        }
+        // Whole, each is drawn.
+        for (_, extension, bytes) in image_kind::samples::whole() {
+            let path = root.join(format!("a.{extension}"));
+            std::fs::write(&path, bytes).unwrap();
+            drawn(&path);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cards_jpeg_that_lacks_only_its_end_marker_is_drawn() {
+        let root = folder("endless");
+        let path = root.join("a.jpg");
+        std::fs::write(&path, image_kind::samples::endless_jpeg()).unwrap();
+        let (size, _) = drawn(&path);
+        assert_eq!((size.width, size.height), (32., 32.));
+        assert_eq!(picture(&path).unwrap(), size);
         std::fs::remove_dir_all(root).unwrap();
     }
 

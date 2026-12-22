@@ -1273,11 +1273,16 @@ impl Files {
         drawn(shown.preview.as_ref()).map(|(_, image)| image)
     }
 
-    /// Why a group's background image is refused, when it is.
+    /// Why a group's background image is refused, or read and not drawn, when it is.
     fn background_refused(&self, card: &Card) -> Option<&str> {
-        self.refused
-            .get(card.background.as_deref()?)
-            .map(String::as_str)
+        let path = card.background.as_deref()?;
+        if let Some(why) = self.refused.get(path) {
+            return Some(why);
+        }
+        match self.previews.get(path)?.preview.as_ref()? {
+            Preview::Unread(why) => Some(why),
+            _ => None,
+        }
     }
 
     /// What the canvas read again says of the files its cards show: those refused, and those no
@@ -9038,6 +9043,38 @@ mod tests {
         assert_eq!(size, picture(2., 1.));
         // Read once for the group and the card: the same bytes.
         assert!(Arc::ptr_eq(background, image));
+        std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_groups_background_that_is_not_drawn_says_what_is_wrong_with_it() {
+        use crate::image_kind::samples;
+        let (file, sky) = sky_board("wrong");
+        let group = &file.cards[0];
+        let said = |bytes: &[u8]| {
+            std::fs::write(&sky, bytes).unwrap();
+            let mut files = super::Files::default();
+            read_into(&mut files, std::slice::from_ref(&sky));
+            assert!(files.background(group).is_none());
+            let why = files.background_refused(group);
+            why.expect("nothing said").to_string()
+        };
+        assert_eq!(said(b""), "It cannot be drawn: it is empty.");
+        let why = said(b"# Notes\n");
+        assert!(why.contains("it is not an image"), "{why}");
+        assert!(why.contains(".png"), "{why}");
+        let why = said(samples::BROKEN_SVG.as_bytes());
+        assert!(why.contains("it is a broken SVG ("), "{why}");
+        for (kind, _, bytes) in samples::cut() {
+            let why = said(&bytes);
+            assert!(why.contains(&format!("it is a damaged {kind}")), "{why}");
+        }
+        // Drawn, it says nothing.
+        std::fs::write(&sky, png(2, 1)).unwrap();
+        let mut files = super::Files::default();
+        read_into(&mut files, std::slice::from_ref(&sky));
+        assert!(files.background(group).is_some());
+        assert_eq!(files.background_refused(group), None);
         std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();
     }
 

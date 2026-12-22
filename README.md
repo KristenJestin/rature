@@ -662,7 +662,10 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   when it is larger than 8192 pixels a side; nor are the images of a page past 256 MiB in all, as
   read from their files, nor those of a canvas's image cards and groups together (those read
   last; one is tried again when its file changes). A Markdown card's images count as its page's,
-  apart. The images decoded to be drawn take more: up to four bytes a pixel. An SVG
+  apart. The images decoded to be drawn take more: up to four bytes a pixel. What is wrong is
+  said by what the file holds, not by its name: it is empty, it is not an image, it is a broken
+  SVG, or it is a PNG, a JPEG, a GIF or a WebP whose end is missing; a group says it at its foot.
+  A JPEG is said so only when it ends before its pixels: cut among them, it is drawn. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG; nor one whose elements nest more than 100 deep, or that holds images three deep. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
