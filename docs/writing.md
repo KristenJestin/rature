@@ -377,7 +377,8 @@ Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among te
 - An image is drawn by what its file holds, not by its name: PNG, JPEG, GIF, WebP, BMP, TIFF,
   ICO, PNM or SVG. Others (QOI, OpenEXR, HDR, DDS, Farbfeld) are not.
 - It is not drawn, and says why, when it is not a regular file (a pipe, a device), when it is
-  larger than 10 MiB, or larger than 8192 pixels a side. Nor are the images of a page past
+  empty, not an image, a broken SVG or an image cut short, when it is larger than 10 MiB, or
+  larger than 8192 pixels a side. Nor are the images of a page past
   256 MiB in all, as read from their files, the notes it embeds included. An SVG that names
   another file (`<image href="photo.png">`) is not drawn, nor is a compressed one (`.svgz`).
 - An animated GIF or WebP plays in a page, round and round, and on a canvas in an image card or

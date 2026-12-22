@@ -77,9 +77,21 @@ pub fn check(bytes: &[u8], (width, height): (u32, u32)) -> io::Result<()> {
     Ok(())
 }
 
-/// The frames of the gif `bytes`, counted up to one past `most`: its image descriptors, the
-/// blocks between them skipped by their lengths, their pixels never decompressed.
+/// The frames of the gif `bytes`, counted up to one past `most`.
 fn gif_frames(bytes: &[u8], most: usize) -> usize {
+    gif_blocks(bytes, most).0
+}
+
+/// Whether the gif `bytes` end before its trailer: its file was cut short. Not looked for past
+/// the most frames an animation has.
+pub fn gif_is_cut(bytes: &[u8]) -> bool {
+    gif_blocks(bytes, MOST_FRAMES).1
+}
+
+/// The frames of the gif `bytes`, counted up to one past `most`, and whether its bytes end before
+/// its trailer: its image descriptors, the blocks between them skipped by their lengths, their
+/// pixels never decompressed.
+fn gif_blocks(bytes: &[u8], most: usize) -> (usize, bool) {
     // The colour table after a block whose flags are `packed`, when it has one.
     let table = |packed: u8| {
         if packed & 0x80 == 0 {
@@ -100,7 +112,7 @@ fn gif_frames(bytes: &[u8], most: usize) -> usize {
     };
     // The signature, then the logical screen's descriptor, its flags last but two.
     let Some(&screen) = bytes.get(10) else {
-        return 0;
+        return (0, true);
     };
     let mut at = 13 + table(screen);
     let mut count = 0;
@@ -113,15 +125,16 @@ fn gif_frames(bytes: &[u8], most: usize) -> usize {
             Some(0x2C) => {
                 count += 1;
                 let Some(&packed) = bytes.get(at + 9) else {
-                    break;
+                    return (count, true);
                 };
                 at = blocks(at + 10 + table(packed) + 1);
             }
+            None => return (count, true),
             // The trailer, or what is no block.
             _ => break,
         }
     }
-    count
+    (count, false)
 }
 
 /// The frames of the webp `bytes`, counted up to one past `most`: its `ANMF` chunks, when its

@@ -2276,6 +2276,64 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// What a note says of an image `name` holding `bytes`, and of the same embedded.
+    fn said_of(folder: &Path, name: &str, bytes: &[u8]) -> String {
+        std::fs::write(folder.join(name), bytes).unwrap();
+        let source = format!("![A]({name})\n\n![[{name}]]\n");
+        let doc = parse_page(&source, INK, &folder.join("page.md"), None);
+        let why = refused(&doc.blocks[0]);
+        let Block::Embed(embed) = &doc.blocks[1] else {
+            panic!("{name}: not an embed")
+        };
+        let Embedded::Image(file) = &embed.shown else {
+            panic!("{name}: not an image")
+        };
+        assert_eq!(file.draw, Draw::Refused(why.clone()), "{name}");
+        why
+    }
+
+    #[test]
+    fn an_empty_image_in_a_note_is_said_to_be_empty() {
+        let folder = images_folder("page-empty");
+        let why = said_of(&folder, "empty.gif", b"");
+        assert_eq!(why, "It cannot be drawn: it is empty.");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_no_image_in_a_note_is_said_to_be_none() {
+        let folder = images_folder("page-no-image");
+        let why = said_of(&folder, "notes.gif", b"# Notes\n");
+        assert!(why.contains("it is not an image"), "{why}");
+        assert!(why.contains(".gif"), "{why}");
+        // A note shown as an image.
+        std::fs::write(folder.join("basics.md"), "# Basics\n").unwrap();
+        let doc = parse("![Note](basics.md)\n", INK, Some(&folder));
+        let why = refused(&doc.blocks[0]);
+        assert!(why.contains("it is not an image"), "{why}");
+        assert!(why.contains(".md"), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_broken_svg_in_a_note_is_said_to_be_a_broken_svg() {
+        let folder = images_folder("page-broken-svg");
+        let broken = crate::image_kind::samples::BROKEN_SVG;
+        let why = said_of(&folder, "broken.svg", broken.as_bytes());
+        assert!(why.contains("it is a broken SVG ("), "{why}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_cut_short_in_a_note_is_said_to_be_damaged() {
+        let folder = images_folder("page-cut");
+        for (kind, extension, bytes) in crate::image_kind::samples::cut() {
+            let why = said_of(&folder, &format!("cut.{extension}"), &bytes);
+            assert!(why.contains(&format!("it is a damaged {kind}")), "{why}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn an_animated_image_in_a_page_plays_and_one_past_the_bound_is_refused_with_why() {
         use crate::animation::{MOST_FRAMES, samples::*};
