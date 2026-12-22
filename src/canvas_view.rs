@@ -12558,7 +12558,7 @@ pub(crate) mod zoom_tests {
     use super::{
         Area, BODY_PAD, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP, edge_width,
     };
-    use crate::config::Config;
+    use crate::config::{Config, Grid};
     use crate::icons::Assets;
     use crate::zoom_picture::PAINTED;
     use crate::zoom_text::probe::{ASKED, Asked};
@@ -13733,6 +13733,13 @@ pub(crate) mod zoom_tests {
     #[test]
     fn nothing_jumps_as_the_board_goes_past_half_its_size_and_back() {
         let mut board = opened(&one_card(KEPT, 400, ""));
+        // Its dots are not the card's.
+        board.cx.update(|cx| {
+            cx.set_global(Config {
+                canvas_grid: Grid::None,
+                ..Config::default()
+            });
+        });
         let at = |zoom| Camera {
             x: -100.,
             y: -100.,
@@ -13740,16 +13747,18 @@ pub(crate) mod zoom_tests {
         };
         let near = |board: &mut Board, one: &[[f32; 4]], other: &[[f32; 4]], pictures| {
             assert_eq!(PAINTED.take() > 0, pictures);
-            assert!(one.len() > 5, "{one:?}");
-            assert_eq!(one.len(), other.len(), "{one:?} {other:?}");
-            for quad in one {
-                let far = |other: &[f32; 4]| {
-                    let far = quad.iter().zip(other).map(|(a, b)| (a - b).abs());
-                    far.fold(0., f32::max)
-                };
-                let nearest = other.iter().map(far).fold(f32::INFINITY, f32::min);
-                // Two device pixels to a pixel.
-                assert!(nearest <= 2., "{quad:?} {nearest} away in {other:?}");
+            assert!(one.len() > 5 && other.len() > 5, "{one:?} {other:?}");
+            // Each box of the one is in the other, and none is in the other alone.
+            for (these, those) in [(one, other), (other, one)] {
+                for quad in these {
+                    let far = |other: &[f32; 4]| {
+                        let far = quad.iter().zip(other).map(|(a, b)| (a - b).abs());
+                        far.fold(0., f32::max)
+                    };
+                    let nearest = those.iter().map(far).fold(f32::INFINITY, f32::min);
+                    // Two device pixels to a pixel.
+                    assert!(nearest <= 2., "{quad:?} {nearest} away in {those:?}");
+                }
             }
             assert!(!board.frame().gesturing);
             PAINTED.take();
