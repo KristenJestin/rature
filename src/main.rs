@@ -35,6 +35,7 @@ mod formats;
 mod fsio;
 mod highlight;
 mod html;
+mod html_page;
 mod icons;
 mod image_kind;
 mod instance;

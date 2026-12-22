@@ -21,9 +21,11 @@ use yaml_rust2::parser::Parser;
 
 use crate::dollars;
 
-/// How many lists, quotes and footnotes one inside the other are drawn. The main thread's stack
-/// (8 MiB) holds more than 150 lists laid out one inside the other: a page's, and those of the
-/// notes it embeds three deep ([`MOST_EMBEDDED`]), stay well under it.
+/// How many lists, quotes, footnotes and `<details>` sections one inside the other are drawn, all
+/// counted together: the tree is cut here by the first three, and by the sections too as its
+/// blocks are made (`document.rs`). The main thread's stack (8 MiB) holds more than 150 lists laid
+/// out one inside the other: a page's, and those of the notes it embeds three deep
+/// ([`MOST_EMBEDDED`]), stay well under it.
 pub const MOST: usize = 24;
 /// The same, in a note embedded in a page.
 pub const MOST_EMBEDDED: usize = 12;
@@ -679,6 +681,12 @@ pub mod samples {
     /// Quotes the guess before the parse misses, after what it takes for a fence.
     pub fn hidden_quote(levels: usize) -> String {
         format!("<div>\n```\n\n{}", quote(levels))
+    }
+
+    /// `levels` sections written open, one inside the other, the last one holding `inside`.
+    pub fn sections(levels: usize, inside: &str) -> String {
+        let (open, close) = ("<details open>\n\n", "</details>\n\n");
+        format!("{}{inside}\n{}", open.repeat(levels), close.repeat(levels))
     }
 
     /// `pairs` emphases, each holding a strong text that holds the next.
