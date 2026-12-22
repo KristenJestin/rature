@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kite workshop</title>
+<!-- A fictional page whose icons are styled by classes only, and rebuilt by each click. Used by
+     gpui-servo's headless example, which looks at the pixels of each frame: no text, plain colours,
+     every element at the place written here. The mark changes colour with each rebuild: it tells
+     the first frame that shows it. -->
+<style>
+  body { margin: 0; background: rgb(255, 255, 255); }
+  body > * { position: absolute; }
+  button { top: 30px; width: 80px; height: 30px; border: 0; background: rgb(220, 220, 220); }
+  #inner { left: 20px; }
+  #adjacent { left: 110px; }
+  #mark { left: 0; top: 0; width: 20px; height: 20px; background: rgb(0, 0, 255); }
+  #mark.odd { background: rgb(255, 0, 0); }
+  #icons { left: 20px; top: 100px; width: 360px; height: 40px; color: oklch(62% 0.17 150); }
+  .card { top: 200px; width: 40px; height: 40px; color: rgb(0, 160, 80); }
+  #inherits { left: 20px; }
+  #ruled { left: 100px; }
+  #slow { left: 180px; transition: color 100ms; }
+  #own { left: 260px; }
+  #both { left: 340px; color: rgb(0, 0, 0); }
+  svg { display: block; float: left; width: 40px; height: 40px; }
+  svg.i { fill: none; stroke: currentColor; stroke-width: 4; }
+  #inherits:hover, #slow:hover, #own:hover { color: rgb(160, 0, 200); }
+  #both svg { stroke: rgb(0, 160, 80); }
+  #ruled:hover svg.i, #both:hover svg { stroke: rgb(160, 0, 200); }
+</style>
+</head>
+<body>
+<div id="mark"></div>
+<button id="inner" type="button"></button>
+<button id="adjacent" type="button"></button>
+<div id="icons"></div>
+<div class="card" id="inherits"><svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg></div>
+<div class="card" id="ruled"><svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg></div>
+<div class="card" id="slow"><svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg></div>
+<div class="card" id="own"><svg fill="none" stroke="currentColor" stroke-width="4" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg></div>
+<div class="card" id="both"><svg fill="none" stroke="currentColor" stroke-width="4" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg></div>
+<script>
+  "use strict";
+  const icons = document.getElementById("icons");
+  const kite = '<svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>';
+  const rebuilt = () => document.getElementById("mark").classList.toggle("odd");
+  icons.innerHTML = kite.repeat(6);
+  document.getElementById("inner").addEventListener("click", () => {
+    icons.innerHTML = kite.repeat(6);
+    rebuilt();
+  });
+  document.getElementById("adjacent").addEventListener("click", () => {
+    icons.textContent = "";
+    for (let i = 0; i < 6; i++) icons.insertAdjacentHTML("beforeend", kite);
+    rebuilt();
+  });
+</script>
+</body>
+</html>
