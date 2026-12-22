@@ -534,7 +534,16 @@ pub struct ZoomWords {
 
 impl ZoomWords {
     pub fn new(pieces: Vec<Piece>, room: f32) -> Self {
-        Self { pieces, room }
+        // Each inside another element: laid out as a root, one moved from its place (a word below
+        // the line) would not be.
+        let held = |piece: Piece| Piece {
+            element: div().child(piece.element).into_any_element(),
+            ..piece
+        };
+        Self {
+            pieces: pieces.into_iter().map(held).collect(),
+            room,
+        }
     }
 }
 

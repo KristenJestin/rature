@@ -13335,6 +13335,19 @@ mod zoom_tests {
     }
 
     #[test]
+    fn a_word_below_the_line_and_one_above_keep_their_heights() {
+        let text = r#"{"nodes":[{"id":"a","type":"text","text":"a<sub>b</sub><sup>d</sup>","x":0,"y":0,"width":300,"height":100}],"edges":[]}"#;
+        let mut board = Board::new(text, None, false, (1600., 1000.));
+        for zoom in [0.6, 1., 1.24, 2.] {
+            let seen = board.seen_at(zoom);
+            let foot = |c: char| seen.letters[&c][0].1 / seen.scale;
+            // A quarter of the text's size below, as much above: half of 16 px between them.
+            let between = foot('b') - foot('d');
+            assert!((between - 8. * zoom).abs() <= 1., "{between} at {zoom}");
+        }
+    }
+
+    #[test]
     fn a_text_typed_in_a_card_its_lines_fill_breaks_as_displayed() {
         // 64 characters to a line, in a card with no room to spare, then a pixel, then two.
         let mut kinds = Kinds::new("filled");
