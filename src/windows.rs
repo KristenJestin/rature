@@ -27,6 +27,15 @@ pub struct Shown {
     pub folder: Option<PathBuf>,
 }
 
+impl Shown {
+    /// Whether `path` is the file read or the folder of the tree; not what that folder holds.
+    pub fn holds(&self, path: &Path) -> bool {
+        [&self.file, &self.folder]
+            .into_iter()
+            .any(|shown| shown.as_deref() == Some(path))
+    }
+}
+
 /// Where `path` goes among `windows`: the window reading it; else, for a folder, the one whose
 /// tree it is; else a new window. The first one found, in the order given.
 pub fn route<W: Copy>(windows: &[(W, Shown)], path: &Path) -> Route<W> {
@@ -275,6 +284,20 @@ mod tests {
         assert_eq!(to("/notes/other.md"), Route::New);
         assert_eq!(to("/notes"), Route::New);
         assert_eq!(route::<u8>(&[], Path::new("/notes/plan.md")), Route::New);
+    }
+
+    #[test]
+    fn a_window_holds_its_file_and_its_folder_not_what_the_folder_holds() {
+        let window = shown(Some("/notes/README.md"), Some("/notes"));
+        for (path, held) in [
+            ("/notes/README.md", true),
+            ("/notes", true),
+            ("/notes/plan.md", false),
+            ("/", false),
+        ] {
+            assert_eq!(window.holds(Path::new(path)), held, "{path}");
+        }
+        assert!(!shown(None, None).holds(Path::new("/notes")));
     }
 
     #[test]

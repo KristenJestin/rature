@@ -143,13 +143,14 @@ impl Workspace {
                 }
             }
         });
-        let (shown, edited) = (reader.downgrade(), reader.downgrade());
+        let (this, edited) = (cx.entity().downgrade(), reader.downgrade());
         let page = reader.read(cx).focus_handle().clone();
         let open_menu = cx.new(|cx| {
             OpenMenu::new(
                 move |cx| {
-                    let reader = shown.upgrade()?;
-                    reader.read(cx).path().map(Path::to_path_buf)
+                    this.upgrade()
+                        .map(|this| this.read(cx).shown(cx))
+                        .unwrap_or_default()
                 },
                 move |window, cx| {
                     if let Some(reader) = edited.upgrade() {
@@ -277,8 +278,8 @@ impl Workspace {
         }
     }
 
-    /// What the window shows, for the process to route a file to it: nothing while the start
-    /// page is up.
+    /// What the window shows, for the process to route a file to it and for the "Open" menu to
+    /// leave it out: no file while the start page is up.
     pub fn shown(&self, cx: &App) -> Shown {
         Shown {
             file: self
@@ -1826,6 +1827,56 @@ mod tests {
                 cx.simulate_keystrokes("t");
             }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Opens `path` as the command line does.
+    fn go(path: &Path, workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open(Some(path.to_path_buf()), window, cx)
+            });
+        });
+        draw(cx);
+    }
+
+    /// The "Open" menu opened by its button, the files and folders it lists once read, and the
+    /// menu closed.
+    fn recent_listed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+        draw(cx);
+        let button = cx.update(|window, _| window.find("open-menu-tip").bounds().center());
+        press_at(button, MouseButton::Left, cx);
+        draw(cx);
+        let menu = workspace.read_with(cx, |workspace, _| workspace.open_menu.clone());
+        cx.update(|window, _| assert!(window.try_find("open-menu-menu").is_some()));
+        let recent = menu.read_with(cx, |menu, _| menu.recent());
+        cx.update(|window, cx| menu.update(cx, |menu, cx| menu.close(window, cx)));
+        draw(cx);
+        recent
+    }
+
+    #[gpui_kit::test]
+    fn the_open_menu_leaves_out_the_file_and_the_folder_shown(cx: &mut TestAppContext) {
+        let root = notes("menu-recent");
+        let (readme, docs) = (root.join("README.md"), root.join("docs"));
+        // A file opened alone.
+        let (workspace, cx) = active_window(&readme, cx);
+        assert_eq!(recent_listed(&workspace, cx), Vec::<PathBuf>::new());
+        // A folder with no page to show first, its tree shown, then hidden.
+        go(&docs, &workspace, cx);
+        assert_eq!(shown(&workspace, cx), None);
+        assert_eq!(recent_listed(&workspace, cx), [readme.clone()]);
+        cx.simulate_keystrokes("t");
+        assert!(!tree_shown(&workspace, cx));
+        assert_eq!(recent_listed(&workspace, cx), [readme.clone()]);
+        // A folder that opens on its README: both are shown.
+        go(&root, &workspace, cx);
+        assert_eq!(shown(&workspace, cx), Some(readme.clone()));
+        assert_eq!(recent_listed(&workspace, cx), [docs.clone()]);
+        // The folder left for a file from elsewhere: it is listed again.
+        go(&docs, &workspace, cx);
+        go(&readme, &workspace, cx);
+        assert_eq!(recent_listed(&workspace, cx), [docs, root.clone()]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

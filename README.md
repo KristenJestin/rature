@@ -379,7 +379,7 @@ is, then ` — Rature`; `Rature` alone on the start page.
 Started without a file (from the launcher, say), Rature opens the draft written last if one is
 kept, else lists the drafts and the recent files and folders, with a new note and buttons to the
 desktop's file chooser. With a file open, the "Open" menu of each window offers the same: the
-drafts, the recent files and folders (the one shown left out), a new note, and a file or a folder
+drafts, the recent files and folders (those shown left out), a new note, and a file or a folder
 through the chooser. Its button, with the settings' ⚙ beside it, stands in the tree's header,
 beside `+` and `⋯`; with no tree (a file opened alone) or the tree hidden, both are in the bar
 over the page, beside the path. In a narrow tree, the header makes room for the folder's name:
