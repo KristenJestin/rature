@@ -275,7 +275,7 @@ mod tests {
                 for node in group.children() {
                     match node {
                         usvg::Node::Group(group) => walk(group, edges),
-                        usvg::Node::Path(path) if path.id().contains("L_") => {
+                        usvg::Node::Path(path) if path.id().contains("-edge-") => {
                             use usvg::tiny_skia_path::PathSegment::*;
                             let points = path.data().segments().filter_map(|s| match s {
                                 MoveTo(p) | LineTo(p) | QuadTo(_, p) | CubicTo(_, _, p) => Some(p),
