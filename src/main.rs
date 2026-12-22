@@ -64,6 +64,7 @@ mod wikilink;
 mod windows;
 mod workspace;
 mod writing;
+mod zoom_text;
 
 use std::ffi::OsString;
 use std::io::IsTerminal as _;
