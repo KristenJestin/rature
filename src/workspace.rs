@@ -3328,4 +3328,109 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// The last point over a link, Ctrl held, going from `at` by `step`.
+    fn last_over(
+        at: Point<Pixels>,
+        step: Point<Pixels>,
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        let mut last = at;
+        loop {
+            cx.simulate_mouse_move(last + step, None, ctrl());
+            if tip(cx).is_none() {
+                return last;
+            }
+            last += step;
+        }
+    }
+
+    /// The link `link` of a note, the pointer on the lowest pixel of its line, in a window whose
+    /// right edge or bottom edge is too near for its address: the address is inside the window,
+    /// off the link's line, and moved no more than it has to be.
+    fn an_address_near_an_edge(
+        name: &str,
+        link: &str,
+        right: bool,
+        bottom: bool,
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes(name);
+        let plan = root.join("docs/plan.md");
+        std::fs::write(&plan, format!("Text.\n\nText.\n\n{link}\n")).unwrap();
+        let (_workspace, cx) = window(&plan, cx);
+        let wide = px(500.);
+        cx.simulate_resize(size(wide, px(900.)));
+        let mut at = over_link(Role::Document, cx);
+        if right {
+            at = last_over(at, point(px(1.), px(0.)), cx);
+        }
+        let line_top = last_over(at, point(px(0.), px(-1.)), cx).y;
+        at = last_over(at, point(px(0.), px(1.)), cx);
+        let high = if bottom { at.y + px(30.) } else { px(900.) };
+        cx.simulate_resize(size(wide, high));
+        draw(cx);
+        cx.simulate_mouse_move(at, None, ctrl());
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let shown = tip(cx).expect("the address");
+        let place = format!("{shown:?}, the pointer at {at:?}, {wide:?} by {high:?}");
+        assert_eq!(right, at.x + shown.size.width > wide, "{place}");
+        assert_eq!(bottom, at.y + px(20.) + shown.size.height > high, "{place}");
+        assert!(shown.left() >= px(0.) && shown.right() <= wide, "{place}");
+        assert!(shown.top() >= px(0.) && shown.bottom() <= high, "{place}");
+        if bottom {
+            assert!(shown.bottom() <= line_top, "{place}, on {line_top:?}");
+        } else {
+            assert_eq!(shown.top(), at.y + px(20.), "{place}");
+        }
+        if right {
+            assert!(shown.right() > wide - px(1.), "{place}");
+        } else {
+            assert_eq!(shown.left(), at.x, "{place}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A link whose end is near the right edge of a window 500 px wide, to `address`.
+    fn long_link(address: &str) -> String {
+        format!("[the quay at dawn, seen from the pier]({address})")
+    }
+
+    #[gpui_kit::test]
+    fn an_address_near_the_right_edge_stays_below_the_line(cx: &mut TestAppContext) {
+        // Short enough for the room on the pointer's left.
+        an_address_near_an_edge("address-right", &long_link(QUAY), true, false, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_long_address_near_the_right_edge_stays_below_the_line(cx: &mut TestAppContext) {
+        let address = format!("{QUAY}/{}", "q".repeat(100));
+        let link = long_link(&address);
+        an_address_near_an_edge("address-right-long", &link, true, false, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_address_near_the_bottom_edge_goes_above_the_line(cx: &mut TestAppContext) {
+        an_address_near_an_edge("address-bottom", LINK, false, true, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_address_near_the_bottom_edge_goes_above_a_headings_line(cx: &mut TestAppContext) {
+        // A line higher than the 20 px the address is below the pointer.
+        let link = format!("# {LINK}");
+        an_address_near_an_edge("address-heading", &link, false, true, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_address_in_the_bottom_right_corner_goes_above_the_line(cx: &mut TestAppContext) {
+        an_address_near_an_edge("address-corner", &long_link(QUAY), true, true, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_long_address_in_the_bottom_right_corner_goes_above_the_line(cx: &mut TestAppContext) {
+        let address = format!("{QUAY}/{}", "q".repeat(100));
+        let link = long_link(&address);
+        an_address_near_an_edge("address-corner-long", &link, true, true, cx);
+    }
 }

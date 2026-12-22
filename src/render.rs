@@ -1505,6 +1505,27 @@ fn address_under(
     (modifiers.secondary() && inside).then(under).flatten()
 }
 
+/// Where the tooltip of an address, `tip` its size, stands in a window of the size `room`: 20 px
+/// below the pointer, moved left only as far as needed. With no room below, above the pointer by
+/// the height of the link's `line` at least: wherever the pointer is on it, the line is clear.
+fn address_place(
+    pointer: Point<Pixels>,
+    line: Pixels,
+    tip: Size<Pixels>,
+    room: Size<Pixels>,
+) -> Point<Pixels> {
+    let gap = px(20.);
+    let left = pointer.x.min((room.width - tip.width).floor()).max(px(0.));
+    let below = pointer.y + gap;
+    let above = (pointer.y - line.max(gap) - tip.height).floor();
+    let top = if below + tip.height > room.height && above >= px(0.) {
+        above
+    } else {
+        below
+    };
+    point(left, top)
+}
+
 /// A layer the size of what holds it, laid over links, that shows below the pointer, while Ctrl
 /// is held, the address of the link that leaves Rature `under` says it is over: what a click
 /// opens then. As `link_layer`, it reads the pointer only while Ctrl is held, is drawn again by
@@ -1524,26 +1545,34 @@ fn address_layer(
             let pointer = window.mouse_position();
             let address = address_under(modifiers, bounds.contains(&pointer), || asked(pointer))?;
             let text = address_tip(Some(&address), modifiers)?;
+            let tip = || {
+                div()
+                    .debug_selector(|| "link-address".to_string())
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(ground)
+                    .border_1()
+                    .border_color(edge)
+                    .text_color(ink)
+                    .ui_text()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .not_italic()
+                    .whitespace_nowrap()
+                    .child(text.clone())
+            };
+            // Measured first: near an edge, `anchored` alone drops the offset and covers the line.
+            let size =
+                tip()
+                    .into_any_element()
+                    .layout_as_root(AvailableSpace::min_size(), window, cx);
+            // GPUI gives a line's height rounded: a pixel more is never short of it.
+            let line = window.line_height() + px(1.);
             let mut tip = anchored()
-                .position(pointer)
-                .offset(point(px(0.), px(20.)))
-                .child(
-                    div()
-                        .debug_selector(|| "link-address".to_string())
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .bg(ground)
-                        .border_1()
-                        .border_color(edge)
-                        .text_color(ink)
-                        .ui_text()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::NORMAL)
-                        .not_italic()
-                        .whitespace_nowrap()
-                        .child(text),
-                )
+                .snap_to_window()
+                .position(address_place(pointer, line, size, window.viewport_size()))
+                .child(tip())
                 .into_any_element();
             // GPUI places what is deferred, and panics when it was not laid out.
             tip.layout_as_root(AvailableSpace::min_size(), window, cx);
