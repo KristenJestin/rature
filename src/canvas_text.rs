@@ -1,7 +1,8 @@
 //! A card's text as the board lays it out at any zoom, free of GPUI. Every text of the board
 //! (a card's Markdown, its summary, a group's label, an edge's label) is sized from the board's
-//! text size times the zoom, never at a fixed size on screen: what fits a card at zoom 1 fits it
-//! at every zoom. Below [`LEGIBLE`], a card's text is drawn as soft lines where its lines would
+//! text size times the zoom, neither rounded nor fixed on screen, and drawn by
+//! [`crate::zoom_text`], which follows the zoom exactly: what fits a card at zoom 1 fits it at
+//! every zoom. Below [`LEGIBLE`], a card's text is drawn as soft lines where its lines would
 //! be ([`soft_lines`]), and labels are not drawn.
 //!
 //! A card's summary, what it shows where its whole Markdown is not drawn, is its first block as
@@ -41,32 +42,30 @@ pub const LABEL_PAD_Y: f32 = 2.;
 /// least as many lines as the words would take.
 const CHAR: f32 = 0.6;
 
-/// The text size on screen for the board's text size `font` seen at `zoom`: to half a pixel
-/// below, so that text laid out in a box as many times its card's size never takes more room
-/// than its card does on screen. Never under half a pixel, which GPUI would not shape.
+/// The text size on screen for the board's text size `font` seen at `zoom`: never rounded, or
+/// the text would keep its size while its card grows, then jump to the next.
 pub fn size(font: f32, zoom: f32) -> f32 {
-    // A zoom made of steps lands a hair under a round value: 0.99999 is 1.
-    ((font * zoom * 2. + 1e-3).floor() / 2.).max(0.5)
+    font * zoom
 }
 
 /// Whether text of the board's size `font`, seen at `zoom`, is drawn as words.
 pub fn legible(font: f32, zoom: f32) -> bool {
-    size(font, zoom) >= LEGIBLE
+    // A zoom made of steps lands a hair under a round value.
+    size(font, zoom) + 1e-3 >= LEGIBLE
 }
 
-/// Where a card `width` by `height` in the canvas's pixels lays its text out, on screen, the
-/// text drawn at `text_zoom` times its size: the card's own box scaled by the text's zoom, so
-/// that its lines break where they break at zoom 1.
+/// Where a card `width` by `height` in the canvas's pixels lays its text out, on screen: the
+/// card's own box at `zoom`, as its text is, so that its lines break where they break at zoom 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub width: f32,
     pub height: f32,
 }
 
-pub fn body(width: f32, height: f32, text_zoom: f32) -> Body {
+pub fn body(width: f32, height: f32, zoom: f32) -> Body {
     Body {
-        width: width * text_zoom,
-        height: height * text_zoom,
+        width: width * zoom,
+        height: height * zoom,
     }
 }
 
@@ -507,16 +506,18 @@ mod tests {
     }
 
     #[test]
-    fn text_is_never_larger_than_its_card_on_screen() {
-        for zoom in [0.1, 0.25, 0.3, 0.5, 0.77, 1., 1.3, 2., 4.] {
-            for font in [8., 15., 16., 48.] {
-                let drawn = size(font, zoom);
-                assert!(drawn <= font * zoom + 1e-3, "{font} at {zoom}: {drawn}");
-                assert!(drawn > font * zoom - 0.5 || drawn == 0.5);
+    fn text_grows_with_the_least_step_of_zoom() {
+        for font in [8., 15., 16., 48.] {
+            let mut zoom = 0.1;
+            while zoom < 4. {
+                let (drawn, next) = (size(font, zoom), size(font, zoom * 1.001));
+                assert!((next / drawn - 1.001).abs() < 1e-5, "{font} at {zoom}");
+                zoom *= 1.05;
             }
         }
-        // A zoom made of steps a hair under 1 is 1.
-        assert_eq!(size(16., 0.999_999), 16.);
+        // A zoom made of steps a hair under the first legible one is legible.
+        assert!(legible(16., 0.374_999));
+        assert!(!legible(16., 0.37));
     }
 
     #[test]
@@ -526,10 +527,8 @@ mod tests {
         let lines = soft_lines(text, per_line(width, font, 1.), rows(height, font, 1.));
         assert!(lines.len() > 1);
         for zoom in [0.25, 0.5, 1., 2.] {
-            let camera = Camera { x: 0., y: 0., zoom };
-            let text_zoom = camera.text_zoom(font);
-            let laid = body(width, height, text_zoom);
-            let text_size = text_zoom * font;
+            let laid = body(width, height, zoom);
+            let text_size = size(font, zoom);
             // Laid out as at zoom 1, scaled: the box against the text as at zoom 1.
             assert!((laid.width / text_size - width / font).abs() < 1e-3);
             assert!((laid.height / text_size - height / font).abs() < 1e-3);
