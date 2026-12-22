@@ -16,7 +16,7 @@ mod tests {
     use crate::canvas_files::{self, Preview};
     use crate::canvas_sketch::Style;
     use crate::canvas_view::{CanvasFile, CardKind, Tint};
-    use crate::document::{self, Alert, Block, Document, Draw, ImageFile, Inline, Target};
+    use crate::document::{self, Alert, Block, Document, Draw, ImageFile, Inline, Script, Target};
     use crate::embed::Embedded;
     use crate::{animation, canvas_caption, embed, formats, highlight};
 
@@ -257,6 +257,18 @@ mod tests {
                 out.push(format!("footnote `{label}`"));
                 blocks.iter().for_each(|b| block_shown(b, garden, out));
             }
+            Block::Details {
+                open,
+                summary,
+                blocks,
+                ..
+            } => {
+                let state = if *open { "open" } else { "folded" };
+                let name = document::plain_inlines(summary);
+                out.push(format!("section `{name}`, {state}"));
+                inlines_shown(summary, garden, out);
+                blocks.iter().for_each(|b| block_shown(b, garden, out));
+            }
             Block::Image { alt, file, .. } => out.push(image(alt, file.as_ref())),
             Block::Rule => out.push("rule".into()),
             Block::Embed(embed) => {
@@ -316,6 +328,10 @@ mod tests {
                         (marks.emphasis, "italic"),
                         (marks.strike, "struck"),
                         (marks.code, "inline code"),
+                        (marks.highlight, "highlighted"),
+                        (marks.underline, "underlined"),
+                        (marks.script == Some(Script::Sub), "below the line"),
+                        (marks.script == Some(Script::Sup), "above the line"),
                     ] {
                         if mark {
                             out.push(format!("{name} `{text}`"));

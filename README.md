@@ -30,6 +30,10 @@ you read it. Keyboard first, no webview.
 
 - Tables, task lists, footnotes, YAML and TOML front matter, GitHub alerts, highlighted code with
   a copy button, Mermaid diagrams, and math, inline and display.
+- The HTML most used in notes is drawn as what it means: `<details>` is a section folded under its
+  `<summary>` (unless written `open`), opened and closed by a click on it or by `za`; `<br>`,
+  `<kbd>`, `<sub>`, `<sup>`, `<mark>`, `<u>` and `<s>`; `<a href>` and `<img src>` as Markdown's
+  links and images. Comments are hidden. Anything else shows as its source, and nothing is run.
 - Parsing, formulas, diagrams, highlighting, link checks and diffs are worked out in the
   background; only the blocks in sight are built.
 - Your reading position is kept for each file.
@@ -464,7 +468,8 @@ Rature, but Obsidian does not find it.
 | the mouse's back and forward buttons | back, forward, from anywhere in the window: the page, the tree, a canvas |
 | `o` | outline (on a canvas: the minimap) |
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
-| `zM` `zR` | fold, unfold every JSON or YAML node |
+| `zM` `zR` | fold, unfold every JSON or YAML node, or every `<details>` section of a note |
+| `za` | open or close the first `<details>` section in sight |
 | `r` | the file's raw text, or back to the view it is drawn in (a canvas too) |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
@@ -646,11 +651,15 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text
   shifts by their width. `Enter` splits a block only once it is saved.
+- A `<details>` section is one block: edited whole, as its source, and shown old and new when
+  something in it changed. Text in it with no blank line after its tags is read as HTML, not as
+  Markdown. A comment, never shown, is edited in the raw file (`e`).
 - "What changed" covers Markdown files and canvases only. A paragraph holding math is shown old
   and new, not word by word. Your own edits in a note count as changes until you mark it read; a
   canvas marks its own writes read at once.
-- Lists, quotes and footnotes are drawn 24 deep, one inside the other, and 12 deep in a note
-  embedded in a page: what is nested deeper is shown as it is written, with a line saying so. A
+- Lists, quotes, footnotes and `<details>` sections are drawn 24 deep, one inside the other, and
+  12 deep in a note embedded in a page: what is nested deeper is shown as it is written, with a
+  line saying so (of a section, its tags only). A
   note nested more than 100 deep is shown so whole. Bold, italic, struck text and links past 32
   one inside the other keep their marks as text. `Ctrl-s` saves a note nested that deep without
   formatting it. A YAML file nested more than 128 deep is shown as its text, as a JSON file is; so

@@ -24,7 +24,8 @@ The canvases of the examples are in `garden/boards/`.
   five alerts, Mermaid diagrams, and Obsidian's wikilinks and embeds.
 - Write links as paths relative to the note's folder (`[plan](plan.md)`), or as wikilinks
   (`[[plan]]`).
-- Raw HTML is shown as its source. A `chart` code block is shown as code.
+- A few HTML elements are drawn, `<details>` among them; any other HTML is shown as its source. A
+  `chart` code block is shown as code.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
 - `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
@@ -80,7 +81,7 @@ Shows: list; task done `Sow the beans`; task open `Water them`; item `Mulch`; nu
 A numbered list starts at its first number. Lists nest by indenting. A click on a task's box
 ticks it, in the file.
 
-Lists, quotes and footnotes nest 24 deep at most, one inside the other, 12 in a note embedded:
+Lists, quotes, footnotes and `<details>` sections nest 24 deep at most, one inside the other, 12 in a note embedded:
 what is deeper shows as its source.
 
 ### Quotes and alerts
@@ -233,15 +234,27 @@ Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
 ```markdown example
 <details>
 <summary>More</summary>
+
+Beans *climb*.
+
 </details>
 
-Press <kbd>Ctrl</kbd>.
+Press <kbd>Ctrl</kbd>, water with H<sub>2</sub>O, pick what is <mark>ripe</mark>.
+
+<div>As written</div>
+
+A <b>tag</b>.
 ```
 
-Shows: code `html`, coloured; inline code `<kbd>`; inline code `</kbd>`
+Shows: section `More`, folded; paragraph `Beans climb.`; italic `climb`; inline code `Ctrl`; below the line `2`; highlighted `ripe`; code `html`, coloured; inline code `<b>`; inline code `</b>`
 
-Rature draws no HTML, for now: a block of HTML is shown as its source, coloured as HTML, and a tag
-among text as inline code. Write Markdown instead.
+- `<details>` is a section folded under its `<summary>`, or open when written `<details open>`; a
+  click on the summary or `za` opens and folds it. Leave a blank line after its tags: text right
+  under them is read as HTML, not as Markdown. One never closed shows as its source.
+- `<br>`, `<kbd>`, `<sub>`, `<sup>`, `<mark>`, `<u>` and `<s>` are drawn as what they mean, and
+  `<a href>` and `<img src>` as Markdown's links and images. Comments are hidden.
+- Any other block of HTML is shown as its source, coloured as HTML, and any other tag among text
+  as inline code. Nothing is run. Write Markdown where it says the same.
 
 ## Links
 
@@ -414,13 +427,13 @@ Shown as text, as written:
 Shows: paragraph `==Ripe== #harvest %%note to self%% :seedling:`
 
 Obsidian's highlights, tags, comments and emoji codes are plain text. So are block ids (`^id`),
-superscript and subscript.
+and superscript and subscript but HTML's (`<sup>`, `<sub>`).
 
 Whatever is drawn, `r` (or the button in the bar) switches a note, a canvas, JSON, YAML, CSV or
 an SVG to its raw view: its text exactly as it is in the file, in the code font, read only, to
 select and copy; `r` again goes back. Each file opens in the view it was left in.
 
-The rest, said above: raw HTML shows as its source; a `chart` block, or any language Rature does
+The rest, said above: HTML of any other element shows as its source; a `chart` block, or any language Rature does
 not draw, as code; an embed of anything but a note, a canvas or an image, its name in red. A table's alignment is not followed.
 
 ## Canvases

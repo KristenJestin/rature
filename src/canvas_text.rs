@@ -74,7 +74,7 @@ pub fn summary(doc: &Document) -> Summary {
 
 /// A block's summary: a heading's or a paragraph's text, a list's, a quote's or a note's first
 /// block's, a code block's first line, a table's first row, an image's description, an embed's
-/// name. A diagram, a formula, a rule or a front matter has none: the card's next block says it.
+/// name, a `<details>` section's summary. A diagram, a formula, a rule or a front matter has none: the card's next block says it.
 fn of_block(block: &Block) -> Option<Summary> {
     let text = match block {
         Block::Heading(_, inlines) | Block::Paragraph(inlines) => document::plain_inlines(inlines),
@@ -101,6 +101,7 @@ fn of_block(block: &Block) -> Option<Summary> {
         }),
         Block::Image { alt, .. } => alt.clone(),
         Block::Embed(_) => document::plain(block),
+        Block::Details { summary, .. } => document::plain_inlines(summary),
         Block::Picture(_)
         | Block::Diagram(_)
         | Block::Broken { .. }
