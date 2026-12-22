@@ -192,13 +192,18 @@ build, and the newer run publishes the tip.
   left out: they were judged on their own pull requests, and their squash's ` (#n)` may pass the
   limit.
 - **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
-  -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
-  runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy
-  --all-targets` compiles whole already, tests included, so running only the tests a pull request
+  -D warnings` and `cargo test --locked`, on Rust 1.95, then an HTML page rendered by Servo without
+  a window (`crates/gpui-servo/examples/headless.rs`). No test opens a window. **A pull request
+  runs the same `verify` as a push, the whole test suite**: Rature is one crate, with the HTML
+  view's beside it, which `clippy --all-targets` compiles whole already, tests included, so running only the tests a pull request
   touches would save the tests' run, not their build. Flottille's selection of tests
   (`.github/scripts/pr-tests.sh`) serves its many crates and test binaries, which Rature has not.
   A pull request reads the caches the pushes write and writes none (`save-if`): its own would be
   read by it alone and evict theirs from the repository's 10 GB.
+- **`window`**, once `build` packaged a binary: that binary's window on an HTML file, in a nested
+  headless Weston, clicked, typed in, turned to its source and back, then quit with exit code 0
+  (`tools/html-window.py`). Its screenshots are the run's `window` artifact, for 3 days. `publish`
+  does not wait for it; the run fails with it.
 - **`verified-on-dev`**, on `main` and on a line's release tag only (see "Releasing"): `verify` is
   skipped there when the same commit's push run on `dev` (or on `stable/X.Y`, for its tag)
   succeeded.

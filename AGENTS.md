@@ -7,8 +7,8 @@ Instructions for any coding agent working in this repository. Read this file fir
 Rature is a small native Markdown reader for Linux, written in Rust on GPUI, that can also edit
 in place. It is made for proofreading what someone else wrote, an AI agent most of all: it
 follows the file as it is rewritten, shows what changed since it was last read, and lets a word
-be corrected where it is read. Keyboard first, no webview. It also shows JSON, YAML, CSV, images
-and code.
+be corrected where it is read. Keyboard first, no webview. It also shows JSON, YAML, CSV, images,
+code, and HTML files as their page, rendered by Servo (`crates/gpui-servo`).
 
 **The [README](README.md) is the reference for behaviour** (features, keys, config, where it
 keeps things, limits); [`docs/releases.md`](docs/releases.md) for versions, CI and releases;
@@ -60,7 +60,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
 | `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
-| `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, or code; or its raw view, its text as written, for the kinds drawn otherwise, read within the same bounds |
+| `formats.rs` | What a file is shown as: Markdown, data (JSON, YAML) as a folding tree, CSV as a table, an image, a canvas, an HTML page, or code; or its raw view, its text as written, for the kinds drawn otherwise, read within the same bounds |
 | `delimited.rs` | A CSV or TSV file read as a table, free of GPUI: its separator found from its first records, quotes kept whole, what is kept bounded (rows, cells, columns, a cell's bytes, a quote's reach), its numeric columns, its columns' widths in characters, the line under it |
 | `canvas.rs` | JSON Canvas 1.0 (Obsidian's `.canvas`), read and written without losing anything: unknown fields, key order and node order kept; the pen's strokes in Rature's own top-level key, `rature.strokes`; a text's revision; where a new card goes, and its default size, or an image's; which file card shows an image (png, jpeg, svg, gif, webp), by its name; a file card's path, found from the vault's root (the nearest folder up the canvas's path, links not followed, holding a `.obsidian` of the user's or of the canvas folder's owner), else the canvas's folder, and written from it, a file not there looked for from the canvas's folder; what changed between two canvases, by id and by value, never by text; whether two texts hold the same canvas, whatever their layout |
 | `pen.rs` | A stroke of the pen, free of GPUI: its points kept to a tenth of a pixel, the outline `perfect_freehand` draws around them (thinner where the hand went fast), the pointer's distance to it |
@@ -99,6 +99,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `settings.rs` | The settings (`Ctrl-,`, ⚙, the "Open" menu), a modal over the window: a bar of sections, and the section's keys as compact cards, each with what it does, its default and a reset; the keys through them (`Tab`, the arrows); a font's list with its search, only the rows in sight built; a change written, then in use; a value refused said in its card and not written; tested in a window of GPUI's test platform |
 | `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code; the italics of Geist and Geist Mono, which the design system does not bundle, and the font an italic is drawn in when its own has none |
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread; each line coloured up to a bound, the rest drawn plain |
+| `html.rs` | An HTML file's page, free of GPUI: the site it is served under, and where a link of it leads (a file of its folder in Rature, a web address in the browser with `Ctrl`, nothing else); the reader makes the page (`gpui_servo::HtmlView`), gives it the theme and the keys, and `main.rs` stops Servo before the exit, which crashes without |
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
 | `math.rs` | Formulas drawn to SVG by RaTeX, then, off the main thread, in the very device pixels they are seen in, so that no thin bar (a `-`, a `+`) is lost by shrinking a larger drawing; what is partly covered shown stronger where the bars are thinner than a pixel; a few sizes kept per formula |
 | `animation.rs` | An animated gif or webp decoded off the main thread into the frames GPUI plays, from the bytes read and checked: bounded in frames (1000) and in pixels, a side (8192) and in all (8192 by 8192), refused with why past them; a frame of 10 ms or less shown 100 ms; the frames of one read again unchanged, while still held, given back rather than decoded again |
@@ -114,6 +115,12 @@ Besides `src/`:
 - `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the italics
   of Geist and Geist Mono and the fonts' licence (`assets/fonts/`), the Mermaid syntax for
   highlighting.
+- `crates/gpui-servo/`: a web page rendered by Servo in a GPUI window, knowing nothing of Rature: the
+  engine on a thread of its own (`engine.rs`), what a page may reach (`sandbox.rs`), the view
+  (`view.rs`), its keys (`keys.rs`), the script put first in each page (`page.js`), and
+  `examples/headless.rs`, which checks the engine without a window, in CI.
+- `patches/`: `gpui-fast-web` and `zed-font-kit`, in place of the published ones, which Servo cannot
+  be built beside; each `Cargo.toml` says why.
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
@@ -125,6 +132,8 @@ Besides `src/`:
   - `a11y-tree.py`: the window's accessibility tree printed, from a nested headless Weston and a
     private bus (`docs/accessibility.md`, "Testing it again");
   - `xkeys.py`: keys typed, clicks, the wheel and drags into the nested display of these;
+  - `html-window.py`: the window driven on an HTML page and each step checked, in a nested headless
+    Weston; CI's `window` job runs it on the packaged binary;
   - `canvas-gen.sh`: canvases of any number of cards, for measuring the board;
   - `brand.sh`: the favicon, the marks and the social previews' icon composed from the logo, and
     the brand's PNGs from its SVGs;
