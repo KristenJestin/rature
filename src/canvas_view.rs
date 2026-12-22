@@ -5377,8 +5377,8 @@ impl Basis {
             (Some(one), Some(other)) => Arc::ptr_eq(one, other),
             (one, other) => one.is_none() && other.is_none(),
         };
-        let _ = changes;
-        self.config == other.config
+        changes
+            && self.config == other.config
             && self.palette == other.palette
             && self.query == other.query
             && self.drawn == other.drawn
