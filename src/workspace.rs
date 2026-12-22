@@ -516,8 +516,13 @@ impl Workspace {
             .then(|| (cx.global::<Config>().tree, self.tree_shown));
         let in_tree = open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree;
         if let Some(panel) = &self.tree {
-            let menu = in_tree.then(|| self.open_menu.clone().into());
+            let menu = in_tree.then(|| self.open_menu.clone());
             panel.update(cx, |panel, cx| panel.set_open_menu(menu, cx));
+        }
+        // The tree's header may have made it an icon alone: the bar has the room for its label.
+        if !in_tree {
+            self.open_menu
+                .update(cx, |menu, cx| menu.set_compact(false, cx));
         }
         self.reader
             .update(cx, |reader, cx| reader.set_tree(tree, cx));
@@ -1192,7 +1197,7 @@ mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
     use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
     use crate::canvas_view::CanvasView;
-    use crate::config::Config;
+    use crate::config::{Config, Side};
     use crate::reader::settings_button;
     use crate::state::State;
     use crate::tree::TreeEvent;
@@ -1827,6 +1832,184 @@ mod tests {
             .collect()
     }
 
+    /// A folder of that very name, holding a README, in a folder of the test's own.
+    fn vault(test: &str, name: &str) -> PathBuf {
+        let root = notes(&format!("header-{test}")).join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "# Title\n\nText.\n").unwrap();
+        root
+    }
+
+    /// Gives the tree that width and that side, and draws the window.
+    fn set_tree(width: f32, side: Side, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let mut config = Config::default();
+            (config.tree_width, config.tree) = (width, side);
+            cx.set_global(config);
+        });
+        draw(cx);
+    }
+
+    /// The folder's name as the tree's header draws it.
+    fn name_drawn(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).name_drawn()
+        })
+    }
+
+    /// The header's buttons that are drawn, from left to right, each inside the tree and none
+    /// over another.
+    fn header_buttons(width: f32, side: Side, cx: &mut VisualTestContext) -> Vec<&'static str> {
+        cx.update(|window, _| {
+            let left = match side {
+                Side::Left => 0.,
+                Side::Right => f32::from(window.viewport_size().width) - width,
+            };
+            let mut end = left;
+            let mut drawn = Vec::new();
+            for id in [
+                "open-menu-tip",
+                "open-menu-button",
+                "tree-settings",
+                "tree-add",
+                "tree-folder-actions",
+            ] {
+                let Some(button) = window.try_find(id) else {
+                    continue;
+                };
+                let bounds = button.bounds();
+                let start = f32::from(bounds.left());
+                assert!(start >= end, "{id} at {width}: {bounds:?}");
+                end = f32::from(bounds.right());
+                assert!(end <= left + width, "{id} at {width}: {bounds:?}");
+                drawn.push(id);
+            }
+            drawn
+        })
+    }
+
+    fn click(id: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.click(id, cx));
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_ordinary_folder_name_is_whole_at_the_default_width(cx: &mut TestAppContext) {
+        let root = vault("short", "vault");
+        let (workspace, cx) = window(&root, cx);
+        let width = Config::default().tree_width;
+        for side in [Side::Left, Side::Right] {
+            set_tree(width, side, cx);
+            assert_eq!(name_drawn(&workspace, cx), "vault");
+            // "Open" gave its label up, and nothing else gave way.
+            assert_eq!(
+                header_buttons(width, side, cx),
+                [
+                    "open-menu-button",
+                    "tree-settings",
+                    "tree-add",
+                    "tree-folder-actions"
+                ]
+            );
+        }
+        // Given the room, the label is back.
+        set_tree(400., Side::Left, cx);
+        assert_eq!(name_drawn(&workspace, cx), "vault");
+        assert_eq!(
+            header_buttons(400., Side::Left, cx),
+            [
+                "open-menu-tip",
+                "tree-settings",
+                "tree-add",
+                "tree-folder-actions"
+            ]
+        );
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_name_that_can_fit_is_never_cut(cx: &mut TestAppContext) {
+        let root = vault("fits", "weather-station");
+        let (workspace, cx) = window(&root, cx);
+        for width in (240..=480).step_by(8) {
+            let width = width as f32;
+            set_tree(width, Side::Left, cx);
+            assert_eq!(name_drawn(&workspace, cx), "weather-station", "{width}");
+            header_buttons(width, Side::Left, cx);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_long_folder_name_keeps_its_start_before_an_ellipsis(cx: &mut TestAppContext) {
+        let name = "observations of the weather station over the last ten years";
+        let root = vault("long", name);
+        let (workspace, cx) = window(&root, cx);
+        let width = Config::default().tree_width;
+        for side in [Side::Left, Side::Right] {
+            set_tree(width, side, cx);
+            let drawn = name_drawn(&workspace, cx);
+            let start = drawn.strip_suffix('…').expect("an ellipsis");
+            assert!(name.starts_with(start), "{drawn}");
+            assert!(start.chars().count() >= 10, "{drawn}");
+            // It can be known: the buttons stay.
+            assert_eq!(header_buttons(width, side, cx).len(), 4);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn at_its_narrowest_the_header_shows_letters_and_everything_is_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let root = vault("narrow", "observations of the weather station");
+        let (workspace, cx) = window(&root, cx);
+        for side in [Side::Left, Side::Right] {
+            set_tree(120., side, cx);
+            let drawn = name_drawn(&workspace, cx);
+            let start = drawn.strip_suffix('…').expect("an ellipsis");
+            assert!(start.chars().count() >= 3, "{drawn}");
+            assert!("observations".starts_with(start), "{drawn}");
+            assert_eq!(
+                header_buttons(120., side, cx),
+                ["open-menu-button", "tree-folder-actions"]
+            );
+        }
+        let there = |id: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.try_find(id).is_some())
+        };
+
+        // "Open" opens its list from its icon, and closes it.
+        click("open-menu-button", cx);
+        assert!(there("open-menu-menu", cx));
+        cx.update(|window, _| {
+            let list = window.find("open-menu-menu").bounds();
+            assert!(list.size.width >= px(300.) && list.size.height >= px(100.));
+        });
+        let menu = workspace.read_with(cx, |workspace, _| workspace.open_menu.clone());
+        cx.update(|window, cx| menu.update(cx, |menu, cx| menu.close(window, cx)));
+        draw(cx);
+        assert!(!there("open-menu-menu", cx));
+
+        // What `+` makes is in `⋯`...
+        click("tree-folder-actions", cx);
+        for entry in ["new-note", "new-canvas", "new-folder", "copy-path"] {
+            assert!(there(entry, cx), "{entry}");
+        }
+        click("new-folder", cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.tree.as_ref().unwrap().read(cx).is_naming());
+        });
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+
+        // ...and so are the settings.
+        click("tree-folder-actions", cx);
+        click("settings", cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_some()));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn one_open_menu_is_handed_to_the_trees_header_or_the_bar_never_both() {
         // Without a window, a guard on the source (#118). One menu for the window: opened from
@@ -1843,7 +2026,7 @@ mod tests {
             .find("open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree")
             .expect("decided from the reader's tree");
         let handed = told
-            .find("in_tree.then(|| self.open_menu.clone().into())")
+            .find("in_tree.then(|| self.open_menu.clone())")
             .expect("handed to the tree only in its place");
         assert!(decided < handed);
         assert!(told.contains("panel.set_open_menu(menu, cx)"));
@@ -1887,8 +2070,8 @@ mod tests {
             .find(".children(self.open_menu.clone())")
             .expect("the menu in the header");
         let gear = header
-            .find(".when(self.open_menu.is_some(), |d| {")
-            .expect("⚙ beside it, under the same condition");
+            .find(".when(self.open_menu.is_some() && header.gear, |d| {")
+            .expect("⚙ beside it, while the header has the room");
         let add = header.find(".child(self.add.clone())").unwrap();
         assert!(menu < gear && gear < add);
         assert!(header[gear..add].contains("window.dispatch_action(settings_button().1, cx)"));
