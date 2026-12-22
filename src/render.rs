@@ -1641,10 +1641,7 @@ fn word<H: Host>(
         .when(marks.sup, |d| d.text_size(ctx.size(0.7)))
         .when_some(family, |d, family| d.font_family(family))
         .when(marks.code, |d| {
-            d.text_size(ctx.size(0.875))
-                .bg(t.card)
-                .rounded_sm()
-                .px_1()
+            d.text_size(ctx.size(0.875)).bg(t.card).rounded_sm().px_1()
         })
         .when(marks.link.is_some(), |d| {
             d.text_color(if marks.broken { t.fail } else { ctx.link })
