@@ -1,11 +1,10 @@
 //! The window's "Open" menu: with a file open, about what the start page offers, without leaving
 //! the file. Its button stands in the tree's header, or in the content's bar ([`place`]). The
-//! drafts kept, the files and folders read last (the file shown left out), a blank note, the
-//! desktop's file chooser, and the settings page; each entry with its key where it has one. Its
-//! rows and its chooser are the start page's, and so is what choosing one asks of the window
-//! ([`StartEvent`]).
+//! drafts kept, the files and folders read last (the file and the folder shown left out), a blank
+//! note, the desktop's file chooser, and the settings page; each entry with its key where it has
+//! one. Its rows and its chooser are the start page's, and so is what choosing one asks of the
+//! window ([`StartEvent`]).
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,6 +12,7 @@ use gpui_kit::*;
 
 use crate::kit::text_width;
 use crate::start::{self, Row, StartEvent};
+use crate::windows::Shown;
 use crate::{formats, icons};
 use gpui_design_system::{
     Align, Button, Dropdown, Icon, MenuItem, Type, palette, selectable, space, tipped,
@@ -205,16 +205,13 @@ impl<F: Clone + PartialEq> Keys<F> {
     }
 }
 
-/// The file shown now, if any.
-type Shown = Rc<dyn Fn(&App) -> Option<PathBuf>>;
-
 /// What is done before a menu opens, this one or the tree's: the block being edited is left.
 pub type Settle = Box<dyn Fn(&mut Window, &mut App)>;
 
 pub struct OpenMenu {
     entries: Vec<Entry>,
-    /// The file shown now, left out of the lists.
-    shown: Shown,
+    /// The file and the folder shown now, left out of the lists.
+    shown: Rc<dyn Fn(&App) -> Shown>,
     /// A block being edited takes the page's focus back as it ends, which would close the menu
     /// the moment it opened: it ends first.
     settle: Settle,
@@ -239,7 +236,7 @@ impl EventEmitter<StartEvent> for OpenMenu {}
 
 impl OpenMenu {
     pub fn new(
-        shown: impl Fn(&App) -> Option<PathBuf> + 'static,
+        shown: impl Fn(&App) -> Shown + 'static,
         settle: impl Fn(&mut Window, &mut App) + 'static,
         page: FocusHandle,
         window: &mut Window,
@@ -472,6 +469,18 @@ impl Render for OpenMenu {
 }
 
 #[cfg(test)]
+impl OpenMenu {
+    /// The files and folders read last, as the menu lists them.
+    pub fn recent(&self) -> Vec<std::path::PathBuf> {
+        let recent = self.entries.iter().filter_map(|entry| match &entry.pick {
+            Pick::Open(row) if entry.section == Section::Recent => Some(row.path.clone()),
+            _ => None,
+        });
+        recent.collect()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -481,6 +490,15 @@ mod tests {
     use super::{Icon, Keys, Pick, Place, Row, Section, StartEvent, entries, moved, place, start};
     use crate::start::Listed;
     use crate::state::State;
+    use crate::windows::Shown;
+
+    /// A window reading the file at `path`, no folder open.
+    fn reading(path: &Path) -> Shown {
+        Shown {
+            file: Some(path.to_path_buf()),
+            folder: None,
+        }
+    }
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -535,7 +553,7 @@ mod tests {
             (newer.clone(), UNIX_EPOCH + Duration::from_secs(20)),
             (older.clone(), UNIX_EPOCH + Duration::from_secs(10)),
         ];
-        let (drafts, recent) = start::listed(drafts, &state, Some(&open));
+        let (drafts, recent) = start::listed(drafts, &state, &reading(&open));
         let entries = entries(drafts, recent);
         let picks: Vec<(Section, &Pick)> = entries.iter().map(|e| (e.section, &e.pick)).collect();
         let draft = |p: &Path, at| {
@@ -596,11 +614,11 @@ mod tests {
         // Read on another thread, as the background executor does.
         let read = {
             let (drafts, open) = (drafts.clone(), open.clone());
-            std::thread::spawn(move || start::listed(drafts, &taken, Some(&open)))
+            std::thread::spawn(move || start::listed(drafts, &taken, &reading(&open)))
                 .join()
                 .unwrap()
         };
-        assert_eq!(read, start::listed(drafts, &state, Some(&open)));
+        assert_eq!(read, start::listed(drafts, &state, &reading(&open)));
         let paths: Vec<&PathBuf> = read.1.iter().map(|r| &r.path).collect();
         assert_eq!(
             paths,
@@ -614,8 +632,9 @@ mod tests {
     #[test]
     fn the_menu_opens_with_what_opens_something_else_before_any_read_then_the_last_lists_read() {
         let mut listed = Listed::default();
-        assert_eq!(listed.meanwhile(None), None);
-        let (drafts, recent) = listed.meanwhile(None).unwrap_or_default();
+        let nothing = Shown::default();
+        assert_eq!(listed.meanwhile(&nothing), None);
+        let (drafts, recent) = listed.meanwhile(&nothing).unwrap_or_default();
         let picks: Vec<Pick> = entries(drafts, recent)
             .into_iter()
             .map(|e| e.pick)
@@ -638,15 +657,24 @@ mod tests {
         let read = (vec![draft.clone()], vec![a.clone(), b.clone()]);
         let n = listed.ask();
         assert!(listed.offer(n, &read));
-        assert_eq!(listed.meanwhile(None), Some(read));
-        // The file shown now is left out of the lists last read, as a read leaves it out.
+        assert_eq!(listed.meanwhile(&nothing), Some(read));
+        // The file and the folder shown now are left out of the lists last read, as a read leaves
+        // them out.
         assert_eq!(
-            listed.meanwhile(Some(&a.path)),
+            listed.meanwhile(&reading(&a.path)),
             Some((vec![draft.clone()], vec![b.clone()]))
+        );
+        let folder = Shown {
+            file: None,
+            folder: Some(b.path.clone()),
+        };
+        assert_eq!(
+            listed.meanwhile(&folder),
+            Some((vec![draft.clone()], vec![a.clone()]))
         );
         // A draft thrown away is not offered meanwhile.
         listed.forget(&draft.path);
-        assert_eq!(listed.meanwhile(None), Some((vec![], vec![a, b])));
+        assert_eq!(listed.meanwhile(&nothing), Some((vec![], vec![a, b])));
     }
 
     #[test]
@@ -663,14 +691,15 @@ mod tests {
             (vec![], vec![row(Path::new("/notes/new.md"), false)])
         });
         let n = listed.ask();
-        let shown = entries(Vec::new(), listed.meanwhile(None).unwrap().1);
+        let nothing = Shown::default();
+        let shown = entries(Vec::new(), listed.meanwhile(&nothing).unwrap().1);
         assert_eq!(shown.len(), 5);
         assert_eq!(shown[0].label, "old.md");
         assert!(!reading.is_finished(), "opened while the read is held");
         release.send(()).unwrap();
         let read = reading.join().unwrap();
         assert!(listed.offer(n, &read));
-        assert_eq!(listed.meanwhile(None), Some(read));
+        assert_eq!(listed.meanwhile(&nothing), Some(read));
     }
 
     #[test]
@@ -698,7 +727,7 @@ mod tests {
         }
         assert_eq!(
             lines(page, "drafts::list("),
-            [".spawn(async move { listed(drafts::list(), &recent, open.as_deref()) });"]
+            [".spawn(async move { listed(drafts::list(), &recent, &open) });"]
         );
         assert_eq!(
             lines(page, ".exists()"),
@@ -714,7 +743,7 @@ mod tests {
         let old = (vec![], vec![row(Path::new("/notes/old.md"), false)]);
         assert!(listed.offer(later, &new));
         assert!(!listed.offer(older, &old));
-        assert_eq!(listed.meanwhile(None), Some(new));
+        assert_eq!(listed.meanwhile(&Shown::default()), Some(new));
     }
 
     #[test]
@@ -777,8 +806,39 @@ mod tests {
             recent: vec![file.clone()],
             ..State::default()
         };
-        assert_eq!(start::listed(Vec::new(), &state, None).1.len(), 1);
-        assert!(start::listed(Vec::new(), &state, Some(&file)).1.is_empty());
+        let recent = |open: &Shown| start::listed(Vec::new(), &state, open).1.len();
+        assert_eq!(recent(&Shown::default()), 1);
+        assert_eq!(recent(&reading(&file)), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_folder_shown_is_left_out_of_the_recent_ones_and_the_others_stay() {
+        let dir = folder("folder-shown");
+        let (shown, other) = (dir.join("shown"), dir.join("other"));
+        let (page, inside) = (shown.join("README.md"), shown.join("plan.md"));
+        for folder in [&shown, &other] {
+            fs::create_dir(folder).unwrap();
+        }
+        for file in [&page, &inside] {
+            fs::write(file, "x").unwrap();
+        }
+        let state = State {
+            recent: vec![shown.clone(), page.clone(), inside.clone(), other.clone()],
+            ..State::default()
+        };
+        let recent = |file: Option<&PathBuf>| -> Vec<PathBuf> {
+            let open = Shown {
+                file: file.cloned(),
+                folder: Some(shown.clone()),
+            };
+            let (_, recent) = start::listed(Vec::new(), &state, &open);
+            recent.into_iter().map(|row| row.path).collect()
+        };
+        // No file read in it: what it holds stays listed.
+        assert_eq!(recent(None), [page.clone(), inside.clone(), other.clone()]);
+        // Its page read: both are shown.
+        assert_eq!(recent(Some(&page)), [inside.clone(), other.clone()]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -789,7 +849,7 @@ mod tests {
             PathBuf::from("/d/Untitled 2.md"),
         );
         let drafts = vec![(other.clone(), UNIX_EPOCH), (shown.clone(), UNIX_EPOCH)];
-        let (drafts, _) = start::listed(drafts, &State::default(), Some(&shown));
+        let (drafts, _) = start::listed(drafts, &State::default(), &reading(&shown));
         assert_eq!(drafts.iter().map(|r| &r.path).collect::<Vec<_>>(), [&other]);
     }
 

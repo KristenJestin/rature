@@ -12,6 +12,7 @@ use crate::kit::list_option;
 use crate::picker::shown;
 use crate::render::hex;
 use crate::state::State;
+use crate::windows::Shown;
 use crate::workspace::DiscardDraft;
 use crate::{drafts, formats, icons};
 use gpui_design_system::color::mix;
@@ -94,14 +95,14 @@ impl Row {
 pub type Lists = (Vec<Row>, Vec<Row>);
 
 /// The drafts kept, the latest first, and the files and folders read last that are still there,
-/// as many as the start page lists; `open`, the file shown now, is left out of both. It reads the
-/// disk: never on the main thread ([`read_again`]).
+/// as many as the start page lists; `open`, the file and the folder shown now, is left out of both.
+/// It reads the disk: never on the main thread ([`read_again`]).
 pub fn listed(
     drafts: Vec<(PathBuf, SystemTime)>,
     state: &State,
-    open: Option<&Path>,
+    open: &Shown,
 ) -> (Vec<Row>, Vec<Row>) {
-    let other = |p: &Path| Some(p) != open;
+    let other = |p: &Path| !open.holds(p);
     let drafts = drafts
         .into_iter()
         .filter(|(path, _)| other(path))
@@ -172,10 +173,10 @@ impl Listed {
 
     /// The lists last read, `open` left out of them, to show while they are read again; none
     /// before any read.
-    pub fn meanwhile(&self, open: Option<&Path>) -> Option<Lists> {
+    pub fn meanwhile(&self, open: &Shown) -> Option<Lists> {
         let other = |rows: &[Row]| -> Vec<Row> {
             rows.iter()
-                .filter(|row| Some(row.path.as_path()) != open)
+                .filter(|row| !open.holds(&row.path))
                 .cloned()
                 .collect()
         };
@@ -195,17 +196,17 @@ impl Listed {
 /// new lists in place, unless `T` is gone. Dropping the task lets its read go: an owner that keeps
 /// only its latest read's never has an older one land over it.
 pub fn read_again<T: 'static>(
-    open: Option<PathBuf>,
+    open: Shown,
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, Lists, &mut Context<T>) + 'static,
 ) -> (Option<Lists>, Task<()>) {
     let recent = recent_of(cx.global::<State>());
     let last = cx.default_global::<Listed>();
-    let meanwhile = last.meanwhile(open.as_deref());
+    let meanwhile = last.meanwhile(&open);
     let n = last.ask();
     let read = cx
         .background_executor()
-        .spawn(async move { listed(drafts::list(), &recent, open.as_deref()) });
+        .spawn(async move { listed(drafts::list(), &recent, &open) });
     let task = cx.spawn(async move |this, cx| {
         let lists = read.await;
         this.update(cx, |this, cx| {
@@ -264,7 +265,9 @@ pub struct Start {
 
 impl Start {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (meanwhile, reading) = read_again(None, cx, |this: &mut Self, lists, cx| {
+        // Nothing is shown behind the page: it lists them all.
+        let shown = Shown::default();
+        let (meanwhile, reading) = read_again(shown, cx, |this: &mut Self, lists, cx| {
             this.show(lists);
             this.read = true;
             cx.notify();
