@@ -176,6 +176,19 @@ Shows: inline formula; formula
 TeX between `$` sits in its line; between `$$`, on its own. A formula that cannot be drawn is
 shown as its source, with the error for a block.
 
+No space follows the `$` that opens a formula in a line; none comes before the `$` that closes it,
+and no digit after. So amounts stay text:
+
+```markdown example
+Beans cost $5 and peas $6.
+
+Seeds: 5$ and 6$.
+```
+
+Shows: paragraph `Beans cost $5 and peas $6.`; paragraph `Seeds: 5$ and 6$.`
+
+Two amounts written both ways may still read as a formula (`$6 or 5$`): write each `$` as `\$`.
+
 ### Footnotes
 
 ```markdown example
