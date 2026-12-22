@@ -110,8 +110,12 @@ pub struct Ctx<'a, 'b, H: Host> {
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
     /// How wide the texts being drawn may be, in the canvas's pixels, on a canvas, or in Marp's, on
-    /// a slide ([`Ctx::across`]).
+    /// a slide ([`Ctx::across`]). On a page, what its formulas are held to ([`Ctx::on_page`]).
     room: Cell<Option<f32>>,
+    /// A page, whose texts break their lines for their box on screen, as GPUI lays it out.
+    page: bool,
+    /// The size of the heading being drawn, against the page's text.
+    heading: Cell<Option<f32>>,
     ids: Cell<u64>,
     /// Whether what is drawn is told to assistive technology, and how many nodes were.
     telling: bool,
@@ -140,6 +144,8 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             boxes: false,
             set: Cell::new(None),
             room: Cell::new(None),
+            page: false,
+            heading: Cell::new(None),
             ids: Cell::new(0),
             telling: false,
             told: Cell::new(0),
@@ -151,6 +157,20 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     pub fn telling(mut self, on: bool) -> Self {
         self.telling = on;
         self
+    }
+
+    /// Draws a page whose text is `wide` on screen: a formula wider than its room is scaled down to
+    /// it. Its texts are laid out as they are without.
+    pub fn on_page(mut self, wide: Pixels) -> Self {
+        self.page = true;
+        self.room.set(Some((f32::from(wide) / self.zoom).max(1.)));
+        self
+    }
+
+    /// `v` px a style takes of the room, in the room's pixels: a page does not zoom them, a
+    /// [`Scaled`] does.
+    fn styled(&self, v: f32) -> f32 {
+        if self.page { v / self.zoom } else { v }
     }
 
     /// Whether one more node is told.
@@ -727,7 +747,10 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let t = ctx.theme;
     match block {
         Block::Heading(level, inlines) => {
-            heading(ctx, *level, flow(ctx, inlines)).into_any_element()
+            let before = ctx.heading.replace(Some(heading_scale(*level)));
+            let text = flow(ctx, inlines);
+            ctx.heading.set(before);
+            heading(ctx, *level, text).into_any_element()
         }
         Block::Paragraph(inlines) => flow(ctx, inlines).into_any_element(),
         Block::Code { lang, text } => {
@@ -764,7 +787,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     .map(|(ix, it)| item(ctx, *ordered, *start as usize + ix, it)),
             )
             .into_any_element(),
-        Block::Quote(blocks) => ctx.inside(4. + 16., || {
+        Block::Quote(blocks) => ctx.inside(ctx.styled(4. + 16.), || {
             div()
                 .border_l_4()
                 .border_color(t.line)
@@ -784,7 +807,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 Alert::Warning => (t.wait, "Warning"),
                 Alert::Caution => (t.fail, "Caution"),
             };
-            ctx.inside(4. + 2. * 16., || {
+            ctx.inside(ctx.styled(4. + 2. * 16.), || {
                 div()
                     .border_l_4()
                     .border_color(color)
@@ -815,8 +838,8 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     // The columns share the table's width, no narrower than a cell gets.
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
                     let room = ctx.room.get().map(|room| {
-                        let column = ((room - 2.) / columns).max(TABLE_CELL);
-                        column - 2. * 12.
+                        let column = ((room - ctx.styled(2.)) / columns).max(TABLE_CELL);
+                        (column - ctx.styled(2. * 12.)).max(1.)
                     });
                     ctx.across(room, || {
                         row.iter()
@@ -864,7 +887,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             .into_any_element(),
         Block::Footnote { label, blocks } => {
             let label = format!("{label}.");
-            let beside = ctx.wide(&label, &ctx.config.font, 0.88) + 8.;
+            let beside = ctx.wide(&label, &ctx.config.font, 0.88) + ctx.styled(8.);
             div()
                 .text_size(ctx.size(0.88))
                 .flex()
@@ -904,7 +927,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                         .text_color(t.mute)
                         .child(words(sign)),
                 )
-                .child(ctx.inside(12. + 8., || {
+                .child(ctx.inside(12. + ctx.styled(8.), || {
                     div().flex_1().min_w_0().child(flow(ctx, summary))
                 }))
                 .on_click(move |event, _, cx| {
@@ -970,7 +993,7 @@ fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
                 true => format!("{}: no such heading, all of it shown", embed.name()),
                 false => embed.name(),
             };
-            let body = ctx.inside(EMBED, || {
+            let body = ctx.inside(ctx.styled(EMBED), || {
                 div()
                     .flex()
                     .flex_col()
@@ -1733,7 +1756,7 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
             ordered,
             number,
         ),
-        ctx.inside(beside + 8., || {
+        ctx.inside(beside + ctx.styled(8.), || {
             div()
                 .flex()
                 .flex_col()
@@ -2146,8 +2169,8 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                         Some(picture) if !text.starts_with(char::is_whitespace) => {
                             let family = family_of(marks, ctx.config, ctx.cx.text_system());
                             let family = family.as_deref().unwrap_or(&ctx.config.font);
-                            let set = ctx.set.get();
-                            let scale = set.map_or(1., |(size, _)| size / ctx.config.font_size);
+                            let set = ctx.set.get().map(|(size, _)| size / ctx.config.font_size);
+                            let scale = ctx.heading.get().or(set).unwrap_or(1.);
                             let beside = ctx.wide(written.trim_end(), family, scale);
                             let (drawn, wide) = placed(picture, piece.more + beside);
                             let both = drawn.child(piece.element).into_any_element();
@@ -2168,7 +2191,7 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
 
 /// The pieces of a text, side by side in lines as wide as their room.
 fn in_lines<H: Host>(ctx: &Ctx<H>, pieces: Vec<Piece>) -> Div {
-    match ctx.room.get() {
+    match ctx.room.get().filter(|_| !ctx.page) {
         Some(room) => div().child(ZoomWords::new(pieces, room)),
         None => div()
             .flex()

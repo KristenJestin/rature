@@ -1,6 +1,7 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, and the block being edited.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -431,6 +432,8 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
+    /// How wide the page is, measured in each frame just before its blocks are laid out in it.
+    wide: Rc<Cell<Pixels>>,
     /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
@@ -546,6 +549,7 @@ impl Reader {
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
+            wide: Rc::default(),
             configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
@@ -3261,7 +3265,8 @@ impl Reader {
         let count = self.items_count();
         let element = {
             let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
-                .telling(window.is_a11y_active() || cfg!(test));
+                .telling(window.is_a11y_active() || cfg!(test))
+                .on_page(self.wide.get().min(px(config.column)) - window.rem_size() * 4.);
             ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
@@ -3291,6 +3296,7 @@ impl Reader {
         // The whole note selected: every block under the ink of a selection within one.
         let (whole, ink) = (self.whole.is_some(), t.run.opacity(0.28));
         let wrap = |element: AnyElement| -> AnyElement {
+            // What is left inside is the room of its formulas, told in `item`.
             div()
                 .w_full()
                 .max_w(px(column))
@@ -4024,8 +4030,17 @@ impl Render for Reader {
                                 .line_height(render::line_height(1.5, config.font_size, self.zoom))
                                 .child(Editor::new(&field)),
                         ),
-                        // The page scrolls its list, or its rows, itself.
-                        (None, None) => d.child(page),
+                        // The page scrolls its list, or its rows, itself. Its width is measured
+                        // before it, in the same frame: a resize lays its formulas out at once.
+                        (None, None) => {
+                            let wide = self.wide.clone();
+                            let measure =
+                                move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+                                    wide.set(bounds.size.width)
+                                };
+                            d.child(canvas(measure, |_, _, _, _| ()).absolute().size_full())
+                                .child(page)
+                        }
                     })
                     .test_support(),
             )
@@ -4145,5 +4160,351 @@ mod tests {
         let left = MouseButton::Left;
         assert_eq!(press(left, &mut back, &mut forward, here), None);
         assert_eq!(back.len(), 1);
+    }
+}
+
+/// A note's inline formulas, wider than its text or not, measured from the frames a window of GPUI's
+/// test platform painted.
+#[cfg(test)]
+mod formula_tests {
+    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, sum};
+    use crate::config::Config;
+    use crate::document::{Block, Inline, Picture, parse};
+    use crate::icons::Assets;
+    use crate::render::heading_scale;
+    use crate::state::State;
+    use crate::workspace::{ToggleTree, Workspace};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// The page's text, and how wide each letter of [`Letters`] is against it.
+    const TEXT: f32 = 16.;
+    const LETTER: f32 = 0.5;
+    /// The room either side of the page's text.
+    const SIDE: f32 = 32.;
+
+    /// A window of Rature on a folder whose note is read, its tree hidden.
+    struct Note {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<Workspace>,
+        folder: PathBuf,
+    }
+
+    impl Drop for Note {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// A formula as it is painted, in the window's pixels.
+    #[derive(Clone, Copy, Debug)]
+    struct Painted {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    }
+
+    impl Painted {
+        fn right(&self) -> f32 {
+            self.left + self.width
+        }
+
+        /// How far above `foot`, the foot of the letters beside it, its baseline is.
+        fn above(&self, picture: &Picture, foot: f32) -> f32 {
+            let depth = picture.depth * self.width / picture.width;
+            foot - (self.top + self.height - depth)
+        }
+    }
+
+    impl Note {
+        /// The note `text`, beside the note `other`.
+        fn new(name: &str, text: &str, other: &str) -> Self {
+            let folder = format!("rature-formula-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = folder.canonicalize().unwrap();
+            std::fs::write(folder.join("README.md"), text).unwrap();
+            std::fs::write(folder.join("other.md"), other).unwrap();
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // The files are watched on threads of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_reduce_motion(true);
+                cx.set_global(Config::default());
+                cx.set_global(State::default());
+                crate::windows::init(cx);
+            });
+            let handle = cx
+                .open_window(size(px(1000.), px(2400.)), |window, cx| {
+                    cx.new(|cx| Workspace::new(window, cx))
+                })
+                .expect("a window");
+            let mut note = Self { cx, handle, folder };
+            let folder = note.folder.clone();
+            note.handle
+                .update(&mut note.cx, |workspace, window, cx| {
+                    workspace.open(Some(folder), window, cx)
+                })
+                .expect("the folder");
+            note.frames();
+            note.toggle_tree();
+            note
+        }
+
+        /// Draws until the formulas are drawn at the size they are seen at.
+        fn frames(&mut self) {
+            for _ in 0..5 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+            }
+        }
+
+        /// Shows the folder's tree beside the note, or hides it.
+        fn toggle_tree(&mut self) {
+            self.handle
+                .update(&mut self.cx, |workspace, window, cx| {
+                    let page = workspace.reader().read(cx).focus_handle().clone();
+                    window.focus(&page, cx);
+                })
+                .expect("the note");
+            self.frames();
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.dispatch_action(Box::new(ToggleTree), cx)
+                })
+                .expect("the window");
+            self.frames();
+        }
+
+        fn resize(&mut self, width: f32) {
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.resize(size(px(width), px(2400.)));
+                    window.bounds_changed(cx);
+                })
+                .expect("the window");
+            self.frames();
+        }
+
+        fn zoom(&mut self, zoom: f32) {
+            self.handle
+                .update(&mut self.cx, |workspace, _, cx| {
+                    workspace.reader().clone().update(cx, |reader, cx| {
+                        reader.zoom = zoom;
+                        cx.notify();
+                    });
+                })
+                .expect("the note");
+            self.frames();
+        }
+
+        /// Its formulas from the top down, and where each letter is: its left and its foot.
+        fn painted(&mut self) -> (Vec<Painted>, Vec<(char, f32, f32)>) {
+            let painted = self.handle.update(&mut self.cx, |_, window, _| {
+                let pixel = window.scale_factor();
+                let (mut formulas, mut letters) = (Vec::new(), Vec::new());
+                for scene in scenes(window.painted_scene()) {
+                    // What a box clips is painted as an image too, of no size of its own.
+                    let images = scene.polychrome_sprites.iter();
+                    let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                    formulas.extend(images.map(|image| Painted {
+                        left: image.bounds.origin.x.0 / pixel,
+                        top: image.bounds.origin.y.0 / pixel,
+                        width: image.bounds.size.width.0 / pixel,
+                        height: image.bounds.size.height.0 / pixel,
+                    }));
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let (c, face) = letter(bounds.size);
+                        if face <= BOLD {
+                            let foot = bounds.origin.y.0 + bounds.size.height.0;
+                            letters.push((c, bounds.origin.x.0 / pixel, foot / pixel));
+                        }
+                    }
+                }
+                formulas.sort_by(|a, b| a.top.total_cmp(&b.top));
+                (formulas, letters)
+            });
+            painted.expect("the note")
+        }
+    }
+
+    /// The formula `source`, as a note holds it.
+    fn picture(source: &str) -> Picture {
+        let doc = parse(source, "#000000", None);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let Some(Inline::Math(picture)) = inlines.first() else {
+            panic!("not a formula")
+        };
+        picture.clone()
+    }
+
+    /// The left of the note's text and how wide it is, `width` of the window left to the page after
+    /// `tree`.
+    fn text_of(width: f32, tree: f32) -> (f32, f32) {
+        let column = (width - tree).min(Config::default().column);
+        let left = tree + (width - tree - column) / 2. + SIDE;
+        (left, column - 2. * SIDE)
+    }
+
+    /// A note with a short formula, then one wider than any window here in each place a note may
+    /// hold it, a point after it.
+    fn wide_note(name: &str) -> (Note, String) {
+        let long = sum(60);
+        let blocks = [
+            "qq $x$. qq".to_string(),
+            format!("qq {long}. qq"),
+            format!("# {long}."),
+            format!("- {long}."),
+            format!("> {long}."),
+            format!("- a\n  - {long}."),
+            format!("> [!NOTE]\n> {long}."),
+            format!("| a | b |\n|---|---|\n| {long}. | b |"),
+            "![[other]]".to_string(),
+            format!("<details open>\n<summary>s</summary>\n\n{long}.\n\n</details>"),
+        ];
+        let text = blocks.join("\n\n") + "\n";
+        (Note::new(name, &text, &format!("{long}.\n")), long)
+    }
+
+    /// What is wrong with the formulas of [`wide_note`], in a window `width` wide with `tree` beside
+    /// the note, at `zoom`: each is to fill the room it has, its point after it.
+    fn wrong(note: &mut Note, long: &str, (width, tree): (f32, f32), zoom: f32) -> Vec<String> {
+        let (left, room) = text_of(width, tree);
+        let marker = 1.4 * TEXT * zoom + 8.;
+        let column = ((room - 2.) / 2.).max(crate::render::TABLE_CELL * zoom);
+        let point = LETTER * TEXT * zoom;
+        // What holds it, how far in from the text's left it is, its room, the width of its point.
+        let places = [
+            ("a paragraph", 0., room, point),
+            ("a heading", 0., room, point * heading_scale(1)),
+            ("a list", marker, room - marker, point),
+            ("a quote", 20., room - 20., point),
+            ("a list in a list", 2. * marker, room - 2. * marker, point),
+            ("an alert", 20., room - 36., point),
+            ("a table", 13., column - 24., point),
+            ("an embedded note", 17., room - 34., point),
+            ("a section", 20. * zoom, room - 20. * zoom, point),
+        ];
+        let (short, long) = (picture("$x$"), picture(long));
+        assert!(long.width * zoom > room * 1.1, "it fits");
+        let (formulas, letters) = note.painted();
+        let said = format!("{width} px wide, {tree} of tree, at {zoom}");
+        assert_eq!(formulas.len(), places.len() + 1, "{said}: {formulas:?}");
+        // The point after a formula: the nearest to its right, on its line. Those of the lines around
+        // are as far right, a line and the space between two blocks away.
+        let after = |formula: &Painted| {
+            let points = letters.iter().filter(|(c, _, foot)| {
+                *c == '.' && (foot - formula.top - formula.height).abs() < TEXT * zoom
+            });
+            let away = |x: f32| (x - formula.right()).abs();
+            let nearest = points.min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
+            nearest.map(|&(_, x, foot)| (x, foot))
+        };
+        let (_, foot) = after(&formulas[0]).expect("the short one's point");
+        let above = formulas[0].above(&short, foot);
+        let mut wrong = Vec::new();
+        for (formula, (what, inside, room, point)) in formulas[1..].iter().zip(places) {
+            let (start, end) = (left + inside, left + inside + room);
+            let mut check = |right: bool, why: &str| {
+                if !right {
+                    wrong.push(format!(
+                        "{said}: {what}: {why}: {formula:?} in {start}..{end}"
+                    ));
+                }
+            };
+            check((formula.left - start).abs() <= 1.5, "not at its start");
+            check(formula.right() <= end + 1., "out of its room");
+            let full = (room - point).max(room / 2.);
+            check(formula.width >= full - 2., "smaller than its room");
+            let high = formula.width * long.height / long.width;
+            check((formula.height - high).abs() <= 1., "out of proportion");
+            let Some((x, foot)) = after(formula) else {
+                check(false, "no point on its line");
+                continue;
+            };
+            check((x - formula.right()).abs() <= 2., "its point away from it");
+            check(x + point <= end + 1.5, "its point out of its room");
+            // A heading's letters are larger, its formulas are not.
+            if what != "a heading" {
+                let off = (formula.above(&long, foot) - above).abs();
+                check(off <= 2., &format!("{off} px off its line"));
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_stays_within_it_as_the_window_is_resized() {
+        let (mut note, long) = wide_note("resized");
+        let mut all = Vec::new();
+        for width in [1000., 500., 640., 1000.] {
+            note.resize(width);
+            all.extend(wrong(&mut note, &long, (width, 0.), 1.));
+        }
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_follows_the_tree_shown_and_hidden() {
+        let (mut note, long) = wide_note("tree");
+        note.resize(900.);
+        let mut all = wrong(&mut note, &long, (900., 0.), 1.);
+        note.toggle_tree();
+        let tree = Config::default().tree_width;
+        all.extend(wrong(&mut note, &long, (900., tree), 1.));
+        note.toggle_tree();
+        all.extend(wrong(&mut note, &long, (900., 0.), 1.));
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_stays_within_it_at_every_zoom() {
+        let (mut note, long) = wide_note("zoom");
+        note.resize(700.);
+        let mut all = Vec::new();
+        for zoom in [0.6, 1.5, 2.5] {
+            note.zoom(zoom);
+            all.extend(wrong(&mut note, &long, (700., 0.), zoom));
+        }
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_that_fits_the_note_s_text_keeps_its_size_and_its_place() {
+        for width in [1000., 500.] {
+            let (left, room) = text_of(width, 0.);
+            // The longest that fits, alone on its line.
+            let fits = |terms: &usize| picture(&sum(*terms)).width <= room;
+            let longest = sum((1..60).take_while(fits).last().expect("one that fits"));
+            let text = format!("qqq $x+y$ qqq\n\n{longest}\n\n# $x+y$ qq\n");
+            let mut note = Note::new(&format!("fits-{width}"), &text, "");
+            note.resize(width);
+            let (formulas, _) = note.painted();
+            assert_eq!(formulas.len(), 3, "{formulas:?}");
+            // The first after three letters and a space.
+            let expected = [
+                (picture("$x+y$"), 4. * LETTER * TEXT),
+                (picture(&longest), 0.),
+                (picture("$x+y$"), 0.),
+            ];
+            for (formula, (picture, inside)) in formulas.iter().zip(expected) {
+                let said = format!("{width} px wide: {formula:?}");
+                assert!((formula.width - picture.width).abs() <= 0.5, "{said}");
+                assert!((formula.height - picture.height).abs() <= 0.5, "{said}");
+                assert!((formula.left - left - inside).abs() <= 1., "{said}");
+            }
+        }
     }
 }
