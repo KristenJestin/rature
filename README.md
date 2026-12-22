@@ -234,6 +234,8 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   bold, italic, a headline, a list, code and a link, each unavailable, with why, where Markdown has
   no form for it or where Marp would show no difference. A click on the picture's place, or an
   image dropped on the slide, sets it.
+- A text pasted from a web page keeps its bold, italics, code, links, lists and headings, as
+  Markdown, where the field takes them; colours, fonts and sizes go, their text stays.
 - Speaker notes are typed under the slide. The theme and the font are chosen in the bar; page
   numbers, footer and transitions (none, fade, slide, and how long), for the deck or for one slide,
   in the source panel (`Ctrl-Shift-u`), beside the slide's Markdown and the whole file's.

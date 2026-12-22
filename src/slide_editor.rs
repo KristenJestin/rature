@@ -27,7 +27,7 @@ use crate::slide_format::{self as format, Format, Kind};
 use crate::slide_show::{self, Show, ShowEvent, Stage};
 use crate::slide_themes::{FACES, THEMES, Theme};
 use crate::slides::{self, Layout, Paginate, Part, Play, Transition};
-use crate::{canvas, formats, icons, state, tree};
+use crate::{canvas, formats, icons, slide_paste, state, tree};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::toast::{Toast, toast};
 use gpui_design_system::{
@@ -798,7 +798,9 @@ impl SlidesView {
                 faint: theme.mute,
                 ..theme
             };
-            let field = field.dressed(ink, typography::MONO.into());
+            let field = field
+                .dressed(ink, typography::MONO.into())
+                .pasting(slide_paste::pasting(kind));
             match kind {
                 Kind::Blocks => field.entering(|text, selected| {
                     let typed = format::enter(text, selected);
@@ -3197,6 +3199,62 @@ mod tests {
         let now = Deck::read(folder.text());
         assert_eq!(titles(&now), ["Season", "Beds", "End"]);
         assert!(now.field(0, Part::Body).ends_with("more"));
+    }
+
+    fn copy(html: &str, plain: &str, cx: &mut VisualTestContext) {
+        let (plain, html) = (plain.to_string(), html.to_string());
+        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(plain, html));
+    }
+
+    #[gpui_kit::test]
+    fn what_is_pasted_keeps_what_markdown_stores_and_changes_only_its_slide(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = folder("rich", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        press(cx, "down");
+        press(cx, "enter");
+        press(cx, "enter");
+        press(cx, "enter");
+        copy(
+            "<ul><li style='color: red'><b>Three</b></li><li>See <a href='https://example.org/'>the \
+             sheet</a></li></ul>",
+            "Three\nSee the sheet",
+            cx,
+        );
+        press(cx, "ctrl-v");
+        press(cx, "escape");
+        rest(cx);
+        let now = "- Two\n- **Three**\n- See [the sheet](https://example.org/)\n";
+        assert_eq!(folder.text(), DECK.replace("- Two\n", now));
+        // In a title, bold shows no difference in Marp: its text alone is pasted.
+        press(cx, "enter");
+        press(cx, "end");
+        copy("<b> now</b> <i>open</i>", " now open", cx);
+        press(cx, "ctrl-v");
+        press(cx, "escape");
+        rest(cx);
+        let deck = Deck::read(folder.text());
+        assert_eq!(deck.field(1, Part::Title), "Beds now *open*");
+        assert_eq!(titles(&deck).len(), 3);
+        assert_eq!(deck.content(0), Deck::read(DECK.into()).content(0));
+        assert_eq!(deck.content(2), Deck::read(DECK.into()).content(2));
+    }
+
+    #[gpui_kit::test]
+    fn a_text_copied_without_html_is_pasted_as_it_is(cx: &mut TestAppContext) {
+        let folder = folder("plain", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        press(cx, "enter");
+        press(cx, "enter");
+        cx.write_to_clipboard(ClipboardItem::new_string(" is **here**".into()));
+        press(cx, "ctrl-v");
+        press(cx, "escape");
+        rest(cx);
+        assert_eq!(
+            folder.text(),
+            DECK.replace("The plan", "The plan is **here**")
+        );
     }
 
     #[gpui_kit::test]

@@ -184,11 +184,17 @@ pub struct LiveBlock {
     dress: Option<(Palette, SharedString)>,
     /// What Enter does to the text and its selection, when it is more than a line break.
     enter: Option<Enter>,
+    /// What a paste makes of a text copied with its HTML; the plain text is pasted without it.
+    rich: Option<Rich>,
     _blur: Subscription,
 }
 
 /// The text and the selection after Enter.
 pub type Enter = fn(&str, &Range<usize>) -> (String, Range<usize>);
+
+/// The text and the selection once the HTML given first, copied with the plain text after it, is
+/// pasted over the selection; none when the plain text does as well.
+pub type Rich = fn(&str, &str, &str, &Range<usize>) -> Option<(String, Range<usize>)>;
 
 impl LiveBlock {
     pub fn new(
@@ -230,6 +236,7 @@ impl LiveBlock {
             links,
             dress: None,
             enter: None,
+            rich: None,
             _blur: blur,
         }
     }
@@ -243,6 +250,12 @@ impl LiveBlock {
     /// Enter goes on as `enter` says: a new paragraph, the next item of a list.
     pub fn entering(mut self, enter: Enter) -> Self {
         self.enter = Some(enter);
+        self
+    }
+
+    /// A paste keeps of the HTML copied what `rich` makes of it.
+    pub fn pasting(mut self, rich: Rich) -> Self {
+        self.rich = Some(rich);
         self
     }
 
@@ -684,6 +697,9 @@ impl LiveBlock {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rich) = self.rich {
+            return self.paste_rich(rich, window, cx);
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             if self.whole_key(Key::Replace(text.clone()), cx) {
                 return;
@@ -693,6 +709,61 @@ impl LiveBlock {
             self.replace_text_in_range(None, &text, window, cx);
             self.last_edit = None;
         }
+    }
+
+    /// Pastes the clipboard through `rich`. The program that holds it may be slow to give it: it is
+    /// waited for, and its HTML read, off the main thread.
+    fn paste_rich(&mut self, rich: Rich, window: &mut Window, cx: &mut Context<Self>) {
+        let read = cx.read_from_clipboard_async();
+        let asked = (self.text.clone(), self.selected.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(item)) = read.await else {
+                return;
+            };
+            let Some(plain) = item.text() else {
+                return;
+            };
+            let Ok(at) = this.read_with(cx, |this, _| this.pasted_at(&asked)) else {
+                return;
+            };
+            let now = match item.metadata().cloned() {
+                Some(html) => {
+                    let (plain, (text, selected)) = (plain.clone(), at.clone());
+                    let work = cx
+                        .background_executor()
+                        .spawn(async move { rich(&html, &plain, &text, &selected) });
+                    work.await
+                }
+                None => None,
+            };
+            this.update_in(cx, |this, window, cx| {
+                let (text, selected) = this.pasted_at(&asked);
+                match now {
+                    Some((now, caret)) if (&text, &selected) == (&at.0, &at.1) => {
+                        this.rewrite(now, caret, cx)
+                    }
+                    _ => {
+                        this.selected = selected;
+                        // A paste is undone alone.
+                        this.last_edit = None;
+                        this.replace_text_in_range(None, &plain, window, cx);
+                        this.last_edit = None;
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The text a paste goes in, and what it replaces: what was selected when it was asked for, in
+    /// `asked`; once the text or the caret has moved on, nothing, at the caret.
+    fn pasted_at(&self, asked: &(String, Range<usize>)) -> (String, Range<usize>) {
+        let selected = match self.text == asked.0 && self.selected == asked.1 {
+            true => self.selected.clone(),
+            false => self.caret()..self.caret(),
+        };
+        (self.text.clone(), selected)
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {

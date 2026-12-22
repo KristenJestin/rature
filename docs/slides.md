@@ -117,6 +117,22 @@ back to it; there is none after the last. Rature plays `none`, `fade` and `slide
 fade, where Marp plays it as written**. With `motion = false` in the config, slides change with no
 transition at all.
 
+## What is pasted
+
+A text copied with its formatting, from a web page for example, is pasted in a slide's field as the
+Markdown that stores it:
+
+- **Kept**: bold, italics, inline code and blocks of code, links to a web page or a mail address,
+  lists, headings (from `##` down: `#` is the slide's title).
+- **Dropped, their text kept**: colours, fonts, sizes, underline, tables (a paragraph per row),
+  quotes, any other link. Images are left out, and nothing is fetched.
+- **Dropped where they would show no difference, or have no form**: bold in a heading, a list or a
+  heading in a title. In a list, each paragraph or heading is an item. In code, in a table and in the
+  speaker notes, the plain text is pasted.
+
+The plain text is pasted too when the other program gives no HTML, gives more than 1 MiB of it, or
+takes more than a second to.
+
 ## What another program writes
 
 A deck changed on disk while it is open changes on the slides. What was changed on both sides is

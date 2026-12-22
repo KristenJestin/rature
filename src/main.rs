@@ -54,6 +54,7 @@ mod settings;
 mod slide_draw;
 mod slide_editor;
 mod slide_format;
+mod slide_paste;
 mod slide_show;
 mod slide_themes;
 mod slides;
