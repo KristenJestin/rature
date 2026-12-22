@@ -5556,7 +5556,8 @@ pub(crate) fn card_body<H: Host>(
     drawn.placing(match stand {
         Stand::Typed(placing) => placing,
         Stand::Read(board, at, places) => {
-            let first = places.are_new().then(|| body(&ctx.at_zoom_1()));
+            let first = places.are_new();
+            let first = first.then(|| body(&ctx.at_zoom_1()).named("at zoom 1"));
             Placing::body(board, at, places, first.map(IntoElement::into_any_element))
         }
     })
@@ -12743,9 +12744,10 @@ pub(crate) mod zoom_tests {
     use gpui_kit::{
         AppContext as _, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle,
         GlyphId, HeadlessAppContext, InputEvent, LineLayout, Modifiers, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, PlatformTextSystem,
-        RenderGlyphParams, Result, ScaledPixels, Scene, ScrollDelta, ScrollWheelEvent, ShapedGlyph,
-        ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity, WindowHandle, point, px, size,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, PinchEvent, Pixels,
+        PlatformTextSystem, RenderGlyphParams, Result, ScaledPixels, Scene, ScrollDelta,
+        ScrollWheelEvent, ShapedGlyph, ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity,
+        WindowHandle, point, px, size,
     };
     use std::borrow::Cow;
     use std::fs;
@@ -13432,6 +13434,11 @@ pub(crate) mod zoom_tests {
             self.cx
                 .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
                 .expect("the window");
+            self.left_on_screen()
+        }
+
+        /// The frame the window last drew by itself, which stays until something redraws it.
+        fn left_on_screen(&mut self) -> Written {
             let written = self.handle.update(&mut self.cx, |view, window, _| {
                 let mut letters = std::collections::BTreeMap::<char, Vec<(f32, f32)>>::new();
                 for scene in scenes(window.painted_scene()) {
@@ -13702,6 +13709,134 @@ pub(crate) mod zoom_tests {
             let shown = |c: &&char| letters.contains_key(*c);
             assert_eq!(SUMMED.iter().filter(shown).count(), SUMMED.len());
         }
+    }
+
+    /// Small cards, each text in a letter of its own: a line and two, alone then in a group, and a
+    /// link; the group's title and an edge's label.
+    const SMALL: [(char, &str); 7] = [
+        ('a', "a line"),
+        ('b', "two lines"),
+        ('c', "a line in a group"),
+        ('k', "two lines in a group"),
+        ('g', "a link card"),
+        ('v', "a group's title"),
+        ('j', "an edge's label"),
+    ];
+
+    fn small_cards() -> String {
+        format!(
+            r#"{{"nodes":[
+            {{"id":"v","type":"group","label":"{v}","x":0,"y":180,"width":760,"height":150}},
+            {{"id":"a","type":"text","text":"{a}","x":0,"y":0,"width":300,"height":60}},
+            {{"id":"b","type":"text","text":"{b}","x":500,"y":0,"width":300,"height":90}},
+            {{"id":"c","type":"text","text":"{c}","x":30,"y":210,"width":300,"height":60}},
+            {{"id":"k","type":"text","text":"{k}","x":400,"y":210,"width":300,"height":90}},
+            {{"id":"g","type":"link","url":"https://{g}.gg/","x":0,"y":400,"width":300,"height":100}}
+            ],"edges":[{{"id":"j","fromNode":"a","toNode":"b","label":"{j}"}}]}}"#,
+            a = words('a', 19),
+            b = words('b', 49),
+            c = words('c', 19),
+            k = words('k', 49),
+            g = "g".repeat(8),
+            v = words('v', 14),
+            j = words('j', 9),
+        )
+    }
+
+    /// Zooms out by `step` until words are no more drawn, resting after each: what is then left on
+    /// screen is what is drawn again with nothing changed, each text where its card has it.
+    fn stays_once_at_rest(step: impl Fn(&mut Board)) {
+        let mut board = Board::new(&small_cards(), None, false, (1600., 1000.));
+        let first = board.seen_at(1.);
+        let (mut moved, mut details) = (Vec::new(), Vec::new());
+        loop {
+            step(&mut board);
+            board.rest();
+            let left = board.left_on_screen();
+            let zoom = left.camera.zoom;
+            if !super::canvas_text::legible(16., zoom) {
+                break;
+            }
+            let again = board.written();
+            assert_eq!(left.camera, again.camera);
+            details.push(left.detail);
+            for (c, name) in SMALL {
+                let (redrawn, far) = (left.apart(&again, c), left.apart(&first, c));
+                if redrawn > 0. || far > APART {
+                    moved.push(format!(
+                        "{name} at {zoom:.3}: {redrawn:.1} device pixels from where it is drawn again, {far:.1} from its place"
+                    ));
+                }
+            }
+        }
+        details.dedup();
+        assert_eq!(details, [Detail::Full, Detail::Light]);
+        assert!(moved.is_empty(), "{} {moved:#?}", moved.len());
+    }
+
+    #[test]
+    fn every_text_stays_once_the_wheel_has_zoomed_out() {
+        stays_once_at_rest(|board| board.zoom(-1.));
+    }
+
+    #[test]
+    fn every_text_stays_once_a_pinch_has_zoomed_out() {
+        stays_once_at_rest(|board| {
+            board.send(PinchEvent {
+                position: point(px(POINTER.0), px(POINTER.1)),
+                delta: -0.037,
+                modifiers: Modifiers::default(),
+                phase: TouchPhase::Moved,
+            });
+        });
+    }
+
+    #[test]
+    fn every_text_stays_once_a_key_has_zoomed_out() {
+        stays_once_at_rest(|board| {
+            let out = Some(1. / STEP);
+            board
+                .handle
+                .update(&mut board.cx, |view, window, cx| {
+                    view.zoom_key(out, window, cx)
+                })
+                .expect("the board");
+        });
+    }
+
+    #[test]
+    fn a_link_and_a_file_not_there_stay_once_a_zoom_out_rests_close_up() {
+        // In a folder, the file is looked for, and is not there.
+        let mut kinds = Kinds::new("missing");
+        kinds.text = format!(
+            r#"{{"nodes":[
+            {{"id":"g","type":"link","url":"https://{g}.gg/","x":0,"y":200,"width":300,"height":100}},
+            {{"id":"q","type":"file","file":"{q}.md","x":500,"y":200,"width":300,"height":100}}
+            ],"edges":[]}}"#,
+            g = "g".repeat(8),
+            q = "q".repeat(8),
+        );
+        let mut board = kinds.open(false, (1600., 1000.));
+        let first = board.seen_at(1.);
+        // Its name, and that it is not there.
+        assert_eq!(first.letters[&'q'].len(), 16);
+        let mut moved = Vec::new();
+        for _ in 0..7 {
+            board.zoom(-1.);
+            board.rest();
+            let left = board.left_on_screen();
+            let (again, zoom) = (board.written(), left.camera.zoom);
+            assert_eq!((left.camera, left.detail), (again.camera, Detail::Full));
+            for c in ['g', 'q'] {
+                let (redrawn, far) = (left.apart(&again, c), left.apart(&first, c));
+                if redrawn > 0. || far > APART {
+                    moved.push(format!(
+                        "{c} at {zoom:.3}: {redrawn:.1} device pixels from where it is drawn again, {far:.1} from its place"
+                    ));
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{} {moved:#?}", moved.len());
     }
 
     /// The middle of a glyph's ink from its origin, in device pixels; none without ink.

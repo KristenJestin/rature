@@ -432,9 +432,17 @@ pub struct Scaled {
     rem: Pixels,
     child: AnyElement,
     placing: Option<Placing>,
+    id: Option<ElementId>,
 }
 
 impl Scaled {
+    /// Told by `id` from what is laid out beside it. gpui-fast keeps the layout of what has none
+    /// by its rank: laid out before another at some frames only, it would take the other's.
+    pub fn named(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
     /// Its texts where `placing` has them, not where GPUI rounds them.
     pub fn placing(mut self, placing: Placing) -> Self {
         self.placing = Some(placing);
@@ -453,6 +461,7 @@ pub fn scaled(zoom: f32, child: impl IntoElement) -> Scaled {
         rem: px(rem),
         child: child.into_any_element(),
         placing: None,
+        id: None,
     }
 }
 
@@ -475,7 +484,7 @@ impl Element for Scaled {
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        None
+        self.id.clone()
     }
 
     fn source_location(&self) -> Option<&'static panic::Location<'static>> {
