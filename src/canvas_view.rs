@@ -13122,7 +13122,9 @@ pub(crate) mod zoom_tests {
                 width: 300. - 2. * BODY_PAD,
                 height: 160.,
             };
-            let room = frame.camera.on_screen(text);
+            // Moved by the card's border, which does not follow the zoom.
+            let mut room = frame.camera.on_screen(text);
+            (room.x, room.width) = (room.x - 2., room.width + 4.);
             let painted = board.handle.update(&mut board.cx, |_, window, _| {
                 let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
                 let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
