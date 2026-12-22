@@ -203,8 +203,8 @@ impl<F: Clone + PartialEq> Keys<F> {
 /// The file shown now, if any.
 type Shown = Rc<dyn Fn(&App) -> Option<PathBuf>>;
 
-/// What is done before the menu opens: the block being edited is left.
-type Settle = Box<dyn Fn(&mut Window, &mut App)>;
+/// What is done before a menu opens, this one or the tree's: the block being edited is left.
+pub type Settle = Box<dyn Fn(&mut Window, &mut App)>;
 
 pub struct OpenMenu {
     entries: Vec<Entry>,

@@ -546,6 +546,7 @@ Rature, but Obsidian does not find it.
 | `F2` | rename the file or folder selected; `Enter` or a click elsewhere gives the name, `Esc` leaves it |
 | `Delete` | move the file or folder selected to the trash, once confirmed |
 | right click, `+` | a new note, canvas or folder; rename, delete |
+| in a menu of the tree (right click, `+`, `⋯`): `Esc` | close (the keys go back where they were) |
 
 ## Config
 
