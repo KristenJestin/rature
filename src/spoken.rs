@@ -38,6 +38,8 @@ pub struct Said {
     pub level: Option<usize>,
     /// Whether a task is done.
     pub checked: Option<bool>,
+    /// Whether a section is unfolded.
+    pub expanded: Option<bool>,
 }
 
 impl Said {
@@ -49,6 +51,7 @@ impl Said {
             value: None,
             level: None,
             checked: None,
+            expanded: None,
         }
     }
 
@@ -99,9 +102,18 @@ impl Said {
                 Self::new(Role::DocFootnote, &label)
             }
             Block::Image { url, alt, file } => Self::image(url, alt, file.as_ref()),
+            Block::Details { summary, .. } => Self::new(Role::Details, &text(summary)),
             Block::Rule => return None,
             Block::Embed(embed) => Self::embed(embed),
         })
+    }
+
+    /// A section said unfolded or folded, in its description too: AT-SPI is not told the state.
+    pub fn unfolded(self, open: bool) -> Self {
+        Self {
+            expanded: Some(open),
+            ..self.described(if open { "Unfolded" } else { "Folded" })
+        }
     }
 
     /// A block of code, its language as its description.
@@ -355,6 +367,19 @@ mod tests {
         let said = said("![[tasks]]");
         assert_eq!((said.role, said.label.as_str()), (Role::Section, "tasks"));
         assert_eq!(said.description.as_deref(), Some("Not shown"));
+    }
+
+    #[test]
+    fn a_section_is_named_by_its_summary_and_says_whether_it_is_folded() {
+        let source = "<details>\n<summary>Old *notes*</summary>\n\nText.\n\n</details>";
+        let folded = said(source).unfolded(false);
+        assert_eq!(folded.role, Role::Details);
+        assert_eq!(folded.label, "Old *notes*", "HTML, no Markdown");
+        assert_eq!(folded.expanded, Some(false));
+        assert_eq!(folded.description.as_deref(), Some("Folded"));
+        let open = said(source).unfolded(true).noted(Some("Changed"), false);
+        assert_eq!(open.expanded, Some(true));
+        assert_eq!(open.description.as_deref(), Some("Changed. Unfolded"));
     }
 
     #[test]

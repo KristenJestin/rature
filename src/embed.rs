@@ -113,6 +113,8 @@ pub struct Shared {
     /// left: see [`document::Links`].
     pub images: RefCell<HashMap<(u64, u64), Draw>>,
     pub room: Cell<u64>,
+    /// The keys of the `<details>` sections of the page and of the notes it embeds.
+    pub(crate) sections: RefCell<document::Slugs>,
 }
 
 impl Shared {
@@ -125,6 +127,7 @@ impl Shared {
             watched: RefCell::default(),
             images: RefCell::default(),
             room: Cell::new(document::IMAGES_MOST),
+            sections: RefCell::default(),
         }
     }
 }
