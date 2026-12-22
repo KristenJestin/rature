@@ -488,7 +488,7 @@ impl Element for Scaled {
         cx: &mut App,
     ) {
         let (child, rem) = (&mut self.child, self.rem);
-        let prepaint = |window: &mut Window, cx: &mut App| {
+        let mut prepaint = |window: &mut Window, cx: &mut App| {
             window.with_rem_size(Some(rem), |window| {
                 child.prepaint(window, cx);
             });

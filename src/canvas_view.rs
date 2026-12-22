@@ -105,7 +105,7 @@ use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::spoken::{NODES, Said};
 use crate::tree::TreeFile;
-use crate::zoom_place::{Origin, Places, Placing};
+use crate::zoom_place::{self, Origin, Placing};
 use crate::zoom_text::words;
 use crate::{formats, icons, timing, watch, wikilink};
 
@@ -5469,13 +5469,13 @@ const BODY_TOP: f32 = 16.;
 pub(crate) struct Stands {
     board: Origin,
     /// The places at zoom 1 of each body drawn: a ghost's or a card's, whole or not, by its rank.
-    kept: RefCell<HashMap<(bool, bool, usize), Places>>,
+    kept: RefCell<HashMap<(bool, bool, usize), zoom_place::Places>>,
 }
 
 /// Where a card's body stands.
 pub(crate) enum Stand {
-    /// At that corner of the board, its texts where `Places` has them.
-    Read(Origin, Point<Pixels>, Places),
+    /// At that corner of the board, its texts where these places have them.
+    Read(Origin, Point<Pixels>, zoom_place::Places),
     /// The field its text is typed in, one text whose place is known.
     Typed(Placing),
 }
