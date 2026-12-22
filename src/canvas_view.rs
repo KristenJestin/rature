@@ -5399,7 +5399,6 @@ const BODY_PAD: f32 = 20.;
 const BODY_TOP: f32 = 16.;
 
 /// Where the texts of the board's cards are, exactly ([`crate::zoom_place`]).
-#[derive(Default)]
 pub(crate) struct Stands {
     board: Origin,
     /// The places at zoom 1 of each body drawn: a ghost's or a card's, by its rank.
@@ -5408,10 +5407,24 @@ pub(crate) struct Stands {
     basis: RefCell<Option<(Basis, bool)>>,
     /// How many more letters their pictures may hold.
     budget: Rc<Budget>,
-    /// The same, for the pictures made ahead since the last frame of the board.
+    /// The same letters, for the pictures made ahead since the last frame of the board.
     ahead: Rc<Budget>,
     /// Some are made ahead in this frame.
     making: Rc<Cell<bool>>,
+}
+
+impl Default for Stands {
+    fn default() -> Self {
+        let budget = Budget::default();
+        Self {
+            board: Origin::default(),
+            kept: RefCell::default(),
+            basis: RefCell::default(),
+            ahead: Rc::new(budget.shared()),
+            budget: Rc::new(budget),
+            making: Rc::default(),
+        }
+    }
 }
 
 /// All that a card shows, but what every card is drawn from ([`Basis`]): its Markdown, or its
@@ -5588,7 +5601,6 @@ impl Stands {
         });
         let left = zoom_picture::most_letters().saturating_sub(letters);
         self.budget.left.set(left);
-        self.ahead.left.set(left);
         self.ahead.refused.set(false);
     }
 
@@ -14305,7 +14317,10 @@ pub(crate) mod zoom_tests {
                 let on = |at: &(f32, f32)| picture.link_at(point(px(at.0), px(at.1))).is_some();
                 points.filter(on).collect()
             };
-            let (x, y) = on[on.len() / 2];
+            // In the middle of it: at its edge, a rounding is enough to miss it.
+            let (_, y) = on[on.len() / 2];
+            let across: Vec<f32> = on.iter().filter(|at| at.1 == y).map(|at| at.0).collect();
+            let x = across[across.len() / 2];
             // With room above the card for its tools, shown once a press selects it: they would
             // cover the link.
             let low = Camera { y: -700., ..AFAR };

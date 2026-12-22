@@ -62,8 +62,18 @@ pub fn bar(zoom: f32) -> f32 {
 /// How many more letters may be kept, and whether some were not for want of it.
 #[derive(Default)]
 pub struct Budget {
-    pub left: Cell<usize>,
+    pub left: Rc<Cell<usize>>,
     pub refused: Cell<bool>,
+}
+
+impl Budget {
+    /// Another that takes from the same letters, what is refused told apart.
+    pub fn shared(&self) -> Self {
+        Self {
+            left: self.left.clone(),
+            refused: Cell::default(),
+        }
+    }
 }
 
 /// A box behind texts, or beside them.
