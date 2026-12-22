@@ -1482,12 +1482,9 @@ mod tests {
     fn amounts_in_dollars_leave_the_blocks_where_they_are() {
         let source = "5$, 6$\n\n- $5, $6\n\n| $5 | $6 $ |\n|---|---|\n\nend\n";
         let doc = parse(source, INK, None);
-        let blocks: Vec<&str> = (0..doc.blocks.len()).map(|ix| doc.source_of(ix)).collect();
-        assert_eq!(
-            blocks,
-            ["5$, 6$", "- $5, $6", "| $5 | $6 $ |\n|---|---|", "end"]
-        );
-        assert_eq!(block_spans(source), doc.spans);
+        assert_eq!(doc.spans.len(), 4);
+        assert_eq!(doc.spans, block_spans(&source.replace('$', "x")));
+        assert_eq!(doc.spans, block_spans(source));
     }
 
     #[test]
