@@ -2082,29 +2082,34 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         None => (f32::from(ctx.size(1.)), f32::from(ctx.line_height(LINE))),
     };
     let below = formula_drop(size, line);
+    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
+    // its baseline meets the text's, where the line box ends `below` under it. With it, how wide it
+    // is drawn, in the canvas's pixels: no wider than its room, less what is `beside` it.
+    let placed = |picture: &Picture, beside: f32| {
+        let wide = picture.width * formula_zoom(1., ctx.set.get());
+        let fit = formula_fit(wide, ctx.room.get(), beside);
+        let zoom = ctx.formula_zoom() * fit;
+        let drawn = div().flex().items_baseline().child(
+            div()
+                .relative()
+                .top(px(picture.depth * zoom - below))
+                .child(formula_element(picture, zoom)),
+        );
+        (drawn, wide * fit)
+    };
+    let alone = |picture: &Picture| {
+        let (drawn, wide) = placed(picture, 0.);
+        Piece::new(drawn.into_any_element(), None, wide)
+    };
     // A formula waits for what follows: punctuation right after it stays on its line.
-    let mut formula: Option<(Div, f32)> = None;
-    let alone = |(formula, wide): (Div, f32)| Piece::new(formula.into_any_element(), None, wide);
+    let mut formula: Option<&Picture> = None;
     for (ix, inline) in inlines.iter().enumerate() {
         let next = match inlines.get(ix + 1) {
             Some(Inline::Text(_, marks)) => Some(marks),
             _ => None,
         };
         match inline {
-            // The row lines its pieces up by their bottom edge (margins aside): moved so the
-            // formula's baseline meets the text's, where the line box ends `below` under it.
-            Inline::Math(picture) => {
-                row.extend(formula.take().map(alone));
-                let zoom = ctx.formula_zoom();
-                let drawn = div().flex().items_baseline().child(
-                    div()
-                        .relative()
-                        .top(px(picture.depth * zoom - below))
-                        .child(picture_element(ctx, picture)),
-                );
-                // As wide as `picture_element` draws it, in the canvas's pixels.
-                formula = Some((drawn, picture.width * zoom / ctx.zoom));
-            }
+            Inline::Math(picture) => row.extend(formula.replace(picture).map(alone)),
             // Laid out by `with_images`, never here.
             Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
@@ -2120,12 +2125,18 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             Inline::Text(text, marks) => {
                 let ends = icon_after(marks, next).is_some();
                 let mut pieces = text.split_inclusive(char::is_whitespace).peekable();
-                while let Some(piece) = pieces.next() {
+                while let Some(written) = pieces.next() {
                     let icon = ends && pieces.peek().is_none();
-                    let piece = word(ctx, &piece.replace('\n', " "), marks, Change::Same, icon);
+                    let piece = word(ctx, &written.replace('\n', " "), marks, Change::Same, icon);
                     match formula.take() {
-                        Some((f, wide)) if !text.starts_with(char::is_whitespace) => {
-                            let both = f.child(piece.element).into_any_element();
+                        Some(picture) if !text.starts_with(char::is_whitespace) => {
+                            let family = family_of(marks, ctx.config, ctx.cx.text_system());
+                            let family = family.as_deref().unwrap_or(&ctx.config.font);
+                            let set = ctx.set.get();
+                            let scale = set.map_or(1., |(size, _)| size / ctx.config.font_size);
+                            let beside = ctx.wide(written.trim_end(), family, scale);
+                            let (drawn, wide) = placed(picture, piece.more + beside);
+                            let both = drawn.child(piece.element).into_any_element();
                             row.push(Piece::new(both, piece.words, piece.more + wide));
                         }
                         f => {
@@ -2164,6 +2175,16 @@ fn formula_drop(size: f32, line: f32) -> f32 {
 /// 16 px.
 fn formula_zoom(zoom: f32, set: Option<(f32, f32)>) -> f32 {
     zoom * set.map_or(1., |(size, _)| size / 16.)
+}
+
+/// What a formula `wide` is scaled by to fit in `room`, when that is known, with what follows it on
+/// its line, `beside` wide: 1 when it fits by itself. A long word after it never takes it more than
+/// half of the room.
+fn formula_fit(wide: f32, room: Option<f32>, beside: f32) -> f32 {
+    match room {
+        Some(room) if wide > room => (room - beside).max(room / 2.) / wide,
+        _ => 1.,
+    }
 }
 
 /// The words of a paragraph or a heading that changed, the old ones struck.
@@ -2718,7 +2739,12 @@ pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
             .max_w_full()
             .into_any_element();
     }
-    let (picture, zoom) = (picture.clone(), ctx.formula_zoom());
+    formula_element(picture, ctx.formula_zoom())
+}
+
+/// A formula, drawn for zoom 1, at `zoom`.
+fn formula_element(picture: &Picture, zoom: f32) -> AnyElement {
+    let picture = picture.clone();
     let (width, height) = (px(picture.width * zoom), px(picture.height * zoom));
     let ratio = picture.width / picture.height;
     canvas(
