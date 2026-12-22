@@ -751,6 +751,9 @@ afterwards (to change the file, say), `STATE` starts from a given state folder, 
 a copy of the current Omarchy theme, `W` and `H` set the size. It needs `weston` (with
 Xwayland), `weston-screenshooter`, `dbus-daemon` and ImageMagick.
 
+[`tools/a11y-tree.py`](tools/a11y-tree.py) prints what assistive technology is told of the window,
+isolated the same way: see [docs/accessibility.md](docs/accessibility.md), "Testing it again".
+
 [`tools/screenshots.sh`](tools/screenshots.sh) makes the images of this README again from the
 example, through `capture.sh`. It needs a release build.
 
