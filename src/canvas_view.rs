@@ -12448,8 +12448,10 @@ mod label_tests {
         AppContext as _, HeadlessAppContext, MouseDownEvent, NoopTextSystem, Pixels, Point,
         WeakEntity, WindowHandle, point, px, size,
     };
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CHAR: f32 = 9.6;
     const LINE: f32 = 22.4;
@@ -12470,6 +12472,14 @@ mod label_tests {
     struct Drawn {
         cx: HeadlessAppContext,
         handle: WindowHandle<CanvasView>,
+        /// Of its own, holding the canvas: one is typed in only on disk.
+        folder: PathBuf,
+    }
+
+    impl Drop for Drawn {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
     }
 
     /// What a frame drew of the label, and of the cards.
@@ -12487,6 +12497,13 @@ mod label_tests {
 
     impl Drawn {
         fn new(board: &str, embedded: bool) -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let made = MADE.fetch_add(1, Ordering::Relaxed);
+            let folder = format!("rature-label-{}-{made}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("board.canvas");
+            fs::write(&path, board).unwrap();
             let mut cx =
                 HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), Arc::new(Assets));
             cx.allow_parking();
@@ -12498,14 +12515,14 @@ mod label_tests {
             let file = Arc::new(CanvasFile::read(board, "#000000", None).expect("a canvas"));
             let handle = cx
                 .open_window(size(px(1600.), px(1200.)), |_, cx| {
-                    let (path, reader) = (PathBuf::from("board.canvas"), WeakEntity::new_invalid());
+                    let reader = WeakEntity::new_invalid();
                     cx.new(|cx| match embedded {
                         true => CanvasView::embedded(file, path, reader, cx),
                         false => CanvasView::new(file, None, path, reader, cx),
                     })
                 })
                 .expect("a window");
-            let mut drawn = Self { cx, handle };
+            let mut drawn = Self { cx, handle, folder };
             drawn.render();
             drawn
         }
