@@ -1254,8 +1254,8 @@ mod tests {
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{App, ElementId, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
+    use gpui_kit::{Bounds, Pixels, Point, point, px, size};
     use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton};
-    use gpui_kit::{Pixels, Point, point, px};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -3061,5 +3061,177 @@ mod tests {
             lines_of(tree, "self.open_menu = "),
             ["self.open_menu = menu;"]
         );
+    }
+
+    /// A link that leaves Rature, and where it leads.
+    const LINK: &str = "[the quay at dawn](https://harbour.example/quay)";
+    const QUAY: &str = "https://harbour.example/quay";
+
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// The tooltip that says a link's address, where it is drawn.
+    fn tip(cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+        cx.debug_bounds("link-address")
+    }
+
+    /// Moves the pointer, Ctrl held, over the first element of `role` until a link's address
+    /// shows, then well inside the link: where the pointer is.
+    fn over_link(role: Role, cx: &mut VisualTestContext) -> Point<Pixels> {
+        draw(cx);
+        let area = cx.update(|window, _| window.find_all_by_role(role)[0].bounds());
+        let left = f32::from(area.left()).round();
+        let top = f32::from(area.top()).round();
+        let (wide, high) = (f32::from(area.size.width), f32::from(area.size.height));
+        for y in (0..high as usize).step_by(6) {
+            for x in (0..wide as usize).step_by(12) {
+                let at = point(px(left + x as f32), px(top + y as f32));
+                cx.simulate_mouse_move(at, None, ctrl());
+                if tip(cx).is_some() {
+                    let inside = at + point(px(8.), px(4.));
+                    cx.simulate_mouse_move(inside, None, ctrl());
+                    cx.update(|window, cx| window.render_frame(cx));
+                    return inside;
+                }
+            }
+        }
+        panic!("no address shown")
+    }
+
+    /// `file` of the folder `root` opened: Ctrl held over the link in its `role`, its address
+    /// shows under the pointer, and a click opens it.
+    fn a_link_says_its_address_and_opens(
+        root: PathBuf,
+        file: &str,
+        role: Role,
+        cx: &mut TestAppContext,
+    ) {
+        let (_workspace, cx) = window(&root.join(file), cx);
+        let at = over_link(role, cx);
+        let shown = tip(cx).expect("the address");
+        assert_eq!(shown.origin, at + point(px(0.), px(20.)));
+        assert_eq!(cx.opened_url(), None);
+        cx.simulate_click(at, ctrl());
+        assert_eq!(cx.opened_url().as_deref(), Some(QUAY));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The same, in a note whose text is `text`.
+    fn a_link_of_a_note_says_its_address(name: &str, text: &str, cx: &mut TestAppContext) {
+        let root = notes(name);
+        std::fs::write(root.join("docs/plan.md"), text).unwrap();
+        a_link_says_its_address_and_opens(root, "docs/plan.md", Role::Document, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_paragraph_says_its_address(cx: &mut TestAppContext) {
+        a_link_of_a_note_says_its_address("address-text", &format!("{LINK}, then.\n"), cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_beside_a_formula_says_its_address(cx: &mut TestAppContext) {
+        // Laid out word by word.
+        let text = format!("{LINK} when $x=1$.\n");
+        a_link_of_a_note_says_its_address("address-words", &text, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_list_says_its_address(cx: &mut TestAppContext) {
+        a_link_of_a_note_says_its_address("address-list", &format!("- {LINK}\n- b\n"), cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_table_says_its_address(cx: &mut TestAppContext) {
+        let text = format!("| a | b |\n|---|---|\n| {LINK} | c |\n");
+        a_link_of_a_note_says_its_address("address-table", &text, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_an_embedded_note_says_its_address(cx: &mut TestAppContext) {
+        let root = notes("address-embed");
+        std::fs::write(root.join("docs/tasks.md"), LINK).unwrap();
+        std::fs::write(root.join("docs/plan.md"), "![[tasks]]\n").unwrap();
+        a_link_says_its_address_and_opens(root, "docs/plan.md", Role::Document, cx);
+    }
+
+    /// A canvas of one card, `card` its own fields.
+    fn one_card(card: &str) -> String {
+        let place = r#""id":"a","x":0,"y":0,"width":400,"height":200"#;
+        format!("{{\"nodes\":[{{{place},{card}}}],\"edges\":[]}}")
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_text_card_says_its_address(cx: &mut TestAppContext) {
+        let root = notes("address-card");
+        let card = one_card(&format!(r#""type":"text","text":"{LINK}""#));
+        std::fs::write(root.join("board.canvas"), card).unwrap();
+        a_link_says_its_address_and_opens(root, "board.canvas", Role::Article, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_file_card_says_its_address(cx: &mut TestAppContext) {
+        let root = notes("address-file");
+        std::fs::write(root.join("README.md"), LINK).unwrap();
+        let card = one_card(r#""type":"file","file":"README.md""#);
+        std::fs::write(root.join("board.canvas"), card).unwrap();
+        a_link_says_its_address_and_opens(root, "board.canvas", Role::Article, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_address_comes_and_goes_with_ctrl_the_pointer_still(cx: &mut TestAppContext) {
+        let root = notes("address-ctrl");
+        let plan = root.join("docs/plan.md");
+        std::fs::write(&plan, LINK).unwrap();
+        let (_workspace, cx) = window(&plan, cx);
+        let at = over_link(Role::Document, cx);
+        cx.simulate_modifiers_change(Modifiers::default());
+        assert_eq!(tip(cx), None, "Ctrl released over the link");
+        cx.simulate_mouse_move(at + point(px(1.), px(0.)), None, Modifiers::default());
+        assert_eq!(tip(cx), None, "no Ctrl");
+        cx.simulate_modifiers_change(ctrl());
+        assert!(tip(cx).is_some(), "Ctrl pressed over the link");
+        cx.simulate_mouse_move(at + point(px(0.), px(300.)), None, ctrl());
+        assert_eq!(tip(cx), None, "off the link");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_address_is_on_one_line_cut_when_long_and_inside_the_window(cx: &mut TestAppContext) {
+        let root = notes("address-look");
+        let (workspace, cx) = window(&root.join("README.md"), cx);
+        // Whole, whole at the most characters shown, and cut to as many.
+        let mut sizes = Vec::new();
+        for (file, long) in [
+            ("docs/plan.md", 40),
+            ("docs/tasks.md", 64),
+            ("long.md", 300),
+        ] {
+            let start = "https://harbour.example/";
+            let address = format!("{start}{}", "q".repeat(long - start.len()));
+            let file = root.join(file);
+            std::fs::write(&file, format!("[the quay at dawn]({address})\n")).unwrap();
+            title_of(Some(file), &workspace, cx);
+            over_link(Role::Document, cx);
+            sizes.push(tip(cx).expect("the address").size);
+        }
+        assert!(sizes[0].width < sizes[1].width);
+        assert_eq!(sizes[0].height, sizes[1].height);
+        assert_eq!(sizes[1], sizes[2]);
+
+        // A window hardly wider than the tooltip: it is moved to stay inside.
+        let narrow = sizes[2].width + px(10.);
+        cx.simulate_resize(size(narrow, px(900.)));
+        over_link(Role::Document, cx);
+        let shown = tip(cx).expect("the address");
+        assert_eq!(shown.size, sizes[2]);
+        assert!(
+            shown.left() >= px(0.) && shown.right() <= narrow,
+            "{shown:?}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
