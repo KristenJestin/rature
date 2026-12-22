@@ -3630,6 +3630,97 @@ mod tests {
     }
 }
 
+/// What a table's formulas are checked against, in a note as on a slide.
+#[cfg(test)]
+pub(crate) mod cell_tests {
+    use gpui_kit::Scene;
+
+    /// A formula that fits its cell, and one of three lines, higher than a line of text.
+    pub(crate) const SHORT: &str = "$x+y$";
+    pub(crate) const TALL: &str = r"$\begin{pmatrix}a\\b\\c\end{pmatrix}$";
+    /// The letter beside the formula of each row of [`table`], its head first.
+    pub(crate) const BESIDE: [char; 5] = ['h', 'a', 'b', 'c', 'd'];
+
+    /// A table with a formula in each row: alone in the head, after a letter, alone, `long` and
+    /// alone, high and alone.
+    pub(crate) fn table(long: &str) -> String {
+        format!(
+            "| h | {SHORT} |\n|---|---|\n| a | q {SHORT} |\n| b | {SHORT} |\n| c | {long} |\n| d | {TALL} |\n"
+        )
+    }
+
+    /// A formula of [`table`] as it is painted: its top, its foot and its baseline, and the foot of
+    /// the letter of its row.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Set {
+        pub(crate) top: f32,
+        pub(crate) foot: f32,
+        pub(crate) baseline: f32,
+        pub(crate) letter: f32,
+    }
+
+    /// What is wrong with the formulas of [`table`], in a text `size` px high on lines `line` px
+    /// high, `pad` px under the rules, to `slack` px: each is to be on the line of its row's letter,
+    /// and in its row.
+    pub(crate) fn misplaced(
+        rows: &[Row],
+        formulas: &[Set],
+        (size, line, pad): (f32, f32, f32),
+        slack: f32,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        // The one after a letter, where a line of text puts it.
+        let kept = &formulas[1];
+        let off = kept.baseline - (rows[0].top + pad + line - super::formula_drop(size, line));
+        if off.abs() > slack {
+            wrong.push(format!("beside text: moved by {off}: {kept:?}"));
+        }
+        let names = ["in the head", "beside text", "alone", "wide", "high"];
+        for (ix, (formula, name)) in formulas.iter().zip(names).enumerate() {
+            let above = (kept.letter - kept.baseline) - (formula.letter - formula.baseline);
+            // What is higher than a line has a lower one.
+            if name != "high" && above.abs() > slack {
+                wrong.push(format!("{name}: {above} px under its line: {formula:?}"));
+            }
+            let Some(row) = ix.checked_sub(1).map(|ix| rows[ix]) else {
+                continue;
+            };
+            if formula.top < row.top - 0.1 || formula.foot > row.bottom + 0.1 {
+                wrong.push(format!("{name}: out of its row: {formula:?} in {row:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// A table's row under its head, in the window's pixels, its rule left out.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Row {
+        pub(crate) left: f32,
+        pub(crate) top: f32,
+        pub(crate) bottom: f32,
+    }
+
+    /// The rows of a table under its head, from the top down: what has a rule above it alone.
+    pub(crate) fn rows(scenes: &[&Scene], pixel: f32) -> Vec<Row> {
+        let quads = scenes.iter().flat_map(|scene| &scene.quads);
+        let ruled = quads.filter(|quad| {
+            let rules = &quad.border_widths;
+            rules.top.0 > 0. && rules.left.0 == 0. && rules.bottom.0 == 0.
+        });
+        let rows = ruled.map(|quad| {
+            let (origin, high) = (quad.bounds.origin, quad.bounds.size.height.0);
+            Row {
+                left: origin.x.0 / pixel,
+                top: (origin.y.0 + quad.border_widths.top.0) / pixel,
+                bottom: (origin.y.0 + high) / pixel,
+            }
+        });
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_by(|a, b| a.top.total_cmp(&b.top));
+        rows
+    }
+}
+
 /// What nests deep, read with a worker's stack (a test's thread has as much) and laid out on
 /// GPUI's test platform with the main thread's.
 #[cfg(test)]

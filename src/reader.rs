@@ -4171,6 +4171,7 @@ mod formula_tests {
     use crate::config::Config;
     use crate::document::{Block, Inline, Picture, parse};
     use crate::icons::Assets;
+    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
     use crate::render::heading_scale;
     use crate::state::State;
     use crate::workspace::{ToggleTree, Workspace};
@@ -4304,6 +4305,14 @@ mod formula_tests {
                 })
                 .expect("the note");
             self.frames();
+        }
+
+        /// The rows of its table, under the head.
+        fn rows(&mut self) -> Vec<Row> {
+            let rows = self.handle.update(&mut self.cx, |_, window, _| {
+                cell_tests::rows(&scenes(window.painted_scene()), window.scale_factor())
+            });
+            rows.expect("the note")
         }
 
         /// Its formulas from the top down, and where each letter is: its left and its foot.
@@ -4506,5 +4515,80 @@ mod formula_tests {
                 assert!((formula.left - left - inside).abs() <= 1., "{said}");
             }
         }
+    }
+
+    #[test]
+    fn a_formula_alone_in_a_note_s_cell_is_on_the_line_of_the_text_beside_it() {
+        let long = sum(30);
+        let mut note = Note::new("cell", &cell_tests::table(&long), "");
+        let pictures = [SHORT, SHORT, SHORT, &long, TALL].map(picture);
+        let left = text_of(1000., 0.).0;
+        let mut wrong = Vec::new();
+        for zoom in [1., 0.6, 1.5] {
+            note.zoom(zoom);
+            let mut rows = note.rows();
+            rows.retain(|row| (row.left - left).abs() < 3.);
+            let (formulas, letters) = note.painted();
+            assert_eq!(
+                (rows.len(), formulas.len()),
+                (4, 5),
+                "{rows:?} {formulas:?}"
+            );
+            assert!(
+                formulas[3].width < pictures[3].width * zoom * 0.9,
+                "it fits"
+            );
+            let line = 1.6 * TEXT * zoom;
+            let set = |ix: usize| {
+                let (formula, picture) = (formulas[ix], &pictures[ix]);
+                // The head is above the first rule.
+                let (from, to) = match ix.checked_sub(1) {
+                    Some(ix) => (rows[ix].top, rows[ix].bottom),
+                    None => (rows[0].top - 2. * line, rows[0].top),
+                };
+                let here = |&&(c, _, foot): &&(char, f32, f32)| {
+                    c == BESIDE[ix] && (from..to).contains(&foot)
+                };
+                let letter = letters.iter().find(here).expect("the letter").2;
+                Set {
+                    top: formula.top,
+                    foot: formula.top + formula.height,
+                    baseline: letter - formula.above(picture, letter),
+                    letter,
+                }
+            };
+            let sets: Vec<_> = (0..5).map(set).collect();
+            let wrongs = misplaced(&rows, &sets, (TEXT * zoom, line, 4.), 1.);
+            wrong.extend(
+                wrongs
+                    .into_iter()
+                    .map(|wrong| format!("at {zoom}: {wrong}")),
+            );
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_alone_out_of_a_table_is_where_it_is_after_text() {
+        let mut wrong = Vec::new();
+        let top = |name: &str, text: String| {
+            let mut note = Note::new(name, &text, "");
+            let (formulas, _) = note.painted();
+            assert_eq!(formulas.len(), 1, "{text}: {formulas:?}");
+            formulas[0].top
+        };
+        for (name, mark) in [
+            ("paragraph", ""),
+            ("list", "- "),
+            ("heading", "# "),
+            ("quote", "> "),
+        ] {
+            let beside = top(&format!("after-{name}"), format!("a\n\n{mark}q {SHORT}\n"));
+            let alone = top(&format!("alone-{name}"), format!("a\n\n{mark}{SHORT}\n"));
+            if (alone - beside).abs() > 0.5 {
+                wrong.push(format!("{name}: at {alone}, after text at {beside}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
