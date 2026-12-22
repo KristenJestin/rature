@@ -65,6 +65,7 @@ mod wikilink;
 mod windows;
 mod workspace;
 mod writing;
+mod zoom_text;
 
 use std::cell::Cell;
 use std::ffi::OsString;
