@@ -14454,13 +14454,16 @@ pub(crate) mod zoom_tests {
         }
     }
 
+    /// What the user does on a board.
+    type Act = fn(&mut Board);
+
     #[test]
     fn nothing_is_made_ahead_once_the_user_acts() {
         // Typed in, a card is one of a canvas on the disk.
         let kinds = harbour("acts");
         let text = row(KEPT, 11);
         fs::write(kinds.folder.join("board.canvas"), &text).unwrap();
-        let acts: [(&str, fn(&mut Board)); 3] = [
+        let acts: [(&str, Act); 3] = [
             ("a zoom", |board| board.zoom(1.)),
             ("a pan", |board| {
                 board.send(ScrollWheelEvent {
