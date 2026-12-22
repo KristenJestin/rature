@@ -36,6 +36,10 @@ const TITLE_LINE: f32 = 1.12;
 /// The room between a title and the text under it, and between two columns.
 const UNDER_TITLE: f32 = 34.;
 const BETWEEN: f32 = 56.;
+/// The widest the caption of a full-slide image is, and the room on each side of its text over a
+/// canvas.
+const CAPTION_WIDE: f32 = 760.;
+const CAPTION_PAD: f32 = 18.;
 /// The lowest a canvas in the text is drawn, and its share of the text's height when it is not
 /// alone in it.
 const CANVAS_LOWEST: f32 = 180.;
@@ -319,8 +323,8 @@ fn palette(theme: &Theme, slide: &Slide) -> Palette {
 
 /// What the slide editor puts around the pieces of the slide it edits; nothing elsewhere.
 pub trait Dress {
-    /// The field `part`, `drawn` from its Markdown, none when it is empty.
-    fn field(&self, _part: Part, drawn: Option<AnyElement>) -> Option<AnyElement> {
+    /// The field `part`, `wide` in Marp's pixels, `drawn` from its Markdown, none when it is empty.
+    fn field(&self, _part: Part, _wide: f32, drawn: Option<AnyElement>) -> Option<AnyElement> {
         drawn
     }
 
@@ -387,58 +391,6 @@ pub fn slide<H: Host>(
         ctx.set_in(size, line);
     };
 
-    let title = (!doc.title.blocks.is_empty()).then(|| {
-        set_as(Part::Title);
-        styled(Part::Title, layout, file, scale, cx)
-            .children(doc.title.blocks.iter().map(|block| match block {
-                Block::Heading(_, inlines) => {
-                    let text = render::flow(&ctx, inlines).into_any_element();
-                    render::tell(&ctx, block, None, text)
-                }
-                other => render::block(&ctx, other),
-            }))
-            .into_any_element()
-    });
-    let under = match doc.title.blocks.is_empty() {
-        true => 0.,
-        false => themes::TITLE * TITLE_LINE + UNDER_TITLE,
-    };
-    let text = |part: Part, page: &Document, wide: f32| {
-        // A canvas alone in the text has all its height.
-        let most = (height - TOP - FOOT - under)
-            * match page.blocks.len() {
-                1 => 1.,
-                _ => CANVAS_SHARED,
-            };
-        let content = (!page.blocks.is_empty()).then(|| {
-            set_as(part);
-            styled(part, layout, file, scale, cx)
-                .flex()
-                .flex_col()
-                .gap(at(16.))
-                .children(page.blocks.iter().map(|block| {
-                    let headline = match block {
-                        Block::Heading(level, inlines) => (*level, inlines),
-                        Block::Embed(embed) => {
-                            let Embedded::Canvas { file, board } = &embed.shown else {
-                                return render::block(&ctx, block);
-                            };
-                            let high = ctx.px(canvas_height(file.all, wide, most));
-                            let board = render::board(&ctx, embed, *board, high);
-                            return render::tell(&ctx, block, None, board.into_any_element());
-                        }
-                        other => return render::block(&ctx, other),
-                    };
-                    let element = self::headline(&ctx, file, headline.0, headline.1, cx);
-                    set_as(part);
-                    render::tell(&ctx, block, None, element)
-                }))
-                .into_any_element()
-        });
-        dress.field(part, content)
-    };
-    let title = dress.field(Part::Title, title);
-
     // The room the text has beside an image.
     let (mut left, mut right) = (0., 0.);
     if layout != Layout::Image {
@@ -456,6 +408,71 @@ pub fn slide<H: Host>(
     let room = width - left - right;
     let pad = PAD.min(room * 0.12);
     let wide = room - 2. * pad;
+    let over_canvas =
+        layout == Layout::Image && matches!(doc.behind.first(), Some(Behind::Canvas(_)));
+    let over_image = layout == Layout::Image && !slide.media.is_empty() && !over_canvas;
+    // Each text is told its room (`Ctx::across`): broken for its box on screen, a line that just
+    // fits it would break in a thumbnail and not full screen.
+    let title_wide = match layout {
+        Layout::Image if over_canvas => wide.min(CAPTION_WIDE) - 2. * CAPTION_PAD,
+        Layout::Image => wide.min(CAPTION_WIDE),
+        _ => wide,
+    };
+
+    let title = (!doc.title.blocks.is_empty()).then(|| {
+        set_as(Part::Title);
+        let blocks = doc.title.blocks.iter().map(|block| match block {
+            Block::Heading(_, inlines) => {
+                let text = render::flow(&ctx, inlines).into_any_element();
+                render::tell(&ctx, block, None, text)
+            }
+            other => render::block(&ctx, other),
+        });
+        let styled = styled(Part::Title, layout, file, scale, cx);
+        ctx.across(Some(title_wide), || styled.children(blocks))
+            .into_any_element()
+    });
+    let under = match doc.title.blocks.is_empty() {
+        true => 0.,
+        false => themes::TITLE * TITLE_LINE + UNDER_TITLE,
+    };
+    let text = |part: Part, page: &Document, wide: f32| {
+        // A canvas alone in the text has all its height.
+        let most = (height - TOP - FOOT - under)
+            * match page.blocks.len() {
+                1 => 1.,
+                _ => CANVAS_SHARED,
+            };
+        let content = (!page.blocks.is_empty()).then(|| {
+            set_as(part);
+            let blocks = page.blocks.iter().map(|block| {
+                let headline = match block {
+                    Block::Heading(level, inlines) => (*level, inlines),
+                    Block::Embed(embed) => {
+                        let Embedded::Canvas { file, board } = &embed.shown else {
+                            return render::block(&ctx, block);
+                        };
+                        let high = ctx.px(canvas_height(file.all, wide, most));
+                        let board = render::board(&ctx, embed, *board, high);
+                        return render::tell(&ctx, block, None, board.into_any_element());
+                    }
+                    other => return render::block(&ctx, other),
+                };
+                let element = self::headline(&ctx, file, headline.0, headline.1, cx);
+                set_as(part);
+                render::tell(&ctx, block, None, element)
+            });
+            let column = styled(part, layout, file, scale, cx)
+                .flex()
+                .flex_col()
+                .gap(at(16.));
+            ctx.across(Some(wide), || column.children(blocks))
+                .into_any_element()
+        });
+        dress.field(part, wide, content)
+    };
+    let title = dress.field(Part::Title, title_wide, title);
+
     let inner = div()
         .absolute()
         .left(at(left + pad))
@@ -463,9 +480,6 @@ pub fn slide<H: Host>(
         .flex()
         .flex_col();
 
-    let over_canvas =
-        layout == Layout::Image && matches!(doc.behind.first(), Some(Behind::Canvas(_)));
-    let over_image = layout == Layout::Image && !slide.media.is_empty() && !over_canvas;
     let content = match layout {
         Layout::Title => inner
             .top_0()
@@ -487,11 +501,11 @@ pub fn slide<H: Host>(
             ),
         Layout::Image => inner
             .bottom(at(TOP))
-            .w(at((room - 2. * pad).min(760.)))
+            .w(at(wide.min(CAPTION_WIDE)))
             .when(over_image, |d| d.text_color(white()))
             // On a canvas, it would be read among the cards.
             .when(over_canvas && title.is_some(), |d| {
-                d.px(at(18.))
+                d.px(at(CAPTION_PAD))
                     .py(at(10.))
                     .rounded(at(10.))
                     .bg(theme.bg.opacity(0.88))
@@ -540,19 +554,22 @@ pub fn slide<H: Host>(
         true => white().opacity(0.78),
         false => theme.mute,
     };
-    let margin = |page: &Document| {
+    let margin = |page: &Document, wide: f32| {
         let line = page.blocks.iter().find_map(|block| match block {
             Block::Paragraph(inlines) | Block::Heading(_, inlines) => Some(inlines),
             _ => None,
         })?;
         ctx.set_in(themes::FOOTER, themes::FOOTER * LINE);
-        Some(render::flow(&ctx, line))
+        Some(ctx.across(Some(wide), || render::flow(&ctx, line)))
     };
     let number = slide
         .look
         .paginate
         .shows()
         .then(|| format!("{} / {}", slide.page, slide.pages));
+    let beside = number.as_ref().map_or(0., |number| {
+        ctx.wide(number, &config.font, themes::FOOTER / config.font_size)
+    });
     let foot = div()
         .absolute()
         .left(at(left + pad))
@@ -563,9 +580,9 @@ pub fn slide<H: Host>(
         .text_size(at(themes::FOOTER))
         .line_height(at(themes::FOOTER * 1.4))
         .text_color(quiet)
-        .child(div().min_w_0().children(margin(&doc.footer)))
+        .child(div().min_w_0().children(margin(&doc.footer, wide - beside)))
         .child(div().flex_none().children(number));
-    let header = margin(&doc.header).map(|line| {
+    let header = margin(&doc.header, wide).map(|line| {
         div()
             .absolute()
             .left(at(left + pad))
@@ -1044,5 +1061,253 @@ mod tests {
         let narrow = DeckFile::read(narrow, None, None, None);
         assert_eq!(narrow.size(), (960., 720.));
         assert_eq!(narrow.fit(1920., 1080.), 1.5);
+    }
+}
+
+/// A slide at the sizes it is drawn at, its text read back from the letters a window of GPUI's test
+/// platform painted.
+#[cfg(test)]
+mod size_tests {
+    use super::{Art, DeckFile, Drawn, Host, Plain, slide};
+    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, words};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use crate::slide_canvas::{Boards, Spot};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, WindowHandle, div, px, size,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// A thumbnail of the list, the slide edited, a full screen of 1920 px.
+    const SIZES: [(Spot, f32); 3] = [(Spot::List, 0.125), (Spot::Stage, 0.703), (Spot::Show, 1.5)];
+
+    /// A view that draws one slide.
+    struct Screen {
+        file: DeckFile,
+        boards: Boards,
+        drawn: Drawn,
+        ix: usize,
+        spot: Spot,
+        scale: f32,
+    }
+
+    impl Host for Screen {
+        fn link_clicked(&mut self, _: String) {}
+        fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+        fn summary_clicked(&mut self, _: &str, _: &mut Context<Self>) {}
+        fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
+    }
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (ix, spot, scale) = (self.ix, self.spot, self.scale);
+            self.boards.ready(&self.file, ix, spot, scale, cx);
+            let art = Art {
+                drawn: &self.drawn,
+                boards: &self.boards,
+                spot,
+            };
+            let slide = slide(&self.file, ix, scale, art, &Plain, false, cx);
+            div().size_full().child(slide)
+        }
+    }
+
+    /// Where each letter is painted, in the window's pixels: its left and its line's foot, by
+    /// letter, in the order they are read.
+    type Places = BTreeMap<char, Vec<(f32, f32)>>;
+
+    struct Slides {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<Screen>,
+    }
+
+    impl Slides {
+        fn new(file: DeckFile) -> Self {
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // A canvas's folder is watched on a thread of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+            });
+            let screen = Screen {
+                file,
+                boards: Boards::default(),
+                drawn: Drawn::default(),
+                ix: 0,
+                spot: Spot::Show,
+                scale: 1.,
+            };
+            let handle = cx
+                .open_window(size(px(2000.), px(1200.)), |_, cx| cx.new(|_| screen))
+                .expect("a window");
+            Self { cx, handle }
+        }
+
+        /// The slide `ix` at `scale`, once drawn `frames` times.
+        fn at(&mut self, ix: usize, (spot, scale): (Spot, f32), frames: usize) -> Places {
+            self.handle
+                .update(&mut self.cx, |screen, _, cx| {
+                    (screen.ix, screen.spot, screen.scale) = (ix, spot, scale);
+                    cx.notify();
+                })
+                .expect("the slide");
+            for _ in 0..frames {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+            }
+            let places = self.handle.update(&mut self.cx, |_, window, _| {
+                let (mut places, pixel) = (Places::new(), window.scale_factor());
+                for scene in scenes(window.painted_scene()) {
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let (c, face) = letter(bounds.size);
+                        // An icon is a sprite too, of no face a slide's text is written in.
+                        if face > BOLD {
+                            continue;
+                        }
+                        let foot = bounds.origin.y.0 + bounds.size.height.0;
+                        let place = (bounds.origin.x.0 / pixel, foot / pixel);
+                        places.entry(c).or_default().push(place);
+                    }
+                }
+                for places in places.values_mut() {
+                    places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
+                }
+                places
+            });
+            places.expect("the slide")
+        }
+    }
+
+    /// How many letters `c` each line holds.
+    fn lines(places: &Places, c: char) -> Vec<usize> {
+        let places = places.get(&c).into_iter().flatten().collect::<Vec<_>>();
+        let lines = places.chunk_by(|a, b| a.1 == b.1);
+        lines.map(<[_]>::len).collect()
+    }
+
+    #[test]
+    fn a_slide_s_text_breaks_its_lines_alike_in_the_list_the_editor_and_full_screen() {
+        // Written in letters that what stands for the image is not.
+        let (text, other) = (words('q', 99), words('j', 99));
+        let title = words('y', 47);
+        let mut slides = Vec::new();
+        // Beside an image a little wider each time: lines fill some of these places.
+        for share in 30..45 {
+            let beside = format!("![bg right:{share}%](gone.png)");
+            for start in [
+                "",
+                "## ",
+                "- ",
+                "10. ",
+                "> ",
+                "> [!NOTE]\n> ",
+                "| z |\n|---|\n| ",
+                "H<sub>z</sub>O ",
+                "$x$ ",
+            ] {
+                slides.push(format!("# {title}\n\n{start}{text}\n\n{beside}"));
+            }
+            // Shorter: under a title this large, a third line would leave the slide.
+            let under = words('q', 59);
+            slides.push(format!(
+                "<!-- _class: title -->\n\n# {title}\n\n{under}\n\n{beside}"
+            ));
+            slides.push(format!(
+                "<!-- _class: two-columns -->\n\n# {title}\n\n{text}\n\n{beside}\n\n<!-- rature: column -->\n\n{other}"
+            ));
+            // Its caption is as wide whatever the image: longer each time instead.
+            let caption = words('q', share + 60);
+            slides.push(format!(
+                "<!-- _class: image -->\n\n# {caption}\n\n![bg](gone.png)"
+            ));
+        }
+        let text = format!(
+            "---\nmarp: true\npaginate: true\nheader: {}\nfooter: {}\n---\n\n{}\n",
+            words('v', 159),
+            words('k', 159),
+            slides.join("\n\n---\n\n")
+        );
+        let file = DeckFile::read(text, None, None, None);
+        assert_eq!(file.docs.len(), slides.len());
+        let mut screen = Slides::new(file);
+        let mut broken = Vec::new();
+        for (ix, slide) in slides.iter().enumerate() {
+            let one = screen.at(ix, (Spot::Preview, 1.), 2);
+            for c in ['v', 'k', 'q'] {
+                assert!(lines(&one, c).len() > 1, "{c} of {slide}");
+            }
+            // A line out of the slide is painted at one size and not at another.
+            for c in ['y', 'q', 'j'] {
+                let painted: usize = lines(&one, c).iter().sum();
+                assert_eq!(painted, slide.matches(c).count(), "{c} of {slide}");
+            }
+            for size in SIZES {
+                let seen = screen.at(ix, size, 2);
+                for c in ['v', 'k', 'y', 'q', 'j', 'z'] {
+                    let (now, before) = (lines(&seen, c), lines(&one, c));
+                    if now != before {
+                        broken.push(format!(
+                            "{c} at {}: {now:?}, not {before:?}: {slide:?}",
+                            size.1
+                        ));
+                    }
+                }
+            }
+        }
+        let some = &broken[..broken.len().min(20)];
+        assert!(broken.is_empty(), "{} {some:#?}", broken.len());
+    }
+
+    #[test]
+    fn a_slide_s_canvas_has_the_same_text_at_the_same_places_at_every_size() {
+        let folder = std::env::temp_dir().join(format!("rature-slide-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Eight cards, each a pixel wider than the one before: lines fill some of them.
+        let card = |i: usize| {
+            let c = char::from(b'a' + i as u8);
+            let (text, x, y) = (words(c, 49), i % 4 * 270, i / 4 * 220);
+            format!(
+                r#"{{"id":"{c}","type":"text","text":"{text}","x":{x},"y":{y},"width":{},"height":200}}"#,
+                232 + i
+            )
+        };
+        let cards: Vec<_> = (0..8).map(card).collect();
+        let board = format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+        std::fs::write(folder.join("plan.canvas"), board).unwrap();
+        let text = "---\nmarp: true\n---\n\n![](plan.canvas)\n\n---\n\n![bg](plan.canvas)\n";
+        let file = DeckFile::read(text.into(), Some(&folder), None, None);
+        let mut screen = Slides::new(file);
+        for ix in 0..2 {
+            let one = screen.at(ix, (Spot::Preview, 1.), 4);
+            for (spot, scale) in SIZES {
+                let seen = screen.at(ix, (spot, scale), 4);
+                for c in 'a'..='h' {
+                    if spot == Spot::List {
+                        // Too small to be read: its cards are drawn without their text.
+                        assert_eq!(seen.get(&c), None, "{c} of {ix}");
+                        continue;
+                    }
+                    assert!(lines(&one, c).len() > 1, "{c} of {ix}");
+                    assert_eq!(lines(&seen, c), lines(&one, c), "{c} of {ix} at {scale}");
+                    for (now, before) in seen[&c].iter().zip(&one[&c]) {
+                        let far = (now.0 - before.0 * scale).abs();
+                        let far = far.max((now.1 - before.1 * scale).abs());
+                        assert!(far <= 2., "{c} of {ix} at {scale}: {far} px away");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
