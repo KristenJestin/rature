@@ -101,7 +101,9 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
   board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
   100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
-  hidden. A nested group's label never lies over its parent's. Each file keeps its camera.
+  hidden. A nested group's label never lies over its parent's. An edge's label its two cards
+  would hide is wrapped to the gap between them, or drawn whole above them when the gap is
+  narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
   Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
