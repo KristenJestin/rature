@@ -1,6 +1,7 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, and the block being edited.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -431,6 +432,8 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
+    /// How wide the page is, measured in each frame just before its blocks are laid out in it.
+    wide: Rc<Cell<Pixels>>,
     /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
@@ -546,6 +549,7 @@ impl Reader {
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
+            wide: Rc::default(),
             configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
@@ -3261,7 +3265,8 @@ impl Reader {
         let count = self.items_count();
         let element = {
             let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
-                .telling(window.is_a11y_active() || cfg!(test));
+                .telling(window.is_a11y_active() || cfg!(test))
+                .on_page(self.wide.get().min(px(config.column)) - window.rem_size() * 4.);
             ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
@@ -3291,6 +3296,7 @@ impl Reader {
         // The whole note selected: every block under the ink of a selection within one.
         let (whole, ink) = (self.whole.is_some(), t.run.opacity(0.28));
         let wrap = |element: AnyElement| -> AnyElement {
+            // What is left inside is the room of its formulas, told in `item`.
             div()
                 .w_full()
                 .max_w(px(column))
@@ -4024,8 +4030,17 @@ impl Render for Reader {
                                 .line_height(render::line_height(1.5, config.font_size, self.zoom))
                                 .child(Editor::new(&field)),
                         ),
-                        // The page scrolls its list, or its rows, itself.
-                        (None, None) => d.child(page),
+                        // The page scrolls its list, or its rows, itself. Its width is measured
+                        // before it, in the same frame: a resize lays its formulas out at once.
+                        (None, None) => {
+                            let wide = self.wide.clone();
+                            let measure =
+                                move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+                                    wide.set(bounds.size.width)
+                                };
+                            d.child(canvas(measure, |_, _, _, _| ()).absolute().size_full())
+                                .child(page)
+                        }
                     })
                     .test_support(),
             )
