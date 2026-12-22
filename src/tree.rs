@@ -23,6 +23,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
+use crate::open_menu::Settle;
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
@@ -229,14 +230,29 @@ pub struct Tree {
     open_menu: Option<AnyView>,
     /// The menu a right click opened: where, and on which row (none: the folder shown).
     context: Option<(Point<Pixels>, Option<Entry>)>,
+    /// What held the keys before the menu open, or about to be: one of the three at a time.
+    before: Option<WeakFocusHandle>,
+    /// The page beside the tree, which gets the keys when what held them is gone.
+    page: FocusHandle,
+    /// Leaves the block being edited, which would take the keys for the page as it ends, from a
+    /// menu just opened.
+    settle: Settle,
     naming: Option<Naming>,
     /// Where a file's row was last pressed: where a drag from it starts.
     pressed: Option<Point<Pixels>>,
     dragging: Option<Dragging>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Tree {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// The tree of `root`, beside `page`; `settle` leaves the block being edited there.
+    pub fn new(
+        root: PathBuf,
+        page: FocusHandle,
+        settle: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let watch = match watch::Folders::new() {
             Ok((folders, mut events, work)) => {
                 let worker = cx.background_executor().spawn(work);
@@ -260,6 +276,19 @@ impl Tree {
         let actions = cx.new(|cx| folder_actions(&root, cx));
         let tree = cx.entity().downgrade();
         let add = cx.new(|cx| add_menu(tree, cx));
+        let focus = cx.focus_handle();
+        // The keys gone elsewhere (a shortcut, another window), a menu goes: `Esc` would no
+        // longer reach it.
+        let mut subscriptions = vec![cx.on_focus_out(&focus, window, |this, _, window, cx| {
+            this.close_context(window, cx)
+        })];
+        for menu in [&actions, &add] {
+            subscriptions.push(cx.observe_in(menu, window, Self::menu_changed));
+            let (held, menu) = (menu.focus_handle(cx), menu.downgrade());
+            subscriptions.push(cx.on_focus_out(&held, window, move |_, _, _, cx| {
+                menu.update(cx, |menu, cx| menu.close(cx)).ok();
+            }));
+        }
         let mut tree = Self {
             root: root.clone(),
             children: HashMap::new(),
@@ -267,7 +296,7 @@ impl Tree {
             selected: None,
             current: None,
             changed: HashSet::new(),
-            focus: cx.focus_handle(),
+            focus,
             scroll: ScrollHandle::new(),
             aim: false,
             list: Listing::default(),
@@ -280,9 +309,13 @@ impl Tree {
             add,
             open_menu: None,
             context: None,
+            before: None,
+            page,
+            settle: Box::new(settle),
             naming: None,
             pressed: None,
             dragging: None,
+            _subscriptions: subscriptions,
         };
         tree.load(&root, cx);
         tree.follow_open();
@@ -309,6 +342,76 @@ impl Tree {
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// What is being typed, in the page or in a name here, is ended before a menu opens: ending
+    /// later, it would take the keys from it.
+    fn put_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.settle)(window, cx);
+        if self.naming.is_some() {
+            window.focus(&self.focus, cx);
+            self.blurred(window, cx);
+        }
+    }
+
+    /// Notes what holds the keys, for the menu about to open.
+    fn remember(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.before = window.focused(cx).map(|focused| focused.downgrade());
+    }
+
+    /// The keys go back to what held them before the menu; the page if nothing did, or if it is
+    /// gone since.
+    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.before.take().and_then(|before| before.upgrade());
+        let back = before.unwrap_or_else(|| self.page.clone());
+        window.focus(&back, cx);
+    }
+
+    /// One of the header's menus changed: closed with the keys still on it (`Esc`, a click
+    /// outside, an entry that took them nowhere), it gives them back.
+    fn menu_changed(&mut self, menu: Entity<Menu>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = menu.read(cx);
+        if !menu.is_open() && menu.focus_handle(cx).is_focused(window) {
+            self.give_back(window, cx);
+        }
+    }
+
+    /// Opens the menu of a right click, on `on`'s row or under the rows.
+    fn open_context(
+        &mut self,
+        at: Point<Pixels>,
+        on: Option<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.put_down(window, cx);
+        self.remember(window, cx);
+        self.context = Some((at, on));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The menu of a right click goes, if it is open; the keys go back unless they left the tree.
+    fn close_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context.take().is_none() {
+            return;
+        }
+        if self.focus.is_focused(window) {
+            self.give_back(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Every menu of the tree goes, the keys given back at once: another thing is about to take
+    /// them, and to give them back in turn.
+    pub fn close_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context(window, cx);
+        for menu in [self.actions.clone(), self.add.clone()] {
+            if menu.read(cx).is_open() {
+                menu.update(cx, |menu, cx| menu.close(cx));
+                self.menu_changed(menu, window, cx);
+            }
+        }
     }
 
     fn load(&mut self, folder: &Path, cx: &mut Context<Self>) {
@@ -579,7 +682,7 @@ impl Tree {
     }
 
     fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        self.context = None;
+        self.close_context(window, cx);
         match act {
             Act::New(kind, folder) => self.start_naming(Named::New(kind, folder), window, cx),
             Act::Rename(path) => self.start_naming(Named::Rename(path), window, cx),
@@ -1033,9 +1136,7 @@ impl Tree {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.selected = Some(pointed.path.clone());
-                    this.context = Some((event.position, Some(pointed.clone())));
-                    window.focus(&this.focus, cx);
-                    cx.notify();
+                    this.open_context(event.position, Some(pointed.clone()), window, cx);
                 }),
             );
         // While it is renamed, the row is its field: under it, why the name is refused.
@@ -1160,13 +1261,11 @@ impl Tree {
             );
         }
         let viewport = window.viewport_size();
-        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
-            this.context = None;
-            cx.notify();
+        let close = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.close_context(window, cx);
         });
-        let close_right = cx.listener(|this, _: &MouseDownEvent, _, cx| {
-            this.context = None;
-            cx.notify();
+        let close_right = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.close_context(window, cx);
         });
         // Over the whole window, it takes the click that closes the menu.
         let backdrop = anchored().position(point(px(0.), px(0.))).child(
@@ -1421,11 +1520,15 @@ impl Render for Tree {
                                     .child(name),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.put_down(window, cx);
+                                this.remember(window, cx);
                                 this.actions.update(cx, |menu, cx| menu.toggle(window, cx));
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    this.put_down(window, cx);
+                                    this.remember(window, cx);
                                     this.actions.update(cx, |menu, cx| menu.open(window, cx));
                                 }),
                             ),
@@ -1439,8 +1542,26 @@ impl Render for Tree {
                                 }),
                         )
                     })
-                    .child(self.add.clone())
-                    .child(self.actions.clone()),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap(space::SM)
+                            // A press gives the focus to the menu it is on, before the click that
+                            // opens it: what held the keys would be forgotten, and a press let go
+                            // elsewhere would leave them on a closed menu. Opening takes them.
+                            .capture_any_mouse_down(cx.listener(
+                                |this, _: &MouseDownEvent, window, cx| {
+                                    window.prevent_default();
+                                    this.put_down(window, cx);
+                                },
+                            ))
+                            .capture_any_mouse_up(cx.listener(
+                                |this, _: &MouseUpEvent, window, cx| this.remember(window, cx),
+                            ))
+                            .child(self.add.clone())
+                            .child(self.actions.clone()),
+                    ),
             )
             .child(
                 div()
@@ -1456,20 +1577,17 @@ impl Render for Tree {
                     .on_action(cx.listener(Self::close))
                     .on_action(cx.listener(Self::rename_selected))
                     .on_action(cx.listener(Self::delete_selected))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if this.context.is_some() && event.keystroke.key == "escape" {
                             cx.stop_propagation();
-                            this.context = None;
-                            cx.notify();
+                            this.close_context(window, cx);
                         }
                     }))
                     // Under the rows: what can be made in the folder shown.
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.context = Some((event.position, None));
-                            window.focus(&this.focus, cx);
-                            cx.notify();
+                            this.open_context(event.position, None, window, cx);
                         }),
                     )
                     .flex_1()
@@ -1486,6 +1604,11 @@ impl Render for Tree {
 
 #[cfg(test)]
 impl Tree {
+    /// Whether one of its menus is open: `+`, `⋯` or a right click's.
+    pub fn menu_open(&self, cx: &App) -> bool {
+        self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
+    }
+
     /// Where the row of `path` is drawn, in the window.
     pub fn row_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
         let key = path.display().to_string();
@@ -1538,8 +1661,9 @@ mod tests {
             cx.set_reduce_motion(reduce);
         });
         let root = root.to_path_buf();
-        let (tree, cx) = cx.add_window_view(move |_, cx| {
-            let mut tree = Tree::new(root, cx);
+        let (tree, cx) = cx.add_window_view(move |window, cx| {
+            let page = cx.focus_handle();
+            let mut tree = Tree::new(root, page, |_, _| {}, window, cx);
             // Its events come from a thread the test's clock does not hold.
             tree.watch = None;
             tree

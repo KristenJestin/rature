@@ -550,7 +550,14 @@ impl Workspace {
         {
             return;
         }
-        let tree = cx.new(|cx| Tree::new(root, cx));
+        let page = self.reader.read(cx).focus_handle().clone();
+        let edited = self.reader.downgrade();
+        let settle = move |window: &mut Window, cx: &mut App| {
+            if let Some(reader) = edited.upgrade() {
+                reader.update(cx, |reader, cx| reader.finish_editing(window, cx));
+            }
+        };
+        let tree = cx.new(|cx| Tree::new(root, page, settle, window, cx));
         let subscription =
             cx.subscribe_in(&tree, window, |this, _, event: &TreeEvent, window, cx| {
                 this.tree_event(event, window, cx)
@@ -586,6 +593,9 @@ impl Workspace {
         if !over.is_some_and(Picker::is_open) {
             let menu = self.open_menu.clone();
             menu.update(cx, |menu, cx| menu.close(window, cx));
+            if let Some(tree) = &self.tree {
+                tree.update(cx, |tree, cx| tree.close_menus(window, cx));
+            }
             // A block being edited takes the page's focus back as it ends, which would take the
             // keys from the picker the moment it opened: it ends first.
             self.reader
@@ -1342,6 +1352,303 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The same window, active: GPUI tells no focus lost in one that is not.
+    fn active_window<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (workspace, cx) = window(path, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        (workspace, cx)
+    }
+
+    /// What holds the keys.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Holder {
+        Page,
+        Tree,
+        Other,
+    }
+
+    fn holder(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Holder {
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let tree = workspace.tree.as_ref().unwrap().read(cx).focus_handle();
+            if workspace.reader.read(cx).focus_handle().is_focused(window) {
+                Holder::Page
+            } else if tree.is_focused(window) {
+                Holder::Tree
+            } else {
+                Holder::Other
+            }
+        })
+    }
+
+    /// Whether a menu of the tree is open.
+    fn menu_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).menu_open(cx)
+        })
+    }
+
+    fn tree_shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, _| workspace.tree_shown)
+    }
+
+    /// A press and its release at `at`, a frame drawn before and after.
+    fn press_at(at: Point<Pixels>, button: MouseButton, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_mouse_move(at, None, none);
+        cx.simulate_mouse_down(at, button, none);
+        cx.simulate_mouse_up(at, button, none);
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn click(id: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.click(id, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    /// The README's row in the tree, under the header and `docs`.
+    fn row() -> Point<Pixels> {
+        point(px(80.), px(94.))
+    }
+
+    /// In the page, out of every menu.
+    fn outside() -> Point<Pixels> {
+        point(px(700.), px(500.))
+    }
+
+    /// The ways to open a menu of the tree.
+    #[derive(Clone, Copy, Debug)]
+    enum Opened {
+        Add,
+        Actions,
+        /// The folder's name in the header, by either button.
+        Name(MouseButton),
+        /// A right click on a row, and under the rows.
+        Row,
+        Under,
+    }
+
+    const OPENED: [Opened; 6] = [
+        Opened::Add,
+        Opened::Actions,
+        Opened::Name(MouseButton::Left),
+        Opened::Name(MouseButton::Right),
+        Opened::Row,
+        Opened::Under,
+    ];
+
+    fn open_menu(opened: Opened, workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        match opened {
+            Opened::Add => click("tree-add", cx),
+            Opened::Actions => click("tree-folder-actions", cx),
+            Opened::Name(button) => press_at(point(px(24.), px(22.)), button, cx),
+            Opened::Row => press_at(row(), MouseButton::Right, cx),
+            Opened::Under => press_at(point(px(80.), px(400.)), MouseButton::Right, cx),
+        }
+        assert!(menu_open(workspace, cx), "{opened:?} opens");
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_a_menu_of_the_tree_and_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-escape");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+                cx.simulate_keystrokes(focus);
+                assert_eq!(holder(&workspace, cx), held);
+                open_menu(opened, &workspace, cx);
+                cx.simulate_keystrokes("escape");
+                assert!(!menu_open(&workspace, cx), "{opened:?} closed");
+                assert_eq!(holder(&workspace, cx), held, "{opened:?}: given back");
+                // The key typed right after is heard; again, the tree is back.
+                cx.simulate_keystrokes("t");
+                assert!(!tree_shown(&workspace, cx), "{opened:?}, {held:?}: t");
+                cx.simulate_keystrokes("t");
+                assert!(tree_shown(&workspace, cx));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_outside_a_menu_of_the_tree_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-outside");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+                cx.simulate_keystrokes(focus);
+                open_menu(opened, &workspace, cx);
+                press_at(outside(), MouseButton::Left, cx);
+                assert!(!menu_open(&workspace, cx), "{opened:?} closed");
+                assert_eq!(holder(&workspace, cx), held, "{opened:?}: given back");
+                cx.simulate_keystrokes("t t");
+                assert!(tree_shown(&workspace, cx));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_entry_that_takes_the_keys_nowhere_gives_them_back(cx: &mut TestAppContext) {
+        let root = notes("menu-entry");
+        let (workspace, cx) = active_window(&root, cx);
+        for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+            cx.simulate_keystrokes(focus);
+            open_menu(Opened::Actions, &workspace, cx);
+            click("copy-path-label", cx);
+            assert!(!menu_open(&workspace, cx));
+            assert_eq!(holder(&workspace, cx), held);
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_entry_that_asks_for_a_name_leaves_the_keys_to_its_field(cx: &mut TestAppContext) {
+        let root = notes("menu-name");
+        let (workspace, cx) = active_window(&root, cx);
+        for (opened, entry) in [
+            (Opened::Add, "new-note-label"),
+            (Opened::Under, "new-note-label"),
+            (Opened::Row, "rename-label"),
+        ] {
+            cx.simulate_keystrokes("ctrl-l");
+            open_menu(opened, &workspace, cx);
+            click(entry, cx);
+            assert!(!menu_open(&workspace, cx));
+            // `t` is a letter of the name.
+            assert_eq!(holder(&workspace, cx), Holder::Other, "{opened:?}");
+            cx.simulate_keystrokes("t");
+            assert!(tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("escape");
+            assert_eq!(holder(&workspace, cx), Holder::Tree, "{opened:?}");
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        assert!(root.join("README.md").is_file(), "nothing renamed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_of_the_tree_opened_over_a_block_being_edited_has_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-editing");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            cx.simulate_keystrokes("ctrl-l");
+            cx.simulate_keystrokes("i");
+            assert_eq!(holder(&workspace, cx), Holder::Other, "the block has them");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("escape");
+            assert!(!menu_open(&workspace, cx), "{opened:?} heard Escape");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+        }
+        let text = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(text, "# Title\n\nText.\n", "nothing typed in the note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_let_go_off_a_menus_button_leaves_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-press");
+        let (workspace, cx) = active_window(&root, cx);
+        for id in ["tree-add", "tree-folder-actions"] {
+            cx.simulate_keystrokes("ctrl-l");
+            let button = cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.find(id).bounds().center()
+            });
+            let none = Modifiers::default();
+            cx.simulate_mouse_move(button, None, none);
+            cx.simulate_mouse_down(button, MouseButton::Left, none);
+            cx.simulate_mouse_up(outside(), MouseButton::Left, none);
+            assert!(!menu_open(&workspace, cx));
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{id}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_shortcut_closes_the_menu_of_the_tree_it_leaves(cx: &mut TestAppContext) {
+        let root = notes("menu-shortcut");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            // The finder, closed, gives back what the menu held them for.
+            cx.simulate_keystrokes("ctrl-l");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("ctrl-k");
+            assert!(finder(&workspace, cx).is_some());
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            cx.simulate_keystrokes("escape");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+            // Taken to the page, they stay there.
+            cx.simulate_keystrokes("ctrl-h");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("ctrl-l");
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_open_menu_in_the_trees_header_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-open");
+        let (workspace, cx) = active_window(&root, cx);
+        for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+            for escape in [true, false] {
+                cx.simulate_keystrokes(focus);
+                // The button has no name to be found by: it is just before the settings'.
+                let settings = cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find("tree-settings").bounds()
+                });
+                let button = point(settings.left() - px(24.), settings.center().y);
+                press_at(button, MouseButton::Left, cx);
+                assert_eq!(holder(&workspace, cx), Holder::Other, "the menu has them");
+                if escape {
+                    cx.simulate_keystrokes("escape");
+                } else {
+                    press_at(outside(), MouseButton::Left, cx);
+                }
+                assert_eq!(holder(&workspace, cx), held);
+                cx.simulate_keystrokes("t");
+                assert!(!tree_shown(&workspace, cx));
+                cx.simulate_keystrokes("t");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_opened_from_the_trees_header_give_the_keys_to_the_page(
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes("menu-settings");
+        let (workspace, cx) = active_window(&root, cx);
+        for focus in ["ctrl-l", "ctrl-h"] {
+            cx.simulate_keystrokes(focus);
+            click("tree-settings", cx);
+            assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_some()));
+            cx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_none()));
+            assert_eq!(holder(&workspace, cx), Holder::Page);
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui_kit::test]
     fn the_finder_keeps_the_keys_when_opened_over_a_block_being_edited(cx: &mut TestAppContext) {
         let root = notes("find-editing");
@@ -1562,6 +1869,25 @@ mod tests {
         cx.simulate_keystrokes("delete");
         assert_eq!(cards(&workspace, cx), ["b"]);
         nothing_asked(&workspace, &root, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_on_the_board_closes_a_menu_first_then_takes_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-board");
+        let (workspace, cx) = canvas(&root, cx);
+        cx.update(|window, _| window.activate_window());
+        for opened in OPENED {
+            cx.simulate_keystrokes("ctrl-h");
+            draw(cx);
+            open_menu(opened, &workspace, cx);
+            let empty = at(&workspace, (300., 250.), cx);
+            press_at(empty, MouseButton::Left, cx);
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            assert_eq!(holds(&workspace, cx), TREE, "{opened:?}: given back");
+            press_at(empty, MouseButton::Left, cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{opened:?}: the board pressed");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
