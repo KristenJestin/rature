@@ -1357,6 +1357,50 @@ mod size_tests {
         }
     }
 
+    #[test]
+    fn a_wide_formula_stays_in_a_slide_s_title_its_headline_its_list_and_its_table() {
+        let long = sum(60);
+        // What holds it, how far in from the slide's text it is, and its room.
+        let marker = 1.4 * themes::TEXT + 8.;
+        let column = (ACROSS - 2.) / 2.;
+        let cases = [
+            (format!("# {long}\n\njj"), 0., ACROSS),
+            (format!("# jj\n\njj\n\n## {long}"), 0., ACROSS),
+            (format!("- {long}"), marker, ACROSS - marker),
+            (
+                format!("| j | j |\n|---|---|\n| {long} | j |"),
+                13.,
+                column - 24.,
+            ),
+        ];
+        let slides = cases.each_ref().map(|(slide, ..)| slide.as_str());
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let file = DeckFile::read(text, None, None, None);
+        assert_eq!(file.docs.len(), cases.len());
+        let mut screen = Slides::new(file);
+        let mut wrong = Vec::new();
+        for (ix, (_, inside, room)) in cases.iter().enumerate() {
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                screen.at(ix, (spot, scale), 3);
+                let drawn = screen.formulas();
+                let [formula] = &drawn[..] else {
+                    panic!("slide {ix} at {scale}: {drawn:?}");
+                };
+                let start = (PAD + inside) * scale;
+                let end = start + room * scale;
+                let stays = (formula.left - start).abs() <= 1.5
+                    && formula.left + formula.width <= end + 1.5
+                    && formula.width >= room * scale - 2.5;
+                if !stays {
+                    wrong.push(format!(
+                        "slide {ix} at {scale}: {formula:?} in {start}..{end}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
     /// How many letters `c` each line holds.
     fn lines(places: &Places, c: char) -> Vec<usize> {
         let places = places.get(&c).into_iter().flatten().collect::<Vec<_>>();
