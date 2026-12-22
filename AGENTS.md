@@ -46,6 +46,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `workspace.rs` | The window: its title, the reader, a folder's tree beside it, and the picker over them, the keys given back to what held them when it is dismissed; at launch with nothing asked, the draft written last, else the start page, once the drafts are read off the main thread; a rename or a deletion asked from the tree, confirmed, and followed by the reader and the state; the settings page in their place while it is open |
 | `reader.rs` | The file being read: what it shows, where the reading stands, what changed, the search inside it, the block being edited; the view it is shown in, drawn or raw (its text as written, read only), switched by `r` or the bar's button |
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
+| `spoken.rs` | What assistive technology is told of a note's blocks (`docs/accessibility.md`), free of GPUI's elements: the role, the text and the links of each, bounded; `render.rs` puts it in the page |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |

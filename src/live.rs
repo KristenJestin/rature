@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::accesskit::ActionData;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markdown::mdast::Node;
@@ -310,6 +311,19 @@ impl LiveBlock {
         self.marked = None;
         self.goal = None;
         cx.notify();
+    }
+
+    /// Writes the text an assistive technology gives in place of the block's, as if it were typed.
+    fn write(&mut self, data: Option<&ActionData>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ActionData::Value(text)) = data else {
+            return;
+        };
+        let text = match self.single_line {
+            true => text.replace('\n', " "),
+            false => text.to_string(),
+        };
+        let all = 0..self.utf16(self.text.len());
+        self.replace_text_in_range(Some(all), &text, window, cx);
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -1049,8 +1063,20 @@ impl Render for LiveBlock {
         // and where `mouse_down` follows one, the nearest character beside the text included.
         let over =
             move |position| over_link(&source, &hidden, link_layout.index_for_position(position));
-        div()
-            .when(!closing, |d| d.key_context("LiveBlock"))
+        // Copied only for a client that reads it: this runs at every frame.
+        let said = (window.is_a11y_active() || cfg!(test)).then(|| self.text.clone());
+        let written = cx.entity().downgrade();
+        crate::kit::live_input(div().id("live-block"), self.single_line, said)
+            .when(!closing, |d| {
+                d.key_context("LiveBlock").on_a11y_action(
+                    AccessibleAction::SetValue,
+                    move |data, window, cx| {
+                        written
+                            .update(cx, |this, cx| this.write(data, window, cx))
+                            .ok();
+                    },
+                )
+            })
             .track_focus(&self.focus)
             .cursor(crate::render::EDITABLE)
             .on_action(cx.listener(Self::moving(false, Self::left)))
@@ -1131,6 +1157,7 @@ impl Render for LiveBlock {
                 .size_full(),
             )
             .child(crate::render::link_layer(over))
+            .test_support()
     }
 }
 
@@ -1442,12 +1469,52 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Ink, Inks, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla, link_at, looks,
-        over_link, source_at, text_run, to_shown,
+        Caret, Ink, Inks, LiveBlock, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla,
+        link_at, looks, over_link, source_at, text_run, to_shown,
     };
+    use crate::config::Config;
+    use crate::document::Links;
     use crate::render::{EDITABLE, link_cursor};
-    use gpui_kit::CursorStyle;
+    use gpui_kit::accesskit::ActionData;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{CursorStyle, Role, TestAppContext};
     use std::ops::Range;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    #[gpui_kit::test]
+    fn a_text_being_edited_is_a_text_input_which_can_be_written(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config::default());
+        });
+        let links = Rc::new(Links::new(PathBuf::new(), Vec::new()));
+        let (block, cx) = cx.add_window_view(|window, cx| {
+            LiveBlock::new("## Été\n".into(), Caret::End, links, window, cx)
+        });
+        let mut told = |single_line| {
+            cx.update(|window, cx| {
+                block.update(cx, |block, cx| {
+                    block.single_line = single_line;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let field = window.find("live-block");
+                assert_eq!(field.label(), Some("Text being edited"));
+                assert_eq!(field.value(), Some(block.read(cx).value()));
+                let role = field.role();
+                block.update(cx, |block, cx| {
+                    block.write(Some(&ActionData::Value("a\nb".into())), window, cx);
+                    block.write(None, window, cx);
+                });
+                (role, block.read(cx).value().to_string())
+            })
+        };
+        let several = (Some(Role::MultilineTextInput), "a\nb".to_string());
+        assert_eq!(told(false), several);
+        assert_eq!(told(true), (Some(Role::TextInput), "a b".to_string()));
+    }
 
     fn marked(text: &str) -> String {
         looks(text, &[], &|_| false)

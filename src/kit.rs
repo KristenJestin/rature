@@ -96,6 +96,36 @@ pub fn text_input(
         })
 }
 
+/// `frame`, drawn around a text of the page being edited, as assistive technology sees it: a text
+/// field, its `text` copied only for a client that reads it. The frame holds the keys itself, so
+/// that GPUI says when it is focused and focuses it when asked.
+pub fn live_input(frame: Stateful<Div>, one_line: bool, text: Option<String>) -> Stateful<Div> {
+    let role = match one_line {
+        true => Role::TextInput,
+        false => Role::MultilineTextInput,
+    };
+    frame
+        .role(role)
+        .aria_label("Text being edited")
+        .when_some(text, |d, text| {
+            let runs = text_runs(&text);
+            d.aria_value(text).a11y_synthetic_children(move |node| {
+                for (ix, run) in runs.into_iter().enumerate() {
+                    let id = node.synthetic_node_id(("text", ix));
+                    node.push_child(id, run);
+                }
+            })
+        })
+}
+
+/// A text of several lines as AT-SPI reads it: a run for each, its line break in it.
+fn text_runs(text: &str) -> Vec<Node> {
+    match text.is_empty() {
+        true => vec![text_run(text)],
+        false => text.split_inclusive('\n').map(text_run).collect(),
+    }
+}
+
 /// A field's text as AT-SPI reads it: from the runs inside the field, never from its value.
 fn text_run(text: &str) -> Node {
     let mut run = Node::new(Role::TextRun);
@@ -191,6 +221,12 @@ mod tests {
         assert_eq!(run.value(), Some("été"));
         assert_eq!(run.character_lengths(), [2, 1, 2]);
         assert!(text_run("").character_lengths().is_empty());
+        let lines = |text: &str| -> Vec<String> {
+            let runs = text_runs(text);
+            runs.iter().map(|run| run.value().unwrap().into()).collect()
+        };
+        assert_eq!(lines("a\nb"), ["a\n", "b"]);
+        assert_eq!(lines(""), [""]);
     }
 
     #[test]
