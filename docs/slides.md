@@ -92,12 +92,37 @@ theme of yours would style them.
 - The slide's title is the heading it starts with.
 - `<!-- rature: column -->` starts the right column. Marp takes it for a speaker note: those words
   show among the notes of its own presenter view, never on the slide.
-- Background images are Marp's: `![bg](file)`, with `left` or `right` and a width (`right:42%`),
+- Background images, and canvases, are Marp's: `![bg](file)`, with `left` or `right` and a width (`right:42%`),
   `contain` or `fit`. A slide with one on a side and no class is laid out as an image and its text.
   Image filters, sizes (`w:200px`, `bg 150%`) and `vertical` are kept, not drawn. An image of the
   web is not fetched.
 - Changing a slide's layout loses nothing: two columns go one under the other, and an image with no
   place of its own any more stands in the text.
+
+## Canvases
+
+A slide shows a canvas of the deck's folder (a [JSON Canvas](https://jsoncanvas.org) file, `.canvas`)
+as it shows an image. "Image or canvas", in the editor's bar, lists those of the folder; one dropped
+on the slide does too. It is stored as an image's link, nothing of Rature's own:
+
+| Written | Drawn |
+|---|---|
+| `![bg right:42%](plan.canvas)` | in the place of the layout's image |
+| `![bg](plan.canvas)` | on the whole slide |
+| `![](plan.canvas)`, alone in its paragraph | in the text, as high as its cards are, within the slide |
+
+- **Elsewhere it is an image that does not load**: Marp, or another Markdown reader, cannot draw a
+  canvas, and shows a broken image or nothing in its place. A deck to be presented there needs a
+  picture instead.
+- It is drawn as its board draws it, in the deck's colours, whole and read only, at the size of the
+  slide on the screen; `cover`, `contain` and `fit` change nothing to it. A board larger than its
+  place is drawn smaller: past a point, its cards show their first lines, then none.
+- It follows its file: changed on disk, on its board in another window for one, it changes on the
+  slide, in the list and on the screen being presented.
+- While presenting, a click on a canvas does nothing: the keys, or a click beside it, go on.
+- One out of the folder shown, or of the deck's vault, is refused, even through a symbolic link, as
+  an image is; for a deck opened alone, with neither, one beside its folder is drawn, as an image
+  is. One that is missing, or is no canvas, says so in its place. A slide draws 8 at most.
 
 ## Themes and fonts
 
@@ -160,7 +185,7 @@ closed, the slide goes too; the slide's screen unplugged, the presenter's view g
 ## Limits
 
 - No export to PDF or images: present the file with Marp for these.
-- No canvas in a slide yet.
+- A canvas is always shown whole: no part of it can be chosen, nor its zoom.
 - No text formatting Markdown has no form for (colours, sizes, underline): what the editor offers is
   what Marp would show.
 - A text longer than its slide is cut at its foot, as in Marp.

@@ -1088,6 +1088,10 @@ impl Reader {
             document::canvases(&doc.blocks, &mut canvases);
             watched.extend(doc.embedded.iter().cloned());
         }
+        // A deck's boards are its slides' own: one of its canvases changed reads it again.
+        if let Content::Slides(file) = content {
+            watched.extend(file.watched());
+        }
         let mut boards = HashMap::new();
         for (place, path, file) in canvases {
             let board = match self.boards.remove(&place) {

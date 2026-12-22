@@ -179,6 +179,10 @@ const EMBEDDED_ROOM: u64 = document::IMAGES_MOST / crate::embed::MOST_BOARDS as 
 /// width, within these.
 const EMBEDDED_LOWEST: f32 = 160.;
 const EMBEDDED_HIGHEST: f32 = 420.;
+/// The room left around a canvas on a slide, and how many times its size it is drawn at most, which
+/// a few small cards would otherwise fill the slide with: both in the slide's own pixels.
+const SLIDE_ROOM: f32 = 28.;
+pub const SLIDE_CLOSEST: f32 = 2.;
 
 /// How high a canvas embedded in a page is drawn, at zoom 1, in a column `column` wide: as its
 /// cards are, `all`, within [`EMBEDDED_LOWEST`] and [`EMBEDDED_HIGHEST`]; the lowest for a canvas
@@ -416,6 +420,22 @@ impl Camera {
         let zoom = (room(width) / all.width.max(1.))
             .min(room(height) / all.height.max(1.))
             .clamp(MIN_ZOOM, 1.);
+        Self::centred(all, width, height, zoom)
+    }
+
+    /// Everything in `all` seen in the place `width` by `height` a slide drawn at `scale` gives it:
+    /// the room around it and the closest it is seen from follow the scale, so that a thumbnail and
+    /// a full screen are the same picture.
+    pub fn on_slide(all: Area, width: f32, height: f32, scale: f32) -> Self {
+        let room = |side: f32| (side - 2. * SLIDE_ROOM * scale).max(1.);
+        let zoom = (room(width) / all.width.max(1.))
+            .min(room(height) / all.height.max(1.))
+            .min(SLIDE_CLOSEST * scale)
+            .max(1e-3);
+        Self::centred(all, width, height, zoom)
+    }
+
+    fn centred(all: Area, width: f32, height: f32, zoom: f32) -> Self {
         let framed = Self {
             x: all.x + all.width / 2. - width / (2. * zoom),
             y: all.y + all.height / 2. - height / (2. * zoom),
@@ -1159,10 +1179,23 @@ pub struct CanvasView {
     pen: Pen,
     /// Drawn in a page that embeds the canvas ([`CanvasView::embedded`]): read only, framed whole.
     embedded: bool,
+    /// How the slide it is embedded in is drawn, when it is one.
+    slide: Option<OnSlide>,
     /// The tool of the bar chosen: the pen is on while it is the pen.
     tools: Tools,
     /// The animated images the cards in sight play, a view each.
     players: Players,
+}
+
+/// How the slide a canvas is embedded in is drawn: a deck has colours of its own, and is drawn at
+/// any size.
+#[derive(Clone, Copy)]
+pub struct OnSlide {
+    pub palette: Palette,
+    /// A slide's pixel, in the window's.
+    pub scale: f32,
+    /// Whether assistive technology is told of it: not where the slide is shown a second time.
+    pub told: bool,
 }
 
 /// The camera moving from where it was to where it goes.
@@ -1642,8 +1675,21 @@ impl CanvasView {
         reader: WeakEntity<Reader>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self {
-            file: file.clone(),
+        let mut view = Self::bare(file.clone(), camera, path, reader, cx);
+        view.set_file(file, cx);
+        view
+    }
+
+    /// The board, nothing its cards show asked for yet.
+    fn bare(
+        file: Arc<CanvasFile>,
+        camera: Option<Camera>,
+        path: PathBuf,
+        reader: WeakEntity<Reader>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            file,
             reader,
             camera,
             bounds: None,
@@ -1696,11 +1742,10 @@ impl CanvasView {
             find: Find::default(),
             pen: Pen::default(),
             embedded: false,
+            slide: None,
             tools: Tools::default(),
             players: Players::default(),
-        };
-        view.set_file(file, cx);
-        view
+        }
     }
 
     /// The canvas at `path` as a page that embeds it draws it: read only, its cards, edges,
@@ -1718,9 +1763,67 @@ impl CanvasView {
         view
     }
 
+    /// The canvas at `path` embedded in a slide drawn as `slide` says, in a place of `size` when it
+    /// is known already: framed at once then, rather than from its second frame on.
+    pub fn on_slide(
+        file: Arc<CanvasFile>,
+        path: PathBuf,
+        slide: OnSlide,
+        size: Option<Size<Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::bare(file.clone(), None, path, WeakEntity::new_invalid(), cx);
+        view.embedded = true;
+        view.slide = Some(slide);
+        view.bounds = size.map(|size| Bounds::new(Point::default(), size));
+        view.set_file(file, cx);
+        view
+    }
+
+    /// How the slide it is embedded in was last drawn.
+    pub fn on(&self) -> Option<OnSlide> {
+        self.slide
+    }
+
+    /// The slide is drawn at another scale: the board, whose size changes with it, is framed again
+    /// as it is laid out.
+    pub fn scale_slide(&mut self, scale: f32) {
+        if let Some(slide) = &mut self.slide {
+            slide.scale = scale;
+        }
+    }
+
+    /// What a slide shows of the canvas now: `file`, in the colours of `palette`.
+    pub fn follow_slide(
+        &mut self,
+        file: Arc<CanvasFile>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slide) = &mut self.slide else {
+            return;
+        };
+        let coloured = std::mem::replace(&mut slide.palette, palette) != palette;
+        if coloured {
+            self.restyle();
+        }
+        if coloured || !Arc::ptr_eq(&self.file, &file) {
+            self.set_file(file, cx);
+        }
+    }
+
+    /// The colours it is drawn in: the window's, or its slide's.
+    fn colors(&self, cx: &App) -> Palette {
+        self.slide
+            .map_or_else(|| palette(cx), |slide| slide.palette)
+    }
+
     /// The camera framing the whole canvas within `bounds`, as an embedded board shows it.
     fn framed(&self, bounds: Bounds<Pixels>) -> Camera {
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if let (Some(slide), Some(all)) = (self.slide, self.file.all) {
+            return Camera::on_slide(all, width, height, slide.scale);
+        }
         match self.file.all {
             Some(all) => Camera::framing(all, width, height),
             None => Camera::origin(width, height),
@@ -7402,7 +7505,11 @@ impl CanvasView {
             return;
         }
         let asked = self.files.ask(&paths);
-        let (ink, bounds) = (render::ink(cx), self.file.bounds.clone());
+        let ink = match self.slide {
+            Some(slide) => render::hex(slide.palette.text),
+            None => render::ink(cx),
+        };
+        let bounds = self.file.bounds.clone();
         let (send, mut read) = futures::channel::mpsc::channel(READ_AHEAD);
         cx.background_executor()
             .spawn(read_each(paths, ink, bounds, send))
@@ -7465,8 +7572,15 @@ impl CanvasView {
                 document::code_blocks(blocks, &mut wanted.code);
             }
         }
-        self.drawn
-            .fill(wanted, &[], |this: &mut Self| &mut this.drawn, cx);
+        let of: fn(&mut Self) -> &mut Drawn = |this| &mut this.drawn;
+        match self.slide {
+            Some(slide) => {
+                let font = cx.global::<Config>().font.clone();
+                self.drawn
+                    .fill_in(wanted, &[], of, &slide.palette, font, cx);
+            }
+            None => self.drawn.fill(wanted, &[], of, cx),
+        }
     }
 
     /// A double click or a Ctrl-click on the card `id`: a file card opens its file in the
@@ -8389,7 +8503,8 @@ fn link_from(
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let started = timing::on().then(Instant::now);
-        let p = palette(cx);
+        let p = self.colors(cx);
+        let quiet = self.slide.is_some_and(|slide| !slide.told);
         let config = cx.global::<Config>().clone();
         self.style = config.canvas_style;
         #[cfg(test)]
@@ -8484,7 +8599,10 @@ impl Render for CanvasView {
         }
         let name = name(&self.edits.path);
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
-            return render::saying(board, Said::board(&name, false)).test_support();
+            return match quiet {
+                true => board.test_support(),
+                false => render::saying(board, Said::board(&name, false)).test_support(),
+            };
         };
         let seen = camera.seen(
             f32::from(bounds.size.width),
@@ -8623,11 +8741,13 @@ impl Render for CanvasView {
             board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
         }
         // Worked out only for a client that reads it: this runs at every frame.
-        let (told, full) = match window.is_a11y_active() || cfg!(test) {
-            true => self.nodes_told(camera, bounds, cx),
-            false => (Vec::new(), false),
-        };
-        board = render::saying(board, Said::board(&name, full)).children(told);
+        if !quiet {
+            let (told, full) = match window.is_a11y_active() || cfg!(test) {
+                true => self.nodes_told(camera, bounds, cx),
+                false => (Vec::new(), false),
+            };
+            board = render::saying(board, Said::board(&name, full)).children(told);
+        }
         // Embedded, nothing is found, typed, selected nor drawn on it, and it has no toolbar.
         if !embedded {
             board = board.children(self.found_layer(&shown, camera, &p));

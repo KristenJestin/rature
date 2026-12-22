@@ -51,6 +51,7 @@ mod picker;
 mod reader;
 mod render;
 mod settings;
+mod slide_canvas;
 mod slide_draw;
 mod slide_editor;
 mod slide_format;

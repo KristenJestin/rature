@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::render::{Drawn, Host};
+use crate::slide_canvas::{Art, Boards, Spot};
 use crate::slide_draw::{self, DeckFile, Plain};
 use crate::slides::{Deck, Part, Play};
 use gpui_design_system::motion::Motion;
@@ -114,13 +115,19 @@ impl Stage {
             .is_some_and(|turn| turn.motion.is_running(now))
     }
 
+    /// The slides drawn: the one shown, and the one leaving while its transition plays.
+    pub fn slides(&self) -> impl Iterator<Item = usize> {
+        let leaving = self.turn.as_ref().map(|turn| turn.from);
+        std::iter::once(self.at).chain(leaving)
+    }
+
     /// The slide in `width` by `height`, black around it.
     pub fn draw<H: Host>(
         &self,
         file: &DeckFile,
         width: f32,
         height: f32,
-        drawn: &Drawn,
+        art: Art,
         now: Instant,
         cx: &Context<H>,
     ) -> AnyElement {
@@ -134,7 +141,7 @@ impl Stage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(slide_draw::slide(file, ix, scale, drawn, &Plain, false, cx))
+                .child(slide_draw::slide(file, ix, scale, art, &Plain, false, cx))
         };
         let last = file.deck.slides.len() - 1;
         let shown = layer(self.at.min(last));
@@ -181,6 +188,16 @@ pub enum ShowEvent {
 impl EventEmitter<ShowEvent> for Show {}
 
 impl Show {
+    #[cfg(test)]
+    pub fn file(&self) -> &DeckFile {
+        &self.file
+    }
+
+    #[cfg(test)]
+    pub fn at(&self) -> usize {
+        self.stage.at
+    }
+
     fn go(&mut self, to: usize, cx: &mut Context<Self>) {
         let to = to.min(self.file.deck.slides.len() - 1);
         if to == self.stage.at {
@@ -372,6 +389,7 @@ struct Screen {
     show: Entity<Show>,
     presenter: bool,
     drawn: Drawn,
+    boards: Boards,
     /// The pointer moved a moment ago: it shows, with the line of keys.
     awake: bool,
     clock: Entity<Clock>,
@@ -402,6 +420,7 @@ impl Screen {
             show,
             presenter,
             drawn: Drawn::default(),
+            boards: Boards::default(),
             awake: true,
             clock: cx.new(|cx| Clock::new(started, cx)),
             focus,
@@ -417,7 +436,45 @@ impl Screen {
     fn follow_deck(&mut self, cx: &mut Context<Self>) {
         let file = self.show.read(cx).file.clone();
         file.fill(&mut self.drawn, |this: &mut Self| &mut this.drawn, cx);
+        self.boards.follow(&file, cx);
         cx.notify();
+    }
+
+    /// Makes the boards of the slides about to be drawn in `width` by `height`, and those of the
+    /// slide after them, so that it comes with its canvases' files read.
+    fn ready(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        let show = self.show.read(cx);
+        let (file, at) = (show.file.clone(), show.stage.at);
+        let mut drawn: Vec<usize> = show.stage.slides().collect();
+        drawn.push(at + 1);
+        let (stage, next) = match self.presenter {
+            true => {
+                let sizes = Halves::of(&file, width, height);
+                (sizes.now, Some(sizes.next))
+            }
+            false => ((width, height), None),
+        };
+        let scale = file.fit(stage.0, stage.1);
+        for ix in &drawn {
+            self.boards.ready(&file, *ix, Spot::Show, scale, cx);
+        }
+        // The one before stays, to be come back to.
+        let kept = |ix: usize| ix + 1 == at || drawn.contains(&ix);
+        self.boards.keep(Spot::Show, kept);
+        if let Some((width, height)) = next {
+            let scale = file.fit(width, height);
+            self.boards.ready(&file, at + 1, Spot::Next, scale, cx);
+        }
+        let next = next.map(|_| at + 1);
+        self.boards.keep(Spot::Next, |ix| Some(ix) == next);
+    }
+
+    fn art(&self, spot: Spot) -> Art<'_> {
+        Art {
+            drawn: &self.drawn,
+            boards: &self.boards,
+            spot,
+        }
     }
 
     /// The pointer moved: it hides once it rests, over a slide.
@@ -476,7 +533,7 @@ impl Screen {
             .relative()
             .child(
                 show.stage
-                    .draw(&show.file, width, height, &self.drawn, now, cx),
+                    .draw(&show.file, width, height, self.art(Spot::Show), now, cx),
             )
             .when(self.awake, |d| {
                 d.child(
@@ -514,14 +571,8 @@ impl Screen {
         let show = self.show.read(cx);
         let (file, at) = (&show.file, show.stage.at);
         let count = file.deck.slides.len();
-        let (slide_width, slide_height) = file.size();
-        let ratio = slide_height / slide_width;
-        // Two columns, the slide shown in the wider one.
-        let inside = (width - 44. - 18.).max(1.);
-        let left = inside * 0.6;
-        let right = inside - left;
-        let now_height = (left * ratio).min(height - 120.).max(1.);
-        let next_height = (right * ratio).min(height * 0.4).max(1.);
+        let sizes = Halves::of(file, width, height);
+        let ((left, now_height), (right, next_height)) = (sizes.now, sizes.next);
         let label = |text: &'static str| {
             div()
                 .flex_none()
@@ -545,7 +596,7 @@ impl Screen {
                 file,
                 right,
                 next_height,
-                &self.drawn,
+                self.art(Spot::Next),
                 now,
                 cx,
             )),
@@ -605,7 +656,7 @@ impl Screen {
                                 file,
                                 left,
                                 now_height,
-                                &self.drawn,
+                                self.art(Spot::Show),
                                 now,
                                 cx,
                             ))),
@@ -643,7 +694,30 @@ impl Screen {
     }
 }
 
+/// The rooms of the presenter's view: the slide's, and the next one's.
+struct Halves {
+    now: (f32, f32),
+    next: (f32, f32),
+}
+
+impl Halves {
+    fn of(file: &DeckFile, width: f32, height: f32) -> Self {
+        let (slide_width, slide_height) = file.size();
+        let ratio = slide_height / slide_width;
+        // Two columns, the slide shown in the wider one.
+        let inside = (width - 44. - 18.).max(1.);
+        let left = inside * 0.6;
+        let right = inside - left;
+        Self {
+            now: (left, (left * ratio).min(height - 120.).max(1.)),
+            next: (right, (right * ratio).min(height * 0.4).max(1.)),
+        }
+    }
+}
+
 impl Host for Screen {
+    const STILL: bool = true;
+
     fn link_clicked(&mut self, _: String) {}
 
     fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
@@ -664,6 +738,7 @@ impl Render for Screen {
         }
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
+        self.ready(width, height, cx);
         let view = match self.presenter {
             true => self.presenter_view(width, height, now, cx),
             false => self.slide_view(width, height, now, cx),
