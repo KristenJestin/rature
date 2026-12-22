@@ -1352,6 +1352,18 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The same window, active: GPUI tells no focus lost in one that is not.
+    fn active_window<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (workspace, cx) = window(path, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        (workspace, cx)
+    }
+
     /// What holds the keys.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Holder {
@@ -1446,7 +1458,7 @@ mod tests {
     #[gpui_kit::test]
     fn escape_closes_a_menu_of_the_tree_and_gives_the_keys_back(cx: &mut TestAppContext) {
         let root = notes("menu-escape");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for opened in OPENED {
             for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
                 cx.simulate_keystrokes(focus);
@@ -1468,7 +1480,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_click_outside_a_menu_of_the_tree_gives_the_keys_back(cx: &mut TestAppContext) {
         let root = notes("menu-outside");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for opened in OPENED {
             for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
                 cx.simulate_keystrokes(focus);
@@ -1486,7 +1498,7 @@ mod tests {
     #[gpui_kit::test]
     fn an_entry_that_takes_the_keys_nowhere_gives_them_back(cx: &mut TestAppContext) {
         let root = notes("menu-entry");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
             cx.simulate_keystrokes(focus);
             open_menu(Opened::Actions, &workspace, cx);
@@ -1503,7 +1515,7 @@ mod tests {
     #[gpui_kit::test]
     fn an_entry_that_asks_for_a_name_leaves_the_keys_to_its_field(cx: &mut TestAppContext) {
         let root = notes("menu-name");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for (opened, entry) in [
             (Opened::Add, "new-note-label"),
             (Opened::Under, "new-note-label"),
@@ -1530,7 +1542,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_menu_of_the_tree_opened_over_a_block_being_edited_has_the_keys(cx: &mut TestAppContext) {
         let root = notes("menu-editing");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for opened in OPENED {
             cx.simulate_keystrokes("ctrl-l");
             cx.simulate_keystrokes("i");
@@ -1548,7 +1560,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_press_let_go_off_a_menus_button_leaves_the_keys(cx: &mut TestAppContext) {
         let root = notes("menu-press");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for id in ["tree-add", "tree-folder-actions"] {
             cx.simulate_keystrokes("ctrl-l");
             let button = cx.update(|window, cx| {
@@ -1568,7 +1580,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_shortcut_closes_the_menu_of_the_tree_it_leaves(cx: &mut TestAppContext) {
         let root = notes("menu-shortcut");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for opened in OPENED {
             // The finder, closed, gives back what the menu held them for.
             cx.simulate_keystrokes("ctrl-l");
@@ -1591,7 +1603,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_open_menu_in_the_trees_header_gives_the_keys_back(cx: &mut TestAppContext) {
         let root = notes("menu-open");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
             for escape in [true, false] {
                 cx.simulate_keystrokes(focus);
@@ -1622,7 +1634,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let root = notes("menu-settings");
-        let (workspace, cx) = window(&root, cx);
+        let (workspace, cx) = active_window(&root, cx);
         for focus in ["ctrl-l", "ctrl-h"] {
             cx.simulate_keystrokes(focus);
             click("tree-settings", cx);
