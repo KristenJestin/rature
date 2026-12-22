@@ -3,16 +3,25 @@
 //! edited is what is shown. A slide is laid out in Marp's own pixels (1280 by 720, or 960 by 720),
 //! then drawn at the scale asked for: GPUI has no transform for a subtree, so every length is
 //! multiplied.
+//!
+//! A canvas a slide shows is read as one a note embeds is ([`crate::embed`]), and drawn on a board
+//! of its own at each place the slide is ([`crate::slide_canvas`]).
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::canvas_view::{Area, CanvasFile};
 use crate::config::Config;
 use crate::document::{self, Block, Document, Draw, ImageFile, Inline};
+use crate::embed::{Embed, Embedded, Page};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
+use crate::slide_canvas::Art;
 use crate::slide_themes::{self as themes, Face, Theme};
 use crate::slides::{Deck, Layout, Media, Part, Side, Slide};
 use gpui_design_system::Palette;
@@ -24,6 +33,13 @@ const FOOT: f32 = 96.;
 /// The lines' height, against the text's size.
 const LINE: f32 = 1.42;
 const TITLE_LINE: f32 = 1.12;
+/// The room between a title and the text under it, and between two columns.
+const UNDER_TITLE: f32 = 34.;
+const BETWEEN: f32 = 56.;
+/// The lowest a canvas in the text is drawn, and its share of the text's height when it is not
+/// alone in it.
+const CANVAS_LOWEST: f32 = 180.;
+const CANVAS_SHARED: f32 = 0.6;
 
 /// What a slide shows, read from its Markdown off the main thread.
 pub struct SlideDoc {
@@ -34,8 +50,45 @@ pub struct SlideDoc {
     right: Document,
     header: Document,
     footer: Document,
-    /// The files of its background images, found and checked.
-    images: Vec<Option<ImageFile>>,
+    /// What its background images show, in their order.
+    behind: Vec<Behind>,
+    /// Its canvases that are drawn: the place of each among them, its file, and what it holds.
+    pub canvases: Vec<(usize, PathBuf, Arc<CanvasFile>)>,
+    /// The canvases' files as they were when they were read, an empty path for one refused: another
+    /// now, and the slide is read again.
+    seen: Vec<(PathBuf, Stamp)>,
+    /// The files watched for its canvases, those their links lead to with them.
+    watched: Vec<PathBuf>,
+}
+
+/// What a background image shows.
+enum Behind {
+    /// None for one of the web, or not there.
+    Image(Option<ImageFile>),
+    Canvas(Box<Embed>),
+}
+
+/// What tells a file from what it was: its device and inode, its size, and when it last changed;
+/// none when it is not there.
+type Stamp = Option<(u64, u64, u64, i64, i64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ))
+}
+
+impl SlideDoc {
+    /// Whether its canvases are still what was read.
+    fn is_fresh(&self) -> bool {
+        let mut seen = self.seen.iter();
+        seen.all(|(path, was)| !path.as_os_str().is_empty() && stamp(path) == *was)
+    }
 }
 
 /// A deck and all its slides show.
@@ -45,9 +98,10 @@ pub struct DeckFile {
 }
 
 impl DeckFile {
-    /// Reads the deck `text`, its images looked for from `folder`, not outside `shown` nor the
-    /// vault, as a page's are. The slides `before` had already are kept. It parses, draws formulas
-    /// and reads images: call it off the main thread.
+    /// Reads the deck `text`, its images and its canvases looked for from `folder`, not outside
+    /// `shown` nor the vault, as a page's are. The slides `before` had already are kept, unless a
+    /// canvas of theirs changed on disk. It parses, draws formulas and reads files: call it off the
+    /// main thread.
     pub fn read(
         text: String,
         folder: Option<&Path>,
@@ -78,33 +132,110 @@ impl DeckFile {
                 let kept = before
                     .into_iter()
                     .flat_map(|before| &before.docs)
-                    .find(|doc| doc.key == key);
+                    .find(|doc| doc.key == key && doc.is_fresh());
                 if let Some(doc) = kept {
                     return doc.clone();
                 }
+                // Its canvases are bounded as a page's are, the slide being one.
+                let page = folder.map(|folder| Page::new(folder, shown));
+                let seen = RefCell::new(Vec::new());
                 let read = |text: &str| {
                     let text = format!("{text}\n\n{}", deck.definitions);
-                    document::parse_card(&text, &ink, folder, shown)
+                    let mut doc = document::parse_card(&text, &ink, folder, shown);
+                    if let Some(page) = &page {
+                        // As it is before it is read: changed meanwhile, it is read again.
+                        let mut note = |path: Option<&Path>| {
+                            let path = path.unwrap_or(Path::new(""));
+                            seen.borrow_mut().push((path.to_path_buf(), stamp(path)));
+                        };
+                        document::read_canvases(&mut doc.blocks, &ink, page, &mut note);
+                    }
+                    doc
                 };
-                let image = |media: &Media| {
+                let behind = |media: &Media| {
                     let page = read(&format!("![]({})", bracketed(&media.url)));
-                    page.blocks.into_iter().find_map(|block| match block {
-                        Block::Image { file, .. } => file,
+                    let shown = page.blocks.into_iter().find_map(|block| match block {
+                        Block::Image { file, .. } => Some(Behind::Image(file)),
+                        Block::Embed(embed) => Some(Behind::Canvas(embed)),
                         _ => None,
-                    })
+                    });
+                    shown.unwrap_or(Behind::Image(None))
                 };
+                let (title, body, right) = (read(&key[1]), read(&key[2]), read(&key[3]));
+                let (header, footer) = (read(&key[4]), read(&key[5]));
+                let behind: Vec<Behind> = slide.media.iter().map(behind).collect();
+                let mut canvases = Vec::new();
+                document::canvases(&body.blocks, &mut canvases);
+                document::canvases(&right.blocks, &mut canvases);
+                canvases.extend(behind.iter().filter_map(|behind| match behind {
+                    Behind::Canvas(embed) => match (&embed.shown, &embed.path) {
+                        (Embedded::Canvas { file, board }, Some(path)) => {
+                            Some((*board, path.clone(), file.clone()))
+                        }
+                        _ => None,
+                    },
+                    Behind::Image(_) => None,
+                }));
                 Arc::new(SlideDoc {
-                    title: read(&key[1]),
-                    body: read(&key[2]),
-                    right: read(&key[3]),
-                    header: read(&key[4]),
-                    footer: read(&key[5]),
-                    images: slide.media.iter().map(image).collect(),
+                    title,
+                    body,
+                    right,
+                    header,
+                    footer,
+                    behind,
+                    canvases,
+                    seen: seen.take(),
+                    watched: page.as_ref().map(Page::watched).unwrap_or_default(),
                     key,
                 })
             })
             .collect();
         Self { deck, docs }
+    }
+
+    /// The files of its canvases: one of them changed, and the deck is read again.
+    pub fn watched(&self) -> HashSet<PathBuf> {
+        let watched = self.docs.iter().flat_map(|doc| &doc.watched);
+        watched.cloned().collect()
+    }
+
+    /// This deck with the canvases of its slides as `read`, the file read again since, has them;
+    /// none when they are the same.
+    pub fn with_canvases_of(&self, read: &Self) -> Option<Self> {
+        let mut changed = false;
+        let docs = self.docs.iter().map(|doc| {
+            let mut others = read.docs.iter();
+            match others.find(|other| other.key == doc.key && other.seen != doc.seen) {
+                Some(newer) => {
+                    changed = true;
+                    newer.clone()
+                }
+                None => doc.clone(),
+            }
+        });
+        let docs = docs.collect();
+        changed.then(|| Self {
+            deck: self.deck.clone(),
+            docs,
+        })
+    }
+
+    /// The size of the place the `nth` canvas of the slide `ix` has, in Marp's pixels, when it is
+    /// a background: one in the text has the height the text leaves it.
+    pub fn place(&self, ix: usize, nth: usize) -> Option<(f32, f32)> {
+        let behind = &self.docs[ix].behind;
+        behind.iter().find(|behind| match behind {
+            Behind::Canvas(embed) => {
+                matches!(embed.shown, Embedded::Canvas { board, .. } if board == nth)
+            }
+            Behind::Image(_) => false,
+        })?;
+        let (width, height) = self.size();
+        let share = match side_of(&self.deck.slides[ix]) {
+            Side::Whole => 1.,
+            Side::Left(share) | Side::Right(share) => share,
+        };
+        Some((width * share / behind.len() as f32, height))
     }
 
     pub fn theme(&self) -> &'static Theme {
@@ -153,6 +284,25 @@ impl DeckFile {
         let theme = self.theme().palette(None, None);
         drawn.fill_in(wanted, &[], of, &theme, font, cx);
     }
+}
+
+/// How high a canvas in a text `wide` is drawn, in Marp's pixels: as its cards are, `all`, within
+/// `most`.
+fn canvas_height(all: Option<Area>, wide: f32, most: f32) -> f32 {
+    let aspect = all.map_or(0., |all| all.height / all.width.max(1.));
+    let height = wide * aspect;
+    match height.is_finite() {
+        true => height.clamp(CANVAS_LOWEST.min(most), most),
+        false => most,
+    }
+}
+
+/// Where the slide's background images are: Marp takes the last `left` or `right` for all of them.
+fn side_of(slide: &Slide) -> Side {
+    let mut sides = slide.media.iter().rev().map(|media| media.side);
+    sides
+        .find(|side| *side != Side::Whole)
+        .unwrap_or(Side::Whole)
 }
 
 fn bracketed(url: &str) -> String {
@@ -218,7 +368,7 @@ pub fn slide<H: Host>(
     file: &DeckFile,
     ix: usize,
     scale: f32,
-    drawn: &Drawn,
+    art: Art,
     dress: &dyn Dress,
     telling: bool,
     cx: &Context<H>,
@@ -226,7 +376,9 @@ pub fn slide<H: Host>(
     let (slide, doc) = (&file.deck.slides[ix], &file.docs[ix]);
     let theme = file.palette(ix);
     let config = file.face().config(cx.global::<Config>(), cx.text_system());
-    let ctx = Ctx::new(&theme, &config, scale, drawn, None, cx).telling(telling);
+    let mut ctx = Ctx::new(&theme, &config, scale, art.drawn, None, cx).telling(telling);
+    ctx.boards = art.boards.of(art.spot, ix);
+    let ctx = ctx;
     let layout = slide.layout();
     let (width, height) = file.size();
     let at = |v: f32| px(v * scale);
@@ -247,7 +399,17 @@ pub fn slide<H: Host>(
             }))
             .into_any_element()
     });
-    let text = |part: Part, page: &Document| {
+    let under = match doc.title.blocks.is_empty() {
+        true => 0.,
+        false => themes::TITLE * TITLE_LINE + UNDER_TITLE,
+    };
+    let text = |part: Part, page: &Document, wide: f32| {
+        // A canvas alone in the text has all its height.
+        let most = (height - TOP - FOOT - under)
+            * match page.blocks.len() {
+                1 => 1.,
+                _ => CANVAS_SHARED,
+            };
         let content = (!page.blocks.is_empty()).then(|| {
             set_as(part);
             styled(part, layout, file, scale, cx)
@@ -257,6 +419,14 @@ pub fn slide<H: Host>(
                 .children(page.blocks.iter().map(|block| {
                     let headline = match block {
                         Block::Heading(level, inlines) => (*level, inlines),
+                        Block::Embed(embed) => {
+                            let Embedded::Canvas { file, board } = &embed.shown else {
+                                return render::block(&ctx, block);
+                            };
+                            let high = ctx.px(canvas_height(file.all, wide, most));
+                            let board = render::board(&ctx, embed, *board, high);
+                            return render::tell(&ctx, block, None, board.into_any_element());
+                        }
                         other => return render::block(&ctx, other),
                     };
                     let element = self::headline(&ctx, file, headline.0, headline.1, cx);
@@ -285,6 +455,7 @@ pub fn slide<H: Host>(
     }
     let room = width - left - right;
     let pad = PAD.min(room * 0.12);
+    let wide = room - 2. * pad;
     let inner = div()
         .absolute()
         .left(at(left + pad))
@@ -292,6 +463,9 @@ pub fn slide<H: Host>(
         .flex()
         .flex_col();
 
+    let over_canvas =
+        layout == Layout::Image && matches!(doc.behind.first(), Some(Behind::Canvas(_)));
+    let over_image = layout == Layout::Image && !slide.media.is_empty() && !over_canvas;
     let content = match layout {
         Layout::Title => inner
             .top_0()
@@ -308,15 +482,23 @@ pub fn slide<H: Host>(
             )
             .children(title)
             .children(
-                text(Part::Body, &doc.body)
+                text(Part::Body, &doc.body, wide)
                     .map(|line| div().w_full().text_color(theme.mute).child(line)),
             ),
         Layout::Image => inner
             .bottom(at(TOP))
             .w(at((room - 2. * pad).min(760.)))
-            .when(!slide.media.is_empty(), |d| d.text_color(white()))
+            .when(over_image, |d| d.text_color(white()))
+            // On a canvas, it would be read among the cards.
+            .when(over_canvas && title.is_some(), |d| {
+                d.px(at(18.))
+                    .py(at(10.))
+                    .rounded(at(10.))
+                    .bg(theme.bg.opacity(0.88))
+            })
             .children(title),
         Layout::Columns => {
+            let half = (wide - BETWEEN) / 2.;
             let column = |field: Option<AnyElement>| {
                 div()
                     .flex_1()
@@ -336,25 +518,24 @@ pub fn slide<H: Host>(
                         .flex_1()
                         .min_h_0()
                         .flex()
-                        .gap(at(56.))
-                        .child(column(text(Part::Body, &doc.body)))
-                        .child(column(text(Part::Right, &doc.right))),
+                        .gap(at(BETWEEN))
+                        .child(column(text(Part::Body, &doc.body, half)))
+                        .child(column(text(Part::Right, &doc.right, half))),
                 )
         }
         Layout::Text | Layout::ImageText => inner
             .top(at(TOP))
             .h(at(height - TOP - FOOT))
-            .gap(at(34.))
+            .gap(at(UNDER_TITLE))
             .children(title)
-            .children(text(Part::Body, &doc.body))
+            .children(text(Part::Body, &doc.body, wide))
             // A marker for columns left in a slide of another layout loses nothing.
             .children(match doc.right.blocks.is_empty() {
                 true => None,
-                false => text(Part::Right, &doc.right),
+                false => text(Part::Right, &doc.right, wide),
             }),
     };
 
-    let over_image = layout == Layout::Image && !slide.media.is_empty();
     let quiet = match over_image {
         true => white().opacity(0.78),
         false => theme.mute,
@@ -406,7 +587,7 @@ pub fn slide<H: Host>(
         .bg(theme.bg)
         .text_color(theme.text)
         .font_family(config.font.clone())
-        .children(backgrounds(file, ix, scale, &theme, dress))
+        .children(backgrounds(file, ix, scale, art, dress, H::STILL))
         .when(over_image, |d| {
             // A caption reads on any picture.
             d.child(
@@ -454,10 +635,12 @@ fn backgrounds(
     file: &DeckFile,
     ix: usize,
     scale: f32,
-    theme: &Palette,
+    art: Art,
     dress: &dyn Dress,
+    still: bool,
 ) -> Vec<AnyElement> {
     let (slide, doc) = (&file.deck.slides[ix], &file.docs[ix]);
+    let theme = &file.palette(ix);
     let (width, _) = file.size();
     let layout = slide.layout();
     let place = |side: Side| {
@@ -489,22 +672,32 @@ fn backgrounds(
             .into_iter()
             .collect();
     }
-    // Marp takes the last `left` or `right` for all of them.
-    let side = slide
-        .media
-        .iter()
-        .rev()
-        .map(|media| media.side)
-        .find(|side| *side != Side::Whole)
-        .unwrap_or(Side::Whole);
-    let images = slide.media.iter().zip(&doc.images).enumerate();
-    let row = place(side).children(images.map(|(nth, (media, image))| {
+    let boards = art.boards.of(art.spot, ix);
+    let images = slide.media.iter().zip(&doc.behind).enumerate();
+    let row = place(side_of(slide)).children(images.map(|(nth, (media, behind))| {
+        let shown = match behind {
+            Behind::Image(image) => picture(nth, media, image.as_ref(), scale, theme),
+            Behind::Canvas(embed) => match &embed.shown {
+                Embedded::Canvas { board, .. } => {
+                    let board = boards.and_then(|boards| boards.get(board));
+                    div()
+                        .id(("behind", nth))
+                        .relative()
+                        .size_full()
+                        .children(board.map(|(_, board)| board.clone()))
+                        .when(still, |d| d.child(render::still()))
+                        .into_any_element()
+                }
+                Embedded::Broken(why) => not_drawn(&media.url, why.clone(), scale, theme),
+                _ => not_drawn(&media.url, "It is not shown here.".into(), scale, theme),
+            },
+        };
         div()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(picture(nth, media, image.as_ref(), scale, theme))
+            .child(shown)
     }));
     dress
         .image(Some(row.into_any_element()))
@@ -541,6 +734,11 @@ fn picture(
         Some(Draw::Refused(why)) => why.clone(),
         None => "An image of the web is not fetched.".to_string(),
     };
+    not_drawn(&media.url, why, scale, theme)
+}
+
+/// In the place of what the slide's `url` names, `why` it is not drawn.
+fn not_drawn(url: &str, why: String, scale: f32, theme: &Palette) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -552,7 +750,7 @@ fn picture(
         .bg(theme.card)
         .text_size(px(20. * scale))
         .line_height(px(28. * scale))
-        .child(div().text_color(theme.fail).child(media.url.clone()))
+        .child(div().text_color(theme.fail).child(url.to_string()))
         .child(div().text_color(theme.mute).child(why))
         .into_any_element()
 }
@@ -560,7 +758,169 @@ fn picture(
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Arc, DeckFile, Draw};
+    use super::{Arc, Behind, Block, DeckFile, Draw, Embedded, canvas_height};
+    use crate::canvas_view::Area;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    const PLAN: &str = r#"{"nodes":[{"id":"a","type":"text","text":"Seeds","x":0,"y":0,"width":200,"height":100}],"edges":[]}"#;
+    const GROWN: &str = r#"{"nodes":[{"id":"a","type":"text","text":"Seeds","x":0,"y":0,"width":200,"height":100},{"id":"b","type":"text","text":"Beds","x":300,"y":0,"width":200,"height":100}],"edges":[]}"#;
+
+    /// A deck of a slide for each of `slides`.
+    fn deck(slides: &[&str]) -> String {
+        format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"))
+    }
+
+    /// How many cards each canvas of the slide `ix` has.
+    fn cards(file: &DeckFile, ix: usize) -> Vec<usize> {
+        let canvases = file.docs[ix].canvases.iter();
+        canvases.map(|(.., canvas)| canvas.cards.len()).collect()
+    }
+
+    /// Why the canvas of the slide `ix` is not drawn, behind it or in its text.
+    fn why(file: &DeckFile, ix: usize) -> Option<String> {
+        let doc = &file.docs[ix];
+        let shown = match (doc.behind.first(), doc.body.blocks.first()) {
+            (Some(Behind::Canvas(embed)), _) | (None, Some(Block::Embed(embed))) => &embed.shown,
+            _ => panic!("no canvas on {ix}"),
+        };
+        match shown {
+            Embedded::Broken(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_canvas_s_link_is_read_as_a_canvas_from_the_deck_s_folder() {
+        let folder = folder("canvas");
+        std::fs::create_dir_all(folder.join("boards")).unwrap();
+        std::fs::write(folder.join("boards/my plan.canvas"), PLAN).unwrap();
+        let link = "(<boards/my plan.canvas>)";
+        let text = deck(&[
+            &format!("![]{link}"),
+            &format!("![bg]{link}"),
+            &format!("# Plan\n\n![bg right:42%]{link}\n\nBeside it"),
+            &format!("- One\n\n  ![]{link}\n\n![]{link}"),
+            "![](boards/my%20plan.canvas)",
+            "![[boards/my plan.canvas]]",
+            "# None",
+        ]);
+        let file = DeckFile::read(text, Some(&folder), None, None);
+        for (ix, shown) in [1, 1, 1, 2, 1, 1, 0].into_iter().enumerate() {
+            assert_eq!(cards(&file, ix), vec![1; shown], "slide {ix}");
+        }
+        // The places of a slide's canvases among them are not the same one.
+        let canvases = &file.docs[3].canvases;
+        assert_ne!(canvases[0].0, canvases[1].0);
+        // In the place its layout has for an image; in the text, as high as the text lets it.
+        assert_eq!(file.place(1, 0), Some((1280., 720.)));
+        assert_eq!(file.place(2, 0), Some((1280. * 0.42, 720.)));
+        assert_eq!(file.place(0, 0), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_out_of_the_folder_is_refused_even_through_a_link() {
+        let top = folder("outside");
+        let garden = top.join("garden");
+        std::fs::create_dir_all(&garden).unwrap();
+        std::fs::write(top.join("private.canvas"), PLAN).unwrap();
+        std::fs::write(garden.join("plan.canvas"), PLAN).unwrap();
+        symlink(top.join("private.canvas"), garden.join("leak.canvas")).unwrap();
+        symlink(garden.join("plan.canvas"), garden.join("near.canvas")).unwrap();
+        let text = deck(&[
+            "![bg](../private.canvas)",
+            "![](../private.canvas)",
+            "![bg](leak.canvas)",
+            "![](leak.canvas)",
+            "![bg](near.canvas)",
+            "![](near.canvas)",
+        ]);
+        for shown in [None, Some(garden.as_path())] {
+            let file = DeckFile::read(text.clone(), Some(&garden), shown, None);
+            for ix in 0..4 {
+                let why = why(&file, ix).expect("refused");
+                assert!(why.contains("outside"), "{ix}: {why}");
+                assert!(cards(&file, ix).is_empty());
+            }
+            for ix in 4..6 {
+                assert_eq!(why(&file, ix), None);
+                assert_eq!(cards(&file, ix), [1]);
+            }
+            // Nor is its folder watched.
+            let real = std::fs::canonicalize(&garden).unwrap();
+            let inside = |path: &Path| path.starts_with(&garden) || path.starts_with(&real);
+            assert!(file.watched().iter().all(|path| inside(path)));
+        }
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_missing_or_that_is_none_says_so_in_its_place() {
+        let folder = folder("broken");
+        std::fs::write(folder.join("torn.canvas"), "{\"nodes\": [").unwrap();
+        std::fs::write(folder.join("bytes.canvas"), [0, 159, 146, 150]).unwrap();
+        std::fs::write(folder.join("empty.canvas"), "{}").unwrap();
+        std::fs::create_dir(folder.join("folder.canvas")).unwrap();
+        let names = ["gone", "torn", "bytes", "folder"];
+        let behind = names.map(|name| format!("![bg]({name}.canvas)"));
+        let inside = names.map(|name| format!("![]({name}.canvas)"));
+        let mut slides: Vec<&str> = behind.iter().chain(&inside).map(String::as_str).collect();
+        slides.push("![bg](empty.canvas)");
+        let file = DeckFile::read(deck(&slides), Some(&folder), None, None);
+        for ix in 0..8 {
+            assert!(why(&file, ix).is_some_and(|why| !why.is_empty()), "{ix}");
+            assert!(cards(&file, ix).is_empty());
+        }
+        // Nothing on it is no fault.
+        assert_eq!(cards(&file, 8), [0]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_slide_is_read_again_once_its_canvas_changed_and_no_other() {
+        let folder = folder("follows");
+        let plan = folder.join("plan.canvas");
+        std::fs::write(&plan, PLAN).unwrap();
+        let text = deck(&["![bg](plan.canvas)", "# Beds", "![](later.canvas)"]);
+        let read =
+            |before: Option<&DeckFile>| DeckFile::read(text.clone(), Some(&folder), None, before);
+        let before = read(None);
+        assert!(before.watched().contains(&plan));
+        assert!(before.watched().contains(&folder.join("later.canvas")));
+        let same = read(Some(&before));
+        for ix in 0..3 {
+            assert!(Arc::ptr_eq(&before.docs[ix], &same.docs[ix]));
+        }
+        assert!(before.with_canvases_of(&read(None)).is_none());
+        std::fs::write(&plan, GROWN).unwrap();
+        std::fs::write(folder.join("later.canvas"), PLAN).unwrap();
+        let now = read(Some(&before));
+        assert_eq!((cards(&now, 0), cards(&now, 2)), (vec![2], vec![1]));
+        assert!(Arc::ptr_eq(&before.docs[1], &now.docs[1]));
+        // The deck open takes them from the file read again.
+        let open = before.with_canvases_of(&read(None)).expect("changed");
+        assert_eq!((cards(&open, 0), cards(&open, 2)), (vec![2], vec![1]));
+        assert!(Arc::ptr_eq(&before.docs[1], &open.docs[1]));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_in_the_text_is_as_high_as_its_cards_within_its_slide() {
+        let all = |width, height| {
+            Some(Area {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            })
+        };
+        assert_eq!(canvas_height(all(1000., 300.), 1000., 554.), 300.);
+        assert_eq!(canvas_height(all(1000., 10.), 1000., 554.), 180.);
+        assert_eq!(canvas_height(all(100., 4000.), 1000., 554.), 554.);
+        assert_eq!(canvas_height(all(1., f32::INFINITY), 1000., 554.), 554.);
+        assert_eq!(canvas_height(None, 1000., 554.), 180.);
+    }
 
     fn folder(name: &str) -> std::path::PathBuf {
         let folder =
@@ -578,7 +938,10 @@ mod tests {
         let text =
             "---\nmarp: true\n---\n\n![bg right](<my shelf.svg>)\n\n---\n\n![bg](gone.png)\n";
         let file = DeckFile::read(text.into(), Some(&folder), None, None);
-        let draw = |ix: usize| file.docs[ix].images[0].as_ref().map(|image| &image.draw);
+        let draw = |ix: usize| match &file.docs[ix].behind[0] {
+            Behind::Image(image) => image.as_ref().map(|image| &image.draw),
+            Behind::Canvas(_) => None,
+        };
         assert!(matches!(draw(0), Some(Draw::Image(_))));
         assert!(!matches!(draw(1), Some(Draw::Image(_) | Draw::Frames(_))));
         std::fs::remove_dir_all(folder).unwrap();

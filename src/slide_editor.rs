@@ -22,6 +22,7 @@ use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::load::fingerprint;
 use crate::reader::{self, Reader};
 use crate::render::{Drawn, Host};
+use crate::slide_canvas::{Art, Boards, Spot};
 use crate::slide_draw::{self, DeckFile, Dress};
 use crate::slide_format::{self as format, Format, Kind};
 use crate::slide_show::{self, Show, ShowEvent, Stage};
@@ -49,7 +50,7 @@ const WIDEST: f32 = 1060.;
 const NOTES: f32 = 176.;
 /// The source panel's width.
 const PANEL: f32 = 400.;
-/// How many images of the folder the menu lists, and how deep they are looked for.
+/// How many images of the folder the menu lists, as many canvases, and how deep they are looked for.
 const IMAGES: usize = 12;
 const DEEP: usize = 4;
 /// The durations a transition is given, in seconds.
@@ -306,6 +307,8 @@ pub struct SlidesView {
     page: FocusHandle,
     at: usize,
     drawn: Drawn,
+    /// The boards of the canvases on the slides drawn.
+    boards: Boards,
     /// The text as the file holds it: as read, or as last written.
     on_disk: String,
     /// The texts last written, by their fingerprints: the watch tells of each.
@@ -323,6 +326,8 @@ pub struct SlidesView {
     over: Option<Over>,
     /// The images of the deck's folder, once looked for.
     images: Vec<String>,
+    /// Its canvases, looked for with them.
+    canvases: Vec<String>,
     link: Entity<InputState>,
     footer: Entity<InputState>,
     source: Option<Source>,
@@ -391,6 +396,7 @@ impl SlidesView {
             page,
             at: at.min(last),
             drawn: Drawn::default(),
+            boards: Boards::default(),
             queue: VecDeque::new(),
             working: None,
             autosave: None,
@@ -401,6 +407,7 @@ impl SlidesView {
             list: None,
             over: None,
             images: Vec::new(),
+            canvases: Vec::new(),
             link,
             footer,
             source: None,
@@ -451,10 +458,43 @@ impl SlidesView {
     fn refreshed(&mut self, cx: &mut Context<Self>) {
         let file = self.file.clone();
         file.fill(&mut self.drawn, |this: &mut Self| &mut this.drawn, cx);
+        self.boards.follow(&file, cx);
         if let Some(show) = self.show.as_ref().and_then(|(show, _)| show.upgrade()) {
             show.update(cx, |show, cx| show.set_file(file, cx));
         }
         cx.notify();
+    }
+
+    /// The file read again, `read`, says what this deck says: only a canvas of its slides changed.
+    fn follow_canvases(&mut self, read: &DeckFile, cx: &mut Context<Self>) {
+        if let Some(file) = self.file.with_canvases_of(read) {
+            self.file = Arc::new(file);
+            self.refreshed(cx);
+        }
+    }
+
+    fn art(&self, spot: Spot) -> Art<'_> {
+        Art {
+            drawn: &self.drawn,
+            boards: &self.boards,
+            spot,
+        }
+    }
+
+    /// Makes the boards of the slide edited, drawn at `scale`, and of those of its transition while
+    /// it plays over it; the other slides' are let go.
+    fn ready(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let (file, at) = (self.file.clone(), self.at);
+        self.boards.ready(&file, at, Spot::Stage, scale, cx);
+        self.boards.keep(Spot::Stage, |ix| ix == at);
+        let playing: Vec<usize> = match &self.preview {
+            Some((stage, _)) => stage.slides().collect(),
+            None => Vec::new(),
+        };
+        for ix in &playing {
+            self.boards.ready(&file, *ix, Spot::Preview, scale, cx);
+        }
+        self.boards.keep(Spot::Preview, |ix| playing.contains(&ix));
     }
 
     /// The colours changed: the code's and the diagrams' follow the deck's theme, not the window's.
@@ -725,7 +765,7 @@ impl SlidesView {
         // This deck's own write, told by the watch; an earlier one maybe, read while the next was
         // being made.
         if theirs == self.on_disk || self.written.contains(&fingerprint(&theirs)) {
-            return;
+            return self.follow_canvases(&file, cx);
         }
         self.settle(cx);
         let mine = self.file.deck.text.clone();
@@ -1086,24 +1126,37 @@ impl SlidesView {
         cx.notify();
     }
 
-    /// The images of the deck's folder, those `.gitignore` hides left out, off the main thread.
+    /// The images and the canvases of the deck's folder, those `.gitignore` hides left out, off the
+    /// main thread.
     fn look_for_images(&mut self, cx: &mut Context<Self>) {
         let folder = self.folder().to_path_buf();
         let found = cx.background_executor().spawn(async move {
-            tree::walker(&folder)
+            let (mut images, mut canvases) = (Vec::new(), Vec::new());
+            let files = tree::walker(&folder)
                 .max_depth(Some(DEEP))
                 .build()
                 .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-                .filter(|entry| formats::is_image(entry.path()))
-                .filter_map(|entry| canvas::relative(&folder, entry.path()))
-                .take(IMAGES)
-                .collect::<Vec<_>>()
+                .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()));
+            for entry in files {
+                let list = match entry.path() {
+                    path if formats::is_image(path) => &mut images,
+                    path if formats::is_canvas(path) => &mut canvases,
+                    _ => continue,
+                };
+                if list.len() < IMAGES {
+                    list.extend(canvas::relative(&folder, entry.path()));
+                }
+                if images.len() == IMAGES && canvases.len() == IMAGES {
+                    break;
+                }
+            }
+            (images, canvases)
         });
         cx.spawn(async move |this, cx| {
-            let images = found.await;
+            let (images, canvases) = found.await;
             this.update(cx, |this, cx| {
                 this.images = images;
+                this.canvases = canvases;
                 cx.notify();
             })
             .ok();
@@ -1111,7 +1164,7 @@ impl SlidesView {
         .detach();
     }
 
-    /// Asks the desktop for an image, and puts it on the slide.
+    /// Asks the desktop for an image or a canvas, and puts it on the slide.
     fn choose_image(&mut self, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1133,14 +1186,14 @@ impl SlidesView {
         let Some(path) = path else {
             return;
         };
-        if !formats::is_image(path) {
-            return self.fail("Only an image goes on a slide", cx);
+        if !formats::is_image(path) && !formats::is_canvas(path) {
+            return self.fail("Only an image or a canvas goes on a slide", cx);
         }
         let folder = std::fs::canonicalize(self.folder());
         let folder = folder.unwrap_or(self.folder().to_path_buf());
         match canvas::relative(&folder, path) {
             Some(file) => self.act(Op::Image(self.at, Some(address(&file))), cx),
-            None => self.fail("The image has no path from the deck", cx),
+            None => self.fail("That file has no path from the deck", cx),
         }
     }
 
@@ -1264,20 +1317,31 @@ impl SlidesView {
             .first()
             .map(|media| crate::document::decode(&media.url));
         let mut items = Vec::new();
-        if self.images.is_empty() {
-            items.push(caption("No image in the deck's folder", p));
-        } else {
-            items.push(caption("Images of the folder", p));
+        if self.images.is_empty() && self.canvases.is_empty() {
+            items.push(caption("No image nor canvas in the deck's folder", p));
         }
-        for (ix, file) in self.images.iter().enumerate() {
-            let pick = Self::does(cx, Op::Image(self.at, Some(address(file))));
-            items.push(
-                MenuItem::new(("image", ix), file.clone())
-                    .leading(icons::IMAGE)
-                    .selected(now.as_deref() == Some(file.as_str()))
-                    .on_click(pick)
-                    .into_any_element(),
-            );
+        for (title, id, glyph, files) in [
+            ("Images of the folder", "image", icons::IMAGE, &self.images),
+            (
+                "Canvases of the folder",
+                "canvas",
+                icons::NEW_CANVAS,
+                &self.canvases,
+            ),
+        ] {
+            if !files.is_empty() {
+                items.push(caption(title, p));
+            }
+            for (ix, file) in files.iter().enumerate() {
+                let pick = Self::does(cx, Op::Image(self.at, Some(address(file))));
+                items.push(
+                    MenuItem::new((id, ix), file.clone())
+                        .leading(glyph)
+                        .selected(now.as_deref() == Some(file.as_str()))
+                        .on_click(pick)
+                        .into_any_element(),
+                );
+            }
         }
         items.push(rule(p));
         items.push(
@@ -1286,9 +1350,13 @@ impl SlidesView {
                 .on_click(Self::run(cx, |this, _, cx| this.choose_image(cx)))
                 .into_any_element(),
         );
-        if now.is_some() {
+        if let Some(now) = &now {
+            let remove = match formats::is_canvas(Path::new(now)) {
+                true => "Remove the canvas",
+                false => "Remove the image",
+            };
             items.push(
-                MenuItem::new("image-remove", "Remove the image")
+                MenuItem::new("image-remove", remove)
                     .leading(Icon::Trash)
                     .on_click(Self::does(cx, Op::Image(self.at, None)))
                     .into_any_element(),
@@ -1479,7 +1547,7 @@ impl SlidesView {
                 self.dropdown(
                     List::Image,
                     "slide-image",
-                    "Image",
+                    "Image or canvas",
                     || self.image_items(p, cx),
                     cx,
                 )
@@ -1583,6 +1651,10 @@ impl SlidesView {
                     "slides",
                     count,
                     cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        // One alone is the list measuring its rows.
+                        if range.len() > 1 {
+                            this.boards.keep(Spot::List, |ix| range.contains(&ix));
+                        }
                         range
                             .map(|ix| this.thumb(ix, window, cx))
                             .collect::<Vec<_>>()
@@ -1595,16 +1667,18 @@ impl SlidesView {
             .into_any_element()
     }
 
-    fn thumb(&self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn thumb(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let current = ix == self.at;
         let (width, height) = self.file.size();
         let scale = THUMB / width;
+        let file = self.file.clone();
+        self.boards.ready(&file, ix, Spot::List, scale, cx);
         let slide = slide_draw::slide(
-            &self.file,
+            &file,
             ix,
             scale,
-            &self.drawn,
+            self.art(Spot::List),
             &slide_draw::Plain,
             false,
             cx,
@@ -1694,7 +1768,8 @@ impl SlidesView {
             p: self.file.palette(self.at),
             cx,
         };
-        let slide = slide_draw::slide(&self.file, self.at, scale, &self.drawn, &dress, true, cx);
+        let art = self.art(Spot::Stage);
+        let slide = slide_draw::slide(&self.file, self.at, scale, art, &dress, true, cx);
         let (width, height) = (wide * scale, high * scale);
         let preview = self.preview.as_ref().map(|(stage, _)| {
             let now = cx.background_executor().now();
@@ -1702,7 +1777,7 @@ impl SlidesView {
                 &self.file,
                 width,
                 height,
-                &self.drawn,
+                self.art(Spot::Preview),
                 now,
                 cx,
             ))
@@ -1719,7 +1794,7 @@ impl SlidesView {
             .border_color(p.line)
             .child(slide)
             .children(preview)
-            // An image let go on the slide.
+            // An image or a canvas let go on the slide.
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.put_file(paths.paths().first(), cx)
             }))
@@ -2077,7 +2152,7 @@ impl SlidesView {
             ))
             .when(layout.shows_image(), |d| {
                 d.child(row(
-                    "Image",
+                    "Image or canvas",
                     self.dropdown(
                         List::PanelImage,
                         "panel-image",
@@ -2237,6 +2312,8 @@ impl SlidesView {
             .role(Role::Menu)
             .occlude()
             .w(px(width))
+            .max_h(viewport.height - px(16.))
+            .overflow_y_scroll()
             .p(px(4.))
             .rounded(px(10.))
             .bg(p.card)
@@ -2259,7 +2336,8 @@ impl SlidesView {
                     this.close_over(window, cx);
                 }
             }))
-            .children(items)
+            // As high as they are, scrolled in a window lower than that.
+            .child(div().flex_none().flex().flex_col().children(items))
             .test_support();
         Some(
             deferred(
@@ -2482,7 +2560,7 @@ impl Dress for Editing<'_, '_> {
                     (Part::Title, _) => "Title",
                     (Part::Body, Layout::Title) => "A line under it",
                     (Part::Body, Layout::Columns) => "Left column",
-                    (Part::Body, Layout::ImageText) => "Text beside the picture",
+                    (Part::Body, Layout::ImageText) => "Text beside it",
                     (Part::Right, _) => "Right column",
                     _ => "Text, a list, code…",
                 })
@@ -2552,7 +2630,7 @@ impl Dress for Editing<'_, '_> {
                 .text_size(px(24. * self.scale))
                 .line_height(px(34. * self.scale))
                 .text_color(p.mute)
-                .child("Click to choose a picture")
+                .child("Click to choose a picture or a canvas")
                 .into_any_element()
         });
         let opens = self.cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -2627,6 +2705,7 @@ impl Render for SlidesView {
         let drawn_width = self.file.size().0 * scale;
         let toolbar = self.toolbar(&p, cx);
         let thumbs = self.thumbs(&p, cx);
+        self.ready(scale, cx);
         let stage = self.stage(width, height, &p, cx);
         let notes = self.notes(drawn_width, &p, cx);
         let sourced = self.source.is_some();
@@ -2688,7 +2767,7 @@ impl Render for SlidesView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{Op, SlidesView, address};
+    use super::{Op, SlidesView, Spot, address};
     use crate::config::Config;
     use crate::instance::Ask;
     use crate::slides::{self, Deck, Layout, Part};
@@ -3402,5 +3481,247 @@ mod tests {
     fn an_image_s_path_is_written_as_an_address() {
         assert_eq!(address("shelf one.png"), "shelf one.png");
         assert_eq!(address("50%#1?.png"), "50%25%231%3F.png");
+    }
+
+    // A canvas on a slide.
+
+    /// A canvas of `cards` cards.
+    fn plan(cards: usize) -> String {
+        let card = |ix: usize| {
+            let x = ix * 300;
+            format!(
+                r#"{{"id":"c{ix}","type":"text","text":"Bed {ix}","x":{x},"y":0,"width":200,"height":100}}"#
+            )
+        };
+        let cards: Vec<String> = (0..cards).map(card).collect();
+        format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","))
+    }
+
+    /// A deck: a canvas beside a text, one alone in a text, and a slide with none.
+    const PLANNED: &str = "---\nmarp: true\ntheme: paper\n---\n\n# Season\n\nThe plan\n\n![bg right:42%](plan.canvas)\n\n---\n\n![](plan.canvas)\n\n---\n\n# End\n";
+
+    /// How many cards each board of the slide `ix` shows at `spot`.
+    fn cards(
+        slides: &Entity<SlidesView>,
+        spot: Spot,
+        ix: usize,
+        cx: &mut VisualTestContext,
+    ) -> Vec<usize> {
+        slides.read_with(cx, |slides, cx| {
+            let boards = slides.boards.of(spot, ix).into_iter().flatten();
+            boards
+                .map(|(_, (_, board))| board.read(cx).edited().nodes().len())
+                .collect()
+        })
+    }
+
+    /// Lets the window and the watch of its files, on threads of the system's, run until `done`.
+    fn until(
+        cx: &mut VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        for _ in 0..500 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            settle(cx);
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("in time: {what}");
+    }
+
+    #[gpui_kit::test]
+    fn the_media_button_puts_a_canvas_of_the_folder_on_the_slide(cx: &mut TestAppContext) {
+        let folder = folder("media", DECK);
+        std::fs::write(folder.0.join("my plan.canvas"), plan(2)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "down");
+        click(cx, "slide-image");
+        settle(cx);
+        click(cx, ("canvas", 0usize));
+        rest(cx);
+        // An image's link, as Marp writes a background: nothing of Rature's own.
+        assert!(folder.text().contains("![bg right:42%](<my plan.canvas>)"));
+        let now = Deck::read(folder.text());
+        assert_eq!(now.slides[1].layout(), Layout::ImageText);
+        assert_eq!(now.field(1, Part::Body), "- One\n- Two");
+        for spot in [Spot::Stage, Spot::List] {
+            assert_eq!(cards(&slides, spot, 1, cx), [2], "{spot:?}");
+        }
+        // And off it, from the same menu, opened by a click on the canvas.
+        click(cx, "slide-picture");
+        settle(cx);
+        click(cx, "image-remove");
+        rest(cx);
+        assert!(Deck::read(folder.text()).slides[1].media.is_empty());
+        assert!(cards(&slides, Spot::Stage, 1, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_chosen_or_dropped_goes_on_the_slide_as_an_image_does(cx: &mut TestAppContext) {
+        let folder = folder("put", DECK);
+        let path = folder.0.join("plan.canvas");
+        std::fs::write(&path, plan(1)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        slides.update(cx, |slides, cx| slides.put_file(Some(&path), cx));
+        rest(cx);
+        assert_eq!(
+            Deck::read(folder.text()).slides[0].media[0].url,
+            "plan.canvas"
+        );
+        assert_eq!(cards(&slides, Spot::Stage, 0, cx), [1]);
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_changed_on_disk_is_drawn_again_on_its_slide_and_its_thumbnail(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = folder("redrawn", PLANNED);
+        let path = folder.0.join("plan.canvas");
+        std::fs::write(&path, plan(1)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let boards = |slides: &SlidesView| {
+            let boards = slides.boards.of(Spot::Stage, 0).expect("boards");
+            boards[&0].1.entity_id()
+        };
+        let before = slides.read_with(cx, |slides, _| boards(slides));
+        let shown = |cards_of: usize, cx: &mut VisualTestContext| {
+            [(Spot::Stage, 0), (Spot::List, 0), (Spot::List, 1)]
+                .into_iter()
+                .all(|(spot, ix)| cards(&slides, spot, ix, cx) == [cards_of])
+        };
+        assert!(shown(1, cx));
+        // Asked to be drawn again, not only held.
+        let asked = Rc::new(Cell::new(0));
+        let mut watched = Vec::new();
+        for spot in [Spot::Stage, Spot::List] {
+            let board = slides.read_with(cx, |slides, _| {
+                slides.boards.of(spot, 0).expect("boards")[&0].1.clone()
+            });
+            let seen = asked.clone();
+            watched
+                .push(cx.update(|_, cx| cx.observe(&board, move |_, _| seen.set(seen.get() + 1))));
+        }
+        std::fs::write(&path, plan(3)).unwrap();
+        until(cx, "the slide and its thumbnails show it", |cx| {
+            shown(3, cx)
+        });
+        assert!(asked.get() >= 2);
+        // On the same boards, which keep what they had read.
+        assert_eq!(slides.read_with(cx, |slides, _| boards(slides)), before);
+        // Written over by a rename, as Rature's own board does.
+        let other = folder.0.join("new");
+        std::fs::write(&other, plan(4)).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        until(cx, "a file put in its place", |cx| shown(4, cx));
+        assert_eq!(folder.text(), PLANNED);
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_missing_or_torn_shows_why_then_itself_once_it_is_there(cx: &mut TestAppContext) {
+        let folder = folder("torn", PLANNED);
+        let path = folder.0.join("plan.canvas");
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let none = |cx: &mut VisualTestContext| {
+            [0, 1].iter().all(|ix| {
+                cards(&slides, Spot::Stage, *ix, cx).is_empty()
+                    && cards(&slides, Spot::List, *ix, cx).is_empty()
+            })
+        };
+        press(cx, "down");
+        press(cx, "up");
+        assert!(none(cx));
+        std::fs::write(&path, plan(2)).unwrap();
+        until(cx, "the canvas made", |cx| {
+            cards(&slides, Spot::Stage, 0, cx) == [2]
+        });
+        std::fs::write(&path, "{\"nodes\": [").unwrap();
+        until(cx, "the canvas torn", none);
+        press(cx, "f5");
+        let windows = shows(cx);
+        press_in(windows[0], "right", cx);
+        press_in(windows[0], "escape", cx);
+        settle(cx);
+        assert_eq!(at(&slides, cx), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_canvas_does_nothing_while_presenting(cx: &mut TestAppContext) {
+        let folder = folder("still", PLANNED);
+        std::fs::write(folder.0.join("plan.canvas"), plan(2)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "f5");
+        let show = shows(cx)[0];
+        let click_in = |id: &'static str, cx: &mut VisualTestContext| {
+            show.update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            settle(cx);
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            slides.read_with(cx, |slides, cx| {
+                let (show, _) = slides.show.as_ref().expect("a show");
+                show.upgrade().expect("a show").read(cx).at()
+            })
+        };
+        // Beside the text, then in it: on both slides nothing moves, opens nor closes.
+        click_in("still", cx);
+        assert_eq!(shown(cx), 0);
+        // The text beside it, at the middle of the window, goes on as before.
+        click_in("slide-show", cx);
+        assert_eq!(shown(cx), 1);
+        click_in("still", cx);
+        assert_eq!(shown(cx), 1);
+        assert_eq!(shows(cx), [show]);
+        assert!(view(&workspace, cx).is_some());
+        press_in(show, "right", cx);
+        assert_eq!(shown(cx), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_changed_while_presenting_changes_on_the_screen(cx: &mut TestAppContext) {
+        let folder = folder("live", PLANNED);
+        let path = folder.0.join("plan.canvas");
+        std::fs::write(&path, plan(1)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "f5");
+        std::fs::write(&path, plan(5)).unwrap();
+        until(cx, "the show has it", |cx| {
+            slides.read_with(cx, |slides, cx| {
+                let (show, _) = slides.show.as_ref().expect("a show");
+                let show = show.upgrade().expect("a show");
+                let canvases = &show.read(cx).file().docs[0].canvases;
+                canvases[0].2.cards.len() == 5
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_is_drawn_in_the_deck_s_colours_and_follows_its_theme(cx: &mut TestAppContext) {
+        let folder = folder("coloured", PLANNED);
+        std::fs::write(folder.0.join("plan.canvas"), plan(1)).unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        for theme in ["paper", "dusk"] {
+            act(&slides, Op::Set("theme", Some(theme.into())), cx);
+            slides.read_with(cx, |slides, cx| {
+                assert_eq!(slides.file.theme().id, theme);
+                for spot in [Spot::Stage, Spot::List] {
+                    let boards = slides.boards.of(spot, 0).expect("boards");
+                    let slide = boards[&0].1.read(cx).slide().expect("a slide");
+                    assert_eq!(slide.palette, slides.file.palette(0), "{theme} {spot:?}");
+                }
+            });
+        }
     }
 }
