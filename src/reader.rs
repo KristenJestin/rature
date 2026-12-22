@@ -1533,12 +1533,13 @@ impl Reader {
             let bounds = self.list.bounds_for_item(*ix);
             bounds.is_some_and(|bounds| bounds.top() < bottom)
         };
-        let key = (top..doc.blocks.len())
-            .take_while(in_sight)
-            .find_map(|ix| match &doc.blocks[ix] {
-                Block::Details { key, .. } => Some(key),
-                _ => None,
-            });
+        let key =
+            (top..doc.blocks.len())
+                .take_while(in_sight)
+                .find_map(|ix| match &doc.blocks[ix] {
+                    Block::Details { key, .. } => Some(key),
+                    _ => None,
+                });
         let Some(key) = key else {
             return self.say("No section in sight", cx);
         };
