@@ -40,6 +40,7 @@ use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
+use crate::zoom_picture::{self, Line, Mark, Radius};
 use crate::zoom_place::{self, Placing};
 use crate::zoom_text::{Piece, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
@@ -106,6 +107,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub animations: Option<Animations<'a>>,
     /// Whether images are drawn as tinted boxes of their size: a canvas's, seen from afar.
     pub boxes: bool,
+    /// Whether what is drawn is noted, to be painted again without its layout
+    /// ([`zoom_picture`]): [`redrawn`] says what is noted whole.
+    pub noting: bool,
     /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
@@ -142,6 +146,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             boards: None,
             animations: None,
             boxes: false,
+            noting: false,
             set: Cell::new(None),
             room: Cell::new(None),
             page: false,
@@ -248,6 +253,19 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             Some(slack) => held.tight(slack).into_any_element(),
             None => held.into_any_element(),
         }
+    }
+
+    /// The box `mark` as large as what it is the first child of, when it is to be noted.
+    fn noted(&self, mark: impl FnOnce() -> Mark) -> Option<AnyElement> {
+        (self.noting).then(|| zoom_place::noted(mark()).into_any_element())
+    }
+
+    /// How wide a quote's bar is on screen.
+    fn bar(&self) -> Pixels {
+        px(match self.boxes {
+            true => zoom_picture::bar(self.zoom),
+            false => zoom_picture::bar(1.),
+        })
     }
 
     /// `text`, plain, in the room it is drawn in.
@@ -803,9 +821,11 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             )
             .into_any_element(),
         Block::Quote(blocks) => ctx.inside(ctx.styled(4. + 16.), || {
+            let mark = || Mark::filled(transparent_black(), Radius::All(0.));
             div()
-                .border_l_4()
+                .border_l(ctx.bar())
                 .border_color(t.line)
+                .children(ctx.noted(|| mark().lined(Line::Bar(t.line))))
                 .pl_4()
                 .text_color(t.mute)
                 .flex()
@@ -823,9 +843,11 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 Alert::Caution => (t.fail, "Caution"),
             };
             ctx.inside(ctx.styled(4. + 2. * 16.), || {
+                let mark = || Mark::filled(color.opacity(0.08), Radius::Right(MD));
                 div()
-                    .border_l_4()
+                    .border_l(ctx.bar())
                     .border_color(color)
+                    .children(ctx.noted(|| mark().lined(Line::Bar(color))))
                     .bg(color.opacity(0.08))
                     .rounded_r_md()
                     .px_4()
@@ -919,7 +941,12 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         }
         // Found on disk when the file was read, not while it is drawn.
         Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
-        Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
+        Block::Rule => div()
+            .h(px(1.))
+            .my_2()
+            .bg(t.line)
+            .children(ctx.noted(|| Mark::filled(t.line, Radius::All(0.)).lined(Line::Thin)))
+            .into_any_element(),
         Block::Embed(embed) => embedded(ctx, embed),
         Block::Details {
             key,
@@ -1763,13 +1790,14 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
     }
     let line = bullet(
         size,
-        marker(
+        noted_marker(
             size,
             ctx.theme,
             &ctx.config.code_font,
             item.checked,
             ordered,
             number,
+            ctx.noting,
         ),
         ctx.inside(beside + ctx.styled(8.), || {
             div()
@@ -1814,6 +1842,20 @@ pub fn marker(
     ordered: bool,
     number: usize,
 ) -> AnyElement {
+    noted_marker(size, t, code_font, checked, ordered, number, false)
+}
+
+/// The same, its box noted when `noting` ([`Ctx::noting`]).
+fn noted_marker(
+    size: Pixels,
+    t: &Palette,
+    code_font: &str,
+    checked: Option<bool>,
+    ordered: bool,
+    number: usize,
+    noting: bool,
+) -> AnyElement {
+    let noted = |mark: Mark| noting.then(|| zoom_place::noted(mark));
     match (checked, ordered) {
         (Some(done), _) => div()
             .mt(size * 0.33)
@@ -1825,6 +1867,10 @@ pub fn marker(
             .rounded(size * 0.25)
             .border_1()
             .border_color(if done { t.ok } else { t.line2 })
+            .children(noted(
+                Mark::filled(transparent_black(), Radius::All(f32::from(size) * 0.25))
+                    .lined(Line::Ring(t.line2)),
+            ))
             .when(done, |d| d.bg(t.ok))
             .when(done, |d| {
                 d.child(icon(Icon::Check).size(size * 0.7).text_color(t.bg))
@@ -1841,6 +1887,7 @@ pub fn marker(
             .size(size * 0.3)
             .rounded_full()
             .bg(t.faint)
+            .children(noted(Mark::filled(t.faint, Radius::Round)))
             .into_any_element(),
     }
 }
@@ -2354,6 +2401,33 @@ pub fn code_file<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str, why: Option<&str
     }
 }
 
+/// How round `rounded_md` is, in pixels at zoom 1.
+const MD: f32 = 6.;
+/// The space around the lines of a block of code, `p_4`.
+const CODE_PAD: f32 = 16.;
+
+/// Whether all that `blocks` draw is noted by a [`Ctx`] that is `noting`, or is text: from afar, a
+/// card that holds nothing else is painted again without its layout. The rest is laid out at
+/// each frame.
+pub fn redrawn(blocks: &[Block]) -> bool {
+    let text = |inlines: &[Inline]| {
+        inlines.iter().all(|inline| match inline {
+            Inline::Text(_, marks) => marks.script.is_none() && marks.link.is_none(),
+            _ => false,
+        })
+    };
+    blocks.iter().all(|block| match block {
+        Block::Heading(_, inlines) | Block::Paragraph(inlines) => text(inlines),
+        // The tick of a task done is an icon.
+        Block::List { items, .. } => items
+            .iter()
+            .all(|item| item.checked != Some(true) && redrawn(&item.blocks)),
+        Block::Quote(blocks) | Block::Alert(_, blocks) => redrawn(blocks),
+        Block::Code { .. } | Block::Rule => true,
+        _ => false,
+    })
+}
+
 fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
     let t = ctx.theme;
     let lines = ctx
@@ -2369,6 +2443,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
         .relative()
         .bg(t.card)
         .rounded_md()
+        .children(ctx.noted(|| Mark::filled(t.card, Radius::All(MD)).holding(CODE_PAD)))
         .child(
             div()
                 .id(ctx.id("code"))
@@ -2398,7 +2473,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                 .cursor_pointer()
                 .opacity(0.)
                 .group_hover(group, |s| s.opacity(1.))
-                .child(words("Copy"))
+                .child(words("Copy").unseen())
                 .on_click(ctx.cx.listener(move |this: &mut H, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.copy(copied.clone(), "Code copied", cx)
@@ -2439,7 +2514,11 @@ fn code_line<H: Host>(
     };
     div()
         .whitespace_nowrap()
-        .when(hit, |d| d.bg(ctx.theme.wait.opacity(0.2)))
+        .when(hit, |d| {
+            let found = ctx.theme.wait.opacity(0.2);
+            d.bg(found)
+                .children(ctx.noted(|| Mark::filled(found, Radius::All(0.))))
+        })
         .child(styled.nth(ix))
         .into_any_element()
 }

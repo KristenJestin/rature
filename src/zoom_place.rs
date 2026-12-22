@@ -16,6 +16,8 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
+use crate::zoom_picture::{Budget, Drawing, Mark, Picture};
+
 /// How far a text may be from where GPUI laid it out, in pixels: what it rounds adds up to less.
 /// Further across, the text was scrolled, and stays where it is.
 const SLACK: f32 = 6.;
@@ -58,14 +60,31 @@ impl What {
 }
 
 /// The places of a card's body, once it was laid out at zoom 1: kept by the board from a frame to
-/// the next through a gesture.
+/// the next through a gesture. And what it shows, when it was noted.
 #[derive(Clone, Default)]
-pub struct Places(Rc<RefCell<Option<Rc<[Place]>>>>);
+pub struct Places(
+    Rc<RefCell<Option<Rc<[Place]>>>>,
+    Rc<RefCell<Option<Rc<Picture>>>>,
+);
 
 impl Places {
     /// Whether the body is still to be laid out at zoom 1.
     pub fn are_new(&self) -> bool {
         self.0.borrow().is_none()
+    }
+
+    /// The body is to be laid out at zoom 1 again.
+    pub fn forget(&self) {
+        self.0.take();
+    }
+
+    /// What the body shows, noted whole.
+    pub fn picture(&self) -> Option<Rc<Picture>> {
+        self.1.borrow().clone()
+    }
+
+    pub fn forget_picture(&self) {
+        self.1.take();
     }
 }
 
@@ -88,20 +107,28 @@ enum Texts {
         places: Places,
         /// The body at zoom 1, to be laid out and never drawn.
         first: Option<AnyElement>,
+        /// What the picture of the body is kept within, when `first` is to note it.
+        budget: Option<Rc<Budget>>,
     },
     One(Corner),
 }
 
 impl Placing {
     /// The body of a card whose exact corner is `at` on the `board`, and `first` the same at zoom
-    /// 1 when its `places` are new.
+    /// 1 when its `places` are new, which notes what it shows when there is a `budget` for it.
     pub fn body(
         board: Origin,
         at: Point<Pixels>,
         places: Places,
         first: Option<AnyElement>,
+        budget: Option<Rc<Budget>>,
     ) -> Self {
-        let held = Texts::Body { at, places, first };
+        let held = Texts::Body {
+            at,
+            places,
+            first,
+            budget,
+        };
         Self { board, held }
     }
 
@@ -131,28 +158,37 @@ impl Placing {
         prepaint: impl FnOnce(&mut Window, &mut App),
     ) {
         let board = self.board.get();
-        let (at, places, first) = match self.held {
+        let (at, places, first, budget) = match self.held {
             Texts::One(corner) => {
                 let corner = Box::new(move |size| board + corner(size));
                 within(Holding::One(corner), || prepaint(window, cx));
                 return;
             }
-            Texts::Body { at, places, first } => (board + at, places, first),
+            Texts::Body {
+                at,
+                places,
+                first,
+                budget,
+            } => (board + at, places, first, budget),
         };
         let fresh = first.is_some();
         if let Some(mut first) = first {
             let noted = window.with_element_namespace("first", |window| {
                 // Nothing of it stays in the window: neither what the pointer meets, nor focus.
                 window.transact(|window| {
-                    let holding = Holding::Noting(Vec::new());
+                    let picture = budget.is_some().then(Drawing::default);
+                    let holding = Holding::Noting(Vec::new(), picture);
                     let (_, noted) = within(holding, || {
                         first.prepaint_at(Point::default(), window, cx);
                     });
                     Err::<(), _>(noted)
                 })
             });
-            if let Err(Holding::Noting(noted)) = noted {
+            if let Err(Holding::Noting(noted, picture)) = noted {
                 *places.0.borrow_mut() = Some(noted.into());
+                if let (Some(picture), Some(budget)) = (picture, budget) {
+                    *places.1.borrow_mut() = picture.done(&budget).map(Rc::new);
+                }
             }
         }
         let Some(kept) = places.0.borrow().clone() else {
@@ -183,8 +219,8 @@ impl Placing {
 
 /// What the element being placed is in.
 enum Holding {
-    /// A body at zoom 1, whose corner is the window's.
-    Noting(Vec<Place>),
+    /// A body at zoom 1, whose corner is the window's, and what it shows when it is noted.
+    Noting(Vec<Place>, Option<Drawing>),
     Following(Following),
     /// The corner in the window.
     One(Corner),
@@ -246,7 +282,7 @@ pub fn text(laid: Bounds<Pixels>, bytes: usize, exact: Size<Pixels>) -> Bounds<P
     };
     HELD.with_borrow_mut(|held| match held.last_mut() {
         None => laid,
-        Some(Holding::Noting(places)) => {
+        Some(Holding::Noting(places, _)) => {
             let (at, what) = (laid.origin, What::Text(bytes));
             places.push(Place { at, what });
             laid
@@ -269,10 +305,31 @@ pub fn text(laid: Bounds<Pixels>, bytes: usize, exact: Size<Pixels>) -> Bounds<P
     })
 }
 
+/// Runs `note` on the picture of the body being laid out at zoom 1, if one is noted.
+pub fn noting(note: impl FnOnce(&mut Drawing)) {
+    HELD.with_borrow_mut(|held| {
+        if let Some(Holding::Noting(_, Some(picture))) = held.last_mut() {
+            note(picture);
+        }
+    });
+}
+
+/// The first child of a box that is `mark`: it notes where the box is, and draws nothing.
+pub fn noted(mark: Mark) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| noting(|picture| picture.mark(bounds, mark)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// Where a block laid out at `laid` is, exactly.
 fn block(laid: Bounds<Pixels>) -> Point<Pixels> {
     HELD.with_borrow_mut(|held| match held.last_mut() {
-        Some(Holding::Noting(places)) => {
+        Some(Holding::Noting(places, _)) => {
             let (at, what) = (laid.origin, What::Block(laid.size.height));
             places.push(Place { at, what });
             laid.origin

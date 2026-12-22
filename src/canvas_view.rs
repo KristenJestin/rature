@@ -105,6 +105,7 @@ use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::spoken::{NODES, Said};
 use crate::tree::TreeFile;
+use crate::zoom_picture::{self, Budget};
 use crate::zoom_place::{self, Origin, Placing};
 use crate::zoom_text::words;
 use crate::{formats, icons, timing, watch, wikilink};
@@ -2380,7 +2381,8 @@ impl CanvasView {
                     _ => None,
                 };
                 let at = (area.x + inset, area.y + inset);
-                (self.stands).stand((false, card.index), at, doc, card.area)
+                let plain = !marks.is_some_and(|marks| marks.marks_words(&card.id));
+                (self.stands).stand((false, card.index), at, doc, card.area, plain)
             }
         };
         match &card.kind {
@@ -5262,8 +5264,10 @@ pub(crate) struct Stands {
     board: Origin,
     /// The places at zoom 1 of each body drawn: a ghost's or a card's, by its rank.
     kept: RefCell<HashMap<(bool, usize), Kept>>,
-    /// What they were laid out with, when the board last rested.
-    basis: RefCell<Option<Basis>>,
+    /// What they were laid out with at the last frame, and whether it was seen from afar.
+    basis: RefCell<Option<(Basis, bool)>>,
+    /// How many more letters their pictures may hold.
+    budget: Rc<Budget>,
 }
 
 /// The places of a body, kept while it is the same: a text card's Markdown, and its card's width
@@ -5271,12 +5275,20 @@ pub(crate) struct Stands {
 #[derive(Default)]
 struct Kept {
     of: Option<(Arc<Document>, f32, f32)>,
+    /// With what it shows, to be painted from afar as it is.
     places: zoom_place::Places,
+    /// Whether a picture of it is all that it shows.
+    whole: bool,
+    /// It was laid out with something else than what the board is drawn with now.
+    stale: bool,
+    /// Whether the last frame drew it.
+    seen: bool,
 }
 
-/// All that a text card is laid out from, but its Markdown and its size.
+/// All that a text card is drawn from, but its Markdown and its size.
 struct Basis {
     config: Config,
+    palette: Palette,
     /// What the search looks for: its places in a text are drawn apart.
     query: Option<String>,
     changes: Option<Arc<BoardChanges>>,
@@ -5293,6 +5305,7 @@ impl Basis {
         };
         changes
             && self.config == other.config
+            && self.palette == other.palette
             && self.query == other.query
             && self.drawn == other.drawn
             && self.scale == other.scale
@@ -5301,31 +5314,77 @@ impl Basis {
 
 /// Where a card's body stands.
 pub(crate) enum Stand {
-    /// At that corner of the board, its texts where these places have them.
-    Read(Origin, Point<Pixels>, zoom_place::Places),
+    /// At that corner of the board, its texts where these places have them; from afar, painted
+    /// from its picture, kept within the budget, when it may be.
+    Read(
+        Origin,
+        Point<Pixels>,
+        zoom_place::Places,
+        Option<Rc<Budget>>,
+    ),
     /// The field its text is typed in, one text whose place is known.
     Typed(Placing),
 }
 
 impl Stands {
-    /// At rest, what a card shows may have changed: it is laid out again at zoom 1, but for the
-    /// text cards when nothing they are laid out from did, `basis` telling it; `None`, all are.
-    fn rest(&self, basis: Option<Basis>) {
+    /// A frame of the board begins, of these `cards`, drawn with `basis`, seen `afar` or not. At
+    /// rest, what a card shows may have changed: it is laid out again at zoom 1, but for the text
+    /// cards seen from afar when nothing they are laid out from did. Through a gesture none is, but
+    /// the picture of a card is let go of as soon as it shows something else.
+    fn frame(&self, basis: Basis, afar: bool, resting: bool, cards: &[Card]) {
         let mut last = self.basis.borrow_mut();
-        let same = matches!((&*last, &basis), (Some(last), Some(basis)) if last.is(basis));
-        let mut kept = self.kept.borrow_mut();
-        kept.retain(|_, kept| same && kept.of.is_some());
-        *last = basis;
+        let same = last.as_ref().is_some_and(|(last, _)| last.is(&basis));
+        let still = same && afar && last.as_ref().is_some_and(|(_, was)| *was);
+        *last = Some((basis, afar));
+        let crowded = self.budget.refused.take();
+        let mut letters = 0;
+        self.kept.borrow_mut().retain(|(ghost, ix), kept| {
+            let there = match &kept.of {
+                Some((of, ..)) if !*ghost => {
+                    let card = cards.binary_search_by_key(ix, |card| card.index);
+                    card.is_ok_and(
+                        |at| matches!(&cards[at].kind, CardKind::Text(doc) if Arc::ptr_eq(doc, of)),
+                    )
+                }
+                Some(_) => same,
+                None => !resting,
+            };
+            if !there {
+                return false;
+            }
+            let seen = std::mem::take(&mut kept.seen);
+            if !same || (crowded && !seen) {
+                kept.places.forget_picture();
+                kept.stale = true;
+            }
+            if resting && (kept.stale || !still) {
+                kept.places.forget();
+                kept.stale = false;
+            }
+            letters += kept.places.picture().map_or(0, |picture| picture.letters);
+            true
+        });
+        let left = zoom_picture::MOST_LETTERS.saturating_sub(letters);
+        self.budget.left.set(left);
+    }
+
+    /// The pictures kept.
+    #[cfg(test)]
+    fn pictures(&self) -> Vec<std::rc::Weak<zoom_picture::Picture>> {
+        let kept = self.kept.borrow();
+        let pictures = kept.values().filter_map(|kept| kept.places.picture());
+        pictures.map(|picture| Rc::downgrade(&picture)).collect()
     }
 
     /// The body `which`, its corner `at` on the board; `doc`, all it shows when it is a text
-    /// card's, of a card at `area` of the canvas.
+    /// card's, of a card at `area` of the canvas; `plain`, without marks of what changed in it.
     pub(crate) fn stand(
         &self,
         which: (bool, usize),
         at: (f32, f32),
         doc: Option<&Arc<Document>>,
         area: Area,
+        plain: bool,
     ) -> Stand {
         let mut kept = self.kept.borrow_mut();
         let kept = kept.entry(which).or_default();
@@ -5338,11 +5397,14 @@ impl Stands {
         if !same {
             *kept = Kept {
                 of: doc.map(|doc| (doc.clone(), area.width, area.height)),
-                places: Default::default(),
+                whole: doc.is_some_and(|doc| render::redrawn(&doc.blocks)),
+                ..Kept::default()
             };
         }
-        let places = kept.places.clone();
-        Stand::Read(self.board.clone(), point(px(at.0), px(at.1)), places)
+        kept.seen = true;
+        let budget = (plain && kept.whole).then(|| self.budget.clone());
+        let (board, places) = (self.board.clone(), kept.places.clone());
+        Stand::Read(board, point(px(at.0), px(at.1)), places, budget)
     }
 
     fn typed(&self, at: (f32, f32), zoom: f32) -> Stand {
@@ -5389,7 +5451,22 @@ pub(crate) fn card_body<H: Host>(
     area: Area,
     stand: Stand,
     draw: impl Fn(&Ctx<H>) -> Div,
-) -> render::Scaled {
+) -> AnyElement {
+    let zoom = ctx.zoom;
+    if let Stand::Read(board, at, places, Some(_)) = &stand
+        && ctx.boxes
+        && let Some(picture) = places.picture()
+    {
+        let (board, at) = (board.clone(), *at);
+        let laid = canvas_text::body(area.width, area.height, zoom);
+        return canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| picture.paint(board.get() + at, zoom, window, cx),
+        )
+        .w(px(laid.width))
+        .h(px(laid.height))
+        .into_any_element();
+    }
     let body = |ctx: &Ctx<H>| {
         let laid = canvas_text::body(area.width, area.height, ctx.zoom);
         render::scaled(
@@ -5407,14 +5484,21 @@ pub(crate) fn card_body<H: Host>(
         )
     };
     let drawn = body(ctx);
-    drawn.placing(match stand {
+    let placing = match stand {
         Stand::Typed(placing) => placing,
-        Stand::Read(board, at, places) => {
-            let first = places.are_new();
-            let first = first.then(|| body(&ctx.at_zoom_1()).named("at zoom 1"));
-            Placing::body(board, at, places, first.map(IntoElement::into_any_element))
+        Stand::Read(board, at, places, budget) => {
+            // One kept shows the same still.
+            let budget = budget.filter(|_| places.picture().is_none());
+            let first = places.are_new().then(|| {
+                let mut ctx = ctx.at_zoom_1();
+                ctx.noting = budget.is_some();
+                let first = body(&ctx).named("at zoom 1");
+                first.into_any_element()
+            });
+            Placing::body(board, at, places, first, budget)
         }
-    })
+    };
+    drawn.placing(placing).into_any_element()
 }
 
 /// A group's outline, on screen, drawn by hand: as a clean one's border.
@@ -8454,18 +8538,19 @@ impl Render for CanvasView {
         self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.
         self.sketches.borrow_mut().next_frame();
-        if !self.gesturing && self.flight.is_none() {
-            // Images, drawn close up, take their room once decoded, which nothing tells.
-            let boxes = |camera: Camera| Detail::at(camera.zoom) == Detail::Light;
-            let basis = self.camera.is_some_and(boxes).then(|| Basis {
-                config: config.clone(),
-                query: self.find.query().map(str::to_owned),
-                changes: self.changes.held(),
-                drawn: self.drawn.stamp,
-                scale: window.scale_factor(),
-            });
-            self.stands.rest(basis);
-        }
+        let basis = Basis {
+            config: config.clone(),
+            palette: p,
+            query: self.find.query().map(str::to_owned),
+            changes: self.changes.held(),
+            drawn: self.drawn.stamp,
+            scale: window.scale_factor(),
+        };
+        // Images, drawn close up, take their room once decoded, which nothing tells.
+        let boxes = |camera: Camera| Detail::at(camera.zoom) == Detail::Light;
+        let resting = !self.gesturing && self.flight.is_none();
+        let afar = self.camera.is_some_and(boxes);
+        self.stands.frame(basis, afar, resting, &self.file.cards);
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
         let embedded = self.embedded;
@@ -12475,6 +12560,7 @@ pub(crate) mod zoom_tests {
     };
     use crate::config::Config;
     use crate::icons::Assets;
+    use crate::zoom_picture::PAINTED;
     use crate::zoom_text::probe::{ASKED, Asked};
     use gpui_design_system::Palette;
     use gpui_design_system::theme::{Shade, set_palette};
@@ -13371,6 +13457,306 @@ pub(crate) mod zoom_tests {
         is_as_just_opened(&mut seen, &wider, &config, "a larger text");
     }
 
+    /// The Markdown of a card kept as a picture from afar, with every box it notes.
+    const KEPT: &str = r"# Tides\n\nThe `quay` is **closed**.\n\n> quoted\n\n> [!NOTE]\n> seen\n\n- one\n- [ ] two\n\n1. three\n\n---\n\n```rust\nlet a = 1;\nlet b;\n```";
+
+    /// A canvas of one text card, `a`, with the other fields `more`.
+    fn one_card(text: &str, width: usize, more: &str) -> String {
+        format!(
+            r#"{{"nodes":[{{"id":"a","type":"text","text":"{text}","x":0,"y":0,"width":{width},"height":700{more}}}],"edges":[]}}"#
+        )
+    }
+
+    fn opened(text: &str) -> Board {
+        Board::new(text, None, false, (1600., 1000.))
+    }
+
+    fn read(board: &mut Board, text: &str) {
+        let file = Arc::new(CanvasFile::read(text, "#000000", None).expect("a canvas"));
+        (board.handle)
+            .update(&mut board.cx, |view, _, cx| view.set_file(file, cx))
+            .expect("the board");
+    }
+
+    /// What the card `a` shows from afar, at rest, and how many cards were painted from their
+    /// picture then.
+    fn from_afar(board: &mut Board) -> (Vec<String>, usize) {
+        let mut seen = Vec::new();
+        let mut pictures = 0;
+        for _ in 0..4 {
+            board.look(Camera {
+                x: -130.,
+                y: -130.,
+                zoom: 0.3,
+            });
+            PAINTED.take();
+            seen = board.frame().card;
+            pictures = PAINTED.take();
+            board.cx.run_until_parked();
+        }
+        (seen, pictures)
+    }
+
+    /// Checks that `board` shows from afar what `fresh` does, just opened on the same, from a
+    /// picture both; and what.
+    fn is_up_to_date(board: &mut Board, fresh: &mut Board, what: &str) -> Vec<String> {
+        let (one, other) = (from_afar(board), from_afar(fresh));
+        assert!(!one.0.is_empty(), "{what}");
+        assert_eq!(one.0, other.0, "{what}");
+        assert_eq!((one.1, other.1), (1, 1), "{what}");
+        one.0
+    }
+
+    #[test]
+    fn a_card_kept_from_afar_is_drawn_again_when_the_card_changes() {
+        let first = one_card(KEPT, 400, "");
+        let mut board = opened(&first);
+        let mut before = is_up_to_date(&mut board, &mut opened(&first), "as it was");
+        let other = KEPT.replace("one", "two");
+        for (text, what) in [
+            (one_card(&other, 400, ""), "its text"),
+            (one_card(&other, 300, ""), "its size"),
+            (one_card(&other, 300, r#","color":"4""#), "its colour"),
+            (
+                one_card(&other, 300, r#","rature-style":"draw""#),
+                "its style",
+            ),
+        ] {
+            read(&mut board, &text);
+            let now = is_up_to_date(&mut board, &mut opened(&text), what);
+            assert_ne!(now, before, "{what}");
+            before = now;
+        }
+    }
+
+    #[test]
+    fn a_card_kept_from_afar_is_drawn_again_when_the_theme_or_the_fonts_change() {
+        let text = one_card(KEPT, 400, "");
+        let mut board = opened(&text);
+        let mut before = from_afar(&mut board).0;
+        let config = Config::default();
+        let larger = Config {
+            font_size: 20.,
+            ..config.clone()
+        };
+        let font = Config {
+            font: "Another Mono".into(),
+            ..config.clone()
+        };
+        let code = Config {
+            code_font: "Another".into(),
+            ..config.clone()
+        };
+        for (config, shade, what) in [
+            (larger, Shade::Dark, "the text's size"),
+            (font, Shade::Dark, "the text's font"),
+            (code, Shade::Dark, "the code's font"),
+            (config, Shade::Light, "the theme"),
+        ] {
+            let mut fresh = opened(&text);
+            for board in [&mut board, &mut fresh] {
+                board.cx.update(|cx| {
+                    cx.set_global(config.clone());
+                    set_palette(Palette::own(shade), cx);
+                });
+                (board.handle)
+                    .update(&mut board.cx, |view, _, cx| view.fill_drawn(cx))
+                    .expect("the board");
+            }
+            let now = is_up_to_date(&mut board, &mut fresh, what);
+            assert_ne!(now, before, "{what}");
+            before = now;
+        }
+    }
+
+    #[test]
+    fn a_card_kept_from_afar_follows_the_theme_in_the_middle_of_a_zoom() {
+        let mut board = opened(&one_card(KEPT, 400, ""));
+        assert_eq!(from_afar(&mut board).1, 1);
+        board.zoom(-1.);
+        PAINTED.take();
+        assert!(board.frame().gesturing);
+        assert_eq!(PAINTED.take(), 1);
+        (board.cx).update(|cx| set_palette(Palette::own(Shade::Light), cx));
+        board.zoom(-1.);
+        PAINTED.take();
+        assert!(board.frame().gesturing);
+        // Its picture is in the colours it had.
+        assert_eq!(PAINTED.take(), 0);
+        board.rest();
+        assert_eq!(from_afar(&mut board).1, 1);
+    }
+
+    #[test]
+    fn what_a_card_is_drawn_from_tells_one_screen_from_another() {
+        let basis = |scale| super::Basis {
+            config: Config::default(),
+            palette: Palette::own(Shade::Dark),
+            query: None,
+            changes: None,
+            drawn: 0,
+            scale,
+        };
+        assert!(basis(1.).is(&basis(1.)));
+        assert!(!basis(1.).is(&basis(2.)));
+    }
+
+    #[test]
+    fn a_card_kept_from_afar_shows_what_is_searched_selected_and_typed() {
+        let text = one_card(KEPT, 400, "");
+        let mut board = opened(&text);
+        let before = from_afar(&mut board).0;
+        let search = |board: &mut Board, query: &str| {
+            (board.handle)
+                .update(&mut board.cx, |view, _, cx| view.search(query, cx))
+                .expect("the board");
+        };
+        for query in ["quay", "let"] {
+            let mut fresh = opened(&text);
+            search(&mut board, query);
+            search(&mut fresh, query);
+            let found = is_up_to_date(&mut board, &mut fresh, query);
+            assert_ne!(found, before, "{query}");
+        }
+        search(&mut board, "");
+        assert_eq!(from_afar(&mut board), (before.clone(), 1));
+        let mut fresh = opened(&text);
+        for board in [&mut board, &mut fresh] {
+            (board.handle)
+                .update(&mut board.cx, |view, window, cx| {
+                    view.select("a", window, cx);
+                })
+                .expect("the board");
+        }
+        is_up_to_date(&mut board, &mut fresh, "selected");
+        // Typed in, it shows its field.
+        type_in(&mut board, 'a');
+        let (typed, pictures) = from_afar(&mut board);
+        assert_eq!(pictures, 0);
+        assert_ne!(typed, before);
+        (board.handle)
+            .update(&mut board.cx, |view, _, cx| view.stop_typing(cx))
+            .expect("the board");
+        assert_eq!(from_afar(&mut board).1, 1);
+    }
+
+    #[test]
+    fn a_file_card_follows_its_file_from_afar() {
+        let kinds = Kinds::new("far-file");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let before = counted(&board.seen_at(0.3), &['e', 'z']);
+        assert_eq!(before, [('e', 40), ('z', 0)]);
+        let file = kinds.folder.join(format!("{}.md", "f".repeat(40)));
+        fs::write(&file, words('z', 24)).unwrap();
+        (board.handle)
+            .update(&mut board.cx, |view, _, cx| view.read_files(vec![file], cx))
+            .expect("the board");
+        for _ in 0..3 {
+            board.cx.run_until_parked();
+            board.frame();
+        }
+        let after = counted(&board.seen_at(0.3), &['e', 'z']);
+        assert_eq!(after, [('e', 0), ('z', 20)]);
+    }
+
+    #[test]
+    fn the_picture_of_a_card_deleted_or_of_a_canvas_closed_is_let_go() {
+        let card = |id: &str, x: i32| {
+            format!(
+                r#"{{"id":"{id}","type":"text","text":"{KEPT}","x":{x},"y":0,"width":400,"height":700}}"#
+            )
+        };
+        let canvas = |cards: &[String]| format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+        let mut board = opened(&canvas(&[card("a", 0), card("b", 500)]));
+        assert_eq!(from_afar(&mut board).1, 2);
+        let pictures = |board: &mut Board| {
+            (board.handle)
+                .update(&mut board.cx, |view, _, _| view.stands.pictures())
+                .expect("the board")
+        };
+        let kept = pictures(&mut board);
+        assert_eq!(kept.len(), 2);
+        read(&mut board, &canvas(&[card("a", 0)]));
+        assert_eq!(from_afar(&mut board).1, 1);
+        let held = |kept: &[std::rc::Weak<_>]| kept.iter().filter(|p| p.strong_count() > 0).count();
+        assert!(held(&kept) <= 1);
+        let last = pictures(&mut board);
+        assert_eq!((last.len(), held(&last)), (1, 1));
+        board
+            .cx
+            .update_window(board.handle.into(), |_, window, _| window.remove_window())
+            .expect("the window");
+        board.cx.run_until_parked();
+        assert_eq!(held(&last), 0);
+    }
+
+    /// The boxes painted in the card `a`, in device pixels: left, top, right, bottom.
+    fn boxes(board: &mut Board, camera: Camera) -> Vec<[f32; 4]> {
+        board.look(camera);
+        board.frame();
+        let boxes = board.handle.update(&mut board.cx, |view, window, _| {
+            let at = camera.on_screen(view.file.cards[0].area);
+            let scale = window.scale_factor();
+            let scenes = scenes(window.painted_scene());
+            let quads = scenes.iter().flat_map(|scene| &scene.quads);
+            let quads = quads.filter(|quad| within(&quad.bounds, at, scale));
+            quads
+                .map(|quad| {
+                    let (from, size) = (quad.bounds.origin, quad.bounds.size);
+                    let end = (from.x.0 + size.width.0, from.y.0 + size.height.0);
+                    [from.x.0, from.y.0, end.0, end.1]
+                })
+                .collect::<Vec<_>>()
+        });
+        boxes.expect("the board")
+    }
+
+    #[test]
+    fn nothing_jumps_as_the_board_goes_past_half_its_size_and_back() {
+        let mut board = opened(&one_card(KEPT, 400, ""));
+        let at = |zoom| Camera {
+            x: -100.,
+            y: -100.,
+            zoom,
+        };
+        let near = |board: &mut Board, one: &[[f32; 4]], other: &[[f32; 4]], pictures| {
+            assert_eq!(PAINTED.take() > 0, pictures);
+            assert!(one.len() > 5, "{one:?}");
+            assert_eq!(one.len(), other.len(), "{one:?} {other:?}");
+            for quad in one {
+                let far = |other: &[f32; 4]| {
+                    let far = quad.iter().zip(other).map(|(a, b)| (a - b).abs());
+                    far.fold(0., f32::max)
+                };
+                let nearest = other.iter().map(far).fold(f32::INFINITY, f32::min);
+                // Two device pixels to a pixel.
+                assert!(nearest <= 2., "{quad:?} {nearest} away in {other:?}");
+            }
+            assert!(!board.frame().gesturing);
+            PAINTED.take();
+        };
+        let close = boxes(&mut board, at(0.5));
+        PAINTED.take();
+        // Laid out once more as it is first seen from afar, then painted from its picture.
+        boxes(&mut board, at(0.4999));
+        PAINTED.take();
+        let far = boxes(&mut board, at(0.4999));
+        near(&mut board, &close, &far, true);
+        let back = boxes(&mut board, at(0.5));
+        near(&mut board, &far, &back, false);
+        // And every text of a canvas.
+        let kinds = Kinds::new("half");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let seen = [0.501, 0.5, 0.4999, 0.499, 0.4999, 0.5].map(|zoom| board.seen_at(zoom));
+        for (c, name) in KINDS {
+            for written in &seen {
+                let zoom = written.camera.zoom;
+                assert!(written.apart(&seen[0], c) <= APART, "{name} at {zoom}");
+                assert_eq!(written.lines(c), seen[0].lines(c), "{name} at {zoom}");
+            }
+        }
+    }
+
     #[test]
     fn no_text_goes_as_the_board_zooms_out_and_back() {
         let kinds = Kinds::new("far-back");
@@ -13624,11 +14010,13 @@ pub(crate) mod zoom_tests {
         let kinds = Kinds::new("rest");
         let mut board = kinds.open(false, (1600., 1000.));
         for zoom in [0.137, 0.433, 0.617, 1.013, 1.029] {
-            board.look(Camera {
-                x: -40.,
-                y: -40.,
-                zoom: zoom / STEP,
-            });
+            let from = zoom / STEP;
+            // The zoom is around the pointer: from afar, it would take the cards out of the board.
+            let (x, y) = match zoom < 0.2 {
+                true => (-POINTER.0 / from, -POINTER.1 / from),
+                false => (-40., -40.),
+            };
+            board.look(Camera { x, y, zoom: from });
             board.frame();
             board.zoom(1.);
             let (moving, letters) = (board.frame(), board.written().letters);

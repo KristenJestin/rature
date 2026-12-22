@@ -314,6 +314,11 @@ impl BoardChanges {
         })
     }
 
+    /// Whether the text of the card `id` may be drawn with the marks of [`BoardChanges::blocks`].
+    pub fn marks_words(&self, id: &str) -> bool {
+        self.cards.get(id).is_some_and(|card| card.words.is_some())
+    }
+
     /// The blocks of the text card `id`, its Markdown `doc`, with the reader's marks of what
     /// changed in its text, the blocks removed struck where they were; `None` when its text did
     /// not change, or when `doc` is not the Markdown it was compared as (being edited).
@@ -498,7 +503,7 @@ impl BoardChanges {
             };
             let inset = if sketch.is_some() { 0. } else { width(zoom) };
             let at = (place.x + inset, place.y + inset);
-            let stand = stands.stand((true, ix), at, gone.doc.as_ref(), area);
+            let stand = stands.stand((true, ix), at, gone.doc.as_ref(), area, false);
             let shown = frame.child(canvas_view::card_body(ctx, area, stand, text));
             out.push(shown.children(outline).into_any_element());
         }

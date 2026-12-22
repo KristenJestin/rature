@@ -28,6 +28,10 @@ use crate::{render, zoom_place};
 /// The sizes a glyph is drawn at, per pixel. GPUI never lets go of a glyph it drew: a size of its
 /// own at each frame of a zoom would add up.
 const GLYPH_SIZES: f32 = 8.;
+/// The same under [`SMALL`] pixels, where no letter is read: a zoom out to the whole canvas draws
+/// each size it meets for the first time, for every letter in sight.
+const SMALL_SIZES: f32 = 4.;
+const SMALL: f32 = 6.;
 /// How far a text broken for its room on the canvas may go past its box on screen, in pixels: what
 /// GPUI rounds around it, and the borders it does not zoom. Further, the room was not the text's.
 const SPARE: f32 = 6.;
@@ -35,9 +39,15 @@ const SPARE: f32 = 6.;
 const EVEN: f32 = 0.01;
 
 /// The size the glyphs of a text `size` large are drawn at: the nearest of [`GLYPH_SIZES`] per
-/// pixel. A letter 10 px wide is off by less than a tenth of a pixel; where it is, is not rounded.
+/// pixel, of [`SMALL_SIZES`] when it is small. A letter 10 px wide is off by less than a tenth of a
+/// pixel; where it is, is not rounded.
 fn glyph_size(size: f32) -> f32 {
-    ((size * GLYPH_SIZES).round() / GLYPH_SIZES).max(1. / GLYPH_SIZES)
+    let sizes = if size < SMALL {
+        SMALL_SIZES
+    } else {
+        GLYPH_SIZES
+    };
+    ((size * sizes).round() / sizes).max(1. / sizes)
 }
 
 /// A text, plain.
@@ -56,6 +66,8 @@ pub struct ZoomText {
     room: Option<f32>,
     /// Which line it is of a text laid out a line at a time.
     line: usize,
+    /// Laid out but not seen, until the pointer is over it.
+    unseen: bool,
     /// GPUI's own, out of any canvas.
     plain: Option<StyledText>,
 }
@@ -70,6 +82,7 @@ impl ZoomText {
             layout: ZoomLayout::default(),
             room: None,
             line: 0,
+            unseen: false,
             plain: None,
         }
     }
@@ -109,6 +122,12 @@ impl ZoomText {
     /// of their heights does not add up down the text.
     pub fn nth(mut self, line: usize) -> Self {
         self.line = line;
+        self
+    }
+
+    /// Left out of the picture of a card: what draws it does not show it.
+    pub fn unseen(mut self) -> Self {
+        self.unseen = true;
         self
     }
 
@@ -273,6 +292,12 @@ fn widest(lines: &[WrappedLine]) -> f32 {
 
 /// `line`, shaped at zoom 1, as it is drawn at `zoom`.
 fn zoomed(mut line: WrappedLine, zoom: f32) -> WrappedLine {
+    *line = Arc::new(at_zoom(&line, zoom));
+    line
+}
+
+/// The layout of a line shaped at zoom 1, as it is drawn at `zoom`.
+pub(crate) fn at_zoom(line: &WrappedLineLayout, zoom: f32) -> WrappedLineLayout {
     let shaped = &line.unwrapped_layout;
     let glyph = |glyph: &ShapedGlyph| ShapedGlyph {
         position: point(glyph.position.x * zoom, glyph.position.y * zoom),
@@ -290,13 +315,11 @@ fn zoomed(mut line: WrappedLine, zoom: f32) -> WrappedLine {
         runs: shaped.runs.iter().map(run).collect(),
         len: shaped.len,
     };
-    let layout = WrappedLineLayout {
+    WrappedLineLayout {
         unwrapped_layout: Arc::new(unwrapped),
         wrap_boundaries: line.wrap_boundaries.clone(),
         wrap_width: line.wrap_width.map(|width| width * zoom),
-    };
-    *line = Arc::new(layout);
-    line
+    }
 }
 
 /// How many lines on screen `lines` take, those wrapped counted.
@@ -502,8 +525,13 @@ impl Element for ZoomText {
             *line_height * rows(&lines) as f32,
         );
         let bounds = zoom_place::text(bounds, self.text.len(), exact);
-        let lines = shaper.give(lines).into_iter();
-        let lines = lines.map(|line| zoomed(line, shaper.zoom));
+        let mut lines = shaper.give(lines);
+        // At zoom 1 and not to be drawn: kept by what will.
+        zoom_place::noting(|picture| match self.unseen {
+            true => picture.close(),
+            false => picture.text(std::mem::take(&mut lines), bounds.origin, *line_height),
+        });
+        let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
             line_height: *line_height,
@@ -735,7 +763,7 @@ pub(crate) mod probe {
 
     /// The glyphs of `line` painted at `origin`, as if it did not wrap: all are then as far from
     /// their places as they are on their own lines.
-    pub(super) fn note(line: &WrappedLine, origin: Point<Pixels>, high: Pixels) {
+    pub(crate) fn note(line: &WrappedLine, origin: Point<Pixels>, high: Pixels) {
         let shaped = &line.unwrapped_layout;
         let foot = origin.y + (high - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
         let glyphs = |run: &super::ShapedRun| {
@@ -759,6 +787,24 @@ pub(crate) mod probe {
 #[cfg(test)]
 mod tests {
     use super::glyph_size;
+
+    #[test]
+    fn small_glyphs_are_drawn_within_an_eighth_of_a_pixel_of_their_size() {
+        let mut met = Vec::new();
+        for i in 0..600 {
+            let size = i as f32 * 0.01;
+            let drawn = glyph_size(size);
+            assert!(drawn > 0.);
+            // Never none: the smallest is a quarter of a pixel.
+            assert!(
+                (drawn - size.max(0.25)).abs() <= 1. / 8. + 1e-4,
+                "{size}: {drawn}"
+            );
+            met.push(drawn);
+        }
+        met.dedup();
+        assert_eq!(met.len(), 24);
+    }
 
     #[test]
     fn glyphs_are_drawn_within_a_sixteenth_of_a_pixel_of_their_size() {
