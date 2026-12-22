@@ -1391,6 +1391,7 @@ fn address_layer(
                 .offset(point(px(0.), px(20.)))
                 .child(
                     div()
+                        .debug_selector(|| "link-address".to_string())
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
