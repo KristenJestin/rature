@@ -13,6 +13,8 @@ use usvg::roxmltree;
 use yaml_rust2::Event;
 use yaml_rust2::parser::Parser;
 
+use crate::dollars;
+
 /// How many lists, quotes and footnotes one inside the other are drawn. The main thread's stack
 /// (8 MiB) holds more than 150 lists laid out one inside the other: a page's, and those of the
 /// notes it embeds three deep ([`MOST_EMBEDDED`]), stay well under it.
@@ -54,7 +56,7 @@ impl Tree {
         if too_deep_to_parse(source) {
             tree.keep_whole(source);
         } else {
-            tree.root = markdown::to_mdast(source, options).expect("Markdown without MDX is read");
+            tree.root = dollars::parse(source, options);
             tree.cut(source, most);
         }
         tree
@@ -126,7 +128,7 @@ impl Tree {
 
 /// Lets go of `node` a level at a time: dropped whole, each of its levels would be dropped inside
 /// the one above it.
-fn let_go(node: Node) {
+pub fn let_go(node: Node) {
     let mut left = vec![node];
     while let Some(mut node) = left.pop() {
         if let Some(children) = node.children_mut() {

@@ -25,6 +25,7 @@ mod delimited;
 mod diagram;
 mod diff;
 mod document;
+mod dollars;
 mod drafts;
 mod embed;
 mod files;

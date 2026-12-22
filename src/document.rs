@@ -1439,6 +1439,57 @@ mod tests {
         assert_eq!(inline, 2);
     }
 
+    /// The text of the first block of `doc`, a paragraph, and how many formulas it holds.
+    fn text_and_formulas(doc: &Document) -> (String, usize) {
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let formulas = inlines.iter().filter(|i| matches!(i, Inline::Math(_)));
+        (plain_inlines(inlines), formulas.count())
+    }
+
+    #[test]
+    fn amounts_in_dollars_are_text_in_a_note_a_card_and_an_embed() {
+        let folder = images_folder("dollars");
+        for (source, text, formulas) in [
+            ("5$ and 6$", "5$ and 6$", 0),
+            ("costs $5 and $6", "costs $5 and $6", 0),
+            ("$ x $", "$ x $", 0),
+            ("$x$", "", 1),
+            ("$a+b$", "", 1),
+            ("$$x$$", "", 1),
+            ("$5 for $x$", "$5 for ", 1),
+        ] {
+            let expected = (text.to_string(), formulas);
+            let note = parse(source, INK, None);
+            assert_eq!(text_and_formulas(&note), expected, "note: {source}");
+            let card = parse_card(source, INK, Some(&folder), None);
+            assert_eq!(text_and_formulas(&card), expected, "card: {source}");
+            std::fs::write(folder.join("price.md"), source).unwrap();
+            let page = parse_page("![[price]]", INK, &folder.join("page.md"), None);
+            let Block::Embed(embed) = &page.blocks[0] else {
+                panic!("not an embed")
+            };
+            let Embedded::Note { doc, .. } = &embed.shown else {
+                panic!("not a note")
+            };
+            assert_eq!(text_and_formulas(doc), expected, "embed: {source}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn amounts_in_dollars_leave_the_blocks_where_they_are() {
+        let source = "5$, 6$\n\n- $5, $6\n\n| $5 | $6 $ |\n|---|---|\n\nend\n";
+        let doc = parse(source, INK, None);
+        let blocks: Vec<&str> = (0..doc.blocks.len()).map(|ix| doc.source_of(ix)).collect();
+        assert_eq!(
+            blocks,
+            ["5$, 6$", "- $5, $6", "| $5 | $6 $ |\n|---|---|", "end"]
+        );
+        assert_eq!(block_spans(source), doc.spans);
+    }
+
     #[test]
     fn a_diagram_is_drawn_larger_than_it_shows() {
         let picture = crate::diagram::render(
