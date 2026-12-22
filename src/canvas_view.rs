@@ -1,7 +1,8 @@
 //! A canvas shown as a board: its cards where the canvas puts them, seen through a camera that
-//! pans and zooms. Only the cards in sight are built, at a detail that follows the zoom: the whole
-//! Markdown close up, a coloured box and its title further out, rectangles from afar. The reader
-//! keeps the file, its watcher, its bar, back and forward; the board draws it.
+//! pans and zooms. Only the cards in sight are built, at a detail that follows the zoom, and the
+//! zoom alone, whether the camera moves or not ([`Detail::at`]): the whole Markdown close up, a
+//! coloured box and its title further out, rectangles from afar. The reader keeps the file, its
+//! watcher, its bar, back and forward; the board draws it.
 //!
 //! Cards are selected, moved, resized, nudged and deleted on it, each change an operation of
 //! [`crate::canvas_ops`] done on a [`Board`] and written by it, off the window's thread. A double
@@ -127,7 +128,11 @@ const SOFT_LINE: f32 = 0.45;
 const MARGIN: f32 = 200.;
 /// The room left around everything when it is framed.
 const ROOM: f32 = 48.;
-/// How long after the last event of a gesture its light version gives way to the full one.
+/// How far under a level's zoom still counts as at it: a zoom made of steps lands a hair under or
+/// over a round value as it was zoomed in or out.
+const HAIR: f32 = 1e-4;
+/// How long after the last event of a zoom gesture the board rests: what is drawn anew for each
+/// size off the main thread waits for it.
 const SETTLE: Duration = Duration::from_millis(150);
 /// A touchpad's scroll worth one step of zoom, in pixels.
 const WHEEL_STEP: f32 = 50.;
@@ -574,11 +579,13 @@ pub enum Detail {
 }
 
 impl Detail {
-    /// At `zoom`; while a gesture zooms, no closer than the light version, which keeps up.
-    pub fn at(zoom: f32, gesturing: bool) -> Self {
+    /// At `zoom`, and nothing else: were it lighter while the camera moves, a card's text would
+    /// vanish at each zoom and come back after it.
+    pub fn at(zoom: f32) -> Self {
+        let zoom = zoom + HAIR;
         if zoom < LIGHT {
             Self::Rects
-        } else if zoom < FULL || gesturing {
+        } else if zoom < FULL {
             Self::Light
         } else {
             Self::Full
@@ -1087,7 +1094,7 @@ pub struct CanvasView {
     space: bool,
     /// Where the pointer was at the last step of a pan.
     panning: Option<Point<Pixels>>,
-    /// A zoom gesture goes on: the light version is drawn until it settles.
+    /// A zoom gesture goes on, until it settles: an SVG drawn already is shown scaled meanwhile.
     gesturing: bool,
     settle: Option<Task<()>>,
     /// What is being edited, and its writes.
@@ -1104,6 +1111,9 @@ pub struct CanvasView {
     /// The grid it drew at the last frame, for the tests.
     #[cfg(test)]
     grid: Grid,
+    /// How much of each card it drew at the last frame, for the tests.
+    #[cfg(test)]
+    detail: Option<Detail>,
     /// The outline of a card with no colour of its own ([`card_line`]), worked out once a frame
     /// rather than for each card.
     line: Hsla,
@@ -1663,6 +1673,8 @@ impl CanvasView {
             style: Style::Clean,
             #[cfg(test)]
             grid: Grid::None,
+            #[cfg(test)]
+            detail: None,
             line: card_line(&palette(cx)),
             sketches: Rc::default(),
             labels: Rc::default(),
@@ -2198,7 +2210,7 @@ impl CanvasView {
         cx.notify();
     }
 
-    /// A zoom gesture goes on: the light version until it has rested for `SETTLE`.
+    /// A zoom gesture goes on, until it has rested for `SETTLE`: what waits for it is drawn then.
     fn gesture(&mut self, cx: &mut Context<Self>) {
         self.gesturing = true;
         self.settle = Some(cx.spawn(async move |this, cx| {
@@ -2766,7 +2778,7 @@ impl CanvasView {
     /// board's scale, none where labels are not drawn.
     fn label_line(&self, camera: Camera, cx: &App) -> f32 {
         let font = cx.global::<Config>().font_size;
-        match Detail::at(camera.zoom, self.gesturing) {
+        match Detail::at(camera.zoom) {
             Detail::Rects => 0.,
             _ if !canvas_text::legible(font, camera.zoom) => 0.,
             _ => canvas_text::LABEL_LINE * font * camera.text_zoom(font),
@@ -6701,8 +6713,8 @@ impl CanvasView {
         let (x, y) = camera.to_screen(middle.x, middle.y);
         // Half the label drawn there, at the full detail: its lines and its box's padding.
         let font = cx.global::<Config>().font_size;
-        let drawn = Detail::at(camera.zoom, self.gesturing) != Detail::Rects
-            && canvas_text::legible(font, camera.zoom);
+        let drawn =
+            Detail::at(camera.zoom) != Detail::Rects && canvas_text::legible(font, camera.zoom);
         let above = match &line.label {
             Some(label) if drawn => {
                 let place = placed_label(line, label, font, window);
@@ -7207,7 +7219,8 @@ impl CanvasView {
 
     /// The SVGs of the image cards in sight (`seen`), drawn again off the main thread at the
     /// width, in device pixels, they are seen at, when theirs is too small or more than twice too
-    /// large; those no longer in sight let go.
+    /// large; those no longer in sight let go. While the camera zooms, one drawn already stays,
+    /// scaled, until the board rests: a drawing for each step would be thrown away at the next.
     fn sharpen(
         &mut self,
         seen: &Area,
@@ -7216,6 +7229,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let scale = window.scale_factor();
+        let resting = !self.gesturing && self.flight.is_none();
         let mut wanted: HashMap<PathBuf, (u32, u32, Arc<Image>)> = HashMap::new();
         let mut loaded = Vec::new();
         for card in self.file.cards.iter().filter(|card| card.area.meets(seen)) {
@@ -7260,7 +7274,7 @@ impl CanvasView {
         });
         for (path, (width, height, svg)) in wanted {
             let sharp = files.sharp.entry(path.clone()).or_default();
-            if !sharp.wants(width) {
+            if !sharp.wants(width) || (!resting && sharp.drawn.is_some()) {
                 continue;
             }
             sharp.asked = Some(width);
@@ -8475,7 +8489,11 @@ impl Render for CanvasView {
             f32::from(bounds.size.height),
             MARGIN,
         );
-        let detail = Detail::at(camera.zoom, self.gesturing);
+        let detail = Detail::at(camera.zoom);
+        #[cfg(test)]
+        {
+            self.detail = Some(detail);
+        }
         let minimap = match embedded {
             true => None,
             false => self.minimap_layer(camera, bounds, &p, cx),
@@ -8953,7 +8971,7 @@ mod tests {
         let all = file.all.unwrap();
         let column = 700.;
         let embedded = Camera::framing(all, column, embedded_height(Some(all), column));
-        assert_eq!(Detail::at(embedded.zoom, false), Detail::Light);
+        assert_eq!(Detail::at(embedded.zoom), Detail::Light);
         let board = Camera {
             x: 0.,
             y: 0.,
@@ -8978,14 +8996,19 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_follows_the_zoom_and_a_gesture_is_light() {
-        assert_eq!(Detail::at(1., false), Detail::Full);
-        assert_eq!(Detail::at(0.5, false), Detail::Full);
-        assert_eq!(Detail::at(0.49, false), Detail::Light);
-        assert_eq!(Detail::at(0.2, false), Detail::Light);
-        assert_eq!(Detail::at(0.19, false), Detail::Rects);
-        assert_eq!(Detail::at(2., true), Detail::Light);
-        assert_eq!(Detail::at(0.1, true), Detail::Rects);
+    fn the_detail_follows_the_zoom() {
+        assert_eq!(Detail::at(2.), Detail::Full);
+        assert_eq!(Detail::at(1.), Detail::Full);
+        assert_eq!(Detail::at(0.5), Detail::Full);
+        assert_eq!(Detail::at(0.49), Detail::Light);
+        assert_eq!(Detail::at(0.2), Detail::Light);
+        assert_eq!(Detail::at(0.19), Detail::Rects);
+        assert_eq!(Detail::at(0.1), Detail::Rects);
+        // Reached by steps from either side, a round zoom is a hair off: the same detail.
+        for (round, detail) in [(0.5, Detail::Full), (0.2, Detail::Light)] {
+            assert_eq!(Detail::at(round - 1e-6), detail);
+            assert_eq!(Detail::at(round + 1e-6), detail);
+        }
     }
 
     #[test]
@@ -10025,10 +10048,9 @@ mod tests {
             assert!(caption_shown(detail, None, true), "{detail:?}");
         }
         assert!(caption_shown(Detail::Full, None, true));
-        // Close up: from half the size up, never while a gesture zooms.
-        assert_eq!(Detail::at(0.5, false), Detail::Full);
-        assert_ne!(Detail::at(0.49, false), Detail::Full);
-        assert_ne!(Detail::at(2., true), Detail::Full);
+        // Close up: from half the size up.
+        assert_eq!(Detail::at(0.5), Detail::Full);
+        assert_ne!(Detail::at(0.49), Detail::Full);
     }
 
     /// An image card `p` captioned "A", and a text card `t` just below it, under its caption's
@@ -11969,8 +11991,8 @@ mod animation_tests {
         // Framed whole in a page's column, as the page lays it out.
         let board = (700., embedded_height(file.all, 700.));
         let camera = Camera::framing(file.all.unwrap(), board.0, board.1);
-        // Nothing gestures on it: the full detail, which draws images, at this zoom.
-        assert_eq!(Detail::at(camera.zoom, false), Detail::Full);
+        // The full detail, which draws images, at this zoom.
+        assert_eq!(Detail::at(camera.zoom), Detail::Full);
         let shown: Vec<_> = file.cards.iter().collect();
         let all = animations(&shown, &files, camera, board, true);
         assert_eq!(all.len(), 1);
@@ -12354,7 +12376,7 @@ mod order_tests {
             }
             let frame = handle.update(&mut cx, |view, window, _| {
                 let camera = view.camera().expect("no camera");
-                assert_eq!(Detail::at(camera.zoom, false), detail);
+                assert_eq!(Detail::at(camera.zoom), detail);
                 let (scale, scene) = (window.scale_factor(), window.painted_scene());
                 // The quads painted at a place of the window, to the pixel.
                 let quads = |place: Area| -> Vec<u32> {
@@ -12432,6 +12454,523 @@ mod order_tests {
                 frame.is_over_the_background("the stroke", &frame.stroke);
             }
         }
+    }
+}
+
+/// What a card shows while the camera moves, against what it shows at rest there: read from the
+/// frames a window of GPUI's test platform painted, its text read back from its glyphs.
+#[cfg(test)]
+mod zoom_tests {
+    use super::{Area, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use gpui_design_system::Palette;
+    use gpui_design_system::theme::{Shade, set_palette};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle,
+        GlyphId, HeadlessAppContext, InputEvent, LineLayout, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, PlatformTextSystem,
+        RenderGlyphParams, Result, ScaledPixels, Scene, ScrollDelta, ScrollWheelEvent, ShapedGlyph,
+        ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity, WindowHandle, point, px, size,
+    };
+    use std::borrow::Cow;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// A coloured card with a bold title, a paragraph with inline code and a list; a plain one.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"a","type":"text","color":"1","x":0,"y":0,"width":300,"height":260,
+         "text":"**Harbour plan**\n\nThe north quay is closed, see `quay north`.\n\n- Buoys\n- Lamps"},
+        {"id":"b","type":"text","x":400,"y":0,"width":300,"height":260,
+         "text":"# Tides\n\nHigh at noon."}
+    ],"edges":[]}"##;
+    /// All that the card `a` says: its title, its text, its code, the rest.
+    const SAID: [&str; 4] = [
+        "Harbour plan",
+        "The north quay is closed, see",
+        "quay north",
+        ". Buoys Lamps",
+    ];
+    /// Where the pointer is as it zooms: over the card `a`.
+    const POINTER: (f32, f32) = (100., 200.);
+
+    /// The faces [`Letters`] tells apart: bold, slanted, code's, and those together.
+    const BOLD: usize = 1;
+    const SLANTED: usize = 2;
+    const CODE: usize = 4;
+    /// The letters it tells apart: ASCII's from the space, and one for any other.
+    const KNOWN: usize = 96;
+    /// The sides its glyphs have, in device pixels, at most.
+    const SIDE: usize = 28;
+
+    /// A text system whose glyphs are boxes, each of a size that says its letter and its face:
+    /// what a frame painted is read back from its sprites ([`letter`]). The test platform's own
+    /// has no glyph to paint.
+    struct Letters;
+
+    fn boxed(face: usize, glyph: u32) -> Size<DevicePixels> {
+        let code = face * KNOWN + (glyph as usize).wrapping_sub(32).min(KNOWN - 1);
+        size(
+            DevicePixels((code % SIDE) as i32 + 1),
+            DevicePixels((code / SIDE) as i32 + 1),
+        )
+    }
+
+    /// The letter, and its face, of a glyph of [`Letters`] painted `size` large.
+    fn letter(size: Size<ScaledPixels>) -> (char, usize) {
+        let code = (size.height.0 as usize - 1) * SIDE + size.width.0 as usize - 1;
+        let letter = match code % KNOWN {
+            c if c == KNOWN - 1 => char::REPLACEMENT_CHARACTER,
+            c => char::from(c as u8 + 32),
+        };
+        (letter, code / KNOWN)
+    }
+
+    impl PlatformTextSystem for Letters {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            let bold = usize::from(font.weight.0 >= 600.) * BOLD;
+            let slanted = usize::from(font.style != FontStyle::Normal) * SLANTED;
+            let code = usize::from(font.family.contains("Mono")) * CODE;
+            Ok(FontId(bold + slanted + code))
+        }
+
+        fn font_metrics(&self, font: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font)
+        }
+
+        fn typographic_bounds(&self, font: FontId, glyph: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font, glyph)
+        }
+
+        fn advance(&self, _: FontId, _: GlyphId) -> Result<Size<f32>> {
+            Ok(size(500., 0.))
+        }
+
+        fn glyph_for_char(&self, _: FontId, c: char) -> Option<GlyphId> {
+            Some(GlyphId(c.into()))
+        }
+
+        fn glyph_raster_bounds(&self, glyph: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            let size = boxed(glyph.font_id.0, glyph.glyph_id.0);
+            let origin = point(DevicePixels(0), DevicePixels(-size.height.0));
+            Ok(Bounds { origin, size })
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            let area = bounds.size.width.0 * bounds.size.height.0;
+            Ok((bounds.size, vec![u8::MAX; area as usize]))
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let mut layout = NoopTextSystem.layout_line(text, font_size, &[]);
+            let mut letters = text.char_indices().peekable();
+            let (mut end, mut x) = (0, px(0.));
+            layout.runs.clear();
+            for run in runs {
+                end += run.len;
+                let mut glyphs = Vec::new();
+                while let Some((index, c)) = letters.next_if(|(index, _)| *index < end) {
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(c.into()),
+                        position: point(x, px(0.)),
+                        index,
+                        is_emoji: false,
+                    });
+                    x += font_size * 0.5;
+                }
+                if !glyphs.is_empty() {
+                    let font_id = run.font_id;
+                    layout.runs.push(ShapedRun { font_id, glyphs });
+                }
+            }
+            layout.width = x;
+            layout
+        }
+
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            TextRenderingMode::Grayscale
+        }
+    }
+
+    struct Board {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<CanvasView>,
+    }
+
+    /// A frame as it was painted.
+    struct Frame {
+        camera: Camera,
+        detail: Detail,
+        /// A zoom gesture was under way.
+        gesturing: bool,
+        /// Every box, letter and line of it: its place, its colours, its glyph.
+        painted: Vec<String>,
+        /// The letters the card `a` shows, in the order they are read, each with its face; and
+        /// what is painted inside it.
+        letters: Vec<(char, usize)>,
+        card: Vec<String>,
+        /// How many images it shows.
+        images: usize,
+    }
+
+    impl Board {
+        fn new(text: &str, folder: Option<&Path>, embedded: bool, window: (f32, f32)) -> Self {
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // A folder of images is watched on a thread of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+                set_palette(Palette::own(Shade::Dark), cx);
+            });
+            let file = Arc::new(CanvasFile::read(text, "#000000", folder).expect("a canvas"));
+            let path = folder.unwrap_or(Path::new("")).join("board.canvas");
+            let handle = cx
+                .open_window(size(px(window.0), px(window.1)), |_, cx| {
+                    let reader = WeakEntity::new_invalid();
+                    cx.new(|cx| match embedded {
+                        true => CanvasView::embedded(file, path, reader, cx),
+                        false => CanvasView::new(file, None, path, reader, cx),
+                    })
+                })
+                .expect("a window");
+            let mut board = Self { cx, handle };
+            // Laid out, then drawn, its images read and drawn meanwhile, then drawn with them.
+            for _ in 0..4 {
+                board.cx.run_until_parked();
+                board.frame();
+            }
+            board
+        }
+
+        fn send(&mut self, event: impl InputEvent) {
+            let event = event.to_platform_input();
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.dispatch_event(event, cx);
+                })
+                .expect("the window");
+        }
+
+        /// Turns the wheel by `notches` with Ctrl held: up, it zooms in.
+        fn zoom(&mut self, notches: f32) {
+            self.send(ScrollWheelEvent {
+                position: point(px(POINTER.0), px(POINTER.1)),
+                delta: ScrollDelta::Lines(point(0., notches * NOTCH)),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                touch_phase: TouchPhase::Moved,
+            });
+        }
+
+        fn look(&mut self, camera: Camera) {
+            self.handle
+                .update(&mut self.cx, |view, _, cx| {
+                    view.camera = Some(camera);
+                    cx.notify();
+                })
+                .expect("the board");
+        }
+
+        /// Lets the gesture under way come to rest.
+        fn rest(&mut self) {
+            self.cx.advance_clock(SETTLE);
+            self.cx.run_until_parked();
+        }
+
+        fn frame(&mut self) -> Frame {
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                .expect("the window");
+            let frame = self.handle.update(&mut self.cx, |view, window, _| {
+                let camera = view.camera().unwrap_or(Camera::origin(1., 1.));
+                let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
+                let at = camera.on_screen(view.file.cards[0].area);
+                let inside = |bounds: &Bounds<ScaledPixels>| within(bounds, at, scale);
+                let mut painted = Vec::new();
+                let mut card = Vec::new();
+                let mut letters = Vec::new();
+                for quad in scenes.iter().flat_map(|scene| &scene.quads) {
+                    painted.push(format!("{quad:?}"));
+                    if inside(&quad.bounds) {
+                        card.push(format!(
+                            "{:?} {:?} {:?} {:?} {:?}",
+                            quad.bounds,
+                            quad.background,
+                            quad.border_color,
+                            quad.border_widths,
+                            quad.corner_radii
+                        ));
+                    }
+                }
+                let mono = scenes.iter().flat_map(|scene| &scene.monochrome_sprites);
+                let mono = mono.map(|s| (s.bounds, s.color, format!("{s:?}")));
+                let subpixel = scenes.iter().flat_map(|scene| &scene.subpixel_sprites);
+                let subpixel = subpixel.map(|s| (s.bounds, s.color, format!("{s:?}")));
+                for (bounds, color, sprite) in mono.chain(subpixel) {
+                    painted.push(sprite);
+                    if inside(&Bounds::new(bounds.origin, Default::default())) {
+                        let foot = bounds.origin.y.0 + bounds.size.height.0;
+                        letters.push((foot as i32, bounds.origin.x.0 as i32, letter(bounds.size)));
+                        card.push(format!("{bounds:?} {color:?}"));
+                    }
+                }
+                let lines = scenes.iter().flat_map(|scene| &scene.underlines);
+                painted.extend(lines.map(|line| format!("{line:?}")));
+                // What a card clips is itself painted as an image, of no size of its own.
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                letters.sort();
+                // Painted in another order among those that do not meet, it is the same picture.
+                card.sort();
+                Frame {
+                    camera,
+                    detail: view.detail.unwrap_or(Detail::Rects),
+                    gesturing: view.gesturing,
+                    painted,
+                    letters: letters.into_iter().map(|(_, _, letter)| letter).collect(),
+                    card,
+                    images: images.count(),
+                }
+            });
+            frame.expect("the board")
+        }
+    }
+
+    /// `scene` and those in it: gpui-fast paints what a box with round corners clips, a card's
+    /// text, as a scene of its own.
+    fn scenes(scene: &Scene) -> Vec<&Scene> {
+        let inside = scene.layers.frames.iter();
+        let inside = inside.filter_map(|frame| frame.content.scene());
+        [scene].into_iter().chain(inside.flat_map(scenes)).collect()
+    }
+
+    /// Whether `bounds`, in device pixels, is inside `area` of the window, to the pixel.
+    fn within(bounds: &Bounds<ScaledPixels>, area: Area, scale: f32) -> bool {
+        let (origin, size) = (bounds.origin, bounds.size);
+        origin.x.0 >= area.x * scale - 1.
+            && origin.y.0 >= area.y * scale - 1.
+            && origin.x.0 + size.width.0 <= (area.x + area.width) * scale + 1.
+            && origin.y.0 + size.height.0 <= (area.y + area.height) * scale + 1.
+    }
+
+    /// Checks that the card `a` shows all its text, its title bold and its code in code's font.
+    fn says_it_all(frame: &Frame) {
+        let zoom = frame.camera.zoom;
+        // A list's bullet is no letter.
+        let letters = frame.letters.iter().filter(|(c, _)| c.is_ascii_graphic());
+        let (read, faces): (String, Vec<usize>) = letters.copied().unzip();
+        let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(read, squeezed(&SAID.concat()), "at {zoom}");
+        let drawn_in = |face: usize| -> String {
+            let pairs = read.chars().zip(&faces);
+            pairs.filter(|(_, f)| **f == face).map(|(c, _)| c).collect()
+        };
+        assert_eq!(drawn_in(BOLD), squeezed(SAID[0]), "bold at {zoom}");
+        assert_eq!(drawn_in(CODE), squeezed(SAID[2]), "code at {zoom}");
+    }
+
+    /// Checks that `moving` shows what `resting` does, the whole of the card `a` included.
+    fn is_the_same_picture(moving: &Frame, resting: &Frame) {
+        let zoom = moving.camera.zoom;
+        assert_eq!(moving.camera, resting.camera);
+        assert!(!resting.gesturing);
+        assert_eq!(resting.detail, Detail::Full, "at rest at {zoom}");
+        assert_eq!(moving.detail, resting.detail, "at {zoom}");
+        says_it_all(moving);
+        says_it_all(resting);
+        let mut pairs = moving.painted.iter().zip(&resting.painted);
+        let apart = pairs.find(|(moving, resting)| moving != resting);
+        assert_eq!(apart, None, "at {zoom}");
+        assert_eq!(moving.painted.len(), resting.painted.len(), "at {zoom}");
+    }
+
+    /// The board a notch of the wheel below `zoom`, then turned to it: the gesture goes on.
+    fn zooming_to(zoom: f32) -> Board {
+        let mut board = Board::new(BOARD, None, false, (1200., 800.));
+        board.look(Camera {
+            x: -40.,
+            y: -40.,
+            zoom: zoom / STEP,
+        });
+        board.frame();
+        board.zoom(1.);
+        board
+    }
+
+    fn a_zoom_shows_what_rest_does(zoom: f32) {
+        let mut board = zooming_to(zoom);
+        let moving = board.frame();
+        assert!(moving.gesturing);
+        assert!((moving.camera.zoom - zoom).abs() < 1e-3);
+        board.rest();
+        is_the_same_picture(&moving, &board.frame());
+    }
+
+    #[test]
+    fn a_card_shows_all_its_text_while_zooming_at_its_own_size() {
+        a_zoom_shows_what_rest_does(1.);
+    }
+
+    #[test]
+    fn a_card_shows_all_its_text_while_zooming_just_above_the_summary() {
+        a_zoom_shows_what_rest_does(0.6);
+    }
+
+    #[test]
+    fn a_card_shows_all_its_text_while_panning_out_of_a_zoom() {
+        // By the wheel, or a touchpad, before the zoom rests.
+        let mut board = zooming_to(0.6);
+        let before = board.frame().camera;
+        board.send(ScrollWheelEvent {
+            position: point(px(POINTER.0), px(POINTER.1)),
+            delta: ScrollDelta::Pixels(point(px(24.), px(12.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        let moving = board.frame();
+        assert!(moving.gesturing);
+        assert_ne!(moving.camera, before);
+        board.rest();
+        is_the_same_picture(&moving, &board.frame());
+
+        // By a drag on empty space.
+        let mut board = zooming_to(0.6);
+        let before = board.frame().camera;
+        let (from, to) = (point(px(700.), px(500.)), point(px(720.), px(510.)));
+        board.send(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        board.send(MouseMoveEvent {
+            position: to,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        let moving = board.frame();
+        assert!(moving.gesturing);
+        assert_ne!(moving.camera, before);
+        board.send(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        board.rest();
+        is_the_same_picture(&moving, &board.frame());
+    }
+
+    #[test]
+    fn the_detail_at_a_zoom_is_the_same_zoomed_in_or_out() {
+        let mut board = Board::new(BOARD, None, false, (1200., 800.));
+        board.look(Camera {
+            x: -40.,
+            y: -40.,
+            zoom: 1.,
+        });
+        board.frame();
+        // One gesture, from the whole cards to rectangles and back.
+        let steps = 18;
+        let mut turned = |notches: f32| -> Vec<Detail> {
+            let mut details = Vec::new();
+            for _ in 0..steps {
+                board.zoom(notches);
+                let frame = board.frame();
+                assert!(frame.gesturing);
+                assert_eq!(frame.detail, Detail::at(frame.camera.zoom));
+                details.push(frame.detail);
+            }
+            details
+        };
+        let (out, back) = (turned(-1.), turned(1.));
+        // The way back meets the zooms of the way out, but the furthest, where it starts.
+        let met: Vec<Detail> = out[..steps - 1].iter().rev().copied().collect();
+        assert_eq!(back[..steps - 1], met);
+        // Each level is crossed once each way.
+        let crossed = |mut details: Vec<Detail>| {
+            details.dedup();
+            details
+        };
+        assert_eq!(crossed(out), [Detail::Full, Detail::Light, Detail::Rects]);
+        assert_eq!(crossed(back), [Detail::Rects, Detail::Light, Detail::Full]);
+    }
+
+    #[test]
+    fn an_embedded_canvas_shows_a_card_as_the_board_does_while_zooming() {
+        let window = (760., 420.);
+        let embedded = Board::new(BOARD, None, true, window).frame();
+        assert_eq!(embedded.detail, Detail::Full);
+        let mut board = Board::new(BOARD, None, false, window);
+        // A zoom goes on, and passes where the page shows the canvas.
+        board.zoom(-1.);
+        board.look(embedded.camera);
+        let moving = board.frame();
+        assert!(moving.gesturing);
+        assert_eq!(moving.detail, embedded.detail);
+        says_it_all(&moving);
+        assert_eq!(moving.card, embedded.card);
+    }
+
+    #[test]
+    fn an_svg_stays_drawn_while_zooming_and_is_drawn_sharp_at_rest() {
+        let folder = std::env::temp_dir().join(format!("rature-zoom-svg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+        fs::write(folder.join("buoy.svg"), svg).unwrap();
+        let text = r##"{"nodes":[
+            {"id":"s","type":"file","file":"buoy.svg","x":0,"y":0,"width":300,"height":160}
+        ],"edges":[]}"##;
+        let mut board = Board::new(text, Some(&folder), false, (1200., 800.));
+        let width = |board: &mut Board| {
+            let sharp = |view: &mut CanvasView| {
+                let mut drawn = view.files.sharp.values();
+                drawn.next().and_then(|s| s.drawn.as_ref()).map(|d| d.0)
+            };
+            board
+                .handle
+                .update(&mut board.cx, |view, _, _| sharp(view))
+                .expect("the board")
+                .expect("not drawn")
+        };
+        let before = width(&mut board);
+        for _ in 0..3 {
+            board.zoom(1.);
+            board.frame();
+            // Were a drawing asked for, it would be put in place here.
+            board.cx.run_until_parked();
+            let moving = board.frame();
+            assert!(moving.gesturing);
+            assert_eq!(moving.images, 1);
+            assert_eq!(width(&mut board), before);
+        }
+        board.rest();
+        board.frame();
+        board.cx.run_until_parked();
+        assert_eq!(board.frame().images, 1);
+        assert!(width(&mut board) > before);
+        fs::remove_dir_all(folder).unwrap();
     }
 }
 
