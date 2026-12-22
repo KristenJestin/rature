@@ -218,7 +218,12 @@ jobs:
       - name: The channel and the version
         id: version
         run: |
-          skip() { echo "::notice::$1: nothing is published."; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          skip() {
+            echo "::notice::$1: nothing is published."
+            echo "Nothing is published: $1." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           branch=${HEAD_REF:-$GITHUB_REF_NAME} sha=${HEAD_SHA:-$GITHUB_SHA}
           # The name goes into the notes' install line and the API's addresses as it is: only
           # the characters a branch is named with here. Failing, the run publishes nothing.
@@ -276,11 +281,13 @@ jobs:
           computed=$channel
           case "$channel" in rc | next) computed=beta ;; esac
           status=0
-          version=$(tools/version.sh "$computed" --branch "$branch" --at "$at") || status=$?
-          # 3, on every channel: nothing was committed since the last stable release, whose own
-          # commit this is (its stable run again, a line just cut or just released, or dev or a
-          # branch still at it).
-          [ "$status" -ne 3 ] || skip "$sha is the last stable release's own commit, nothing was committed since"
+          version=$(tools/version.sh "$computed" --branch "$branch" --at "$at" 2> "$RUNNER_TEMP/version.err") || status=$?
+          cat "$RUNNER_TEMP/version.err" >&2
+          # 3, on every channel, the reason on its standard error: nothing was committed since the
+          # last stable release, whose own commit this is (its stable run again, a line just cut or
+          # just released, or dev or a branch still at it), or next/X.Y is the version dev computes
+          # now, and waits to be merged into it.
+          [ "$status" -ne 3 ] || skip "$sha, $(sed 's/^version\.sh: //' "$RUNNER_TEMP/version.err")"
           [ "$status" -eq 0 ] || exit "$status"
           # Every build is its own release, an alpha's too: nothing is ever replaced.
           tag="v$version"
