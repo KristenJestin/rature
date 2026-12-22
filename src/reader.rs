@@ -4438,7 +4438,8 @@ mod formula_tests {
             // A heading's letters are larger, its formulas are not.
             if what != "a heading" {
                 let off = (formula.above(&long, foot) - above).abs();
-                check(off <= 2., "off its line");
+                // Each of the two is told from a top, a height and a foot rounded to a pixel.
+                check(off <= 3., "off its line");
             }
         }
         wrong
