@@ -130,6 +130,9 @@ Traps:
   `.aria_numeric_value()`. A text is given by focusing the field, then typing.
 - **A field's `.aria_value()` is not read either**: its `Text` interface is made from `TextRun`
   nodes inside it, given by `.a11y_synthetic_children()`.
+- **AT-SPI is not told a row's level, nor whether it is expanded**, and an element's only action
+  there is `click`: `accesskit_atspi_common` 0.19.1 passes on none of `.aria_level()`,
+  `.aria_expanded()`, `Expand` and `Collapse`. What it does pass on is `.accessibility_id()`.
 - **A focus handle tracked twice breaks `Shift-Tab`**, by the reading of GPUI's tab order: an
   element around the kit's `Input` cannot track the field's handle. So the field that has the keys
   is not said to be focused.
