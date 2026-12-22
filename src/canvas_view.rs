@@ -12620,7 +12620,7 @@ mod order_tests {
 /// frames a window of GPUI's test platform painted, its text read back from its glyphs.
 #[cfg(test)]
 pub(crate) mod zoom_tests {
-    use super::{Area, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
+    use super::{Area, BODY_PAD, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
     use crate::config::Config;
     use crate::icons::Assets;
     use gpui_design_system::Palette;
@@ -13089,6 +13089,50 @@ pub(crate) mod zoom_tests {
         assert_eq!(moving.detail, embedded.detail);
         says_it_all(&moving);
         assert_eq!(moving.card, embedded.card);
+    }
+
+    /// A sum of `terms` terms, an inline formula.
+    pub(crate) fn sum(terms: usize) -> String {
+        let terms: Vec<_> = (0..terms).map(|i| format!("a_{{{i}}}")).collect();
+        format!("${}$", terms.join("+"))
+    }
+
+    #[test]
+    fn a_formula_wider_than_its_card_is_drawn_within_it_at_every_zoom() {
+        let text = format!(
+            r#"{{"nodes":[{{"id":"a","type":"text","text":"{}","x":0,"y":0,"width":300,"height":160}}],"edges":[]}}"#,
+            sum(20)
+        );
+        let mut board = Board::new(&text, None, false, (1200., 800.));
+        for zoom in [0.7, 1., 1.6] {
+            board.look(Camera {
+                x: -40.,
+                y: -40.,
+                zoom,
+            });
+            for _ in 0..3 {
+                board.frame();
+                board.cx.run_until_parked();
+            }
+            let frame = board.frame();
+            assert_eq!((frame.detail, frame.images), (Detail::Full, 1), "at {zoom}");
+            let text = Area {
+                x: BODY_PAD,
+                y: 0.,
+                width: 300. - 2. * BODY_PAD,
+                height: 160.,
+            };
+            let room = frame.camera.on_screen(text);
+            let painted = board.handle.update(&mut board.cx, |_, window, _| {
+                let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                let mut images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                let bounds = images.next().expect("the formula").bounds;
+                (bounds, within(&bounds, room, scale))
+            });
+            let (bounds, inside) = painted.expect("the board");
+            assert!(inside, "at {zoom}: {bounds:?} out of {room:?}");
+        }
     }
 
     #[test]
