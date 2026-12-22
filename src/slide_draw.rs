@@ -1217,8 +1217,10 @@ mod size_tests {
             ] {
                 slides.push(format!("# {title}\n\n{start}{text}\n\n{beside}"));
             }
+            // Shorter: under a title this large, a third line would leave the slide.
+            let under = words('q', 59);
             slides.push(format!(
-                "<!-- _class: title -->\n\n# {title}\n\n{text}\n\n{beside}"
+                "<!-- _class: title -->\n\n# {title}\n\n{under}\n\n{beside}"
             ));
             slides.push(format!(
                 "<!-- _class: two-columns -->\n\n# {title}\n\n{text}\n\n{beside}\n\n<!-- rature: column -->\n\n{other}"
@@ -1243,6 +1245,11 @@ mod size_tests {
             let one = screen.at(ix, (Spot::Preview, 1.), 2);
             for c in ['v', 'k', 'q'] {
                 assert!(lines(&one, c).len() > 1, "{c} of {slide}");
+            }
+            // A line out of the slide is painted at one size and not at another.
+            for c in ['y', 'q', 'j'] {
+                let painted: usize = lines(&one, c).iter().sum();
+                assert_eq!(painted, slide.matches(c).count(), "{c} of {slide}");
             }
             for size in SIZES {
                 let seen = screen.at(ix, size, 2);
