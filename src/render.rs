@@ -2112,57 +2112,37 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         let fit = formula_fit(wide, ctx.room.get(), beside);
         (ctx.formula_zoom() * fit, wide * fit)
     };
-    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
-    // its baseline meets the text's, where the line box ends `below` under it.
-    let placed = |picture: &Picture, beside: f32| {
-        let (zoom, wide) = fitted(picture, beside);
-        let drawn = div().flex().items_baseline().child(
+    // The row lines its pieces up by their bottom edge (margins aside), the text's `below` under its
+    // baseline. So a formula stands in a box that ends there too, at least as high as a line of text:
+    // nothing else gives a line its height when the formula is alone on it. What of the formula goes
+    // under the box is the line's to make room for (`Piece::under`).
+    let boxed = |picture: &Picture, zoom: f32| {
+        let up = (picture.height - picture.depth) * zoom;
+        let high = up.max(line - below);
+        // Not a flex box, whose baseline would be its formula's foot: the row takes its own.
+        let drawn = div().h(px(high + below)).child(
             div()
                 .relative()
-                .top(px(picture.depth * zoom - below))
+                .top(px(high - up))
                 .child(formula_element(picture, zoom)),
         );
-        (drawn, wide)
+        (drawn, (picture.depth * zoom - below).max(0.))
     };
-    let ends = |inline: Option<&Inline>| match inline {
-        Some(Inline::Text(text, _)) => text == "\n",
-        other => other.is_none(),
-    };
-    // A formula with nothing drawn against it, `lone` when its line is written with nothing else. It
-    // has the height of a line of text, which nothing else gives a line it is alone on, as written or
-    // once broken. Higher than that, it makes room for itself only when `lone`: text beside it would
-    // move.
-    let alone = |(picture, lone): (&Picture, bool)| {
+    // A formula with nothing drawn against it.
+    let alone = |picture: &Picture| {
         let (zoom, wide) = fitted(picture, 0.);
-        let up = (picture.height - picture.depth) * zoom;
-        let down = picture.depth * zoom;
-        let (high, low) = (up.max(line - below), down.max(below));
-        let within = up <= line - below && down <= below;
-        let drawn = match within || lone {
-            // Not a flex box, whose baseline would be its formula's foot: the row takes its own.
-            true => div().h(px(high + low)).child(
-                div()
-                    .relative()
-                    .top(px(high - up))
-                    .child(formula_element(picture, zoom)),
-            ),
-            false => placed(picture, 0.).0,
-        };
-        Piece::new(drawn.into_any_element(), None, wide)
+        let (drawn, under) = boxed(picture, zoom);
+        Piece::new(drawn.into_any_element(), None, wide).reaching(under)
     };
     // A formula waits for what follows: punctuation right after it stays on its line.
-    let mut formula: Option<(&Picture, bool)> = None;
+    let mut formula: Option<&Picture> = None;
     for (ix, inline) in inlines.iter().enumerate() {
         let next = match inlines.get(ix + 1) {
             Some(Inline::Text(_, marks)) => Some(marks),
             _ => None,
         };
         match inline {
-            Inline::Math(picture) => {
-                let before = ix.checked_sub(1).and_then(|before| inlines.get(before));
-                let lone = ends(before) && ends(inlines.get(ix + 1));
-                row.extend(formula.replace((picture, lone)).map(alone));
-            }
+            Inline::Math(picture) => row.extend(formula.replace(picture).map(alone)),
             // Laid out by `with_images`, never here.
             Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
@@ -2182,15 +2162,27 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                     let icon = ends && pieces.peek().is_none();
                     let piece = word(ctx, &written.replace('\n', " "), marks, Change::Same, icon);
                     match formula.take() {
-                        Some((picture, _)) if !text.starts_with(char::is_whitespace) => {
+                        Some(picture) if !text.starts_with(char::is_whitespace) => {
                             let family = family_of(marks, ctx.config, ctx.cx.text_system());
                             let family = family.as_deref().unwrap_or(&ctx.config.font);
                             let set = ctx.set.get().map(|(size, _)| size / ctx.config.font_size);
                             let scale = ctx.heading.get().or(set).unwrap_or(1.);
                             let beside = ctx.wide(written.trim_end(), family, scale);
-                            let (drawn, wide) = placed(picture, piece.more + beside);
-                            let both = drawn.child(piece.element).into_any_element();
-                            row.push(Piece::new(both, piece.words, piece.more + wide));
+                            let (zoom, wide) = fitted(picture, piece.more + beside);
+                            let down = picture.depth * zoom;
+                            let up = picture.height * zoom - down;
+                            let (drawn, under) = match up <= line - below && down <= below {
+                                // No higher than the text: the word gives the line its height.
+                                true => {
+                                    let moved = div().relative().top(px(down - below));
+                                    (moved.child(formula_element(picture, zoom)), 0.)
+                                }
+                                false => boxed(picture, zoom),
+                            };
+                            let both = div().flex().items_baseline().child(drawn);
+                            let both = both.child(piece.element).into_any_element();
+                            let both = Piece::new(both, piece.words, piece.more + wide);
+                            row.push(both.reaching(under));
                         }
                         f => {
                             row.extend(f.map(alone));
@@ -2213,7 +2205,15 @@ fn in_lines<H: Host>(ctx: &Ctx<H>, pieces: Vec<Piece>) -> Div {
             .flex()
             .flex_wrap()
             .items_baseline()
-            .children(pieces.into_iter().map(|piece| piece.element)),
+            .children(pieces.into_iter().map(|piece| {
+                match piece.under > 0. {
+                    true => div()
+                        .mb(px(piece.under))
+                        .child(piece.element)
+                        .into_any_element(),
+                    false => piece.element,
+                }
+            })),
     }
 }
 
