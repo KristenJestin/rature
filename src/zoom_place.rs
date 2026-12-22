@@ -25,8 +25,6 @@ const SLACK: f32 = 6.;
 const FREE: f32 = 400.;
 /// The same for what lies in a box that ends with it: a quote, an alert, an embedded note.
 pub const IN_A_BOX: f32 = 3.;
-/// And in a table, whose lines are close to its texts.
-pub const IN_A_TABLE: f32 = 1.5;
 
 /// Where a text or a block of a card's body is from the body's corner, at zoom 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -350,6 +348,47 @@ fn block(laid: Bounds<Pixels>) -> Point<Pixels> {
         }
         Some(Holding::One(_) | Holding::Moved(_)) | None => laid.origin,
     })
+}
+
+/// The box of a block laid out at `laid`, exactly: as high as it is at zoom 1 times the zoom, not
+/// as its rows, each rounded, add up to.
+fn outline(laid: Bounds<Pixels>) -> Bounds<Pixels> {
+    let high = HELD.with_borrow(|held| match held.last() {
+        Some(Holding::Following(following)) => match following.places.get(following.next)?.what {
+            What::Block(high) => Some(high * following.zoom),
+            What::Text(_) => None,
+        },
+        _ => None,
+    });
+    let origin = block(laid);
+    let lost = HELD.with_borrow(|held| match held.last() {
+        Some(Holding::Following(following)) => following.lost,
+        _ => false,
+    });
+    let high = high.filter(|_| !lost).unwrap_or(laid.size.height);
+    Bounds::new(origin, size(laid.size.width, high))
+}
+
+/// The background and the border of a block whose rows are [`held`], a child of it as large as it:
+/// where the rows are, which the block itself, rounded row after row, is not. With a border, it
+/// covers the room the block's own takes, one pixel.
+pub fn outlined(fill: Hsla, line: Option<Hsla>, radius: Pixels) -> impl IntoElement {
+    let around = if line.is_some() { 1. } else { 0. };
+    canvas(
+        |bounds, window, _| window.pixel_snap_bounds(outline(bounds)),
+        move |_, bounds, window, _| {
+            window.paint_quad(quad(
+                bounds,
+                Corners::all(radius),
+                fill,
+                Edges::all(px(around)),
+                line.unwrap_or(transparent_black()),
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .inset(px(-around))
 }
 
 /// Places the pieces of a text laid out word by word at `laid`: `piece` is given where the text

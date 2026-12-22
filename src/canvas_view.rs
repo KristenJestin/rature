@@ -13818,7 +13818,18 @@ pub(crate) mod zoom_tests {
                 .map(|quad| {
                     let (from, size) = (quad.bounds.origin, quad.bounds.size);
                     let end = (from.x.0 + size.width.0, from.y.0 + size.height.0);
-                    [from.x.0, from.y.0, end.0, end.1]
+                    let around = &quad.border_widths;
+                    let lines = [around.top, around.right, around.bottom, around.left];
+                    // A line along one side alone, over nothing: seen as that line.
+                    match (quad.background.is_transparent(), lines.map(|line| line.0)) {
+                        (true, [top, 0., 0., 0.]) if top > 0. => {
+                            [from.x.0, from.y.0, end.0, from.y.0 + top]
+                        }
+                        (true, [0., 0., foot, 0.]) if foot > 0. => {
+                            [from.x.0, end.1 - foot, end.0, end.1]
+                        }
+                        _ => [from.x.0, from.y.0, end.0, end.1],
+                    }
                 })
                 .collect::<Vec<_>>()
         });
@@ -13931,7 +13942,7 @@ pub(crate) mod zoom_tests {
     #[test]
     fn each_kind_of_block_is_painted_from_its_picture_as_it_is_laid_out() {
         let kinds = harbour("painted");
-        for (what, text) in PAINTED_KINDS {
+        let is_painted = |what: &str, text: &str| {
             let mut board = opened_in(&kinds, &one_card(text, 300, ""));
             without_grid(&mut board);
             let mut seen = |laid_out: bool| {
@@ -13958,6 +13969,42 @@ pub(crate) mod zoom_tests {
             }
             // Its icons, and its formulas.
             assert_eq!((painted.2, painted.3), (laid.2, laid.3), "{what}");
+        };
+        // Each is tried, so that all that fail are told at once.
+        let mut failed = Vec::new();
+        for (what, text) in PAINTED_KINDS {
+            let tried = std::panic::AssertUnwindSafe(|| is_painted(what, text));
+            if std::panic::catch_unwind(tried).is_err() {
+                failed.push(what);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn a_long_table_and_long_code_stay_as_the_board_goes_past_half_its_size() {
+        let rows = "| v | w |\\n".repeat(10);
+        let table = format!("| a | b |\\n|---|---|\\n{rows}");
+        let code = format!("```\\n{}```", "v = 1\\n".repeat(30));
+        for text in [table, code] {
+            let mut board = opened(&one_card(&text, 400, ""));
+            without_grid(&mut board);
+            let at = |zoom| Camera { zoom, ..AFAR };
+            let mut seen = |zoom| {
+                // From afar, laid out once more before it is painted from its picture.
+                boxes(&mut board, at(zoom));
+                PAINTED.take();
+                let boxes = boxes(&mut board, at(zoom));
+                assert_eq!(PAINTED.take() > 0, zoom < 0.5, "{text}");
+                let written = board.seen_at(zoom);
+                let last = *written.letters[&'v'].last().expect("its last line");
+                (boxes, last, written.scale)
+            };
+            let (close, far) = (seen(0.5), seen(0.4998));
+            are_near(&text, &close.0, &far.0);
+            let ((x, y), (to_x, to_y)) = (close.1, far.1);
+            let moved = (x - to_x).abs().max((y - to_y).abs()) / close.2;
+            assert!(moved <= 1., "{text}: {moved}");
         }
     }
 
@@ -14017,20 +14064,21 @@ pub(crate) mod zoom_tests {
             };
             for laid_out in [false, true] {
                 LAID_OUT.set(laid_out);
-                from_afar(&mut board);
-                FOLLOWED.take();
-                click(&mut board, at(x, y), Modifiers::default());
-                assert_eq!(FOLLOWED.take(), None, "{text}");
-                from_afar(&mut board);
-                click(&mut board, at(x, y), control);
-                let followed = FOLLOWED.take();
+                // Each on a board of its own: a click selects the card, whose tools then cover it.
+                let clicked = |x: f32, y: f32, modifiers| {
+                    let mut board = opened_in(&kinds, &one_card(text, 400, ""));
+                    from_afar(&mut board);
+                    FOLLOWED.take();
+                    click(&mut board, at(x, y), modifiers);
+                    FOLLOWED.take()
+                };
+                assert_eq!(clicked(x, y, Modifiers::default()), None, "{text}");
+                let followed = clicked(x, y, control);
                 assert!(
                     followed.as_ref().is_some_and(|link| link.ends_with(to)),
                     "{text}: {followed:?}, laid out: {laid_out}"
                 );
-                from_afar(&mut board);
-                click(&mut board, at(390., 690.), control);
-                assert_eq!(FOLLOWED.take(), None, "{text}");
+                assert_eq!(clicked(390., 690., control), None, "{text}");
             }
             LAID_OUT.set(false);
         }

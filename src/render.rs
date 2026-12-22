@@ -255,6 +255,11 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
         }
     }
 
+    /// Whether what is drawn follows its places at zoom 1: on a canvas or a slide, not on a page.
+    fn follows(&self) -> bool {
+        !self.page && self.room.get().is_some()
+    }
+
     /// The box `mark` as large as what it is the first child of, when it is to be noted.
     fn noted(&self, mark: impl FnOnce() -> Mark) -> Option<AnyElement> {
         (self.noting).then(|| noted_mark(mark()))
@@ -641,10 +646,8 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         false => element,
     };
     let slack = match block {
-        Block::Table(_) => Some(zoom_place::IN_A_TABLE),
-        Block::Quote(_) | Block::Alert(..) | Block::Code { .. } | Block::Embed(_) => {
-            Some(zoom_place::IN_A_BOX)
-        }
+        Block::Quote(_) | Block::Alert(..) | Block::Embed(_) => Some(zoom_place::IN_A_BOX),
+        // The rows of a table and the lines of code are held one by one, in a box that follows.
         _ => None,
     };
     ctx.held(element, slack)
@@ -905,15 +908,22 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     })
                 })
                 .collect(),
-            |row| match ctx.tells() {
-                true => row
-                    .id(ctx.told_id())
-                    .role(Role::Row)
-                    .test_support()
-                    .into_any_element(),
-                false => row.into_any_element(),
+            |row| {
+                let row = match ctx.tells() {
+                    true => row
+                        .id(ctx.told_id())
+                        .role(Role::Row)
+                        .test_support()
+                        .into_any_element(),
+                    false => row.into_any_element(),
+                };
+                ctx.held(row, None)
             },
             ctx.noting,
+            ctx.follows().then(|| {
+                let line = Some(ctx.theme.line);
+                zoom_place::outlined(transparent_black(), line, ctx.px(MD)).into_any_element()
+            }),
         )
         .into_any_element(),
         Block::FrontMatter(pairs) => div()
@@ -2634,8 +2644,10 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
     div()
         .group(group.clone())
         .relative()
-        .bg(t.card)
-        .rounded_md()
+        .map(|d| match ctx.follows() {
+            true => d.child(zoom_place::outlined(t.card, None, ctx.px(MD))),
+            false => d.bg(t.card).rounded_md(),
+        })
         .children(ctx.noted(|| Mark::filled(t.card, Radius::All(MD))))
         .children((ctx.noting).then(|| zoom_place::noted(|at, picture| picture.open(at))))
         .child(
@@ -2650,7 +2662,11 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                 .flex_col()
                 .children(text.lines().enumerate().map(|(ix, line)| {
                     let spans = lines.as_ref().and_then(|lines| lines.get(ix));
-                    code_line(ctx, ix, line, spans.map(Vec::as_slice))
+                    let line = code_line(ctx, ix, line, spans.map(Vec::as_slice));
+                    match ctx.follows() {
+                        true => ctx.held(line, None),
+                        false => line,
+                    }
                 })),
         )
         .children((ctx.noting).then(|| zoom_place::noted(|_, picture| picture.close())))
@@ -2719,7 +2735,8 @@ fn code_line<H: Host>(
 }
 
 /// A table: its first row the header, the others under it, no cell narrower than `cell`, each row
-/// finished by `dress`; its lines noted when `noting` ([`Ctx::noting`]).
+/// finished by `dress`; its lines noted when `noting` ([`Ctx::noting`]). `outline` is drawn over the
+/// rows in place of the table's own border, when they are held where they are exactly.
 pub fn grid(
     id: ElementId,
     t: &Palette,
@@ -2727,7 +2744,12 @@ pub fn grid(
     rows: Vec<Vec<AnyElement>>,
     dress: impl Fn(Div) -> AnyElement,
     noting: bool,
+    outline: Option<AnyElement>,
 ) -> Stateful<Div> {
+    let line = match outline {
+        Some(_) => transparent_black(),
+        None => t.line,
+    };
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let noted = |mark: Mark| noting.then(|| noted_mark(mark));
     let clear = Mark::filled(transparent_black(), Radius::All(0.));
@@ -2738,8 +2760,9 @@ pub fn grid(
             .min_w_full()
             .flex()
             .flex_col()
+            .relative()
             .border_1()
-            .border_color(t.line)
+            .border_color(line)
             .rounded_md()
             .children(noted(
                 Mark::filled(transparent_black(), Radius::All(MD)).lined(Line::Ring(t.line)),
@@ -2761,7 +2784,8 @@ pub fn grid(
                             .map(|inner| div().flex_1().min_w(cell).px_3().py_1().child(inner)),
                     );
                 dress(row)
-            })),
+            }))
+            .children(outline),
     );
     table.children(closed)
 }
