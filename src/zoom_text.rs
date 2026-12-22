@@ -11,6 +11,8 @@
 //! text laid out word by word is placed by [`ZoomWords`], for the same reason: each word's width
 //! rounded up would add up along the line.
 //!
+//! Where it is on its card is not rounded either: [`crate::zoom_place`] says it.
+//!
 //! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
 //! is GPUI's own text ([`StyledText`]).
 
@@ -21,7 +23,7 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
-use crate::render;
+use crate::{render, zoom_place};
 
 /// The sizes a glyph is drawn at, per pixel. GPUI never lets go of a glyph it drew: a size of its
 /// own at each frame of a zoom would add up.
@@ -52,6 +54,8 @@ pub struct ZoomText {
     layout: ZoomLayout,
     /// How wide its lines may be, in the canvas's pixels.
     room: Option<f32>,
+    /// Which line it is of a text laid out a line at a time.
+    line: usize,
     /// GPUI's own, out of any canvas.
     plain: Option<StyledText>,
 }
@@ -65,6 +69,7 @@ impl ZoomText {
             families: Vec::new(),
             layout: ZoomLayout::default(),
             room: None,
+            line: 0,
             plain: None,
         }
     }
@@ -97,6 +102,13 @@ impl ZoomText {
     /// break alike at every zoom; `None` for the room its box has on screen.
     pub fn across(mut self, room: Option<f32>) -> Self {
         self.room = room;
+        self
+    }
+
+    /// The line `line`, from 0, of a text laid out a line at a time, each as high: what is rounded
+    /// of their heights does not add up down the text.
+    pub fn nth(mut self, line: usize) -> Self {
+        self.line = line;
         self
     }
 
@@ -414,7 +426,7 @@ impl Element for ZoomText {
         if shaper.style.white_space == WhiteSpace::Nowrap {
             self.layout.1.set(widest(&shaper.whole(window)));
         }
-        let measured = shaper.clone();
+        let (measured, nth) = (shaper.clone(), self.line as f32);
         let layout = window.request_measured_layout(
             Style::default(),
             move |known, available, window, cx| {
@@ -424,10 +436,12 @@ impl Element for ZoomText {
                 });
                 let lines = measured.lines(width, window, cx);
                 let widest = px(widest(&lines) * zoom);
+                // As high as at zoom 1, where GPUI has it on whole pixels, at this zoom.
+                let high = window.pixel_snap(line_height / zoom * rows(&lines) as f32) * zoom;
                 Size {
                     width: width.map_or(widest, |width| widest.min(width)),
-                    // GPUI rounds it up: to the nearest pixel, a column of texts does not drift.
-                    height: window.pixel_snap(line_height * rows(&lines) as f32),
+                    // GPUI rounds it up: to the nearest pixel, a column of texts drifts less.
+                    height: window.pixel_snap(high * (nth + 1.)) - window.pixel_snap(high * nth),
                 }
             },
         );
@@ -451,6 +465,11 @@ impl Element for ZoomText {
             return;
         };
         let lines = shaper.lines(Some(bounds.size.width), window, cx);
+        let exact = size(
+            px(widest(&lines) * shaper.zoom),
+            *line_height * rows(&lines) as f32,
+        );
+        let bounds = zoom_place::text(bounds, self.text.len(), exact);
         let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
@@ -480,6 +499,8 @@ impl Element for ZoomText {
         let (mut origin, high) = (placed.bounds.origin, placed.line_height);
         let align = window.text_style().text_align;
         for line in &placed.lines {
+            #[cfg(test)]
+            probe::note(line, origin, high);
             // A glyph GPUI cannot draw is left out, as it leaves it out itself.
             line.paint_background(origin, high, align, Some(placed.bounds), window, cx)
                 .ok();
@@ -633,11 +654,16 @@ impl Element for ZoomWords {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for (piece, at) in self.pieces.iter_mut().zip(places) {
-            if !piece.ends {
-                piece.element.prepaint_at(bounds.origin + *at, window, cx);
+        zoom_place::pieces(bounds, |corner| {
+            for (piece, at) in self.pieces.iter_mut().zip(places) {
+                if !piece.ends {
+                    let at = corner + *at;
+                    zoom_place::piece(at, window, |window| {
+                        piece.element.prepaint_at(at, window, cx);
+                    });
+                }
             }
-        }
+        });
     }
 
     fn paint(
@@ -653,6 +679,47 @@ impl Element for ZoomWords {
         for piece in self.pieces.iter_mut().filter(|piece| !piece.ends) {
             piece.element.paint(window, cx);
         }
+    }
+}
+
+/// Where each glyph is asked to be drawn, for the tests: GPUI's scene has it on its pixels.
+#[cfg(test)]
+pub(crate) mod probe {
+    use super::{FontId, GlyphId, Pixels, Point, WrappedLine};
+    use std::cell::RefCell;
+
+    pub(crate) struct Asked {
+        /// Its origin, on its baseline, in the window.
+        pub at: (f32, f32),
+        pub font: FontId,
+        pub glyph: GlyphId,
+        pub size: f32,
+    }
+
+    thread_local! {
+        pub(crate) static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The glyphs of `line` painted at `origin`, as if it did not wrap: all are then as far from
+    /// their places as they are on their own lines.
+    pub(super) fn note(line: &WrappedLine, origin: Point<Pixels>, high: Pixels) {
+        let shaped = &line.unwrapped_layout;
+        let foot = origin.y + (high - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+        let glyphs = |run: &super::ShapedRun| {
+            let (font, size) = (run.font_id, f32::from(shaped.font_size));
+            let asked = |glyph: &super::ShapedGlyph| Asked {
+                at: (
+                    f32::from(origin.x + glyph.position.x),
+                    f32::from(foot + glyph.position.y),
+                ),
+                font,
+                glyph: glyph.id,
+                size,
+            };
+            run.glyphs.iter().map(asked).collect::<Vec<_>>()
+        };
+        let glyphs = shaped.runs.iter().flat_map(glyphs);
+        ASKED.with_borrow_mut(|all| all.extend(glyphs));
     }
 }
 
