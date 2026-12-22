@@ -20,6 +20,7 @@ use gpui_kit::*;
 
 use std::f32::consts::FRAC_PI_2;
 
+use crate::canvas::same_canvas;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
@@ -435,7 +436,8 @@ impl Tree {
                 .into_iter()
                 .map(|path| {
                     let changed = state::last_read(&path).is_some_and(|old| {
-                        std::fs::read_to_string(&path).is_ok_and(|now| now != old)
+                        let now = std::fs::read_to_string(&path);
+                        now.is_ok_and(|now| differs(&path, &old, &now))
                     });
                     (path, changed)
                 })
@@ -986,6 +988,16 @@ fn shown_folders(
         }
     }
     shown
+}
+
+/// Whether the file at `path`, last read as `read`, holds something else `now`. A canvas is kept
+/// as Rature writes it, whatever its file's layout: it is compared by what it holds, any other
+/// file by its text.
+fn differs(path: &Path, read: &str, now: &str) -> bool {
+    match formats::is_canvas(path) {
+        true => !same_canvas(read, now),
+        false => read != now,
+    }
 }
 
 /// Goes through `folder` as the tree shows it, without hidden files nor what `.gitignore` ignores:
