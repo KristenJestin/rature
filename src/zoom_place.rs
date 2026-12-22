@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
-use crate::zoom_picture::{Budget, Drawing, Mark, Picture};
+use crate::zoom_picture::{Budget, Drawing, Picture};
 
 /// How far a text may be from where GPUI laid it out, in pixels: what it rounds adds up to less.
 /// Further across, the text was scrolled, and stays where it is.
@@ -308,22 +308,32 @@ pub fn text(laid: Bounds<Pixels>, bytes: usize, exact: Size<Pixels>) -> Bounds<P
 /// Runs `note` on the picture of the body being laid out at zoom 1, if one is noted.
 pub fn noting(note: impl FnOnce(&mut Drawing)) {
     HELD.with_borrow_mut(|held| {
-        if let Some(Holding::Noting(_, Some(picture))) = held.last_mut() {
+        let mut around = held.iter_mut().rev();
+        // A piece of a text placed word by word is in the body as its text is.
+        let body = around.find(|holding| !matches!(holding, Holding::Moved(_)));
+        if let Some(Holding::Noting(_, Some(picture))) = body {
             note(picture);
         }
     });
 }
 
-/// The first child of a box that is `mark`: it notes where the box is, and draws nothing.
-pub fn noted(mark: Mark) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| noting(|picture| picture.mark(bounds, mark)),
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+/// The same, of what GPUI placed at `laid`, given where it is exactly.
+pub fn noting_at(laid: Bounds<Pixels>, note: impl FnOnce(Bounds<Pixels>, &mut Drawing)) {
+    let by = HELD.with_borrow(|held| match held.last() {
+        Some(Holding::Moved(by)) => *by,
+        _ => Point::default(),
+    });
+    let at = Bounds::new(laid.origin + by, laid.size);
+    noting(|picture| note(at, picture));
+}
+
+/// A child of a box, as large as it, that has `note` note it where it is, and draws nothing.
+pub fn noted(note: impl FnOnce(Bounds<Pixels>, &mut Drawing) + 'static) -> impl IntoElement {
+    canvas(move |bounds, _, _| noting_at(bounds, note), |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 /// Where a block laid out at `laid` is, exactly.

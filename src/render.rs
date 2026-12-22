@@ -40,7 +40,7 @@ use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
-use crate::zoom_picture::{self, Line, Mark, Radius};
+use crate::zoom_picture::{self, Line, Links, Mark, Radius};
 use crate::zoom_place::{self, Placing};
 use crate::zoom_text::{Piece, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
@@ -257,7 +257,15 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
 
     /// The box `mark` as large as what it is the first child of, when it is to be noted.
     fn noted(&self, mark: impl FnOnce() -> Mark) -> Option<AnyElement> {
-        (self.noting).then(|| zoom_place::noted(mark()).into_any_element())
+        (self.noting).then(|| noted_mark(mark()))
+    }
+
+    /// `glyph`, `side` large, in `color`.
+    pub fn icon(&self, glyph: Icon, side: Pixels, color: Hsla) -> AnyElement {
+        match self.noting {
+            true => noted_icon(glyph, side, color).into_any_element(),
+            false => icon(glyph).size(side).text_color(color).into_any_element(),
+        }
     }
 
     /// How wide a quote's bar is on screen.
@@ -569,6 +577,18 @@ impl Element for Scaled {
         let child = &mut self.child;
         window.with_rem_size(Some(self.rem), |window| child.paint(window, cx));
     }
+}
+
+/// The box `mark`, noted as large as what it is a child of.
+fn noted_mark(mark: Mark) -> AnyElement {
+    zoom_place::noted(move |at, picture| picture.mark(at, mark)).into_any_element()
+}
+
+/// The room of an icon, which is noted there.
+fn noted_icon(glyph: Icon, side: Pixels, color: Hsla) -> Div {
+    let path = glyph.path();
+    let noted = zoom_place::noted(move |at, picture| picture.icon(at, path, color));
+    div().flex_none().size(side).child(noted)
 }
 
 /// The ink formulas are drawn in, as `#rrggbb`: the text colour of the theme being shown.
@@ -893,6 +913,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     .into_any_element(),
                 false => row.into_any_element(),
             },
+            ctx.noting,
         )
         .into_any_element(),
         Block::FrontMatter(pairs) => div()
@@ -900,6 +921,9 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             .text_color(t.mute)
             .border_b_1()
             .border_color(t.line)
+            .children(ctx.noted(|| {
+                Mark::filled(transparent_black(), Radius::All(0.)).lined(Line::Under(t.line))
+            }))
             .pb_2()
             .flex()
             .flex_col()
@@ -1424,6 +1448,16 @@ fn icon_box(first: Point<Pixels>, last: Point<Pixels>, line: Pixels) -> Option<B
     ))
 }
 
+/// The same for the `room` of a laid out text, whose characters are where `position` says.
+pub(crate) fn icon_in(
+    room: &Range<usize>,
+    line: Pixels,
+    position: impl Fn(usize) -> Option<Point<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let last = room.end - '\u{a0}'.len_utf8();
+    icon_box(position(room.start)?, position(last)?, line)
+}
+
 /// A layer the size of a laid out text, `layout`, that draws in `color` the icons after its links
 /// that leave Rature, each across its room, once the text is placed.
 fn icons_layer(layout: ZoomLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
@@ -1432,14 +1466,7 @@ fn icons_layer(layout: ZoomLayout, rooms: Vec<Range<usize>>, color: Hsla) -> imp
         move |_, _, window, cx| {
             let line = layout.line_height();
             for room in &rooms {
-                let last = room.end - '\u{a0}'.len_utf8();
-                let (Some(first), Some(last)) = (
-                    layout.position_for_index(room.start),
-                    layout.position_for_index(last),
-                ) else {
-                    continue;
-                };
-                if let Some(bounds) = icon_box(first, last, line) {
+                if let Some(bounds) = icon_in(room, line, |ix| layout.position_for_index(ix)) {
                     let path = icons::EXTERNAL.path();
                     let unit = TransformationMatrix::default();
                     // An icon of the kit's own: drawn, or else nothing to say.
@@ -1455,11 +1482,14 @@ fn icons_layer(layout: ZoomLayout, rooms: Vec<Range<usize>>, color: Hsla) -> imp
 }
 
 /// The icon after a link that leaves Rature, in a line laid out word by word, in `color`.
-fn icon_word<H: Host>(ctx: &Ctx<H>, color: Hsla) -> Svg {
-    icon(icons::EXTERNAL)
-        .size(ctx.size(ICON_WORD))
-        .ml(ctx.size(0.2))
-        .text_color(color)
+fn icon_word<H: Host>(ctx: &Ctx<H>, color: Hsla) -> AnyElement {
+    let (side, before) = (ctx.size(ICON_WORD), ctx.size(0.2));
+    match ctx.noting {
+        true => (noted_icon(icons::EXTERNAL, side, color).ml(before)).into_any_element(),
+        false => (icon(icons::EXTERNAL).size(side).ml(before))
+            .text_color(color)
+            .into_any_element(),
+    }
 }
 
 /// The most characters of an address a tooltip shows; a longer one is cut in its middle.
@@ -1671,6 +1701,10 @@ fn image<H: Host>(
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
+    let noted = ctx.noting.then(|| {
+        let link = link.as_str().into();
+        zoom_place::noted(move |at, picture| picture.link(at, link))
+    });
     // Not the block's text cursor over the picture; over its address, as over a link's text, it
     // stays.
     let layer = if drawn {
@@ -1683,6 +1717,7 @@ fn image<H: Host>(
         .relative()
         .child(shown)
         .child(layer)
+        .children(noted)
         .on_click(move |_, _, cx| {
             host.update(cx, |this, _| {
                 if drawn {
@@ -1708,6 +1743,9 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
             .max_w_full()
             .when(ratio.is_normal(), |shown| shown.aspect_ratio(ratio))
             .bg(canvas_view::image_tint(ctx.theme))
+            .children(
+                ctx.noted(|| Mark::filled(canvas_view::image_tint(ctx.theme), Radius::All(0.))),
+            )
             .into_any_element());
     }
     match &file.draw {
@@ -1846,7 +1884,7 @@ pub fn marker(
     noted_marker(size, t, code_font, checked, ordered, number, false)
 }
 
-/// The same, its box noted when `noting` ([`Ctx::noting`]).
+/// The same, its box and its tick noted when `noting` ([`Ctx::noting`]).
 fn noted_marker(
     size: Pixels,
     t: &Palette,
@@ -1856,7 +1894,7 @@ fn noted_marker(
     number: usize,
     noting: bool,
 ) -> AnyElement {
-    let noted = |mark: Mark| noting.then(|| zoom_place::noted(mark));
+    let noted = |mark: Mark| noting.then(|| noted_mark(mark));
     match (checked, ordered) {
         (Some(done), _) => div()
             .mt(size * 0.33)
@@ -1868,13 +1906,18 @@ fn noted_marker(
             .rounded(size * 0.25)
             .border_1()
             .border_color(if done { t.ok } else { t.line2 })
-            .children(noted(
-                Mark::filled(transparent_black(), Radius::All(f32::from(size) * 0.25))
-                    .lined(Line::Ring(t.line2)),
-            ))
+            .children(noted({
+                let (ground, edge) = match done {
+                    true => (t.ok, t.ok),
+                    false => (transparent_black(), t.line2),
+                };
+                let round = Radius::All(f32::from(size) * 0.25);
+                Mark::filled(ground, round).lined(Line::Ring(edge))
+            }))
             .when(done, |d| d.bg(t.ok))
-            .when(done, |d| {
-                d.child(icon(Icon::Check).size(size * 0.7).text_color(t.bg))
+            .when(done, |d| match noting {
+                true => d.child(noted_icon(Icon::Check, size * 0.7, t.bg)),
+                false => d.child(icon(Icon::Check).size(size * 0.7).text_color(t.bg)),
             })
             .into_any_element(),
         (None, true) => div()
@@ -1992,6 +2035,14 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     if links.is_empty() {
         return styled.into_any_element();
     }
+    let styled = match ctx.noting {
+        true => styled.linked(Links {
+            links: links.clone(),
+            rooms: rooms.iter().map(|(room, _)| room.clone()).collect(),
+            color: ctx.link,
+        }),
+        false => styled,
+    };
     let host = ctx.cx.entity().downgrade();
     let mut ranges = Vec::with_capacity(links.len());
     let mut targets = Vec::with_capacity(links.len());
@@ -2331,7 +2382,14 @@ pub fn changed_words<H: Host>(ctx: &Ctx<H>, words: &[Word]) -> Div {
 /// to the next line without it.
 fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: bool) -> Piece {
     let t = ctx.theme;
-    let written = words(text.to_string());
+    let external = |link: &Arc<str>| !marks.broken && document::external(link);
+    let mut written = words(text.to_string());
+    if let (true, Some(link)) = (ctx.noting, &marks.link) {
+        written = written.linked(Links {
+            links: vec![(0..text.len(), link.clone(), external(link))],
+            ..Links::default()
+        });
+    }
     let layout = Some(written.layout().clone());
     // The spaces around code.
     let more = if marks.code { 2. * 4. } else { 0. };
@@ -2339,6 +2397,16 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         .query
         .is_some_and(|q| !q.is_empty() && text.to_lowercase().contains(q));
     let family = family_of(marks, ctx.config, ctx.cx.text_system());
+    // The last of the grounds given below, which covers the others.
+    let ground = match (hit, change) {
+        (true, _) => Some(t.wait.opacity(0.35)),
+        (_, Change::Deleted) => Some(t.fail.opacity(0.2)),
+        (_, Change::Inserted) => Some(t.ok.opacity(0.25)),
+        (_, Change::Same) if marks.code => Some(t.card),
+        (_, Change::Same) => marks.highlight.then(|| t.wait.opacity(HIGHLIGHT)),
+    };
+    let round = Radius::All(if marks.code { SM } else { 0. });
+    let noted = ground.and_then(|ground| ctx.noted(|| Mark::filled(ground, round)));
     let element = div()
         .flex_none()
         .whitespace_nowrap()
@@ -2370,6 +2438,7 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
             d.bg(t.fail.opacity(0.2)).line_through().text_color(t.mute)
         })
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
+        .children(noted)
         .child(written);
     let shown = match &marks.link {
         Some(link) => {
@@ -2391,11 +2460,7 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         }
         None => element.into_any_element(),
     };
-    let Some(address) = marks
-        .link
-        .clone()
-        .filter(|link| !marks.broken && document::external(link))
-    else {
+    let Some(address) = marks.link.clone().filter(external) else {
         return Piece::new(shown, layout, more);
     };
     // Beside the word, not in it: the word's underline and strike would reach the icon and the
@@ -2432,31 +2497,128 @@ pub fn code_file<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str, why: Option<&str
     }
 }
 
-/// How round `rounded_md` is, in pixels at zoom 1.
+/// How round `rounded_sm` and `rounded_md` are, in pixels at zoom 1.
+const SM: f32 = 4.;
 const MD: f32 = 6.;
-/// The space around the lines of a block of code, `p_4`.
-const CODE_PAD: f32 = 16.;
 
-/// Whether all that `blocks` draw is noted by a [`Ctx`] that is `noting`, or is text: from afar, a
-/// card that holds nothing else is painted again without its layout. The rest is laid out at
-/// each frame.
-pub fn redrawn(blocks: &[Block]) -> bool {
-    let text = |inlines: &[Inline]| {
-        inlines.iter().all(|inline| match inline {
-            Inline::Text(_, marks) => marks.script.is_none() && marks.link.is_none(),
-            _ => false,
-        })
-    };
+/// What the picture of a card holds of its blocks ([`redrawn`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Redrawn {
+    /// All that they draw.
+    pub whole: bool,
+    /// An image among them, which is a box from afar alone.
+    pub images: bool,
+}
+
+/// What of `blocks` is noted by a [`Ctx`] that is `noting`, or is text: from afar, a card noted
+/// whole is painted again without its layout. A section that folds is not, which hears the
+/// pointer; nor a note or a canvas embedded, which no card draws.
+pub fn redrawn(blocks: &[Block]) -> Redrawn {
+    let mut images = false;
+    let whole = is_noted(blocks, &mut images);
+    Redrawn { whole, images }
+}
+
+fn is_noted(blocks: &[Block], images: &mut bool) -> bool {
     blocks.iter().all(|block| match block {
-        Block::Heading(_, inlines) | Block::Paragraph(inlines) => text(inlines),
-        // The tick of a task done is an icon.
-        Block::List { items, .. } => items
-            .iter()
-            .all(|item| item.checked != Some(true) && redrawn(&item.blocks)),
-        Block::Quote(blocks) | Block::Alert(_, blocks) => redrawn(blocks),
-        Block::Code { .. } | Block::Rule => true,
-        _ => false,
+        Block::Heading(_, inlines) | Block::Paragraph(inlines) => are_noted(inlines, images),
+        Block::Table(rows) => rows.iter().flatten().all(|cell| are_noted(cell, images)),
+        Block::List { items, .. } => items.iter().all(|item| is_noted(&item.blocks, images)),
+        Block::Quote(blocks) | Block::Alert(_, blocks) | Block::Footnote { blocks, .. } => {
+            is_noted(blocks, images)
+        }
+        Block::Image { file, .. } => is_boxed(file.as_ref(), images),
+        Block::Embed(embed) => match &embed.shown {
+            Embedded::Image(file) => is_boxed(Some(file), images),
+            Embedded::Unread | Embedded::Broken(_) => true,
+            Embedded::Note { .. } | Embedded::Canvas { .. } => false,
+        },
+        Block::Code { .. }
+        | Block::Picture(_)
+        | Block::Diagram(_)
+        | Block::Broken { .. }
+        | Block::FrontMatter(_)
+        | Block::Rule => true,
+        Block::Details { .. } => false,
     })
+}
+
+fn are_noted(inlines: &[Inline], images: &mut bool) -> bool {
+    inlines.iter().all(|inline| match inline {
+        Inline::Text(..) | Inline::Math(_) => true,
+        Inline::Image { file, .. } => is_boxed(file.as_ref(), images),
+    })
+}
+
+/// Whether an image is noted: from afar, its box, or why it is not drawn.
+fn is_boxed(file: Option<&ImageFile>, images: &mut bool) -> bool {
+    *images = true;
+    file.is_none_or(|file| file.size.is_some() || matches!(file.draw, Draw::Refused(_)))
+}
+
+/// The picture of a card's body, `laid` large, whose corner is at `corner` in the window: painted
+/// at the zoom of `ctx`, its links followed as they are where the body is laid out.
+pub fn pictured<H: Host>(
+    ctx: &Ctx<H>,
+    picture: Rc<zoom_picture::Picture>,
+    corner: impl Fn() -> Point<Pixels> + Clone + 'static,
+    laid: Size<Pixels>,
+) -> AnyElement {
+    let zoom = ctx.zoom;
+    let (shown, at) = (picture.clone(), corner.clone());
+    let painted = canvas(
+        |_, _, _| {},
+        move |_, _, window, cx| shown.paint(at(), zoom, window, cx),
+    )
+    .w(laid.width)
+    .h(laid.height);
+    if !picture.has_links() {
+        return painted.into_any_element();
+    }
+    let link_at = {
+        let picture = picture.clone();
+        move |position: Point<Pixels>| {
+            let from = position - corner();
+            picture.link_at(point(from.x / zoom, from.y / zoom))
+        }
+    };
+    let over = {
+        let link_at = link_at.clone();
+        move |position| link_at(position).is_some()
+    };
+    let address = {
+        let (picture, link_at) = (picture.clone(), link_at.clone());
+        move |position| {
+            let (to, leaves) = picture.link(link_at(position)?)?;
+            leaves.then(|| to.clone())
+        }
+    };
+    let host = ctx.cx.entity().downgrade();
+    div()
+        .id("picture")
+        .relative()
+        .child(painted)
+        .child(link_layer(over))
+        .when(picture.leaves(), |d| {
+            d.child(address_layer(address, ctx.theme))
+        })
+        .on_click(move |event, _, cx| {
+            // As the click on a text's links: the card's own follows it, with Ctrl held.
+            let ClickEvent::Mouse(click) = event else {
+                return;
+            };
+            let Some(ix) = link_at(click.down.position) else {
+                return;
+            };
+            if link_at(click.up.position) != Some(ix) {
+                return;
+            }
+            if let Some((to, _)) = picture.link(ix) {
+                let link = to.to_string();
+                host.update(cx, |this, _| this.link_clicked(link)).ok();
+            }
+        })
+        .into_any_element()
 }
 
 fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
@@ -2474,7 +2636,8 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
         .relative()
         .bg(t.card)
         .rounded_md()
-        .children(ctx.noted(|| Mark::filled(t.card, Radius::All(MD)).holding(CODE_PAD)))
+        .children(ctx.noted(|| Mark::filled(t.card, Radius::All(MD))))
+        .children((ctx.noting).then(|| zoom_place::noted(|at, picture| picture.open(at))))
         .child(
             div()
                 .id(ctx.id("code"))
@@ -2490,6 +2653,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                     code_line(ctx, ix, line, spans.map(Vec::as_slice))
                 })),
         )
+        .children((ctx.noting).then(|| zoom_place::noted(|_, picture| picture.close())))
         .child(
             div()
                 .id(ctx.id("copy"))
@@ -2555,16 +2719,21 @@ fn code_line<H: Host>(
 }
 
 /// A table: its first row the header, the others under it, no cell narrower than `cell`, each row
-/// finished by `dress`.
+/// finished by `dress`; its lines noted when `noting` ([`Ctx::noting`]).
 pub fn grid(
     id: ElementId,
     t: &Palette,
     cell: Pixels,
     rows: Vec<Vec<AnyElement>>,
     dress: impl Fn(Div) -> AnyElement,
+    noting: bool,
 ) -> Stateful<Div> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    div().id(id).overflow_x_scroll().child(
+    let noted = |mark: Mark| noting.then(|| noted_mark(mark));
+    let clear = Mark::filled(transparent_black(), Radius::All(0.));
+    let opened = noting.then(|| zoom_place::noted(|at, picture| picture.open(at)));
+    let closed = noting.then(|| zoom_place::noted(|_, picture| picture.close()));
+    let table = div().id(id).overflow_x_scroll().children(opened).child(
         div()
             .min_w_full()
             .flex()
@@ -2572,6 +2741,9 @@ pub fn grid(
             .border_1()
             .border_color(t.line)
             .rounded_md()
+            .children(noted(
+                Mark::filled(transparent_black(), Radius::All(MD)).lined(Line::Ring(t.line)),
+            ))
             .children(rows.into_iter().enumerate().map(|(ix, row)| {
                 let mut cells = row;
                 cells.resize_with(columns, || div().into_any_element());
@@ -2579,6 +2751,10 @@ pub fn grid(
                     .flex()
                     .when(ix == 0, |row| row.bg(t.card).font_weight(FontWeight::BOLD))
                     .when(ix > 0, |row| row.border_t_1().border_color(t.line))
+                    .children(noted(match ix {
+                        0 => Mark::filled(t.card, Radius::All(0.)),
+                        _ => clear.lined(Line::Over(t.line)),
+                    }))
                     .children(
                         cells
                             .into_iter()
@@ -2586,7 +2762,8 @@ pub fn grid(
                     );
                 dress(row)
             })),
-    )
+    );
+    table.children(closed)
 }
 
 /// The width of a CSV column `chars` characters wide, at the page's zoom. Its characters are
@@ -2894,6 +3071,18 @@ fn one_line(text: &str) -> String {
 
 /// A formula or a diagram, drawn for zoom 1, at the page's zoom.
 pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
+    if picture.sharp.is_none() && ctx.noting {
+        let (image, ratio) = (picture.image.clone(), picture.width / picture.height);
+        return div()
+            .w(ctx.px(picture.width))
+            .h(ctx.px(picture.height))
+            .max_w_full()
+            .when(ratio.is_normal(), |d| d.aspect_ratio(ratio))
+            .child(zoom_place::noted(move |at, picture| {
+                picture.image(at, image)
+            }))
+            .into_any_element();
+    }
     if picture.sharp.is_none() {
         return img(picture.image.clone())
             .w(ctx.px(picture.width))
@@ -2909,8 +3098,11 @@ fn formula_element(picture: &Picture, zoom: f32) -> AnyElement {
     let picture = picture.clone();
     let (width, height) = (px(picture.width * zoom), px(picture.height * zoom));
     let ratio = picture.width / picture.height;
+    let noted = picture.clone();
     canvas(
-        |_, _, _| (),
+        move |bounds, _, _| {
+            zoom_place::noting_at(bounds, |at, drawing| drawing.formula(at, noted, zoom));
+        },
         move |bounds, (), window, cx| math::paint(&picture, zoom, bounds, window, cx),
     )
     .w(width)

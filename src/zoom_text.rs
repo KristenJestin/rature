@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
+use crate::zoom_picture::Links;
 use crate::{render, zoom_place};
 
 /// The sizes a glyph is drawn at, per pixel. GPUI never lets go of a glyph it drew: a size of its
@@ -68,6 +69,8 @@ pub struct ZoomText {
     line: usize,
     /// Laid out but not seen, until the pointer is over it.
     unseen: bool,
+    /// What the picture of a card knows of its links.
+    links: Links,
     /// GPUI's own, out of any canvas.
     plain: Option<StyledText>,
 }
@@ -83,6 +86,7 @@ impl ZoomText {
             room: None,
             line: 0,
             unseen: false,
+            links: Links::default(),
             plain: None,
         }
     }
@@ -128,6 +132,12 @@ impl ZoomText {
     /// Left out of the picture of a card: what draws it does not show it.
     pub fn unseen(mut self) -> Self {
         self.unseen = true;
+        self
+    }
+
+    /// With its links, for the picture of the card it is in.
+    pub fn linked(mut self, links: Links) -> Self {
+        self.links = links;
         self
     }
 
@@ -528,8 +538,11 @@ impl Element for ZoomText {
         let mut lines = shaper.give(lines);
         // At zoom 1 and not to be drawn: kept by what will.
         zoom_place::noting(|picture| match self.unseen {
-            true => picture.close(),
-            false => picture.text(std::mem::take(&mut lines), bounds.origin, *line_height),
+            true => {}
+            false => {
+                let (lines, links) = (std::mem::take(&mut lines), std::mem::take(&mut self.links));
+                picture.text(lines, bounds.origin, *line_height, links);
+            }
         });
         let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {

@@ -503,7 +503,8 @@ impl BoardChanges {
             };
             let inset = if sketch.is_some() { 0. } else { width(zoom) };
             let at = (place.x + inset, place.y + inset);
-            let stand = stands.stand((true, ix), at, gone.doc.as_ref(), area, false);
+            let content = gone.doc.as_ref().map(canvas_view::Content::text);
+            let stand = stands.stand((true, ix), at, content, area, false);
             let shown = frame.child(canvas_view::card_body(ctx, area, stand, text));
             out.push(shown.children(outline).into_any_element());
         }
