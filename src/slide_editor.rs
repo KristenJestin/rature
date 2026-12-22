@@ -3718,7 +3718,7 @@ mod tests {
                 assert_eq!(slides.file.theme().id, theme);
                 for spot in [Spot::Stage, Spot::List] {
                     let boards = slides.boards.of(spot, 0).expect("boards");
-                    let slide = boards[&0].1.read(cx).slide().expect("a slide");
+                    let slide = boards[&0].1.read(cx).on().expect("a slide");
                     assert_eq!(slide.palette, slides.file.palette(0), "{theme} {spot:?}");
                 }
             });

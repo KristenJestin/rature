@@ -65,7 +65,7 @@ impl Boards {
             if let Some((was, board)) = boards.get(nth)
                 && was == path
             {
-                let slide = board.read(cx).slide();
+                let slide = board.read(cx).on();
                 if slide.is_some_and(|slide| slide.scale != scale) {
                     board.update(cx, |board, _| board.scale_slide(scale));
                 }

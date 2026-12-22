@@ -1781,7 +1781,7 @@ impl CanvasView {
     }
 
     /// How the slide it is embedded in was last drawn.
-    pub fn slide(&self) -> Option<OnSlide> {
+    pub fn on(&self) -> Option<OnSlide> {
         self.slide
     }
 
@@ -7572,7 +7572,7 @@ impl CanvasView {
                 document::code_blocks(blocks, &mut wanted.code);
             }
         }
-        let of = |this: &mut Self| &mut this.drawn;
+        let of: fn(&mut Self) -> &mut Drawn = |this| &mut this.drawn;
         match self.slide {
             Some(slide) => {
                 let font = cx.global::<Config>().font.clone();
