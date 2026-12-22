@@ -485,6 +485,7 @@ impl Render for TableEdit {
                 &p,
                 px(render::TABLE_CELL * zoom),
                 rows,
+                |row| row.into_any_element(),
             ))
             .when(!self.closing, |d| {
                 d.child(div().absolute().top(px(-46.)).right_0().child(enter(

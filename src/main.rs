@@ -49,6 +49,7 @@ mod picker;
 mod reader;
 mod render;
 mod settings;
+mod spoken;
 mod start;
 mod state;
 mod table;

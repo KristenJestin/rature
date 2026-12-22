@@ -584,6 +584,17 @@ impl Reader {
         self.path.as_deref()
     }
 
+    /// The name of the file at `path`, as the bar shows it.
+    fn name(&self, path: &Path) -> String {
+        match self.draft {
+            true => drafts::title(path),
+            false => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Whether the page shown is a draft, a blank note not saved yet.
     pub fn is_draft(&self) -> bool {
         self.draft
@@ -2751,13 +2762,7 @@ impl Reader {
                 .and_then(Path::file_name)
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|_| !draft);
-            let file = match draft {
-                true => drafts::title(path),
-                false => path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            };
+            let file = self.name(path);
             let unsaved = draft.then(|| {
                 div()
                     .flex_none()
@@ -2980,7 +2985,7 @@ impl Reader {
     /// The item `ix` of the page's list, built only while it is in sight: a block of a Markdown
     /// file with the blocks removed before it, the blocks removed from its end, or what else the
     /// file shows.
-    fn item(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         let query = (!self.query.is_empty()).then(|| self.query.clone());
@@ -2994,12 +2999,15 @@ impl Reader {
         // Not the list's own count: it is being laid out, its state borrowed.
         let count = self.items_count();
         let element = {
-            let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
+            let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
+                .telling(window.is_a11y_active() || cfg!(test));
             ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
-        // The page's own margins: above its first item, below its last.
+        // The page's own margins: above its first item, below its last. Its id keeps apart those
+        // of the elements in it, counted from 0 in each item.
         div()
+            .id(("item", ix))
             .w_full()
             .flex()
             .flex_col()
@@ -3119,7 +3127,7 @@ impl Reader {
                     wrap(item.into_any_element())
                 }
             }
-            Content::Code { lang, text } => wrap(render::code(ctx, lang, text).into_any_element()),
+            Content::Code { lang, text } => wrap(render::code_file(ctx, lang, text)),
             // Shown as rows, by `rows_view`, on the board, or in the raw view's editor.
             Content::Data(_) | Content::Table(_) | Content::Canvas(_) | Content::Raw { .. } => {
                 div().into_any_element()
@@ -3305,8 +3313,14 @@ impl Reader {
             (Block::Heading(level, _), Some(Mark::Changed(Some(words)))) => {
                 render::heading(ctx, *level, render::changed_words(ctx, words)).into_any_element()
             }
-            _ => render::block(ctx, block),
+            _ => render::drawn(ctx, block),
         };
+        let change = match mark {
+            Some(Mark::Added) => Some("Added"),
+            Some(Mark::Changed(_)) => Some("Changed"),
+            _ => None,
+        };
+        let inner = render::tell(ctx, block, change, inner);
         let inner = match mark {
             Some(Mark::Added) => render::marked(ctx, t.ok, t.ok_bg, inner),
             Some(Mark::Changed(_)) => render::marked(ctx, t.wait, t.wait_bg, inner),
@@ -3414,6 +3428,12 @@ impl Host for Reader {
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_link(link, window, cx)
+    }
+
+    fn asked(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // As a click does: the page takes the keys, out of what was edited.
+        window.focus(&self.focus, cx);
         self.follow_link(link, window, cx)
     }
 
@@ -3547,6 +3567,9 @@ impl Render for Reader {
             window.request_animation_frame();
         }
         let bar = self.bar(window, cx);
+        // A canvas is no document: its board has nothing to tell yet.
+        let named = self.path.as_deref().filter(|_| board.is_none());
+        let named = named.map(|path| self.name(path));
         div()
             .size_full()
             .flex()
@@ -3556,6 +3579,7 @@ impl Render for Reader {
             .child(
                 div()
                     .id("page")
+                    .when_some(named, |d, name| d.role(Role::Document).aria_label(name))
                     .when(!editing, |d| {
                         d.key_context(match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
@@ -3655,7 +3679,8 @@ impl Render for Reader {
                         ),
                         // The page scrolls its list, or its rows, itself.
                         (None, None) => d.child(page),
-                    }),
+                    })
+                    .test_support(),
             )
     }
 }
