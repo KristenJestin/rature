@@ -1,13 +1,12 @@
 //! A card's text as the board lays it out at any zoom, free of GPUI. Every text of the board
-//! (a card's Markdown, its summary, a group's label, an edge's label) is sized from the board's
-//! text size times the zoom, neither rounded nor fixed on screen, and drawn by
-//! [`crate::zoom_text`], which follows the zoom exactly: what fits a card at zoom 1 fits it at
-//! every zoom. Below [`LEGIBLE`], a card's text is drawn as soft lines where its lines would
-//! be ([`soft_lines`]), and labels are not drawn.
+//! (a card's Markdown, a group's label, an edge's label) is sized from the board's text size
+//! times the zoom, neither rounded nor fixed on screen, and drawn by [`crate::zoom_text`], which
+//! follows the zoom exactly: what fits a card at zoom 1 fits it at every zoom. It is drawn at
+//! every zoom, too small to be read or not: seen from afar, no text goes.
 //!
-//! A card's summary, what it shows where its whole Markdown is not drawn, is its first block as
-//! the parser read it ([`summary`]): its text without the Markdown's marks, never a line of its
-//! source stripped by hand.
+//! A card's summary, what it is named by, is its first block as the parser read it
+//! ([`summary`]): its text without the Markdown's marks, never a line of its source stripped by
+//! hand.
 //!
 //! An edge's label breaks its lines in the canvas's pixels, once for every zoom, and is never
 //! half hidden by the cards its edge joins ([`edge_label`]): wrapped to the room between them, or
@@ -20,15 +19,6 @@ use crate::canvas_edges::{Point, Rect};
 use crate::canvas_view::Area;
 use crate::document::{self, Block, Document};
 
-/// The smallest text, on screen, drawn as words: below it, a card's text is soft lines and a
-/// label is not drawn.
-pub const LEGIBLE: f32 = 6.;
-/// The room a card leaves around its text, in the canvas's pixels: the `px_5` and `py_4` of its
-/// body, in rems of 16 px at zoom 1.
-pub const PAD_X: f32 = 20.;
-pub const PAD_Y: f32 = 16.;
-/// A line of a card's text, against the text size: the page's ([`crate::render::LINE`]).
-pub const LINE: f32 = crate::render::LINE;
 /// A label's line, against its text size: a group's, an edge's.
 pub const LABEL_LINE: f32 = 1.4;
 /// An edge's label's widest, its box's padding included, and the height of the room it is centred
@@ -38,20 +28,11 @@ pub const LABEL_HEIGHT: f32 = 200.;
 /// The room its box leaves on each side of its text, in the canvas's pixels.
 pub const LABEL_PAD_X: f32 = 6.;
 pub const LABEL_PAD_Y: f32 = 2.;
-/// A character, on average, against the text size: generous, so that soft lines stand for at
-/// least as many lines as the words would take.
-const CHAR: f32 = 0.6;
 
 /// The text size on screen for the board's text size `font` seen at `zoom`: never rounded, or
 /// the text would keep its size while its card grows, then jump to the next.
 pub fn size(font: f32, zoom: f32) -> f32 {
     font * zoom
-}
-
-/// Whether text of the board's size `font`, seen at `zoom`, is drawn as words.
-pub fn legible(font: f32, zoom: f32) -> bool {
-    // A zoom made of steps lands a hair under a round value.
-    size(font, zoom) + 1e-3 >= LEGIBLE
 }
 
 /// Where a card `width` by `height` in the canvas's pixels lays its text out, on screen: the
@@ -69,26 +50,17 @@ pub fn body(width: f32, height: f32, zoom: f32) -> Body {
     }
 }
 
-/// What a card shows of its text where its whole Markdown is not drawn: its first block that
-/// says something, as one line of plain text, bounded as a caption is
-/// ([`canvas_caption::shown`]); and that block's heading level, when it is a heading, which it is
-/// drawn at.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Summary {
-    pub text: String,
-    pub level: Option<u8>,
-}
-
 /// The summary of a text card's Markdown `doc`: its first block that has text to show, read by
-/// the parser; empty when none has.
-pub fn summary(doc: &Document) -> Summary {
+/// the parser, as one line of plain text, bounded as a caption is ([`canvas_caption::shown`]);
+/// empty when none has.
+pub fn summary(doc: &Document) -> String {
     doc.blocks.iter().find_map(of_block).unwrap_or_default()
 }
 
 /// A block's summary: a heading's or a paragraph's text, a list's, a quote's or a note's first
 /// block's, a code block's first line, a table's first row, an image's description, an embed's
 /// name, a `<details>` section's summary. A diagram, a formula, a rule or a front matter has none: the card's next block says it.
-fn of_block(block: &Block) -> Option<Summary> {
+fn of_block(block: &Block) -> Option<String> {
     let text = match block {
         Block::Heading(_, inlines) | Block::Paragraph(inlines) => document::plain_inlines(inlines),
         Block::List { items, .. } => {
@@ -121,72 +93,7 @@ fn of_block(block: &Block) -> Option<Summary> {
         | Block::FrontMatter(_)
         | Block::Rule => return None,
     };
-    let level = match block {
-        Block::Heading(level, _) => Some(*level),
-        _ => None,
-    };
-    canvas_caption::shown(&text).map(|text| Summary { text, level })
-}
-
-/// How many characters of text `scale` times the board's size `font` a line of a card `width`
-/// wide holds, on average, in the canvas's pixels: the same at every zoom.
-pub fn per_line(width: f32, font: f32, scale: f32) -> usize {
-    let room = (width - 2. * PAD_X) / (CHAR * font * scale);
-    if room.is_finite() && room > 0. {
-        room.floor() as usize
-    } else {
-        0
-    }
-}
-
-/// How many lines of text `scale` times the board's size `font` a card `height` high holds, in
-/// the canvas's pixels: the same at every zoom.
-pub fn rows(height: f32, font: f32, scale: f32) -> usize {
-    let room = (height - 2. * PAD_Y) / (LINE * font * scale);
-    if room.is_finite() && room > 0. {
-        room.floor() as usize
-    } else {
-        0
-    }
-}
-
-/// The soft lines `text` is drawn as below [`LEGIBLE`]: each line's length, as a share of the
-/// line's width, its words wrapped `per_line` characters a line, `rows` lines at most. Worked out
-/// in characters, never on screen: the same lines at every zoom, none wider than its card.
-pub fn soft_lines(text: &str, per_line: usize, rows: usize) -> Vec<f32> {
-    let mut lines = Vec::new();
-    if per_line == 0 || rows == 0 {
-        return Vec::new();
-    }
-    let mut line = 0;
-    for word in text.split_whitespace() {
-        if lines.len() >= rows {
-            break;
-        }
-        let mut len = word.chars().count();
-        if line > 0 && line + 1 + len > per_line {
-            lines.push(line);
-            line = 0;
-        }
-        if line > 0 {
-            line += 1;
-        }
-        // A word longer than a line goes on over the next ones.
-        while line + len > per_line {
-            lines.push(per_line - line);
-            len -= per_line - line;
-            line = 0;
-        }
-        line += len;
-    }
-    if line > 0 {
-        lines.push(line);
-    }
-    lines.truncate(rows);
-    lines
-        .into_iter()
-        .map(|len| len as f32 / per_line as f32)
-        .collect()
+    canvas_caption::shown(&text)
 }
 
 /// How many lines down inside its group a label is given a place, at most: a file nesting a
@@ -472,34 +379,21 @@ mod tests {
     #[test]
     fn a_summary_is_the_first_block_as_it_reads_without_its_marks() {
         let doc = parsed("**Line** with `code` and [a link](x.md)");
-        assert_eq!(summary(&doc).text, "Line with code and a link");
-        assert_eq!(summary(&doc).level, None);
+        assert_eq!(summary(&doc), "Line with code and a link");
         let doc = parsed("## _Plan_ for **May**\n\nMore.");
-        assert_eq!(
-            summary(&doc),
-            Summary {
-                text: "Plan for May".into(),
-                level: Some(2),
-            }
-        );
+        assert_eq!(summary(&doc), "Plan for May");
         // The first block, not the first heading further down.
-        assert_eq!(summary(&parsed("Intro line\n\n## Plan")).text, "Intro line");
-        assert_eq!(
-            summary(&parsed("- **first** item\n- second")).text,
-            "first item"
-        );
-        assert_eq!(summary(&parsed("> quoted *words*")).text, "quoted words");
-        assert_eq!(
-            summary(&parsed("***\n\nAfter the rule")).text,
-            "After the rule"
-        );
-        assert_eq!(summary(&parsed("")), Summary::default());
+        assert_eq!(summary(&parsed("Intro line\n\n## Plan")), "Intro line");
+        assert_eq!(summary(&parsed("- **first** item\n- second")), "first item");
+        assert_eq!(summary(&parsed("> quoted *words*")), "quoted words");
+        assert_eq!(summary(&parsed("***\n\nAfter the rule")), "After the rule");
+        assert_eq!(summary(&parsed("")), "");
     }
 
     #[test]
     fn a_long_first_block_is_summed_up_in_a_bounded_line() {
         let long = "word ".repeat(10_000);
-        let text = summary(&parsed(&long)).text;
+        let text = summary(&parsed(&long));
         assert!(text.chars().count() <= canvas_caption::MOST + 1);
         assert!(text.ends_with('…'));
         assert!(!text.contains('\n'));
@@ -515,18 +409,12 @@ mod tests {
                 zoom *= 1.05;
             }
         }
-        // A zoom made of steps a hair under the first legible one is legible.
-        assert!(legible(16., 0.374_999));
-        assert!(!legible(16., 0.37));
     }
 
     #[test]
-    fn a_cards_lines_break_alike_at_every_zoom_within_its_width() {
+    fn a_cards_box_is_against_its_text_as_at_zoom_1_at_every_zoom() {
         let (width, height, font) = (260., 140., 16.);
-        let text = "A card of a few words that wrap over more than one line of the card";
-        let lines = soft_lines(text, per_line(width, font, 1.), rows(height, font, 1.));
-        assert!(lines.len() > 1);
-        for zoom in [0.25, 0.5, 1., 2.] {
+        for zoom in [0.1, 0.25, 0.5, 1., 2.] {
             let laid = body(width, height, zoom);
             let text_size = size(font, zoom);
             // Laid out as at zoom 1, scaled: the box against the text as at zoom 1.
@@ -535,24 +423,7 @@ mod tests {
             // Never past the card on screen.
             assert!(laid.width <= width * zoom + 1e-3);
             assert!(laid.height <= height * zoom + 1e-3);
-            // Its soft lines are worked out in the canvas's pixels: the same.
-            let soft = soft_lines(text, per_line(width, font, 1.), rows(height, font, 1.));
-            assert_eq!(soft, lines);
-            assert!(soft.iter().all(|&share| share > 0. && share <= 1.));
         }
-    }
-
-    #[test]
-    fn soft_lines_wrap_words_and_stop_at_the_cards_foot() {
-        assert_eq!(soft_lines("aaa bbb cc", 7, 9), [1., 2. / 7.]);
-        // A word longer than a line goes on over the next.
-        assert_eq!(soft_lines("abcdefghij", 4, 9), [1., 1., 0.5]);
-        assert_eq!(soft_lines("a b c d e f", 1, 3), [1., 1., 1.]);
-        assert!(soft_lines("words", 0, 3).is_empty());
-        assert!(soft_lines("words", 5, 0).is_empty());
-        // A card too small for a line holds none.
-        assert_eq!(per_line(30., 16., 1.), 0);
-        assert_eq!(rows(20., 16., 1.), 0);
     }
 
     #[test]

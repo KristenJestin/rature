@@ -97,11 +97,10 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   preview, follows that link (or opens the image) instead.
 - The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
   zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
-  does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
-  box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
-  board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
-  100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
-  hidden. A nested group's label never lies over its parent's. An edge's label its two cards
+  does one anywhere with `Space` held. Only the cards in sight are built. Every text
+  of the board, a card's, a group's label, an edge's label, a caption, follows the zoom: what
+  fits a card at 100 % fits it at every zoom, and it is drawn whole at every zoom, even too small
+  to read. Below 50 %, images are tinted boxes. A nested group's label never lies over its parent's. An edge's label its two cards
   would hide is wrapped to the gap between them, or drawn whole above them when the gap is
   narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
@@ -158,7 +157,7 @@ Images:
   red and why, and opens nothing; the group says why at its foot. A link to a file inside is
   followed. In a canvas opened with neither, a card may show any file.
 - An image card may have a caption: one line under the image, small, centred, in the card's
-  colour, cut by "…" at the card's width, shown close up. `Enter` on the image card, or a double
+  colour, cut by "…" at the card's width, at every zoom. `Enter` on the image card, or a double
   click on its caption, types it (a click on it selects the card); `Enter` or `Esc` ends it, and
   a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
   keeps and does not show. Only a file card that shows an image takes one: its file named as a

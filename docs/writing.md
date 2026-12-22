@@ -473,9 +473,9 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
   root), never by a name; only an image is embedded in it, a note or a canvas showing as its
   `![[name]]`. Its text is laid out at the board's scale, on the board as in a page that embeds
   the canvas: what fits the card at 100 % fits it at every zoom, so size a card for its text at
-  100 %. From afar, the card shows its first block as it reads, without its Markdown's marks:
-  begin a card with a short heading or line that says what it holds. Too small to read, its
-  text is drawn as soft lines.
+  100 %. It is drawn whole at every zoom, smaller as the board is seen from further: begin a
+  card with a short heading, larger than its text, that says what it holds. Below 50 %, its
+  images are tinted boxes.
 - `file`: `file`, a path from the vault's root (the nearest folder up the canvas's path holding
   a `.obsidian`), else from the canvas's folder; a file not found there is looked for from the
   canvas's folder. A Markdown file shows its blocks, cut to the heading `subpath` names

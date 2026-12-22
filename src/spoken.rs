@@ -353,6 +353,7 @@ mod tests {
             path: "/home/ada/box.svg".into(),
             written: "box.svg".into(),
             draw,
+            size: None,
         };
         let bytes = Image::from_bytes(ImageFormat::Svg, Vec::new());
         let drawn = file(Draw::Image(Arc::new(bytes)));

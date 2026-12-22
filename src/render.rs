@@ -104,6 +104,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
+    /// Whether images are drawn as tinted boxes of their size: a canvas's, seen from afar.
+    pub boxes: bool,
     /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
@@ -135,6 +137,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             link: crate::kit::link(theme),
             boards: None,
             animations: None,
+            boxes: false,
             set: Cell::new(None),
             room: Cell::new(None),
             ids: Cell::new(0),
@@ -207,6 +210,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
         Self {
             zoom: 1.,
             boards: self.boards,
+            boxes: self.boxes,
             set: self.set.clone(),
             room: self.room.clone(),
             ..Self::new(self.theme, self.config, 1., self.drawn, self.query, self.cx)
@@ -546,7 +550,7 @@ pub fn line_height(rems_at_1: f32, font_size: f32, zoom: f32) -> Pixels {
 }
 
 /// A heading's size, against the text's.
-pub(crate) fn heading_scale(level: u8) -> f32 {
+fn heading_scale(level: u8) -> f32 {
     match level {
         1 => 1.85,
         2 => 1.5,
@@ -1630,6 +1634,16 @@ fn image<H: Host>(
 /// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
 /// or an animation's frames decoded from them, never its path ([`Draw`]).
 fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
+    if let Some((width, height)) = file.size.filter(|_| ctx.boxes) {
+        let ratio = width / height;
+        return Ok(div()
+            .w(ctx.px(width))
+            .h(ctx.px(height))
+            .max_w_full()
+            .when(ratio.is_normal(), |shown| shown.aspect_ratio(ratio))
+            .bg(canvas_view::image_tint(ctx.theme))
+            .into_any_element());
+    }
     match &file.draw {
         Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
         // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one

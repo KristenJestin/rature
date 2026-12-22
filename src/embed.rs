@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
-use crate::document::{self, Document, Draw, ImageFile};
+use crate::document::{self, Document, ImageFile};
 use crate::{canvas_files, formats, fsio};
 
 /// The most notes and canvases a page embeds, at every depth: past them, an embed says so. Its
@@ -112,7 +112,7 @@ pub struct Shared {
     pub watched: RefCell<Vec<PathBuf>>,
     /// The images read for the page's embeds and its own, by device and inode, and the room
     /// left: see [`document::Links`].
-    pub images: RefCell<HashMap<(u64, u64), Draw>>,
+    pub images: RefCell<HashMap<(u64, u64), ImageFile>>,
     pub room: Cell<u64>,
     /// The keys of the `<details>` sections of the page and of the notes it embeds.
     pub(crate) sections: RefCell<document::Slugs>,

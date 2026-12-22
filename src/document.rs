@@ -93,6 +93,8 @@ pub struct ImageFile {
     /// others, who are not told of the folders it is in.
     pub written: String,
     pub draw: Draw,
+    /// How wide and high it is drawn at zoom 1, with room for it: none when it is not drawn.
+    pub size: Option<(f32, f32)>,
 }
 
 /// How an image's file is drawn, decided from its content when the document was read. GPUI is
@@ -118,15 +120,21 @@ impl ImageFile {
     /// Never reads a pipe or a device; reads a file whole, and parses an SVG: call it off the main
     /// thread.
     pub fn check(path: PathBuf, written: &str) -> Self {
-        let draw = match canvas_files::checked(&path) {
-            Ok((_, _, Some(frames))) => Draw::Frames(frames),
-            Ok((image, _, None)) => Draw::Image(Arc::new(image)),
-            Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
+        let (draw, size) = match canvas_files::checked(&path) {
+            Ok((image, picture, frames)) => {
+                let draw = frames.map_or_else(|| Draw::Image(Arc::new(image)), Draw::Frames);
+                (draw, Some((picture.width, picture.height)))
+            }
+            Err(error) => {
+                let why = format!("It cannot be drawn: {error}.");
+                (Draw::Refused(why), None)
+            }
         };
         Self {
             path,
             written: written.to_string(),
             draw,
+            size,
         }
     }
 
@@ -136,6 +144,7 @@ impl ImageFile {
             path,
             written: written.to_string(),
             draw: Draw::Refused(why),
+            size: None,
         }
     }
 
@@ -1351,12 +1360,12 @@ impl Links {
         }
         let key = meta.map(|meta| (meta.dev(), meta.ino()));
         if let Some(key) = key
-            && let Some(draw) = self.shared.images.borrow().get(&key)
+            && let Some(known) = self.shared.images.borrow().get(&key)
         {
             return ImageFile {
                 path: file,
                 written: written.to_string(),
-                draw: draw.clone(),
+                ..known.clone()
             };
         }
         let mut checked = ImageFile::check(file, written);
@@ -1374,15 +1383,14 @@ impl Links {
                     checked.draw = Draw::Refused(format!(
                         "It is not drawn: the images of this document take more than {} MiB.",
                         IMAGES_MOST / (1024 * 1024)
-                    ))
+                    ));
+                    checked.size = None;
                 }
             }
         }
         if let Some(key) = key {
-            self.shared
-                .images
-                .borrow_mut()
-                .insert(key, checked.draw.clone());
+            let images = &self.shared.images;
+            images.borrow_mut().insert(key, checked.clone());
         }
         checked
     }
@@ -2429,6 +2437,7 @@ mod tests {
             path: folder.join("a.png"),
             written: "a.png".into(),
             draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
+            size: Some((2., 1.)),
         };
         let b = ImageFile::missing(folder.join("b.png"), "b.png");
         assert_eq!(
