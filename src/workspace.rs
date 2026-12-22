@@ -91,6 +91,9 @@ fn settings_key() -> KeyBinding {
     KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
 }
 
+/// The window's title with nothing open, and what ends it otherwise.
+pub const APP_NAME: &str = "Rature";
+
 pub struct Workspace {
     reader: Entity<Reader>,
     tree: Option<Entity<Tree>>,
@@ -120,6 +123,8 @@ pub struct Workspace {
     toasts: Entity<ToastStack>,
     /// The "Open" menu, one for the window, which the tree's header or the reader's bar draws.
     open_menu: Entity<OpenMenu>,
+    /// The window's title as last given to it.
+    titled: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +167,14 @@ impl Workspace {
         reader.update(cx, |reader, _| {
             reader.set_open_menu(open_menu.clone().into())
         });
+        // The title follows what is shown, whoever opened it: the reader moves to another file by
+        // itself too (a link, its history, "save as"), the workspace to a folder or the start page.
+        let read = cx.observe_in(&reader, window, |this, _, window, cx| {
+            this.retitle(window, cx);
+        });
+        let shown = cx.observe_in(&cx.entity(), window, |this, _, window, cx| {
+            this.retitle(window, cx);
+        });
         // The tree's side, from the settings or the file edited by hand.
         let configured = cx.observe_global::<Config>(|this, cx| {
             this.tree_changed(cx);
@@ -184,7 +197,30 @@ impl Workspace {
             launching: None,
             toasts: cx.new(ToastStack::new),
             open_menu,
-            _subscriptions: vec![subscription, picked, configured],
+            titled: String::new(),
+            _subscriptions: vec![subscription, picked, read, shown, configured],
+        }
+    }
+
+    /// The window's title: the file shown, else the folder, then the application; the application
+    /// alone on the start page and with nothing open. The settings, over the rest, do not change it.
+    fn title(&self, cx: &App) -> String {
+        let reader = self.reader.read(cx);
+        let name = match (&self.start, reader.path(), &self.tree) {
+            (Some(_), _, _) | (None, None, None) => return APP_NAME.into(),
+            (None, Some(draft), _) if reader.is_draft() => drafts::title(draft),
+            (None, Some(file), _) => shown_name(file),
+            (None, None, Some(tree)) => shown_name(tree.read(cx).root()),
+        };
+        format!("{name} — {APP_NAME}")
+    }
+
+    /// Gives the window its title, when it is another one: the reader notifies far more often.
+    fn retitle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.title(cx);
+        if title != self.titled {
+            window.set_window_title(&title);
+            self.titled = title;
         }
     }
 
@@ -1208,8 +1244,8 @@ mod tests {
     use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
     use crate::canvas_view::CanvasView;
     use crate::config::{Config, Side};
-    use crate::reader::settings_button;
-    use crate::state::State;
+    use crate::reader::{Jump, settings_button};
+    use crate::state::{Opening, State};
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{App, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
@@ -1253,6 +1289,8 @@ mod tests {
             cx.set_reduce_motion(true);
             cx.set_global(Config::default());
             cx.set_global(State::default());
+            // A rename or a deletion is told to the other windows.
+            crate::windows::init(cx);
             bind_keys(cx);
         });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
@@ -1281,6 +1319,104 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             workspace.reader.read(cx).path().map(Path::to_path_buf)
         })
+    }
+
+    /// Opens `path` as the command line does, the start page for none, and gives the title then.
+    fn title_of(
+        path: Option<PathBuf>,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(path, window, cx));
+        });
+        cx.run_until_parked();
+        cx.window_title().expect("a title")
+    }
+
+    #[gpui_kit::test]
+    fn the_window_is_named_after_what_is_open(cx: &mut TestAppContext) {
+        let root = notes("title-open");
+        let folder = root.file_name().unwrap().to_str().unwrap().to_owned();
+        let (workspace, cx) = window(&root.join("docs/plan.md"), cx);
+        assert_eq!(cx.window_title().unwrap(), "plan.md — Rature");
+        let tasks = Some(root.join("docs/tasks.md"));
+        assert_eq!(title_of(tasks, &workspace, cx), "tasks.md — Rature");
+        // A folder with no page to show first, then one that opens on its README.
+        let docs = Some(root.join("docs"));
+        assert_eq!(title_of(docs, &workspace, cx), "docs — Rature");
+        let whole = Some(root.clone());
+        assert_eq!(title_of(whole, &workspace, cx), "README.md — Rature");
+        // Its page deleted, the folder is what is left.
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.deleted(&root.join("README.md"), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.window_title(), Some(format!("{folder} — Rature")));
+        // The start page, shown over the folder still open.
+        assert_eq!(title_of(None, &workspace, cx), "Rature");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_window_follows_a_file_the_reader_goes_to_by_itself(cx: &mut TestAppContext) {
+        let root = notes("title-reader");
+        let (workspace, cx) = window(&root, cx);
+        // As "save as" and a link do: the workspace is not asked.
+        cx.update(|window, cx| {
+            let reader = workspace.read(cx).reader.clone();
+            let plan = root.join("docs/plan.md");
+            reader.update(cx, |reader, cx| {
+                reader.open(plan, Jump::Top, Opening::Inside, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.window_title().unwrap(), "plan.md — Rature");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_names_the_window_as_the_page_names_it(cx: &mut TestAppContext) {
+        let root = notes("title-draft");
+        let (workspace, cx) = window(&root, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.new_note(window, cx));
+        });
+        cx.run_until_parked();
+        let draft = shown(&workspace, cx).expect("the draft");
+        // "Untitled", or the next number free: without its `.md`.
+        let name = crate::drafts::title(&draft);
+        assert!(name.starts_with("Untitled"), "{name}");
+        assert_eq!(cx.window_title(), Some(format!("{name} — Rature")));
+        assert_eq!(title_of(None, &workspace, cx), "Rature");
+        let _ = std::fs::remove_file(draft);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_window_follows_a_file_renamed_in_the_tree(cx: &mut TestAppContext) {
+        let root = notes("title-rename");
+        let (workspace, cx) = window(&root, cx);
+        let rename = |from: &str, name: &str, cx: &mut VisualTestContext| {
+            let event = TreeEvent::Rename {
+                from: root.join(from),
+                name: name.into(),
+            };
+            cx.update(|_, cx| {
+                let tree = workspace.read(cx).tree.clone().unwrap();
+                tree.update(cx, |_, cx| cx.emit(event));
+            });
+            cx.run_until_parked();
+            cx.window_title().unwrap()
+        };
+        assert_eq!(rename("README.md", "about.md", cx), "about.md — Rature");
+        assert!(root.join("about.md").is_file());
+        // Another file renamed: not the one shown.
+        assert_eq!(rename("docs/plan.md", "aims.md", cx), "about.md — Rature");
+        assert!(root.join("docs/aims.md").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui_kit::test]

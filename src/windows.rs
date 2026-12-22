@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use crate::instance::Ask;
 use crate::state::{self, State};
-use crate::workspace::Workspace;
+use crate::workspace::{APP_NAME, Workspace};
 
 /// Where a path asked for goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +181,11 @@ pub fn open(
     let bounds = Bounds::centered(None, size(px(1180.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // Its name until something is open: the workspace gives it the others.
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            ..Default::default()
+        }),
         app_id: Some("rature".into()),
         ..Default::default()
     };

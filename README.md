@@ -373,7 +373,8 @@ shows it already, which is then asked to come to the front (on Wayland the compo
 and may only mark it as asking for attention). `rature` alone, `rature --new` and `Ctrl-Shift-n`
 open a new window too, on the start page or a blank note. Each window has its own file, tree,
 history and canvas camera; closing the last one ends Rature. The windows are not opened again at
-the next launch.
+the next launch. A window's title is the name of the file it shows, or of the folder when no file
+is, then ` — Rature`; `Rature` alone on the start page.
 
 Started without a file (from the launcher, say), Rature opens the draft written last if one is
 kept, else lists the drafts and the recent files and folders, with a new note and buttons to the

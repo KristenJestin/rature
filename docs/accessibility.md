@@ -13,8 +13,8 @@ GPUI stack (see "What this says of Flottille").
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
-   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 gave some
-   of them one ("What has a role").
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 and #173
+   gave some of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -98,8 +98,9 @@ GPUI adds an element to the tree when it has an id **and** a role
   one, but Rature does not use it.
 - The note's text is drawn by `StyledText`, which makes no node.
 
-The frame has no name because Rature gives its window no title. It has no size either
-(`-1x-1`): GPUI sets no bounds on the root node. That did not stop `agent-desktop` from listing
+The frame had no name because Rature gave its window no title. Since #171 it has one: the file's
+name, or the folder's when no file is shown, then ` — Rature`; `Rature` alone on the start page.
+It has no size either (`-1x-1`): GPUI sets no bounds on the root node. That did not stop `agent-desktop` from listing
 it. It is `gpui-fast`'s to fix.
 
 ## 4. What the views would have to expose
@@ -129,6 +130,9 @@ Traps:
   `.aria_numeric_value()`. A text is given by focusing the field, then typing.
 - **A field's `.aria_value()` is not read either**: its `Text` interface is made from `TextRun`
   nodes inside it, given by `.a11y_synthetic_children()`.
+- **AT-SPI is not told a row's level, nor whether it is expanded**, and an element's only action
+  there is `click`: `accesskit_atspi_common` 0.19.1 passes on none of `.aria_level()`,
+  `.aria_expanded()`, `Expand` and `Collapse`. What it does pass on is `.accessibility_id()`.
 - **A focus handle tracked twice breaks `Shift-Tab`**, by the reading of GPUI's tab order: an
   element around the kit's `Input` cannot track the field's handle. So the field that has the keys
   is not said to be focused.
@@ -138,7 +142,7 @@ screen, and for acting on it.
 
 ## What has a role
 
-Since #172, read on a private bus from an alpha of its pull request:
+Since #172, and #173 for the tree, read on a private bus from an alpha of each pull request:
 
 | Element | Said | Can be done |
 |---|---|---|
@@ -146,6 +150,13 @@ Since #172, read on a private bus from an alpha of its pull request:
 | any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
 | the finder's field, the search in the file, a name typed in the tree, the search in a list of fonts | `entry`: its name and its text | focus |
 | the finder's rows | `list item`: the file, its folder, the one selected | click |
+| the folder's tree | `tree`: the folder's name | focus, not tried |
+| its rows, those out of sight too | `tree item`: the name; its path from the folder as its accessible id; `selected`, the file being read; `focused`, the row the keys are on; described when it changed since it was last read | click: opens the file, or opens or closes the folder |
+
+The tree's rows are all children of the `tree`, whatever their folder. AT-SPI says neither their
+level nor whether a folder is open (see the traps above): the accessible id gives the first
+(`docs/plan.md`), and a folder's rows are there only while it is open. The menu of a right click in
+the tree (`Menu`, `MenuItem`) has roles too, tested without a bus.
 
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
