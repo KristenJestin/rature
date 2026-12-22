@@ -1775,6 +1775,67 @@ mod tests {
         assert!(root.join("board.canvas").is_file());
     }
 
+    /// Whether the tree marks `file` as changed since it was last read.
+    fn dotted(workspace: &Entity<Workspace>, file: &Path, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).is_changed(file)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_only_opened_has_no_dot_and_is_not_written(cx: &mut TestAppContext) {
+        let root = notes("dot-opened");
+        // `BOARD` is not laid out as Rature writes a canvas.
+        let (workspace, cx) = canvas(&root, cx);
+        let file = root.join("board.canvas");
+        assert!(!dotted(&workspace, &file, cx), "opened");
+        assert_eq!(holds(&workspace, cx), PAGE);
+        cx.simulate_keystrokes("m");
+        draw(cx);
+        assert!(!dotted(&workspace, &file, cx), "marked read");
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            let open = TreeEvent::Open(root.join("README.md"));
+            tree.update(cx, |_, cx| cx.emit(open));
+        });
+        draw(cx);
+        assert_eq!(shown(&workspace, cx), Some(root.join("README.md")));
+        assert!(!dotted(&workspace, &file, cx), "left");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BOARD);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_with_a_card_changed_has_the_dot_until_it_is_marked_read(cx: &mut TestAppContext) {
+        let root = notes("dot-changed");
+        let (workspace, cx) = canvas(&root, cx);
+        let file = root.join("board.canvas");
+        // Change marks on: without them, what is shown is read at once.
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                changes: true,
+                ..Config::default()
+            });
+        });
+        draw(cx);
+        let edited = BOARD.replace(r#""text":"B""#, r#""text":"C""#);
+        assert_ne!(edited, BOARD);
+        std::fs::write(&file, &edited).unwrap();
+        cx.update(|_, cx| {
+            let reader = workspace.read(cx).reader.clone();
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            reader.update(cx, |reader, cx| reader.reload(cx));
+            tree.update(cx, |tree, cx| tree.recheck(file.clone(), cx));
+        });
+        draw(cx);
+        assert!(dotted(&workspace, &file, cx), "a card changed");
+        cx.simulate_keystrokes("m");
+        draw(cx);
+        assert!(!dotted(&workspace, &file, cx), "marked read");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui_kit::test]
     fn a_file_dropped_from_the_tree_leaves_the_keys_to_the_board(cx: &mut TestAppContext) {
         let root = notes("drop-tree");
