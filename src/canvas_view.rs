@@ -13719,21 +13719,34 @@ pub(crate) mod zoom_tests {
         let mut fresh = opened(&text);
         let (unmarked, pictures) = from_afar(&mut board);
         assert_eq!(pictures, 1);
-        let was = super::Canvas::read(&one_card(&KEPT.replace("closed", "open"), 400, ""));
         let file = CanvasFile::read(&text, "#000000", None).expect("a canvas");
-        let changes = Arc::new(super::BoardChanges::new(&was, &file, "#000000", None));
+        let since = |was: &str| {
+            let was = super::Canvas::read(&one_card(&KEPT.replace("closed", was), 400, ""));
+            Arc::new(super::BoardChanges::new(&was, &file, "#000000", None))
+        };
         let mark = |board: &mut Board, changes: Option<Arc<super::BoardChanges>>| {
             (board.handle)
                 .update(&mut board.cx, |view, _, cx| view.set_changes(changes, cx))
                 .expect("the board");
         };
-        mark(&mut board, Some(changes.clone()));
-        mark(&mut fresh, Some(changes));
-        // Its words marked, it is laid out at every frame.
-        let marked = from_afar(&mut board);
-        assert_eq!(marked, from_afar(&mut fresh));
-        assert_eq!(marked.1, 0);
-        assert_ne!(marked.0, unmarked);
+        let mut before = unmarked.clone();
+        for was in [
+            "open",
+            "open until the lamps of the north quay are lit again",
+        ] {
+            let changes = since(was);
+            mark(&mut board, Some(changes.clone()));
+            mark(&mut fresh, Some(changes));
+            // The very first frame: a text at the place of another is put right at the next one.
+            let first = board.frame().card;
+            // Its words marked, it is laid out at every frame.
+            let marked = from_afar(&mut board);
+            assert_eq!(marked, from_afar(&mut fresh), "{was}");
+            assert_eq!(marked.1, 0, "{was}");
+            assert_eq!(first, marked.0, "{was}");
+            assert_ne!(first, before, "{was}");
+            before = first;
+        }
         mark(&mut board, None);
         assert_eq!(from_afar(&mut board), (unmarked, 1));
     }
