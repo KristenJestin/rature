@@ -23,6 +23,8 @@
 
   function ready() {
     const icon = document.getElementById("icon");
+    // Where gpui-servo writes an icon's paint (page.js).
+    const paint = (name) => icon.getAttributeNS("http://www.w3.org/XML/1998/namespace", name);
     say(
       "ready",
       "origin=" + location.origin,
@@ -32,7 +34,7 @@
       "local=" + localStorage.getItem("tide"),
       "session=" + sessionStorage.getItem("moon"),
       "scroll=" + Math.round(scrollY),
-      "icon=" + [icon.getAttribute("fill"), icon.getAttribute("stroke")].join("|").replace(/ /g, ""),
+      "icon=" + [paint("fill"), paint("stroke")].join("|").replace(/ /g, ""),
     );
   }
 

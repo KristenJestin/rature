@@ -208,6 +208,31 @@ build, and the newer run publishes the tip.
   skipped there when the same commit's push run on `dev` (or on `stable/X.Y`, for its tag)
   succeeded.
 
+### The caches
+
+Servo is most of a cold build, and costs little once cached. Measured on `next/0.3`, compilation
+and the tests' run only, before `verify` was built without debug info:
+
+| | `verify` | `build` |
+|---|---|---|
+| cold | about 14 min | about 20 min |
+| warm | 1 min 40 s to 3 min 45 s | 1 min 30 s to 2 min |
+
+The same build takes up to 1.5 times longer from one run to another, and the wait for a free
+runner comes on top.
+
+- **What keeps a build warm is the cache's survival.** GitHub keeps 10 GB of caches for the whole
+  repository and evicts the least recently read past them. Each line (`dev`, `stable/*`, `next/*`)
+  has two, `verify`'s and `build`'s, that no other line reads but `dev`'s, the default branch's.
+  A line whose caches are gone compiles Servo again on every pull request until its next push.
+- **`verify` is built without debug info** (`CARGO_PROFILE_DEV_DEBUG: 0`), which makes its cache
+  less than half as large, and quicker to restore. The binaries published are built by `build`,
+  which this does not touch.
+- **A change of `Cargo.lock` does not build Servo again**: `rust-cache` starts from the line's
+  last cache and compiles what changed, and what depends on it. A new Rust version, or a new
+  `prefix-key`, starts from nothing.
+- To see them: `gh cache list --limit 100`.
+
 ### What CI publishes
 
 On a push to `dev`, `stable/*` or `next/*`, on `main` or a line's release tag when the `release`

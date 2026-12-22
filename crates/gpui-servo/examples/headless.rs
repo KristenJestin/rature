@@ -3,7 +3,8 @@
 //! sandbox's refusals. Each result is a line: `MEASURE …`, `CHECK <what>: ok` or `FAIL <what>: …`.
 //!
 //! usage: headless <page.html> [frame.png]
-//! The page is `tests/fixtures/html/greenhouse/index.html`: the checks name its elements. It exits
+//! The page is `tests/fixtures/html/greenhouse/index.html`: the checks name its elements, and open
+//! `icons/index.html` beside its folder, whose every frame is looked at. It exits
 //! with 1 when the page shows no frame or a check fails, with 3 when Servo does not stop.
 
 use std::path::PathBuf;
@@ -26,6 +27,8 @@ struct Run {
     events: UnboundedReceiver<PageEvent>,
     costs: Vec<(Duration, Duration, Duration)>,
     last: Option<Frame>,
+    /// Every frame, while they are asked for.
+    every: Option<Vec<Frame>>,
     loaded: bool,
     script: Option<String>,
     refused: Vec<String>,
@@ -41,6 +44,7 @@ impl Run {
             events,
             costs: Vec::new(),
             last: None,
+            every: None,
             loaded: false,
             script: None,
             refused: Vec::new(),
@@ -54,7 +58,11 @@ impl Run {
             match event {
                 PageEvent::Frame(frame) => {
                     self.costs.push((frame.paint, frame.read, frame.convert));
-                    self.last = Some(frame);
+                    if let Some(last) = self.last.replace(frame)
+                        && let Some(every) = &mut self.every
+                    {
+                        every.push(last);
+                    }
                     // As the view does once the frame is drawn.
                     self.page.frame_shown();
                 }
@@ -110,10 +118,36 @@ impl Run {
         Some((x.parse().ok()?, y.parse().ok()?))
     }
 
-    fn click(&self, (x, y): (f32, f32)) {
+    /// The frames that come while `act` is done and until `done`, then for half a second more,
+    /// after the one shown when it starts.
+    fn frames(&mut self, act: impl Fn(&Run), done: impl Fn(&Run) -> bool) -> Vec<Frame> {
+        self.every = Some(Vec::new());
+        act(self);
+        self.until(Duration::from_secs(5), done);
+        self.wait(Duration::from_millis(500));
+        let mut every = self.every.take().unwrap_or_default();
+        // Each is kept once the next one comes: the first is the one shown before.
+        if !every.is_empty() {
+            every.remove(0);
+        }
+        if let Some(last) = &self.last {
+            every.push(Frame {
+                bgra: last.bgra.clone(),
+                ..*last
+            });
+        }
+        every
+    }
+
+    fn point(&self, (x, y): (f32, f32)) {
         let point = WebViewPoint::Device(DevicePoint::new(x, y));
         self.page
             .input(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+    }
+
+    fn click(&self, (x, y): (f32, f32)) {
+        self.point((x, y));
+        let point = WebViewPoint::Device(DevicePoint::new(x, y));
         for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
             self.page
                 .input(InputEvent::MouseButton(MouseButtonEvent::new(
@@ -249,10 +283,12 @@ fn main() {
     check("inline SVG icons", !icons.contains("Number(0"), &icons);
     // Their paint is the page's CSS (`svg.i`, a colour on their parent), which Servo's image of
     // an <svg> never sees: the header's leaf is stroked in the accent green, not filled black.
+    // `page.js` writes it in the XML namespace.
     run.wait(Duration::from_millis(500));
     let written = run.eval(
         "(() => { const s = document.querySelector('header svg'); \
-         return ['fill', 'stroke', 'stroke-width'].map(n => s.getAttribute(n)).join('|') })()",
+         return ['fill', 'stroke', 'stroke-width'].map(n => \
+           s.getAttributeNS('http://www.w3.org/XML/1998/namespace', n)).join('|') })()",
     );
     let rect = run.eval(
         "(() => { const r = document.querySelector('header svg').getBoundingClientRect(); \
@@ -488,6 +524,11 @@ fn main() {
     drop(other);
     let _ = std::fs::remove_dir_all(&folder);
 
+    match file.parent().and_then(|folder| folder.parent()) {
+        Some(pages) => look_at_icons(&pages.join("icons/index.html")),
+        None => check("icons", false, "their page was not found"),
+    }
+
     // A resize: the next frame comes at the new size.
     run.page.resize(800, 600, 2.0);
     let resized = run.until(Duration::from_secs(10), |run| {
@@ -508,6 +549,136 @@ fn main() {
     // The page closed first, as a view going away does; Servo then stopped before the exit.
     drop(run);
     leave(i32::from(FAILED.load(Ordering::Relaxed)));
+}
+
+/// The page whose clicks rebuild its icons, and whose cards change their icon's colour under the
+/// pointer, looked at frame by frame: none shows an icon black, or missing.
+fn look_at_icons(file: &std::path::Path) {
+    const REBUILT: [u32; 4] = [20, 100, 360, 40];
+    let (page, events) = Engine::get("rature").open(file, 400, 300, 1.0);
+    let mut run = Run::new(page, events);
+    let green = |run: &Run, rect| run.last.as_ref().map_or(0, |f| Ink::of(f, rect).green);
+    let shown = run.until(Duration::from_secs(20), |run| {
+        run.loaded && green(run, REBUILT) > 0 && green(run, [340, 200, 40, 40]) > 0
+    });
+    run.wait(Duration::from_millis(500));
+    let full = green(&run, REBUILT);
+    check(
+        "icons styled by a class are drawn",
+        shown && full > 0,
+        format!("{full} green pixel(s)"),
+    );
+
+    // The mark at the page's corner changes with each rebuild, in the same change of the DOM.
+    fn mark(frame: &Frame) -> bool {
+        Ink::of(frame, [5, 5, 10, 10]).red > 0
+    }
+    for (button, how) in [
+        ((60., 45.), "innerHTML"),
+        ((150., 45.), "insertAdjacentHTML"),
+    ] {
+        let (mut firsts, mut all) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let before = run.last.as_ref().is_some_and(mark);
+            let frames = run.frames(
+                |run| run.click(button),
+                |run| run.last.as_ref().is_some_and(|f| mark(f) != before),
+            );
+            let after: Vec<Ink> = frames
+                .iter()
+                .skip_while(|frame| mark(frame) == before)
+                .map(|frame| Ink::of(frame, REBUILT))
+                .collect();
+            firsts.extend(after.first().copied());
+            all.extend(after);
+        }
+        let good = |ink: &&Ink| ink.black == 0 && ink.green >= full;
+        check(
+            &format!("the first frame after {how} has its icons, none black"),
+            firsts.len() == 5 && firsts.iter().filter(good).count() == 5,
+            format!("{full} green pixel(s) before; {firsts:?}"),
+        );
+        let bad: Vec<&Ink> = all.iter().filter(|ink| !good(ink)).collect();
+        check(
+            &format!("no frame after {how} without its icons"),
+            !all.is_empty() && bad.is_empty(),
+            format!("{} frame(s), {} without: {bad:?}", all.len(), bad.len()),
+        );
+    }
+
+    // Under the pointer: a colour the icon inherits, a rule on the icon, a colour that changes
+    // little by little, an icon with attributes of its own, one whose attribute a rule overrides.
+    for (x, card) in [
+        (20, "inherits"),
+        (100, "ruled"),
+        (180, "slow"),
+        (260, "own"),
+        (340, "both"),
+    ] {
+        let rect = [x, 200, 40, 40];
+        let full = green(&run, rect);
+        let purple = |run: &Run| run.last.as_ref().map_or(0, |f| Ink::of(f, rect).purple);
+        let over = run.frames(
+            |run| run.point((x as f32 + 20., 220.)),
+            |run| purple(run) >= full,
+        );
+        let hovered = purple(&run);
+        let away = run.frames(
+            |run| run.point((390., 280.)),
+            |run| green(run, rect) >= full,
+        );
+        let left = green(&run, rect);
+        let missing = over
+            .iter()
+            .chain(&away)
+            .map(|frame| Ink::of(frame, rect))
+            .filter(|ink| ink.black > 0 || ink.any < full)
+            .count();
+        check(
+            &format!("an icon follows :hover ({card})"),
+            full > 0 && hovered >= full && left >= full && missing == 0,
+            format!(
+                "{full} green pixel(s), {hovered} purple under the pointer, {left} green after; \
+                 {missing} frame(s) of {} without it",
+                over.len() + away.len()
+            ),
+        );
+    }
+    let own = run.eval("document.querySelector('#own svg').getAttribute('stroke')");
+    check(
+        "an icon keeps its own attributes",
+        quoted(&own) == Some("currentColor"),
+        &own,
+    );
+}
+
+/// The pixels of a part of a frame, by colour: those of `icons/index.html`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ink {
+    black: usize,
+    green: usize,
+    purple: usize,
+    red: usize,
+    /// Any colour but the page's white.
+    any: usize,
+}
+
+impl Ink {
+    fn of(frame: &Frame, [x, y, w, h]: [u32; 4]) -> Ink {
+        let mut ink = Ink::default();
+        for row in y..(y + h).min(frame.height) {
+            for col in x..(x + w).min(frame.width) {
+                let at = ((row * frame.width + col) * 4) as usize;
+                let [b, g, r] = [0, 1, 2].map(|c| i32::from(frame.bgra[at + c]));
+                ink.black += usize::from(r < 60 && g < 60 && b < 60);
+                ink.green += usize::from(g > r + 40 && g > b + 20);
+                ink.purple += usize::from(r > g + 60 && b > g + 60);
+                ink.red += usize::from(r > g + 100 && r > b + 100);
+                ink.any += usize::from(r.min(g).min(b) < 200);
+            }
+        }
+        ink
+    }
 }
 
 /// In the frame, inside `rect` (`x,y,width,height`), the pixels of the accent green and the
