@@ -12472,7 +12472,7 @@ mod zoom_tests {
         AppContext as _, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle,
         GlyphId, HeadlessAppContext, InputEvent, LineLayout, Modifiers, MouseButton,
         MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, PlatformTextSystem,
-        RenderGlyphParams, Result, ScaledPixels, ScrollDelta, ScrollWheelEvent, ShapedGlyph,
+        RenderGlyphParams, Result, ScaledPixels, Scene, ScrollDelta, ScrollWheelEvent, ShapedGlyph,
         ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity, WindowHandle, point, px, size,
     };
     use std::borrow::Cow;
@@ -12563,7 +12563,6 @@ mod zoom_tests {
 
         fn glyph_raster_bounds(&self, glyph: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
             let size = boxed(glyph.font_id.0, glyph.glyph_id.0);
-            eprintln!("DIAG raster {:?} {size:?}", glyph.glyph_id);
             let origin = point(DevicePixels(0), DevicePixels(-size.height.0));
             Ok(Bounds { origin, size })
         }
@@ -12578,7 +12577,6 @@ mod zoom_tests {
         }
 
         fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-            eprintln!("DIAG layout {text:?} {font_size:?} {runs:?}");
             let mut layout = NoopTextSystem.layout_line(text, font_size, &[]);
             let mut letters = text.char_indices().peekable();
             let (mut end, mut x) = (0, px(0.));
@@ -12704,13 +12702,13 @@ mod zoom_tests {
                 .expect("the window");
             let frame = self.handle.update(&mut self.cx, |view, window, _| {
                 let camera = view.camera().unwrap_or(Camera::origin(1., 1.));
-                let (scale, scene) = (window.scale_factor(), window.painted_scene());
+                let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
                 let at = camera.on_screen(view.file.cards[0].area);
                 let inside = |bounds: &Bounds<ScaledPixels>| within(bounds, at, scale);
                 let mut painted = Vec::new();
                 let mut card = Vec::new();
                 let mut letters = Vec::new();
-                for quad in &scene.quads {
+                for quad in scenes.iter().flat_map(|scene| &scene.quads) {
                     painted.push(format!("{quad:?}"));
                     if inside(&quad.bounds) {
                         card.push(format!(
@@ -12723,9 +12721,9 @@ mod zoom_tests {
                         ));
                     }
                 }
-                let mono = scene.monochrome_sprites.iter();
+                let mono = scenes.iter().flat_map(|scene| &scene.monochrome_sprites);
                 let mono = mono.map(|s| (s.bounds, s.color, format!("{s:?}")));
-                let subpixel = scene.subpixel_sprites.iter();
+                let subpixel = scenes.iter().flat_map(|scene| &scene.subpixel_sprites);
                 let subpixel = subpixel.map(|s| (s.bounds, s.color, format!("{s:?}")));
                 for (bounds, color, sprite) in mono.chain(subpixel) {
                     painted.push(sprite);
@@ -12735,7 +12733,11 @@ mod zoom_tests {
                         card.push(format!("{bounds:?} {color:?}"));
                     }
                 }
-                painted.extend(scene.underlines.iter().map(|line| format!("{line:?}")));
+                let lines = scenes.iter().flat_map(|scene| &scene.underlines);
+                painted.extend(lines.map(|line| format!("{line:?}")));
+                // What a card clips is itself painted as an image, of no size of its own.
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
                 letters.sort();
                 // Painted in another order among those that do not meet, it is the same picture.
                 card.sort();
@@ -12746,11 +12748,19 @@ mod zoom_tests {
                     painted,
                     letters: letters.into_iter().map(|(_, _, letter)| letter).collect(),
                     card,
-                    images: scene.polychrome_sprites.len(),
+                    images: images.count(),
                 }
             });
             frame.expect("the board")
         }
+    }
+
+    /// `scene` and those in it: gpui-fast paints what a box with round corners clips, a card's
+    /// text, as a scene of its own.
+    fn scenes(scene: &Scene) -> Vec<&Scene> {
+        let inside = scene.layers.frames.iter();
+        let inside = inside.filter_map(|frame| frame.content.scene());
+        [scene].into_iter().chain(inside.flat_map(scenes)).collect()
     }
 
     /// Whether `bounds`, in device pixels, is inside `area` of the window, to the pixel.
@@ -12813,61 +12823,6 @@ mod zoom_tests {
         assert!((moving.camera.zoom - zoom).abs() < 1e-3);
         board.rest();
         is_the_same_picture(&moving, &board.frame());
-    }
-
-    struct Plain(bool);
-
-    impl gpui_kit::Render for Plain {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            _: &mut gpui_kit::Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            use gpui_kit::{ParentElement as _, Styled as _};
-            let text = gpui_kit::div().w(px(300.)).h(px(100.)).child("Plain");
-            let text = match self.0 {
-                true => text.overflow_hidden().rounded(px(8.)),
-                false => text,
-            };
-            gpui_kit::div().size_full().child(text)
-        }
-    }
-
-    #[test]
-    fn diagnosis() {
-        for clipped in [false, true] {
-            let mut cx = HeadlessAppContext::new(Arc::new(Letters));
-            let handle = cx
-                .open_window(size(px(400.), px(300.)), |_, cx| cx.new(|_| Plain(clipped)))
-                .unwrap();
-            cx.update_window(handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                let scene = window.painted_scene();
-                eprintln!(
-                    "DIAG plain clipped {clipped}: {}",
-                    scene.monochrome_sprites.len()
-                );
-            })
-            .unwrap();
-        }
-        eprintln!("DIAG board");
-        let mut board = Board::new(
-            r##"{"nodes":[{"id":"a","type":"text","text":"Hi","x":0,"y":0,"width":300,"height":100}],"edges":[]}"##,
-            None,
-            false,
-            (1200., 800.),
-        );
-        let frame = board.frame();
-        eprintln!("DIAG {:?} letters {:?}", frame.detail, frame.letters);
-        for line in frame.painted.iter().filter(|line| line.starts_with("Mono")) {
-            eprintln!("DIAG {line}");
-        }
-        for line in &frame.card {
-            if !line.contains("size: Size { 2px") {
-                eprintln!("DIAG in card {line}");
-            }
-        }
-        panic!("DIAG end");
     }
 
     #[test]
