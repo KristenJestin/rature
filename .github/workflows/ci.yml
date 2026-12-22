@@ -140,6 +140,10 @@ jobs:
     env:
       # An incremental cache is only written here, never reused by the next run.
       CARGO_INCREMENTAL: 0
+      # No debug info: nothing here reads it, and with Servo's crates it was more than half of a
+      # 3.9 GB cache. The repository has 10 GB for every branch: past them GitHub evicts, and
+      # Servo is compiled again (docs/releases.md, "The caches"). A panic still says its line.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -306,7 +310,9 @@ jobs:
       - if: steps.version.outputs.skip != 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust-release
+          # v2: a cache made from an older one keeps the crates Cargo.lock no longer builds, here
+          # those from before Servo. Bump it to start from nothing.
+          prefix-key: v2-rust-release
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build
         if: steps.version.outputs.skip != 'true'
