@@ -1,6 +1,6 @@
 //! What Rature adds to the design system and the kit does not have yet: the colour of links, the
-//! focus ring of a control, the settings' modal, and what assistive technology is told of a field
-//! and of a list's row (`docs/accessibility.md`). To fold back into the kit.
+//! focus ring of a control, how wide a text is, the settings' modal, and what assistive technology
+//! is told of a field and of a list's row (`docs/accessibility.md`). To fold back into the kit.
 //!
 //! The settings widen the kit's rules on three points, for them alone:
 //!
@@ -18,16 +18,17 @@
 
 use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::motion::{HOVER, MODAL, Motion, RISE};
-use gpui_design_system::{Palette, Type, dismiss_on_navigate, fade, layer, palette};
+use gpui_design_system::{Palette, Type, dismiss_on_navigate, fade, layer, palette, typography};
 use gpui_kit::accesskit::{ActionData, Node};
 use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AccessibleAction, AnyElement, App, BoxShadow, Div, ElementId, Entity, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt, Window, anchored, deferred,
-    div, point, px,
+    AccessibleAction, AnyElement, App, BoxShadow, Div, ElementId, Entity, FocusHandle, Font,
+    FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt,
+    Window, anchored, deferred, div, font, point, px,
 };
+use std::sync::Arc;
 
 /// The colour of links: the theme's primary, or its blue when the primary is grey or near the
 /// text (it would not read as a link), made to read on the page, the cards and inline code.
@@ -87,6 +88,21 @@ fn ring(color: Hsla, at: f32) -> BoxShadow {
         spread_radius: px(3.),
         inset: false,
     }
+}
+
+/// How wide `text` is in the interface face, in pixels: letter by letter, as GPUI adds them up to
+/// decide whether an ellipsis is needed.
+pub fn text_width(text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
+    let system = window.text_system();
+    let face = system.resolve_font(&Font {
+        // The kit's own figures (`Type::ui_text`).
+        features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
+        weight,
+        ..font(typography::UI)
+    });
+    text.chars()
+        .map(|c| f32::from(system.layout_width(face, px(size), c)))
+        .sum()
 }
 
 /// The settings' modal: wider than the kit's widest dialog, its height the same whatever the
