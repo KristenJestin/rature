@@ -1,0 +1,19 @@
+# A stand-in for gpui-fast-web 0.1.10, the WebAssembly platform of gpui-fast, which a Linux
+# build never compiles (gpui-kit and gpui-fast-platform depend on it only under
+# `cfg(target_family = "wasm")`). The published crate pins `unicode-properties = "=0.1.3"`, which
+# Cargo still resolves for every target and which Servo's fonts (`^0.1.4`) cannot share; this
+# empty crate keeps its name, version and features and pins nothing.
+[package]
+name = "gpui-fast-web"
+version = "0.1.10"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "gpui_web"
+path = "lib.rs"
+
+[features]
+default = ["multithreaded"]
+multithreaded = []

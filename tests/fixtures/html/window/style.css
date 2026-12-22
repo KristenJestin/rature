@@ -1,0 +1,9 @@
+body { margin: 0; height: 3000px; background: #f4f8fb; color: #1b2a38; font: 16px sans-serif; }
+@media (prefers-color-scheme: dark) { body { background: #10202c; color: #dde8ef; } }
+body > * { position: absolute; left: 20px; box-sizing: border-box; }
+#button { top: 20px; width: 200px; height: 60px; }
+#field { top: 100px; width: 400px; height: 40px; }
+#local { top: 180px; width: 200px; height: 40px; }
+#web { top: 240px; width: 200px; height: 40px; }
+#icon { top: 20px; left: 500px; width: 100px; height: 100px; color: rgb(0, 128, 96); }
+svg.i { fill: none; stroke: currentColor; stroke-width: 2; }

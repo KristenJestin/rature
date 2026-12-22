@@ -1,5 +1,5 @@
 //! What a file is shown as: Markdown, data (JSON, YAML) as a tree that folds, a table (CSV), an
-//! image, a canvas, or code; or, beside the one it is drawn in, its raw view: its text exactly as
+//! image, a canvas, an HTML page, or code; or, beside the one it is drawn in, its raw view: its text exactly as
 //! it is written.
 
 use std::path::Path;
@@ -30,6 +30,8 @@ pub enum Content {
     Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
+    /// An HTML file, shown as its page: Servo reads the file itself (`gpui_servo`).
+    Html,
     /// A file's text as it is written, read only, coloured as `lang`: its raw view. Shared, so
     /// that the same text read again is known without being compared.
     Raw {
@@ -86,7 +88,8 @@ impl View {
 }
 
 /// The language the raw view of `path` is coloured in, when the file has one: a file drawn as
-/// something else than its text (Markdown, JSON, YAML, CSV, an SVG image, a canvas). None for a
+/// something else than its text (Markdown, JSON, YAML, CSV, an SVG image, a canvas, an HTML page,
+/// whose raw view is its source, typed in as code is). None for a
 /// binary image, which has no text, and for a file shown as its text already (code, TOML, plain
 /// text).
 pub fn raw_language(path: &Path) -> Option<&'static str> {
@@ -97,6 +100,7 @@ pub fn raw_language(path: &Path) -> Option<&'static str> {
         "csv" => Some("csv"),
         "tsv" => Some("tsv"),
         "svg" => Some("svg"),
+        "html" | "htm" => Some("html"),
         _ => None,
     }
 }
@@ -112,6 +116,7 @@ pub fn has_raw_view(path: &Path, content: &Content) -> bool {
                 | Content::Data(_)
                 | Content::Table(_)
                 | Content::Canvas(_)
+                | Content::Html
                 // An image with a raw language is an SVG.
                 | Content::Image(_)
                 | Content::Raw { .. }
@@ -123,6 +128,10 @@ pub fn is_markdown(path: &Path) -> bool {
         extension(path).as_str(),
         "md" | "markdown" | "mdx" | "mdown"
     )
+}
+
+pub fn is_html(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "html" | "htm")
 }
 
 pub fn is_canvas(path: &Path) -> bool {
@@ -258,6 +267,10 @@ fn load_in(
         ),
     };
     let content = match (raw, page) {
+        // The source of a page is edited where it is read, as code is, not read only.
+        (Some(lang), _) if is_html(path) => code(lang, text),
+        // Beside the reader's page, a canvas's card shows its source.
+        (None, true) if is_html(path) => Content::Html,
         (Some(lang), _) => Content::Raw {
             lang,
             text: text.into(),
@@ -613,6 +626,36 @@ mod tests {
                 "{name}"
             );
         }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_html_file_is_its_page_or_its_source_to_edit() {
+        let folder = folder("html");
+        let text = "<!doctype html>\n<p>hi</p>\n";
+        for name in ["a.html", "b.htm", "C.HTML"] {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            let page = load_page(&path, "#ffffff", View::Drawn, None).unwrap();
+            assert!(matches!(page.content, Content::Html), "{name}");
+            assert!(has_raw_view(&path, &page.content), "{name}");
+            let source = load_page(&path, "#ffffff", View::Raw, None).unwrap();
+            assert!(source.editable, "{name}");
+            let Content::Code { lang, text: t, .. } = &source.content else {
+                panic!("{name} has no source")
+            };
+            assert_eq!((lang.as_str(), t.as_str()), ("html", text), "{name}");
+            // On a canvas, its card shows its source.
+            let card = load_card(&path, "#ffffff", None).unwrap();
+            assert!(matches!(card.content, Content::Code { .. }), "{name}");
+        }
+        // Within the same bounds as any file.
+        let large = folder.join("large.html");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(LARGEST + 1).unwrap();
+        let refused = load_page(&large, "#ffffff", View::Drawn, None).unwrap();
+        assert!(matches!(&refused.content, Content::Message(m) if m.contains("too large")));
+        assert!(!has_raw_view(&large, &refused.content));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

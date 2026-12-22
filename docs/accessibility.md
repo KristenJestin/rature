@@ -194,6 +194,10 @@ a canvas. In a note, each block in sight is a node in it:
 
 JSON, YAML and CSV files, and the editors of code and of the raw view, tell only the `Document`.
 
+So does an HTML file shown as its page (#28): the `Document` is named after the file and nothing is
+in it. Servo draws the page as an image, and what it could tell of its text, links and fields is
+not passed on: there is no bridge between its accessibility tree and GPUI's.
+
 ### The canvas
 
 Since #175, the board is a `Canvas` named after the file. Each card and edge in sight is a node
