@@ -13434,6 +13434,7 @@ pub(crate) mod zoom_tests {
                 .expect("the window");
             let written = self.handle.update(&mut self.cx, |view, window, _| {
                 let mut letters = std::collections::BTreeMap::<char, Vec<(f32, f32)>>::new();
+                let typing = view.edits.typing.is_some();
                 for scene in scenes(window.painted_scene()) {
                     let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
                     let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
@@ -13455,6 +13456,10 @@ pub(crate) mod zoom_tests {
                     places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
                     // A group's title being typed is painted over the title, which its ground hides:
                     // the same letters, a device pixel away at most, each rounded to one on its own.
+                    // Nothing typed, two letters as close are two: from afar, all are.
+                    if !typing {
+                        continue;
+                    }
                     let mut met = Vec::<(f32, f32)>::new();
                     places.retain(|&(x, y)| {
                         let near =
@@ -13524,6 +13529,172 @@ pub(crate) mod zoom_tests {
         let mut board = kinds.open(false, (1600., 1000.));
         let seen: Vec<_> = slowly(0.42).map(|zoom| board.seen_at(zoom)).collect();
         stays_on_its_card(&seen, &SUMMED, Detail::Light);
+    }
+
+    /// How many letters of each of `kinds` are painted.
+    fn counted(written: &Written, kinds: &[char]) -> Vec<(char, usize)> {
+        let count = |c: &char| (*c, written.letters.get(c).map_or(0, Vec::len));
+        kinds.iter().map(count).collect()
+    }
+
+    /// Checks that each of `kinds` is drawn at the least zoom with all the letters it has at zoom
+    /// 1, whatever their size.
+    fn is_drawn_as_words_from_afar(name: &str, kinds: &[char]) {
+        let canvas = Kinds::new(name);
+        let mut board = canvas.open(false, (1600., 1000.));
+        let close = counted(&board.seen_at(1.), kinds);
+        assert!(close.iter().all(|(_, count)| *count > 10), "{close:?}");
+        let far = counted(&board.seen_at(super::MIN_ZOOM), kinds);
+        assert_eq!(far, close);
+    }
+
+    #[test]
+    fn a_card_s_text_is_drawn_as_words_at_the_least_zoom() {
+        is_drawn_as_words_from_afar("far-card", &['a', 'q', 'c', 'b', 'f', 'e', 'g', 'w']);
+    }
+
+    #[test]
+    fn a_group_s_title_is_drawn_as_words_at_the_least_zoom() {
+        is_drawn_as_words_from_afar("far-group", &['i']);
+    }
+
+    #[test]
+    fn an_edge_s_label_is_drawn_as_words_at_the_least_zoom() {
+        is_drawn_as_words_from_afar("far-edge", &['j']);
+    }
+
+    #[test]
+    fn an_image_s_caption_is_drawn_as_words_at_the_least_zoom() {
+        is_drawn_as_words_from_afar("far-caption", &['k']);
+    }
+
+    #[test]
+    fn every_text_of_an_embedded_canvas_is_drawn_as_words_from_afar() {
+        let kinds = Kinds::new("far-embedded");
+        let all = KINDS.map(|(c, _)| c);
+        let close = kinds.open(true, (1400., 1000.)).written();
+        let far = kinds.open(true, (240., 1000.)).written();
+        assert!(far.camera.zoom < 0.2, "{}", far.camera.zoom);
+        assert_eq!(counted(&far, &all), counted(&close, &all));
+    }
+
+    #[test]
+    fn a_deleted_card_s_ghost_shows_all_its_text_at_the_least_zoom() {
+        let card = |c: char, x: i32| {
+            let (one, two) = (words(c, 29), words(c, 24));
+            format!(
+                r#"{{"id":"{c}","type":"text","text":"{one}\n\n{two}","x":{x},"y":0,"width":400,"height":200}}"#
+            )
+        };
+        let board = |cards: &[String]| format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+        let now = board(&[card('a', 0)]);
+        let before = super::Canvas::read(&board(&[card('a', 0), card('d', 500)]));
+        let file = CanvasFile::read(&now, "#000000", None).expect("a canvas");
+        let changes = super::BoardChanges::new(&before, &file, "#000000", None);
+        let mut board = Board::new(&now, None, false, (1600., 1000.));
+        (board.handle)
+            .update(&mut board.cx, |view, _, cx| {
+                view.set_changes(Some(Arc::new(changes)), cx);
+            })
+            .expect("the board");
+        let close = counted(&board.seen_at(1.), &['a', 'd']);
+        assert_eq!(close[0].1, close[1].1);
+        assert!(close[0].1 > 40, "{close:?}");
+        assert_eq!(counted(&board.seen_at(super::MIN_ZOOM), &['a', 'd']), close);
+    }
+
+    #[test]
+    fn no_text_goes_as_the_board_zooms_out_and_back() {
+        let kinds = Kinds::new("far-back");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let all = KINDS.map(|(c, _)| c);
+        let first = counted(&board.seen_at(1.), &all);
+        let mut least = 1_f32;
+        for notches in [-1., 1.] {
+            for _ in 0..26 {
+                board.zoom(notches);
+                let seen = board.written();
+                least = least.min(seen.camera.zoom);
+                assert_eq!(counted(&seen, &all), first, "at {}", seen.camera.zoom);
+            }
+        }
+        assert_eq!(least, super::MIN_ZOOM);
+    }
+
+    #[test]
+    fn every_text_follows_its_card_through_a_slow_zoom_from_afar() {
+        let kinds = Kinds::new("far-slow");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let all = KINDS.map(|(c, _)| c);
+        for from in [super::MIN_ZOOM, 0.25, 0.42] {
+            let seen: Vec<_> = slowly(from).map(|zoom| board.seen_at(zoom)).collect();
+            stays_on_its_card(&seen, &all, Detail::at(from));
+        }
+    }
+
+    #[test]
+    fn a_text_breaks_its_lines_at_the_least_zoom_as_at_its_own_size() {
+        let mut broken = Vec::new();
+        let table = "| z |\\n|---|\\n| ";
+        for start in [
+            "",
+            "# ",
+            "- ",
+            "10. ",
+            "> ",
+            "> - ",
+            "z<sub>z</sub> ",
+            table,
+        ] {
+            // Sixteen cards, each a pixel wider than the one before: lines fill some of them.
+            let card = |i: usize| {
+                let c = char::from(b'a' + i as u8);
+                let (text, x, y) = (words(c, 49), i % 4 * 270, i / 4 * 270);
+                format!(
+                    r#"{{"id":"{c}","type":"text","text":"{start}{text}","x":{x},"y":{y},"width":{},"height":250}}"#,
+                    232 + i
+                )
+            };
+            let cards: Vec<_> = (0..16).map(card).collect();
+            let text = format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+            let mut board = Board::new(&text, None, false, (1600., 1500.));
+            let first = board.seen_at(1.);
+            for zoom in [super::MIN_ZOOM, 0.19, 0.31, 0.45] {
+                let seen = board.seen_at(zoom);
+                for c in 'a'..='p' {
+                    let before = first.lines(c);
+                    let lines = seen.letters.get(&c).map(|_| seen.lines(c));
+                    if lines.as_ref() != Some(&before) {
+                        broken.push(format!(
+                            "{start:?} {c} at {zoom}: {lines:?}, not {before:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(broken.is_empty(), "{} {broken:#?}", broken.len());
+    }
+
+    /// GPUI keeps each glyph it drew for good: a slow zoom from end to end must meet few sizes.
+    #[test]
+    fn a_slow_zoom_out_draws_glyphs_of_few_sizes() {
+        let kinds = Kinds::new("far-sizes");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let (mut sizes, mut glyphs) = (std::collections::BTreeSet::new(), 0);
+        let mut zoom = 1.;
+        while zoom > super::MIN_ZOOM {
+            ASKED.take();
+            board.seen_at(zoom);
+            let asked = ASKED.take();
+            glyphs = asked.len();
+            sizes.extend(asked.iter().map(|glyph| (glyph.size * 1024.) as u32));
+            zoom *= 0.99;
+        }
+        assert!(glyphs > 200, "{glyphs} at {zoom}");
+        // The largest, the heading's, is under 32 px: eight sizes to a pixel.
+        let (least, most) = (sizes.first(), sizes.last());
+        assert!(least > Some(&0) && most < Some(&(32 * 1024)), "{sizes:?}");
+        assert!(sizes.len() <= 32 * 8, "{}", sizes.len());
     }
 
     #[test]
@@ -13770,6 +13941,45 @@ pub(crate) mod zoom_tests {
         {"id":"e","type":"link","url":"https://harbour.example/tides","x":500,"y":330,"width":330,"height":110},
         {"id":"g","type":"group","label":"The north quay","x":0,"y":480,"width":400,"height":120}
     ],"edges":[{"id":"n","fromNode":"d","toNode":"e","label":"lights the way"}]}"##;
+
+    /// Drawn by the fonts of the system, a letter leaves ink at the least zoom, however small.
+    #[test]
+    fn no_letter_vanishes_at_the_least_zoom() {
+        let fonts = gpui_kit::platform::current_platform(true).text_system();
+        let mut inks = Inks {
+            fonts: fonts.clone(),
+            known: Default::default(),
+        };
+        let mut board = Board::with(fonts, HARBOUR, None, false, (1600., 1400.));
+        for scale in [1., 2.] {
+            let handle = board.handle.into();
+            (board.cx)
+                .update_window(handle, |_, window, _| window.set_scale_factor(scale))
+                .expect("the window");
+            let mut asked = |zoom: f32| {
+                board.seen_at(zoom);
+                ASKED.take();
+                board.seen_at(zoom);
+                ASKED.take()
+            };
+            let (first, far) = (asked(1.), asked(super::MIN_ZOOM));
+            assert!(first.len() > 200, "{}", first.len());
+            assert_eq!(far.len(), first.len());
+            for glyph in &far {
+                // A space has none, at any size.
+                if inks.middle(glyph, 512., 1., 0).is_none() {
+                    continue;
+                }
+                let ink = inks.drawn(glyph, scale);
+                let seen = ink.is_some_and(|at| at.iter().all(|at| at.is_finite()));
+                assert!(
+                    seen,
+                    "{:?}, {} px, at scale {scale}",
+                    glyph.glyph, glyph.size
+                );
+            }
+        }
+    }
 
     /// A letter is where its card has it through a slow zoom, but for what GPUI draws it on: a
     /// quarter of a pixel across, half a pixel down, and hinting, which moves its ink by as much
