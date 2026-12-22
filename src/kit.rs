@@ -57,6 +57,11 @@ pub fn focus_frame<E: Styled + FluentBuilder>(
         })
 }
 
+/// What `field` says while it is empty: the name of a field without a label beside it.
+pub fn placeholder(field: &Entity<InputState>, cx: &App) -> SharedString {
+    field.read(cx).presentation().placeholder().clone()
+}
+
 /// `frame`, drawn around `field`, as assistive technology sees it: a text field named `label`, its
 /// text, and the actions that focus it and write in it. The kit's bare `Input` says nothing of
 /// itself. The frame does not track the field's focus, which the field does: twice in the tab
@@ -68,10 +73,9 @@ pub fn text_input(
     window: &Window,
     cx: &App,
 ) -> Stateful<Div> {
-    let state = field.read(cx);
-    let placeholder = state.placeholder().clone();
+    let placeholder = placeholder(field, cx);
     // Copied only for a client that reads it: this runs at every frame.
-    let value = (window.is_a11y_active() || cfg!(test)).then(|| state.value());
+    let value = (window.is_a11y_active() || cfg!(test)).then(|| field.read(cx).value());
     let (focused, written) = (field.clone(), field.clone());
     frame
         .role(Role::TextInput)

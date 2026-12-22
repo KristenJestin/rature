@@ -18,7 +18,7 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use crate::config::home;
 use crate::formats;
 use crate::icons;
-use crate::kit::{focus_frame, list_option, text_input};
+use crate::kit::{focus_frame, list_option, placeholder, text_input};
 use crate::tree;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing};
@@ -1046,9 +1046,7 @@ fn field_frame(field: &Entity<InputState>, window: &mut Window, cx: &mut App) ->
         .px(space::MD)
         .rounded(px(8.))
         .bg(p.field);
-    // Named by its placeholder, which says what is looked for.
-    let label = field.read(cx).placeholder().clone();
-    let frame = text_input(frame, field, label, window, cx);
+    let frame = text_input(frame, field, placeholder(field, cx), window, cx);
     focus_frame("picker-input", frame, focused, window, cx)
         .flex()
         .items_center()

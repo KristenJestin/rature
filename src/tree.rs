@@ -18,7 +18,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
-use crate::kit::text_input;
+use crate::kit::{placeholder, text_input};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
 use crate::{state, watch};
@@ -923,8 +923,7 @@ impl Tree {
     /// The field a name is typed in, in a row's place for its name.
     fn name_field(&self, naming: &Naming, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        // Named by its placeholder, which says what is named.
-        let label = naming.field.read(cx).placeholder().clone();
+        let label = placeholder(&naming.field, cx);
         text_input(div().id("tree-name"), &naming.field, label, window, cx)
             .when_some(naming.error.clone(), |d, why| d.aria_description(why))
             .key_context("TreeName")

@@ -1115,7 +1115,11 @@ mod tests {
             cx.update(|window, _| {
                 let rows = window.find_all_by_role(Role::ListBoxOption);
                 let said = |row: &ElementSnapshot| {
-                    let mark = if row.selected() == Some(true) { ">" } else { "" };
+                    let mark = if row.selected() == Some(true) {
+                        ">"
+                    } else {
+                        ""
+                    };
                     format!("{mark}{}", row.label().unwrap())
                 };
                 rows.iter().map(said).collect::<Vec<_>>()

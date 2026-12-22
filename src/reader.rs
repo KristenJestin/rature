@@ -24,7 +24,7 @@ use crate::formats::{self, Content, Loaded, View};
 use crate::fsio::{self, Update};
 use crate::highlight::Highlighter;
 use crate::icons;
-use crate::kit::{focus_frame, text_input};
+use crate::kit::{focus_frame, placeholder, text_input};
 use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
@@ -2645,8 +2645,7 @@ impl Reader {
                 .px(space::SM)
                 .rounded(px(7.))
                 .bg(p.field);
-            // Named by its placeholder, which says what is searched.
-            let label = self.search_field.read(cx).placeholder().clone();
+            let label = placeholder(&self.search_field, cx);
             let frame = text_input(frame, &self.search_field, label, window, cx);
             focus_frame("search-field", frame, focused, window, cx)
                 .flex()
