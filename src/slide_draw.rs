@@ -1506,11 +1506,6 @@ mod size_tests {
             for (spot, scale) in SIZES {
                 let seen = screen.at(ix, (spot, scale), 4);
                 for c in 'a'..='h' {
-                    if spot == Spot::List {
-                        // Too small to be read: its cards are drawn without their text.
-                        assert_eq!(seen.get(&c), None, "{c} of {ix}");
-                        continue;
-                    }
                     assert!(lines(&one, c).len() > 1, "{c} of {ix}");
                     assert_eq!(lines(&seen, c), lines(&one, c), "{c} of {ix} at {scale}");
                     for (now, before) in seen[&c].iter().zip(&one[&c]) {

@@ -5410,7 +5410,8 @@ pub(crate) fn card_body<H: Host>(
     drawn.placing(match stand {
         Stand::Typed(placing) => placing,
         Stand::Read(board, at, places) => {
-            let first = places.are_new().then(|| body(&ctx.at_zoom_1()));
+            let first = places.are_new();
+            let first = first.then(|| body(&ctx.at_zoom_1()).named("at zoom 1"));
             Placing::body(board, at, places, first.map(IntoElement::into_any_element))
         }
     })
@@ -13053,7 +13054,8 @@ pub(crate) mod zoom_tests {
         ('i', "a group's title"),
         ('j', "an edge's label"),
         ('k', "an image's caption"),
-        ('w', "a text laid out word by word"),
+        // Not a 'w': from afar, an icon four device pixels a side reads as one.
+        ('v', "a text laid out word by word"),
     ];
     /// How far a letter may be from its place on its card, in device pixels, two to a pixel: it is
     /// painted on a whole one, and a text's box is as many whole pixels wide.
@@ -13097,7 +13099,7 @@ pub(crate) mod zoom_tests {
                 {{"id":"m","type":"text","text":"o","x":0,"y":520,"width":300,"height":60}},
                 {{"id":"n","type":"text","text":"o","x":760,"y":520,"width":300,"height":60}},
                 {{"id":"k","type":"file","file":"buoy.svg","rature-caption":"{k}","x":0,"y":640,"width":560,"height":120}},
-                {{"id":"w","type":"text","text":"o<sub>o</sub> {w}","x":700,"y":640,"width":560,"height":120}}
+                {{"id":"w","type":"text","text":"o<sub>o</sub> {v}","x":700,"y":640,"width":560,"height":120}}
                 ],"edges":[{{"id":"j","fromNode":"m","toNode":"n","label":"{j}"}}]}}"###,
                 a = words('a', 59),
                 q = words('q', 29),
@@ -13107,7 +13109,7 @@ pub(crate) mod zoom_tests {
                 i = words('i', 49),
                 j = words('j', 29),
                 k = words('k', 59),
-                w = words('w', 49),
+                v = words('v', 49),
             );
             fs::write(folder.join("board.canvas"), &text).unwrap();
             Self { folder, text }
@@ -13279,7 +13281,7 @@ pub(crate) mod zoom_tests {
 
     #[test]
     fn a_card_s_text_is_drawn_as_words_at_the_least_zoom() {
-        is_drawn_as_words_from_afar("far-card", &['a', 'q', 'c', 'b', 'f', 'e', 'g', 'w']);
+        is_drawn_as_words_from_afar("far-card", &['a', 'q', 'c', 'b', 'f', 'e', 'g', 'v']);
     }
 
     #[test]
