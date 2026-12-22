@@ -318,6 +318,8 @@ pub struct Slide {
     directives: Vec<Comment>,
     /// The `_` directives written on it, without their `_`.
     pub own: Vec<(String, String)>,
+    /// Its `<style>` blocks, which style Marp's page: kept, never shown.
+    styles: Vec<Range<usize>>,
     pub look: Look,
     /// Its page number, and how many the deck has.
     pub page: usize,
@@ -661,7 +663,7 @@ impl Deck {
                 _ => {}
             }
             open.take(&text, node);
-            anything |= !is_comment(&text, node);
+            anything |= !is_comment(&text, node) && !is_style(&text, node);
         }
         slides.push(open.end(text.len()));
 
@@ -835,6 +837,7 @@ impl Deck {
         (0..self.slides.len()).all(same)
             && was.own == is.own
             && was.look == is.look
+            && was.styles.len() == is.styles.len()
             && was.media.len() <= is.media.len()
             && was.column.is_some() <= is.column.is_some()
             && (part == Part::Notes || self.field(ix, Part::Notes) == now.field(ix, Part::Notes))
@@ -1319,6 +1322,15 @@ fn is_comment(text: &str, node: &Node) -> bool {
     matches!(node, Node::Html(_)) && !comments_in(text, node).is_empty()
 }
 
+/// A `<style>` block: Marp takes it for its page's style wherever it stands, and shows none.
+fn is_style(text: &str, node: &Node) -> bool {
+    let html = text[range(node)].trim_start().as_bytes();
+    matches!(node, Node::Html(_))
+        && html.len() > 6
+        && html[..6].eq_ignore_ascii_case(b"<style")
+        && (html[6] == b'>' || html[6].is_ascii_whitespace())
+}
+
 /// A slide being read, node after node.
 struct Reading(Slide);
 
@@ -1335,6 +1347,7 @@ impl Reading {
             notes: Vec::new(),
             directives: Vec::new(),
             own: Vec::new(),
+            styles: Vec::new(),
             look: Look::default(),
             page: 1,
             pages: 1,
@@ -1369,6 +1382,9 @@ impl Reading {
             return;
         }
         let at = range(node);
+        if is_style(text, node) {
+            return self.0.styles.push(at);
+        }
         match node {
             Node::Heading(heading) if self.0.title.is_none() && self.0.column.is_none() => {
                 self.0.title = Some(title(text, node, heading.depth));
@@ -1986,6 +2002,24 @@ mod tests {
             assert_eq!(after.slides[1].look, before.slides[1].look);
             assert_eq!(after.slides.len(), 4);
         }
+    }
+
+    #[test]
+    fn a_style_is_kept_and_never_shown() {
+        let text = "---\nmarp: true\nheadingDivider: 1\n---\n\n<style scoped>\nh1 { color: red; }\n</style>\n\n# A\n\nOne\n\n<STYLE>p { margin: 0 }</STYLE>\n\nTwo\n";
+        let before = deck(text);
+        // Nor does it make a slide of its own before the first heading.
+        assert_eq!(before.slides.len(), 1);
+        assert_eq!(before.field(0, Part::Title), "A");
+        assert_eq!(before.field(0, Part::Body), "One\n\nTwo");
+        let after = before
+            .typed(0, Part::Body, "One\n\nTwo more")
+            .expect("typed");
+        assert_eq!(after, text.replace("Two\n", "Two more\n"));
+        // Typed on a slide, it is text: it would vanish from it otherwise.
+        let typed = "<style>p {}</style>";
+        let after = deck(DECK).typed(1, Part::Body, typed).expect("typed");
+        assert!(deck(&after).field(1, Part::Body).contains("style"));
     }
 
     #[test]
