@@ -1238,6 +1238,12 @@ impl Workspace {
     pub fn settings(&self) -> Option<&Entity<Settings>> {
         self.settings.as_ref().map(|(settings, _)| settings)
     }
+
+    /// What the toasts shown say.
+    pub fn told(&self, cx: &App) -> Vec<String> {
+        let toasts = self.toasts.read(cx).toasts();
+        toasts.map(|toast| toast.title().to_string()).collect()
+    }
 }
 
 #[cfg(test)]

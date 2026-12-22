@@ -481,6 +481,7 @@ impl Screen {
             .when(self.awake, |d| {
                 d.child(
                     div()
+                        .id("show-keys")
                         .absolute()
                         .bottom(px(18.))
                         .left_0()
@@ -496,7 +497,8 @@ impl Screen {
                                 .text_size(px(12.))
                                 .text_color(rgb(0xbbbbbb))
                                 .child(keys),
-                        ),
+                        )
+                        .test_support(),
                 )
             })
             .into_any_element()

@@ -4,7 +4,7 @@
 //! ([`crate::slides`]), worked out off the main thread, one after the other, then drawn again from
 //! that text and written. What another program writes meanwhile is merged slide by slide.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -378,15 +378,7 @@ impl SlidesView {
                 }
             }),
         ];
-        let (theme, known) = Theme::of(&file.deck.settings.theme);
-        if !known {
-            let named = &file.deck.settings.theme;
-            toast(
-                Toast::success(format!("The theme {named} is not Rature's"))
-                    .detail(format!("Drawn in {}; the file keeps its own", theme.name)),
-                cx,
-            );
-        }
+        tell_theme(&path, &file, cx);
         let last = file.deck.slides.len() - 1;
         let mut view = Self {
             on_disk: file.deck.text.clone(),
@@ -699,6 +691,7 @@ impl SlidesView {
 
     fn put(&mut self, file: Arc<DeckFile>, cx: &mut Context<Self>) {
         self.file = file;
+        tell_theme(&self.path, &self.file, cx);
         self.at = self.at.min(self.file.deck.slides.len() - 1);
         // They would bring back a text without what the other program wrote.
         self.undos.clear();
@@ -2280,6 +2273,28 @@ impl SlidesView {
     }
 }
 
+/// The themes said not to be Rature's, each with its deck.
+#[derive(Default)]
+struct ThemesTold(HashSet<(PathBuf, String)>);
+
+impl Global for ThemesTold {}
+
+/// Says that the deck's theme is not one of Rature's, once: not again when the deck is back from its
+/// raw view, or opened again.
+fn tell_theme(path: &Path, file: &DeckFile, cx: &mut App) {
+    let named = &file.deck.settings.theme;
+    let (theme, known) = Theme::of(named);
+    let deck = (path.to_path_buf(), named.clone());
+    if known || !cx.default_global::<ThemesTold>().0.insert(deck) {
+        return;
+    }
+    toast(
+        Toast::success(format!("The theme {named} is not Rature's"))
+            .detail(format!("Drawn in {}; the file keeps its own", theme.name)),
+        cx,
+    );
+}
+
 /// A file's path as an address in a slide: what would end it, or start its anchor, escaped.
 fn address(file: &str) -> String {
     file.replace('%', "%25")
@@ -2675,13 +2690,16 @@ mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
     use super::{Op, SlidesView, address};
     use crate::config::Config;
+    use crate::instance::Ask;
     use crate::slides::{self, Deck, Layout, Part};
     use crate::state::State;
     use crate::workspace::Workspace;
-    use gpui_kit::test::TestWindowExt as _;
+    use crate::{document, windows};
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
         AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext, px, size,
     };
+    use gpui_kit::{ClipboardItem, ExternalPaths, FileDropEvent, Modifiers, Role};
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
@@ -3086,6 +3104,296 @@ mod tests {
         assert!(shows(cx).is_empty());
         assert_eq!(at(&slides, cx), 2);
         assert_eq!(folder.text(), DECK);
+    }
+
+    /// The titles of the slides, in the file's order.
+    fn titles(deck: &Deck) -> Vec<String> {
+        let slides = 0..deck.slides.len();
+        slides.map(|ix| deck.field(ix, Part::Title)).collect()
+    }
+
+    /// A right click on the slide `ix` of the list, then a click on `entry` of its menu.
+    fn pick(cx: &mut VisualTestContext, ix: usize, entry: &'static str) {
+        cx.update(|window, cx| window.right_click(("thumb", ix), cx));
+        settle(cx);
+        click(cx, entry);
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_a_slide_acts_on_the_slide_clicked(cx: &mut TestAppContext) {
+        let folder = folder("menu", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let before = Deck::read(DECK.into());
+        // The first slide is the current one: the menu is another's.
+        assert_eq!(at(&slides, cx), 0);
+        pick(cx, 1, "duplicate-slide");
+        rest(cx);
+        assert_eq!(folder.text(), before.duplicate(1));
+        let now = Deck::read(folder.text());
+        assert_eq!(titles(&now), ["Season", "Beds", "Beds", "End"]);
+        press(cx, "ctrl-z");
+        press(cx, "home");
+        pick(cx, 2, "delete-slide");
+        rest(cx);
+        assert_eq!(titles(&Deck::read(folder.text())), ["Season", "Beds"]);
+        press(cx, "ctrl-z");
+        press(cx, "home");
+        pick(cx, 1, "change-layout");
+        click(cx, "layout-Two columns");
+        rest(cx);
+        let now = Deck::read(folder.text());
+        assert_eq!(titles(&now), titles(&before));
+        for ix in 0..3 {
+            let layout = match ix {
+                1 => Layout::Columns,
+                _ => before.slides[ix].layout(),
+            };
+            assert_eq!(now.slides[ix].layout(), layout, "slide {ix}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_slide_dragged_in_the_list_is_the_only_one_that_moves(cx: &mut TestAppContext) {
+        let folder = folder("dragged", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        let before = Deck::read(DECK.into());
+        for (from, to, order) in [(0, 2, [1, 2, 0]), (2, 0, [2, 0, 1]), (1, 2, [0, 2, 1])] {
+            cx.update(|window, cx| window.drag_to(("thumb", from), ("thumb", to), cx));
+            rest(cx);
+            assert_eq!(folder.text(), before.move_slide(from, to));
+            let now = Deck::read(folder.text());
+            for (ix, was) in order.into_iter().enumerate() {
+                assert_eq!(now.content(ix), before.content(was));
+                assert_eq!(now.field(ix, Part::Notes), before.field(was, Part::Notes));
+                assert_eq!(now.slides[ix].own, before.slides[was].own);
+            }
+            press(cx, "ctrl-z");
+            rest(cx);
+            assert_eq!(folder.text(), DECK);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn what_is_pasted_is_its_text_and_stays_on_its_slide(cx: &mut TestAppContext) {
+        let folder = folder("pasted", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        // In the text under the title, at its end; what only says how it looked goes.
+        press(cx, "enter");
+        press(cx, "enter");
+        let html = "<b style=\"color: red\">, in red</b>".to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+            ", in red".into(),
+            html,
+        ));
+        press(cx, "ctrl-v");
+        rest(cx);
+        assert_eq!(folder.text(), DECK.replace("The plan", "The plan, in red"));
+        // A ruler pasted starts no slide.
+        cx.write_to_clipboard(ClipboardItem::new_string("\n\n---\n\nmore".into()));
+        press(cx, "ctrl-v");
+        press(cx, "escape");
+        rest(cx);
+        let now = Deck::read(folder.text());
+        assert_eq!(titles(&now), ["Season", "Beds", "End"]);
+        assert!(now.field(0, Part::Body).ends_with("more"));
+    }
+
+    #[gpui_kit::test]
+    fn the_pointer_hides_once_it_rests_and_the_keys_with_it(cx: &mut TestAppContext) {
+        let folder = folder("pointer", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        // GPUI hides the pointer, until it moves, for a key that ran an action.
+        let hidden = Rc::new(Cell::new(0));
+        let counted = hidden.clone();
+        let _watched = cx.update(|_, cx| {
+            cx.observe_keystrokes(move |event, _, _| {
+                let action = event.action.as_ref().map(|action| action.name());
+                if action.is_some_and(|name| name.ends_with("HidePointer")) {
+                    counted.set(counted.get() + 1);
+                }
+            })
+        });
+        press(cx, "f5");
+        let show = shows(cx)[0];
+        let keys = |cx: &mut VisualTestContext| {
+            show.update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("show-keys").is_some()
+            })
+            .unwrap()
+        };
+        let wait = |cx: &mut VisualTestContext, millis: u64| {
+            cx.executor().advance_clock(Duration::from_millis(millis));
+            cx.run_until_parked();
+        };
+        let moved = |cx: &mut VisualTestContext| {
+            show.update(cx, |_, window, cx| window.hover("slide-show", cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        assert!(keys(cx));
+        wait(cx, 1900);
+        assert_eq!((keys(cx), hidden.get()), (true, 0));
+        wait(cx, 200);
+        assert_eq!((keys(cx), hidden.get()), (false, 1));
+        // Moved: there again, and the rest counted from then.
+        moved(cx);
+        assert_eq!((keys(cx), hidden.get()), (true, 1));
+        wait(cx, 1900);
+        moved(cx);
+        wait(cx, 1900);
+        assert_eq!((keys(cx), hidden.get()), (true, 1));
+        wait(cx, 200);
+        assert_eq!((keys(cx), hidden.get()), (false, 2));
+        // Over the presenter's view it stays.
+        press_in(show, "p", cx);
+        moved(cx);
+        wait(cx, 2100);
+        assert_eq!(hidden.get(), 2);
+    }
+
+    /// A click on the row `name` among the elements of that role.
+    fn click_row(role: Role, name: &str, cx: &mut VisualTestContext) {
+        let at = cx.update(|window, cx| {
+            window.render_frame(cx);
+            let rows = window.find_all_by_role(role);
+            let row = rows.iter().find(|row| row.label() == Some(name));
+            row.expect(name).bounds().center()
+        });
+        cx.simulate_click(at, Modifiers::default());
+        rest(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_opens_as_slides_from_the_tree(cx: &mut TestAppContext) {
+        let folder = folder("tree", DECK);
+        let (workspace, cx) = window(&folder.0, cx);
+        rest(cx);
+        assert!(view(&workspace, cx).is_none());
+        click_row(Role::TreeItem, "deck.md", cx);
+        assert!(view(&workspace, cx).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_opens_as_slides_from_the_recent_files(cx: &mut TestAppContext) {
+        let folder = folder("recent", DECK);
+        let other = folder.0.join("other.md");
+        std::fs::write(&other, "# Other\n").unwrap();
+        let (workspace, cx) = window(&other, cx);
+        cx.update(|window, cx| {
+            cx.global_mut::<State>().recent = vec![folder.deck()];
+            workspace.update(cx, |workspace, cx| workspace.open(None, window, cx));
+        });
+        rest(cx);
+        assert!(view(&workspace, cx).is_none());
+        click_row(Role::ListBoxOption, "deck.md", cx);
+        assert!(view(&workspace, cx).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_another_rature_hands_over_opens_as_slides(cx: &mut TestAppContext) {
+        let folder = folder("handed", DECK);
+        let other = folder.0.join("other.md");
+        std::fs::write(&other, "# Other\n").unwrap();
+        let (_workspace, cx) = window(&other, cx);
+        cx.update(|_, cx| windows::ask(Ask::Open(folder.deck()), cx));
+        rest(cx);
+        let opened = cx.update(|_, cx| windows::all(cx));
+        assert_eq!(opened.len(), 1);
+        assert!(view(&opened[0].1, cx).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_source_panel_shows_this_slide_alone_or_the_whole_file(cx: &mut TestAppContext) {
+        let folder = folder("source", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let shown = |cx: &mut VisualTestContext| {
+            slides.read_with(cx, |slides, cx| {
+                let source = slides.source.as_ref().expect("the panel");
+                let (field, _) = source.field.as_ref().expect("its editor");
+                field.read(cx).value().to_string()
+            })
+        };
+        press(cx, "down");
+        press(cx, "ctrl-shift-u");
+        // Neither its transition, its note, nor another slide.
+        assert_eq!(shown(cx), "# Beds\n\n- One\n- Two");
+        // Its transition is a control.
+        click(cx, "slide-transition");
+        click(cx, "choice-None");
+        rest(cx);
+        let now = DECK.replace("_transition: fade 1s", "_transition: none");
+        assert_eq!(folder.text(), now);
+        assert_eq!(shown(cx), "# Beds\n\n- One\n- Two");
+        click(cx, "source-whole");
+        assert_eq!(shown(cx), now);
+        click(cx, "source-whole");
+        press(cx, "down");
+        assert_eq!(shown(cx), "# End");
+    }
+
+    #[gpui_kit::test]
+    fn a_theme_that_is_not_rature_s_is_said_once(cx: &mut TestAppContext) {
+        let text = DECK.replace("moss", "gaia");
+        let folder = folder("theme", &text);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let said = |cx: &mut VisualTestContext| {
+            let told = workspace.read_with(cx, |workspace, cx| workspace.told(cx));
+            told.into_iter()
+                .filter(|title| title.ends_with("is not Rature's"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(cx), ["The theme gaia is not Rature's"]);
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_secs(3));
+            settle(cx);
+        }
+        assert!(said(cx).is_empty());
+        // Its raw text, and the slides again.
+        press(cx, "r");
+        press(cx, "r");
+        let slides = slides(&workspace, cx);
+        assert!(said(cx).is_empty());
+        // Another one, written by another program.
+        let other = text.replace("gaia", "uncover");
+        slides.update(cx, |slides, cx| slides.take(other, cx));
+        assert_eq!(said(cx), ["The theme uncover is not Rature's"]);
+        assert_eq!(folder.text(), text);
+    }
+
+    #[gpui_kit::test]
+    fn an_image_dropped_on_a_slide_is_put_on_it(cx: &mut TestAppContext) {
+        let folder = folder("dropped", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        let before = Deck::read(DECK.into());
+        press(cx, "down");
+        let drop = |name: &str, cx: &mut VisualTestContext| {
+            let path = folder.0.join(name);
+            std::fs::write(&path, "").unwrap();
+            let position = cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.find("slide-stage").bounds().center()
+            });
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            let paths = ExternalPaths([path].into_iter().collect());
+            cx.simulate_event(FileDropEvent::Entered { position, paths });
+            cx.simulate_event(FileDropEvent::Submit { position });
+            rest(cx);
+        };
+        drop("list.txt", cx);
+        assert_eq!(folder.text(), DECK);
+        drop("shelf one.png", cx);
+        let now = Deck::read(folder.text());
+        assert_eq!(now.slides[1].media.len(), 1);
+        let url = &now.slides[1].media[0].url;
+        assert_eq!(document::decode(url), "shelf one.png");
+        assert_eq!(titles(&now), titles(&before));
+        assert_eq!(now.field(1, Part::Body), before.field(1, Part::Body));
+        for ix in [0, 2] {
+            assert_eq!(now.content(ix), before.content(ix));
+        }
     }
 
     #[test]
