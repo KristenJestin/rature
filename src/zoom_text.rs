@@ -480,6 +480,8 @@ impl Element for ZoomText {
         let (mut origin, high) = (placed.bounds.origin, placed.line_height);
         let align = window.text_style().text_align;
         for line in &placed.lines {
+            #[cfg(test)]
+            probe::note(line, origin, high);
             // A glyph GPUI cannot draw is left out, as it leaves it out itself.
             line.paint_background(origin, high, align, Some(placed.bounds), window, cx)
                 .ok();
@@ -653,6 +655,46 @@ impl Element for ZoomWords {
         for piece in self.pieces.iter_mut().filter(|piece| !piece.ends) {
             piece.element.paint(window, cx);
         }
+    }
+}
+
+/// Where each glyph is asked to be drawn, for the measure of what a zoom does to it.
+#[cfg(test)]
+pub(crate) mod probe {
+    use super::{FontId, GlyphId, Pixels, Point, WrappedLine};
+    use std::cell::RefCell;
+
+    pub(crate) struct Asked {
+        /// Its origin, on its baseline, in the window.
+        pub at: (f32, f32),
+        pub font: FontId,
+        pub glyph: GlyphId,
+        pub size: f32,
+    }
+
+    thread_local! {
+        pub(crate) static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The glyphs of `line`, one that does not wrap, painted at `origin`.
+    pub(super) fn note(line: &WrappedLine, origin: Point<Pixels>, high: Pixels) {
+        let shaped = &line.unwrapped_layout;
+        let foot = origin.y + (high - shaped.ascent - shaped.descent) / 2. + shaped.ascent;
+        let glyphs = |run: &super::ShapedRun| {
+            let (font, size) = (run.font_id, f32::from(shaped.font_size));
+            let asked = |glyph: &super::ShapedGlyph| Asked {
+                at: (
+                    f32::from(origin.x + glyph.position.x),
+                    f32::from(foot + glyph.position.y),
+                ),
+                font,
+                glyph: glyph.id,
+                size,
+            };
+            run.glyphs.iter().map(asked).collect::<Vec<_>>()
+        };
+        let glyphs = shaped.runs.iter().flat_map(glyphs);
+        ASKED.with_borrow_mut(|all| all.extend(glyphs));
     }
 }
 
