@@ -477,7 +477,13 @@ impl Reader<'_> {
                     })
                     .collect(),
             ),
-            Node::Yaml(y) => Block::FrontMatter(front_matter(&y.value)),
+            Node::Yaml(y) => match nesting::yaml_refused(&y.value) {
+                Some(error) => Block::Broken {
+                    source: y.value.clone(),
+                    error,
+                },
+                None => Block::FrontMatter(front_matter(&y.value)),
+            },
             Node::Toml(t) => Block::FrontMatter(toml_front_matter(&t.value)),
             Node::FootnoteDefinition(f) => Block::Footnote {
                 label: f.label.clone().unwrap_or_else(|| f.identifier.clone()),
@@ -728,9 +734,6 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
                 .map(|parts| parts.join(", ")),
             _ => None,
         }
-    }
-    if nesting::yaml_too_deep(yaml) {
-        return vec![(String::new(), yaml.to_string())];
     }
     match YamlLoader::load_from_str(yaml)
         .ok()
@@ -2669,12 +2672,37 @@ mod tests {
         assert!(doc.blocks.iter().any(|block| written(block).is_some()));
         let doc = parse(&samples::marks(500), INK, None);
         assert!(plain(&doc.blocks[0]).contains('x'));
-        let yaml = format!("a: {}{}", "[".repeat(5000), "]".repeat(5000));
+        let nested = |levels: usize| format!("a: {}{}", "[".repeat(levels), "]".repeat(levels));
+        // So deep that the parser itself says no: its text, as any that does not parse.
+        let yaml = nested(5000);
         let doc = parse(&format!("---\n{yaml}\n---\n"), INK, None);
         let Block::FrontMatter(pairs) = &doc.blocks[0] else {
             panic!("not front matter")
         };
         assert_eq!(*pairs, [(String::new(), yaml)]);
+        let yaml = nested(200);
+        let doc = parse(&format!("---\n{yaml}\n---\n"), INK, None);
+        let (text, why) = written(&doc.blocks[0]).expect("drawn");
+        assert_eq!(text, yaml);
+        assert!(why.contains("nested more than 128 deep"), "{why}");
+    }
+
+    #[test]
+    fn front_matter_whose_aliases_copy_too_much_shows_its_text_and_why() {
+        let start = std::time::Instant::now();
+        let laughs = samples::laughs(12);
+        let doc = parse(&format!("---\n{laughs}---\n\n# Beds\n"), INK, None);
+        let (text, why) = written(&doc.blocks[0]).expect("drawn");
+        assert_eq!(text, laughs.trim_end());
+        assert!(why.contains("aliases copy more than 250000"), "{why}");
+        assert_eq!(doc.headings[0].text, "Beds");
+        assert!(start.elapsed().as_secs() < 10);
+        // A few aliases are read as what they name.
+        let doc = parse("---\na: &a [x, y]\nb: *a\n---\n", INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("not front matter")
+        };
+        assert_eq!(pairs[1], ("b".to_string(), "x, y".to_string()));
     }
 
     #[test]

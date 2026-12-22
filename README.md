@@ -653,7 +653,9 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   embedded in a page: what is nested deeper is shown as it is written, with a line saying so. A
   note nested more than 100 deep is shown so whole. Bold, italic, struck text and links past 32
   one inside the other keep their marks as text. `Ctrl-s` saves a note nested that deep without
-  formatting it. A YAML file nested more than 128 deep is shown as its text, as a JSON file is.
+  formatting it. A YAML file nested more than 128 deep is shown as its text, as a JSON file is; so
+  is one whose aliases copy more than 250,000 values (64 bytes of a long text count as one), with a
+  line saying why, in a note's front matter too.
 - A JSON or YAML value stays on one line: a long value scrolls sideways. A CSV cell stays on one
   line too, its line breaks shown as `↵`, cut to its column (40 characters at most): hovering or
   selecting it shows it whole. Columns are sized by counting characters, not measuring them.
@@ -671,7 +673,10 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   A JPEG is said so only when it ends before its pixels: cut among them, it is drawn. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
-  SVG; nor one whose elements nest more than 100 deep, or that holds images three deep. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
+  SVG; nor one whose elements nest more than 100 deep, or that holds images three deep; nor one
+  whose elements draw one another (`<use>`, a pattern, a marker, a clip, a mask, a filter) more
+  than 500,000 times. What a `<style>` sheet names counts as what an attribute does. In a page,
+  QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.
 - An animated GIF or WebP plays in a page and opened on its own, round and round, and on a
   canvas in an image card or a Markdown card, close up. On a canvas it plays only while it is in
   sight and at least 24 pixels a side on screen (a Markdown card's image counted at its own size,
