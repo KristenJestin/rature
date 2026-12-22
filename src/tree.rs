@@ -1485,6 +1485,18 @@ impl Render for Tree {
 }
 
 #[cfg(test)]
+impl Tree {
+    /// Where the row of `path` is drawn, in the window.
+    pub fn row_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
+        let key = path.display().to_string();
+        let row = self.list.rows().position(|row| *row.key == *key)?;
+        // The highlight is drawn before the rows.
+        let first = usize::from(self.highlight.is_shown());
+        self.scroll.bounds_for_item(first + row)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{

@@ -361,7 +361,7 @@ impl Pen {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(tools)
+                .child(CanvasView::takes_keys("pen-tools", tools, cx))
                 .into_any_element(),
         )
     }
