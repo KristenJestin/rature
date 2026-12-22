@@ -95,7 +95,7 @@ use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
 use crate::canvas_selection::{self as selecting, Order};
 use crate::canvas_sketch::{self as sketch, Style};
-use crate::canvas_text::{self, Summary};
+use crate::canvas_text::{self, Broken, EdgeLabel, Summary};
 use crate::canvas_toolbar::{self as toolbar, Act, Can, Press, Tool, Tools};
 use crate::config::{Config, Grid};
 use crate::document::{self, Document, Links};
@@ -683,6 +683,9 @@ pub struct EdgeLine {
     pub line: Line,
     pub tint: Option<Tint>,
     pub label: Option<String>,
+    /// Where the cards it joins are, which would hide its label; none for a group, drawn below
+    /// the labels.
+    pub cards: [Option<edges::Rect>; 2],
     /// Its own line's style, when it chooses one.
     pub style: Option<Style>,
 }
@@ -872,9 +875,16 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
         })
         .collect();
     let ends: Vec<_> = tied.iter().map(|(_, _, ends)| *ends).collect();
+    let groups: HashSet<&str> = canvas
+        .nodes()
+        .iter()
+        .filter(|node| node.kind() == Some(NodeKind::Group))
+        .filter_map(Node::id)
+        .collect();
     tied.into_iter()
         .zip(edges::fan(&ends))
-        .map(|((index, edge, _), line)| {
+        .map(|((index, edge, (from, to)), line)| {
+            let cards = [from, to].map(|end| (!groups.contains(end.card)).then_some(end.rect));
             let tint = match edge.color() {
                 Some(Color::Preset(n)) => Some(Tint::Preset(n)),
                 Some(Color::Rgb(rgb)) => Some(Tint::Rgb(rgb)),
@@ -890,6 +900,7 @@ fn lines(canvas: &Canvas, rects: &HashMap<&str, edges::Rect>) -> Vec<EdgeLine> {
                 line,
                 tint,
                 label,
+                cards,
                 style: Style::of(edge.style()),
             }
         })
@@ -1098,7 +1109,7 @@ pub struct CanvasView {
     line: Hsla,
     /// The shapes of what is drawn by hand, kept while what they are made from stays.
     sketches: Sketches,
-    /// Where each label was last drawn, in the window, by its edge's place in the file's `edges`.
+    /// Where each label was last drawn, in the window.
     labels: Labels,
     /// Where the caption or the group's title typed in was last drawn, in the window.
     caption_drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -2816,8 +2827,8 @@ impl CanvasView {
             cx.notify();
             return false;
         }
-        // Found only where no card nor caption is: on empty space or a group's background, as
-        // the hover finds it.
+        // Found only where no card nor caption is (on empty space or a group's background), or by
+        // its label drawn above them, as the hover finds it.
         if let Some(id) = self.edge_id_under(at, cx) {
             self.edits.selected.clear();
             self.edits.edge = Some(id);
@@ -3972,7 +3983,10 @@ impl CanvasView {
         }
         let double = event.click_count == 2 && !event.modifiers.modified();
         // A caption lies above the cards: its own, typed, rather than one below it opened.
-        if double && let Some(id) = caption {
+        if double
+            && self.raised_label_under(event.position).is_none()
+            && let Some(id) = caption
+        {
             self.type_caption(id, Caret::At(event.position), window, cx);
             window.prevent_default();
             return true;
@@ -3982,7 +3996,9 @@ impl CanvasView {
             && event.modifiers.secondary()
             && !event.modifiers.shift
             && !event.modifiers.alt;
+        let raised = self.raised_label_under(event.position).is_some();
         if opens_card(double, control, on_link)
+            && !raised
             && let Hit::Card(id) = &hit
             && self.open_card(id, window, cx)
         {
@@ -3992,7 +4008,7 @@ impl CanvasView {
         if event.click_count != 2 || event.modifiers.modified() {
             return false;
         }
-        // On an edge or its label, where no card is: its label is typed.
+        // On an edge, where no card is, or on its label: its label is typed.
         if let Some(id) = self.edge_id_under(event.position, cx) {
             self.type_label(id, Caret::End, window, cx);
             window.prevent_default();
@@ -5564,14 +5580,24 @@ const EDGE_WIDTH: f32 = 2.;
 const HOVERED_WIDTH: f32 = 3.;
 /// How near the pointer an edge is hovered, on screen.
 const HOVER: f32 = 6.;
-/// A label's widest, and the height of the room it is centred in, in the canvas's pixels.
-const LABEL_WIDTH: f32 = 260.;
 /// The narrowest a label being typed is, in the canvas's pixels: room for the caret.
 const LABEL_MIN: f32 = 80.;
-const LABEL_HEIGHT: f32 = 200.;
 
-/// Where labels are drawn, in the window, by their edge's place in the file's `edges`.
-type Labels = Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>;
+/// Where labels are drawn, in the window.
+type Labels = Rc<RefCell<Vec<LabelDrawn>>>;
+
+/// A label as it was last drawn.
+struct LabelDrawn {
+    /// Its edge's place in the file's `edges`.
+    edge: usize,
+    /// Its box, in the window.
+    at: Bounds<Pixels>,
+    /// Whether it is above the cards.
+    raised: bool,
+    /// How its lines break, for the tests.
+    #[cfg(test)]
+    text: String,
+}
 
 /// An edge's shapes, tessellated at a zoom and a width in the canvas's pixels scaled by it, from
 /// the canvas's origin: a pan only moves them, it does not tessellate them again. A card moved
@@ -5855,7 +5881,8 @@ impl CanvasView {
     /// The edges in the canvas's area `seen` added to `board`, below the cards it gets next:
     /// their curves and arrows in one element, then their labels at the board's scale while they
     /// are legible ([`canvas_text::legible`]), each with text `font_size` at zoom 1. The hovered
-    /// edge is highlighted.
+    /// edge is highlighted. Besides, the labels to draw above the cards: those the cards of their
+    /// edge leave no room for ([`canvas_text::edge_label`]), and the one typed.
     #[allow(clippy::too_many_arguments)]
     fn edges(
         &self,
@@ -5865,8 +5892,9 @@ impl CanvasView {
         detail: Detail,
         font_size: f32,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, Vec<AnyElement>) {
         let selected = self.edits.edge.as_deref();
         let shown: Vec<(usize, Hsla, f32)> = self
             .file
@@ -5895,36 +5923,39 @@ impl CanvasView {
         let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Label);
         let size = px(camera.text_zoom(font_size) * font_size);
         let legible = detail != Detail::Rects && canvas_text::legible(font_size, camera.zoom);
-        let labels: Vec<AnyElement> = shown
-            .iter()
-            .filter_map(|&(i, _, _)| {
-                let edge = &self.file.edges[i];
-                let drawn = self.labels.clone();
-                if let Some(typing) = typed.filter(|typing| typing.id == edge.id) {
-                    let field = div()
-                        .key_context("CanvasCard")
-                        .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
-                        .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
-                        .min_w(px(LABEL_MIN * camera.zoom))
-                        .text_left()
-                        .child(typing.field.clone());
-                    return Some(label(
-                        i,
-                        edge,
-                        field.into_any_element(),
-                        camera,
-                        size,
-                        p,
-                        drawn,
-                    ));
-                }
-                if !legible {
-                    return None;
-                }
-                let text = edge.label.clone()?.into_any_element();
-                Some(label(i, edge, text, camera, size, p, drawn))
-            })
-            .collect();
+        let (mut labels, mut raised) = (Vec::new(), Vec::new());
+        for &(i, _, _) in &shown {
+            let edge = &self.file.edges[i];
+            let drawn = self.labels.clone();
+            if let Some(typing) = typed.filter(|typing| typing.id == edge.id) {
+                let text = typing.field.read(cx).value().to_string();
+                let mut place = placed_label(edge, &text, font_size, window);
+                // Its field breaks its lines itself, never under a card.
+                (place.filled, place.raised) = (false, true);
+                let field = div()
+                    .key_context("CanvasCard")
+                    .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))
+                    .on_action(cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+                    .min_w(px(LABEL_MIN * camera.zoom))
+                    .text_left()
+                    .child(typing.field.clone());
+                let field = field.into_any_element();
+                raised.push(label(i, &place, field, camera, size, p, drawn));
+                continue;
+            }
+            let Some(text) = edge.label.as_deref().filter(|_| legible) else {
+                continue;
+            };
+            let place = placed_label(edge, text, font_size, window);
+            let text = div().whitespace_nowrap().child(place.text.clone());
+            let text = text.into_any_element();
+            let element = label(i, &place, text, camera, size, p, drawn);
+            if place.raised {
+                raised.push(element);
+            } else {
+                labels.push(element);
+            }
+        }
         let (file, paths, this) = (
             self.file.clone(),
             self.paths.clone(),
@@ -5970,7 +6001,7 @@ impl CanvasView {
         )
         .absolute()
         .size_full();
-        board.child(layer).children(labels)
+        (board.child(layer).children(labels), raised)
     }
 
     /// The edges laid again on the cards as the board shows them, edited or held by the pointer.
@@ -6032,6 +6063,10 @@ impl CanvasView {
         if let Some((id, _)) = link_at(cards, camera, self.hovered_card.as_deref(), x, y) {
             return Some(id);
         }
+        // An edge's label above the cards is its edge's.
+        if self.raised_label_under(position).is_some() {
+            return None;
+        }
         let label = self.label_line(camera, cx);
         // A caption is its card's, as a press finds it.
         let caption = self.caption_under(position);
@@ -6053,7 +6088,17 @@ impl CanvasView {
     fn label_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
         let i = self.file.edges.iter().position(|edge| edge.id == id)?;
         let labels = self.labels.borrow();
-        labels.iter().find(|(j, _)| *j == i).map(|(_, at)| *at)
+        labels.iter().find(|drawn| drawn.edge == i).map(|l| l.at)
+    }
+
+    /// The edge whose label is drawn above the cards at `position`, in the window: the topmost,
+    /// by its place in the file's `edges`.
+    fn raised_label_under(&self, position: Point<Pixels>) -> Option<usize> {
+        let labels = self.labels.borrow();
+        let mut raised = labels.iter().rev().filter(|label| label.raised);
+        raised
+            .find(|label| label.at.contains(&position))
+            .map(|label| label.edge)
     }
 
     /// An edge drawn from the side `side` of the card `from` let go at `at`, in the window: made
@@ -6116,7 +6161,7 @@ impl CanvasView {
 
     /// The edge within `HOVER` of `position` on screen, unless a card, a handle, a group's label
     /// or a caption is there, as a press finds them: they come first, and hide the edges below
-    /// them ([`finds_edges`]).
+    /// them ([`finds_edges`]). A label drawn above the cards comes before them, but for a handle.
     fn edge_under(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
             return None;
@@ -6126,19 +6171,21 @@ impl CanvasView {
         }
         let (x, y) = local(position, bounds);
         let label = self.label_line(camera, cx);
-        let pointed = with_caption(
-            hit(&self.file.cards, camera, label, self.edits.alone(), x, y),
-            self.caption_under(position),
-        );
-        if !finds_edges(&pointed) {
+        let hit = hit(&self.file.cards, camera, label, self.edits.alone(), x, y);
+        if matches!(hit, Hit::Handle(..))
+            || link_at(&self.file.cards, camera, self.hovered_card.as_deref(), x, y).is_some()
+        {
             return None;
         }
-        if link_at(&self.file.cards, camera, self.hovered_card.as_deref(), x, y).is_some() {
+        if let Some(edge) = self.raised_label_under(position) {
+            return Some(edge);
+        }
+        if !finds_edges(&with_caption(hit, self.caption_under(position))) {
             return None;
         }
         let labels = self.labels.borrow();
-        if let Some(&(i, _)) = labels.iter().find(|(_, at)| at.contains(&position)) {
-            return Some(i);
+        if let Some(label) = labels.iter().find(|label| label.at.contains(&position)) {
+            return Some(label.edge);
         }
         let (x, y) = camera.to_canvas(x, y);
         self.file.edge_at(x, y, HOVER / camera.zoom)
@@ -6150,21 +6197,70 @@ fn lighter(color: Hsla) -> Hsla {
     hsla(color.h, color.s, (color.l + 0.15).min(1.), color.a)
 }
 
-/// The label of the edge at `i` in the file's `edges`: a box on the board's colour at the curve's
-/// middle, its text `size`; where it is drawn is pushed to `drawn`, for the pointer.
+/// How the label `text` of `edge` is drawn, its text `font_size` at zoom 1, in the window's font:
+/// worked out at zoom 1 whatever the camera's, so that its lines break alike at every zoom.
+fn placed_label(edge: &EdgeLine, text: &str, font_size: f32, window: &Window) -> EdgeLabel {
+    let style = window.text_style();
+    let shaped = |text: &str, width: Option<f32>| {
+        let run = style.to_run(text.len());
+        let text = SharedString::from(text.to_string());
+        window
+            .text_system()
+            .shape_text(text, px(font_size), &[run], width.map(px), None)
+            .unwrap_or_default()
+    };
+    let measure = |text: &str| {
+        let lines = shaped(text, None);
+        let widths = lines.iter().map(|line| f32::from(line.width()));
+        widths.fold(0., f32::max)
+    };
+    // As GPUI breaks it with all its room.
+    let room = canvas_text::LABEL_WIDTH - 2. * canvas_text::LABEL_PAD_X;
+    let (mut lines, mut width, mut wrapped) = (Vec::new(), 0_f32, false);
+    for line in shaped(text, Some(room)) {
+        width = width.max(f32::from(line.width()));
+        let mut from = 0;
+        for boundary in &line.wrap_boundaries {
+            let to = line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+            // Backwards in a text written from right to left.
+            if to > from {
+                lines.push(line.text[from..to].to_string());
+                (from, wrapped) = (to, true);
+            }
+        }
+        lines.push(line.text[from..].to_string());
+    }
+    let free = Broken {
+        lines: lines.len().max(1),
+        text: lines.join("\n"),
+        width,
+        wrapped,
+    };
+    let line = canvas_text::LABEL_LINE * font_size;
+    let middle = edge.line.middle();
+    canvas_text::edge_label(text, free, middle, &edge.cards, line, measure)
+}
+
+/// The label of the edge at `i` in the file's `edges`, drawn where `place` has it: a box on the
+/// board's colour, its text `size`; where it is drawn is pushed to `drawn`, for the pointer.
 fn label(
     i: usize,
-    edge: &EdgeLine,
+    place: &EdgeLabel,
     content: AnyElement,
     camera: Camera,
     size: Pixels,
     p: &Palette,
     drawn: Labels,
 ) -> AnyElement {
-    let middle = edge.line.middle();
-    let (x, y) = camera.to_screen(middle.x, middle.y);
+    let (x, y) = camera.to_screen(place.at.x, place.at.y);
     let zoom = camera.zoom;
-    let (width, height) = (LABEL_WIDTH * zoom, LABEL_HEIGHT * zoom);
+    let (width, height) = (
+        canvas_text::LABEL_WIDTH * zoom,
+        canvas_text::LABEL_HEIGHT * zoom,
+    );
+    let raised = place.raised;
+    #[cfg(test)]
+    let text = place.text.clone();
     div()
         .absolute()
         .left(px(x - width / 2.))
@@ -6177,22 +6273,31 @@ fn label(
         .child(
             // Cut at its room: a long label lies over no more than its share of the board.
             div()
-                .max_w(px(width))
-                .max_h(px(height))
+                .max_w(px(place.room * zoom))
+                .when(place.filled, |d| d.w(px(width)))
+                .when(place.cut, |d| d.max_h(px(height)))
                 .overflow_hidden()
-                .px(px(6. * zoom))
-                .py(px(2. * zoom))
+                .px(px(canvas_text::LABEL_PAD_X * zoom))
+                .py(px(canvas_text::LABEL_PAD_Y * zoom))
                 .rounded(px(4. * zoom))
                 .bg(p.bg)
                 .text_size(size)
-                .line_height(size * 1.4)
+                .line_height(size * canvas_text::LABEL_LINE)
                 .text_color(p.text)
                 .text_center()
                 .relative()
                 .child(content)
                 .child(
                     canvas(
-                        move |bounds, _, _| drawn.borrow_mut().push((i, bounds)),
+                        move |at, _, _| {
+                            drawn.borrow_mut().push(LabelDrawn {
+                                edge: i,
+                                at,
+                                raised,
+                                #[cfg(test)]
+                                text,
+                            });
+                        },
                         |_, _, _, _| {},
                     )
                     .absolute()
@@ -6573,6 +6678,7 @@ impl CanvasView {
         &self,
         camera: Camera,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let id = self.edits.edge.clone()?;
@@ -6599,9 +6705,9 @@ impl CanvasView {
             && canvas_text::legible(font, camera.zoom);
         let above = match &line.label {
             Some(label) if drawn => {
-                let lines = label.lines().count().max(1) as f32;
-                let size = camera.text_zoom(font) * font;
-                (lines * size * 1.4 + 4. * camera.zoom) / 2.
+                let place = placed_label(line, label, font, window);
+                let half = place.height(canvas_text::LABEL_LINE * font) / 2.;
+                (middle.y - place.at.y + half) * camera.zoom
             }
             _ => 0.,
         };
@@ -8421,7 +8527,9 @@ impl Render for CanvasView {
             .show(wanted, window, cx, |board: &mut Self| &mut board.players);
         board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
         board = board.children(self.backdrops(&shown, camera, detail, &p));
-        board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
+        let font = config.font_size;
+        let (with_edges, raised) = self.edges(board, &seen, camera, detail, font, &p, window, cx);
+        board = with_edges;
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
         let paths = self.pen.paths();
@@ -8485,6 +8593,8 @@ impl Render for CanvasView {
         };
         // Above every card: a caption may lie over the card below its own.
         board = board.children(self.captions(&shown, camera, detail, &p, cx));
+        // The labels their edge's cards would hide.
+        board = board.children(raised);
         // The pen's marks lie on the cards and their captions, as a proofreader's on the page.
         board = board.children(self.strokes_layer(&seen, camera, &p));
         // Lit above the cards, so that it shows on any of them.
@@ -8505,7 +8615,7 @@ impl Render for CanvasView {
             board = board.children(self.typed_title(camera, &labels, &p, cx));
             board = board.children(self.selection(camera, &p));
             board = board.children(self.link_layer(camera, &p, cx));
-            board = board.children(self.edge_tools(camera, &p, cx));
+            board = board.children(self.edge_tools(camera, &p, window, cx));
             board = board.children(self.selection_tools(camera, bounds, &p, cx));
             board = board.children(self.pen.tools(&p, cx));
         }
@@ -12322,6 +12432,364 @@ mod order_tests {
                 frame.is_over_the_background("the stroke", &frame.stroke);
             }
         }
+    }
+}
+
+/// The labels of the edges, as a frame of the board draws them. A character of the test
+/// platform's text is 0.6 times its size wide: 9.6 at zoom 1, a line 22.4 high.
+#[cfg(test)]
+mod label_tests {
+    use super::{Area, Camera, CanvasFile, CanvasView, LABEL_MIN, Typed};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, HeadlessAppContext, MouseDownEvent, NoopTextSystem, Pixels, Point,
+        WeakEntity, WindowHandle, point, px, size,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CHAR: f32 = 9.6;
+    const LINE: f32 = 22.4;
+    /// 232.8 wide on one line, its box's padding included; its longest word, 60.
+    const TEXT: &str = "feeds the pump at night";
+
+    /// Two cards 200 by 100, the second at (`x`, `y`), and the edge between them labelled `text`.
+    fn joined(x: f32, y: f32, text: &str) -> String {
+        format!(
+            r##"{{"nodes":[
+                {{"id":"a","type":"text","text":"Tank","x":0,"y":0,"width":200,"height":100}},
+                {{"id":"b","type":"text","text":"Pump","x":{x},"y":{y},"width":200,"height":100}}
+            ],"edges":[{{"id":"e","fromNode":"a","toNode":"b","label":"{text}"}}]}}"##
+        )
+    }
+
+    /// A board in a window of its own.
+    struct Drawn {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<CanvasView>,
+        /// Of its own, holding the canvas: one is typed in only on disk.
+        folder: PathBuf,
+    }
+
+    impl Drop for Drawn {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// What a frame drew of the label, and of the cards.
+    struct Frame {
+        text: String,
+        raised: bool,
+        /// Its box, in the canvas's pixels.
+        at: Area,
+        cards: Vec<Area>,
+        /// The orders its box and the cards were painted in: the greater is over the other.
+        order: u32,
+        under: u32,
+        zoom: f32,
+    }
+
+    impl Drawn {
+        fn new(board: &str, embedded: bool) -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let made = MADE.fetch_add(1, Ordering::Relaxed);
+            let folder = format!("rature-label-{}-{made}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("board.canvas");
+            fs::write(&path, board).unwrap();
+            let mut cx =
+                HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), Arc::new(Assets));
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+            });
+            let file = Arc::new(CanvasFile::read(board, "#000000", None).expect("a canvas"));
+            let handle = cx
+                .open_window(size(px(1600.), px(1200.)), |_, cx| {
+                    let reader = WeakEntity::new_invalid();
+                    cx.new(|cx| match embedded {
+                        true => CanvasView::embedded(file, path, reader, cx),
+                        false => CanvasView::new(file, None, path, reader, cx),
+                    })
+                })
+                .expect("a window");
+            let mut drawn = Self { cx, handle, folder };
+            drawn.render();
+            drawn
+        }
+
+        fn render(&mut self) {
+            for _ in 0..2 {
+                self.cx
+                    .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+                self.cx.run_until_parked();
+            }
+        }
+
+        /// Seen at `zoom`, the first card's corner 100 from the window's.
+        fn at(&mut self, zoom: f32) -> Frame {
+            self.handle
+                .update(&mut self.cx, |view, _, cx| {
+                    let from = -100. / zoom;
+                    view.camera = Some(Camera {
+                        x: from,
+                        y: from,
+                        zoom,
+                    });
+                    cx.notify();
+                })
+                .expect("the board");
+            self.render();
+            self.frame()
+        }
+
+        fn frame(&mut self) -> Frame {
+            self.handle
+                .update(&mut self.cx, |view, window, _| {
+                    let camera = view.camera().expect("no camera");
+                    let labels = view.labels.borrow();
+                    let [label] = &labels[..] else {
+                        panic!("{} labels", labels.len());
+                    };
+                    let on_screen = Area {
+                        x: label.at.origin.x.into(),
+                        y: label.at.origin.y.into(),
+                        width: label.at.size.width.into(),
+                        height: label.at.size.height.into(),
+                    };
+                    let (scale, scene) = (window.scale_factor(), window.painted_scene());
+                    // The quads painted at a place of the window, to the pixel.
+                    let orders = |place: Area| -> Vec<u32> {
+                        let near = |at: f32, wanted: f32| (at - wanted * scale).abs() < 2.;
+                        let there = scene.quads.iter().filter(|quad| {
+                            let (origin, size) = (quad.bounds.origin, quad.bounds.size);
+                            near(origin.x.0, place.x)
+                                && near(origin.y.0, place.y)
+                                && near(size.width.0, place.width)
+                                && near(size.height.0, place.height)
+                        });
+                        there.map(|quad| quad.order).collect()
+                    };
+                    let cards: Vec<Area> = view.file.cards.iter().map(|card| card.area).collect();
+                    let under = cards
+                        .iter()
+                        .flat_map(|card| orders(camera.on_screen(*card)));
+                    let (x, y) = camera.to_canvas(on_screen.x, on_screen.y);
+                    Frame {
+                        text: label.text.clone(),
+                        raised: label.raised,
+                        at: Area {
+                            x,
+                            y,
+                            width: on_screen.width / camera.zoom,
+                            height: on_screen.height / camera.zoom,
+                        },
+                        order: orders(on_screen).into_iter().min().expect("no box"),
+                        under: under.max().expect("no card"),
+                        cards,
+                        zoom: camera.zoom,
+                    }
+                })
+                .expect("the board")
+        }
+
+        /// A press at the canvas's point (`x`, `y`), the `clicks`th there.
+        fn press(&mut self, x: f32, y: f32, clicks: usize) {
+            self.handle
+                .update(&mut self.cx, |view, window, cx| {
+                    let event = MouseDownEvent {
+                        position: on_window(view, x, y),
+                        click_count: clicks,
+                        ..MouseDownEvent::default()
+                    };
+                    view.press(&event, window, cx);
+                })
+                .expect("the board");
+            self.render();
+        }
+    }
+
+    /// The canvas's point (`x`, `y`) in the window, which the board fills.
+    fn on_window(view: &CanvasView, x: f32, y: f32) -> Point<Pixels> {
+        let (x, y) = view.camera().expect("no camera").to_screen(x, y);
+        point(px(x), px(y))
+    }
+
+    impl Frame {
+        /// The lines its box is high enough for.
+        fn lines(&self) -> usize {
+            ((self.at.height - 4.) / LINE).round() as usize
+        }
+
+        /// Whether a card has any of its box, a pixel of the screen aside.
+        fn over_a_card(&self) -> bool {
+            let (at, hair) = (self.at, 1. / self.zoom);
+            self.cards.iter().any(|card| {
+                at.x + hair < card.x + card.width
+                    && card.x + hair < at.x + at.width
+                    && at.y + hair < card.y + card.height
+                    && card.y + hair < at.y + at.height
+            })
+        }
+
+        /// Whether its box is `width` by `height` with its middle at (`x`, `y`), to a pixel.
+        fn is_at(&self, (x, y): (f32, f32), width: f32, height: f32) -> bool {
+            let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+            near(self.at.x + self.at.width / 2., x)
+                && near(self.at.y + self.at.height / 2., y)
+                && near(self.at.width, width)
+                && near(self.at.height, height)
+        }
+    }
+
+    /// The middle of the edge of `board`.
+    fn middle(board: &str) -> (f32, f32) {
+        let file = CanvasFile::read(board, "#000000", None).expect("a canvas");
+        let middle = file.edges[0].line.middle();
+        (middle.x, middle.y)
+    }
+
+    #[test]
+    fn a_label_wider_than_the_gap_takes_several_lines_within_it() {
+        for embedded in [false, true] {
+            let mut board = Drawn::new(&joined(300., 0., TEXT), embedded);
+            let frame = if embedded {
+                board.frame()
+            } else {
+                board.at(1.)
+            };
+            assert_eq!(frame.text, "feeds the\npump at\nnight", "{embedded}");
+            assert_eq!(frame.lines(), 3, "{embedded}");
+            assert!(!frame.over_a_card(), "{embedded}: {:?}", frame.at);
+            assert!(!frame.raised, "{embedded}");
+        }
+    }
+
+    #[test]
+    fn a_label_with_a_word_wider_than_the_gap_is_drawn_whole_above_the_cards() {
+        for embedded in [false, true] {
+            let mut board = Drawn::new(&joined(240., 0., TEXT), embedded);
+            let frame = if embedded {
+                board.frame()
+            } else {
+                board.at(1.)
+            };
+            assert_eq!(frame.text, TEXT, "{embedded}");
+            let whole = TEXT.len() as f32 * CHAR + 12.;
+            assert!(
+                (frame.at.width - whole).abs() <= 1.,
+                "{embedded}: {:?}",
+                frame.at
+            );
+            assert!(frame.over_a_card(), "{embedded}: {:?}", frame.at);
+            assert!(frame.order > frame.under, "{embedded}: under a card");
+        }
+    }
+
+    #[test]
+    fn a_label_with_room_keeps_its_lines_and_its_place() {
+        let one = (TEXT.len() as f32 * CHAR + 12., LINE + 4.);
+        // Broken by GPUI at its widest, 260 with its padding, its box as wide.
+        let long = "the old tank feeds the pump at night only";
+        let broken = "the old tank feeds the \npump at night only";
+        // Side by side, one above the other, and along a curve.
+        for (x, y, text, lines, (width, height)) in [
+            (500., 0., TEXT, TEXT, one),
+            (500., 0., long, broken, (260., 2. * LINE + 4.)),
+            (0., 220., TEXT, TEXT, one),
+            (500., 300., TEXT, TEXT, one),
+        ] {
+            let board = joined(x, y, text);
+            let frame = Drawn::new(&board, false).at(1.);
+            assert_eq!(frame.text, lines, "{x}, {y}");
+            assert!(
+                frame.is_at(middle(&board), width, height),
+                "{x}, {y}: {:?}",
+                frame.at
+            );
+            assert!(!frame.raised && !frame.over_a_card(), "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn a_label_breaks_its_lines_alike_at_every_zoom() {
+        // Wrapped to the gap, and above the cards.
+        for (x, lines) in [(300., 3), (240., 1)] {
+            let mut board = Drawn::new(&joined(x, 0., TEXT), false);
+            let one = board.at(1.);
+            assert_eq!(one.lines(), lines);
+            // At 0.9, the text is drawn half a pixel below its size.
+            for zoom in [0.5, 0.9, 2.] {
+                let frame = board.at(zoom);
+                assert_eq!(frame.text, one.text, "{zoom}");
+                assert_eq!(frame.lines(), lines, "{zoom}");
+                assert_eq!(frame.raised, one.raised, "{zoom}");
+                let middle = |at: Area| at.x + at.width / 2.;
+                let moved = (middle(frame.at) - middle(one.at)).abs() * zoom;
+                assert!(moved <= 1.5, "{zoom}: {moved}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_above_the_cards_is_hovered_clicked_and_typed_there() {
+        let mut board = Drawn::new(&joined(240., 0., TEXT), false);
+        let label = board.at(1.).at;
+        // On its end that lies over the first card, away from the handles of its side.
+        let (x, y) = (label.x + 20., label.y + label.height / 2.);
+        assert!(x < 180., "{label:?}");
+        board
+            .handle
+            .update(&mut board.cx, |view, _, cx| {
+                let at = on_window(view, x, y);
+                assert_eq!(view.edge_under(at, cx), Some(0));
+                assert_eq!(view.card_under(at, cx), None);
+                // Beside it, the card.
+                let at = on_window(view, x, label.y - 10.);
+                assert_eq!(view.edge_under(at, cx), None);
+                assert_eq!(view.card_under(at, cx).as_deref(), Some("a"));
+            })
+            .expect("the board");
+        board.press(x, y, 1);
+        board
+            .handle
+            .update(&mut board.cx, |view, _, _| {
+                assert_eq!(view.edits.edge.as_deref(), Some("e"));
+                assert!(view.edits.selected.is_empty());
+            })
+            .expect("the board");
+        board.press(x, y, 2);
+        let typed = |board: &mut Drawn| {
+            let typing = |view: &mut CanvasView| {
+                let typing = view.edits.typing.as_ref()?;
+                Some((typing.what, typing.id.clone()))
+            };
+            let typing = board
+                .handle
+                .update(&mut board.cx, |view, _, _| typing(view));
+            typing.expect("the board")
+        };
+        assert_eq!(typed(&mut board), Some((Typed::Label, "e".to_string())));
+        // Its field is where it was, above the cards; a press in it stays in it.
+        let field = board.frame();
+        assert!(field.raised && field.order > field.under);
+        assert!(
+            field.at.width >= LABEL_MIN && field.at.contains(x, y),
+            "{:?}",
+            field.at
+        );
+        board.press(x, y, 1);
+        assert_eq!(typed(&mut board), Some((Typed::Label, "e".to_string())));
     }
 }
 
