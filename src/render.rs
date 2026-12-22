@@ -1381,16 +1381,17 @@ fn address_layer(
     let under = Rc::new(under);
     let asked = under.clone();
     canvas(
-        move |bounds, window, _| {
+        move |bounds, window, cx| {
             let modifiers = window.modifiers();
             let pointer = window.mouse_position();
             let address = address_under(modifiers, bounds.contains(&pointer), || asked(pointer))?;
             let text = address_tip(Some(&address), modifiers)?;
-            let tip = anchored()
+            let mut tip = anchored()
                 .position(pointer)
                 .offset(point(px(0.), px(20.)))
                 .child(
                     div()
+                        .debug_selector(|| "link-address".to_string())
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(6.))
@@ -1404,13 +1405,11 @@ fn address_layer(
                         .not_italic()
                         .whitespace_nowrap()
                         .child(text),
-                );
-            window.defer_draw(
-                tip.into_any_element(),
-                Point::default(),
-                layer::TOOLTIP,
-                None,
-            );
+                )
+                .into_any_element();
+            // GPUI places what is deferred, and panics when it was not laid out.
+            tip.layout_as_root(AvailableSpace::min_size(), window, cx);
+            window.defer_draw(tip, Point::default(), layer::TOOLTIP, None);
             Some(address)
         },
         move |bounds, shown, window, _| {
