@@ -194,15 +194,17 @@ The reference is a raised link to its note, which stays where it is written.
 ---
 title: Garden
 tags: [beans, peas]
+aliases:
 ---
 ```
 
-Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
+Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`; front matter `aliases`, empty
 
 YAML at the very top of the file shows as a small table of keys and values; a list of plain
-values is joined by commas, a deeper value shows as `…`. YAML that is not a mapping shows whole.
-TOML front matter, between `+++` lines, shows as YAML's does; TOML that does not parse shows
-whole:
+values is joined by commas, its empty items left out, a deeper value shows as `…`, and a key with
+no value (nothing, `null`, `~`, `""`, `[]` or `{}`) as a dimmed `—`. YAML that is not a mapping
+shows whole. TOML front matter, between `+++` lines, shows as YAML's does; TOML that does not
+parse shows whole:
 
 ```markdown example
 +++

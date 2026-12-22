@@ -247,7 +247,10 @@ mod tests {
             }
             Block::FrontMatter(pairs) => {
                 for (key, value) in pairs {
-                    out.push(format!("front matter `{key}`: `{value}`"));
+                    out.push(match value.as_str() {
+                        "" => format!("front matter `{key}`, empty"),
+                        value => format!("front matter `{key}`: `{value}`"),
+                    });
                 }
             }
             Block::Footnote { label, blocks } => {
