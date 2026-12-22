@@ -459,8 +459,8 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
   canvas opened with neither, a card may show any file.
 - `link`: `url`, shown as its address; a double click or a `Ctrl`-click opens it.
 - `group`: `label`, and `background`, an image found as a file card's is, drawn to cover the
-  group when `backgroundStyle` is `cover` or left out (`ratio` and `repeat` are not drawn). It
-  is refused as a file card's file is, the group saying why at its foot.
+  group, below the edges and the cards, when `backgroundStyle` is `cover` or left out (`ratio`
+  and `repeat` are not drawn). It is refused as a file card's file is, the group saying why at its foot.
 - A node of another `type` is drawn as a card bearing its type's name.
 - Every edge: `id`, `fromNode` and `toNode`; `fromSide` and `toSide` (`top`, `right`, `bottom`,
   `left`; the facing sides when left out); `fromEnd` and `toEnd` (`none` or `arrow`; when left

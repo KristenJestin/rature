@@ -49,7 +49,8 @@
 //! sharp, a tinted box until it is; an animated gif or webp, as an animated image of a Markdown
 //! card, played from its frames decoded off the main thread, by a view of its own, only while it
 //! is in sight and large enough to be seen ([`crate::canvas_animation`]). In the light versions,
-//! a tinted box. A group's `background` covers it, from its bytes likewise. An image dropped
+//! a tinted box. A group's `background` covers it, from its bytes likewise, below the edges and
+//! the cards ([`CanvasView::backdrops`]). An image dropped
 //! onto the board from outside the window, or dragged from the tree, makes a file card where it
 //! was dropped, as wide as [`model::IMAGE_CARD_WIDTH`] and as high as its aspect makes it; any
 //! other file dragged from the tree, a file card of Obsidian's size.
@@ -2188,7 +2189,7 @@ impl CanvasView {
         }));
     }
 
-    /// A card at its whole Markdown, or a group, its label at `label` from its top in the
+    /// A card at its whole Markdown, or a group's words, its label at `label` from its top in the
     /// canvas's pixels ([`canvas_text::label_rows`]), at the camera's zoom.
     fn full_card(
         &self,
@@ -2207,13 +2208,8 @@ impl CanvasView {
         let frame = placed(div().id(("card", card.index)), area).opacity(shown);
         let border = changed.map_or(color.unwrap_or(self.line), |(border, _)| border);
         let background = |own: Hsla| changed.and_then(|(_, bg)| bg).unwrap_or(own);
-        let sketch = self.by_hand(card.style).then(|| {
-            let line = |zoom: f32| match card.kind {
-                CardKind::Group => GROUP_LINE,
-                _ => width(zoom),
-            };
-            CardSketch::new(&card.id, card.area, zoom, line, false)
-        });
+        let sketch = (self.by_hand(card.style))
+            .then(|| CardSketch::new(&card.id, card.area, zoom, width, false));
         let dress = |frame: Stateful<Div>, border: Hsla, fill: Hsla| {
             let look = Look {
                 border,
@@ -2228,18 +2224,7 @@ impl CanvasView {
             )
         };
         match &card.kind {
-            CardKind::Group => group(
-                card,
-                area,
-                changed.map(|(border, _)| border).or(color),
-                (ctx.size(1.), label),
-                zoom,
-                self.files.background(card),
-                self.files.background_refused(card),
-                sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
-                self.line,
-                p,
-            ),
+            CardKind::Group => self.group_words(ctx, card, camera, p, label),
             CardKind::Text(_) => {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
@@ -2433,7 +2418,7 @@ impl CanvasView {
 
     /// A card as a coloured box and its summary ([`CanvasView::body_of`]), its text at the
     /// board's scale as at the full detail; in red when it is a file card whose file is not
-    /// there; an image as a tinted box alone. A group with its label at `label` from its top.
+    /// there; an image as a tinted box alone. A group's words, its label at `label` from its top.
     fn light_card(
         &self,
         ctx: &Ctx<Self>,
@@ -2442,6 +2427,9 @@ impl CanvasView {
         p: &Palette,
         label: Option<f32>,
     ) -> AnyElement {
+        if let CardKind::Group = card.kind {
+            return self.group_words(ctx, card, camera, p, label);
+        }
         let (broken, image) = (self.broken(card), self.is_image(card));
         let changes = &self.changes;
         let (area, shown) = changes.risen(&card.id, camera.on_screen(card.area));
@@ -2449,29 +2437,9 @@ impl CanvasView {
         let changed = changes.changes().and_then(|c| c.card_colors(&card.id, p));
         // As wide on screen as at the full detail.
         let width = |zoom: f32| edge_width(zoom, changed.is_some());
-        let line = |zoom: f32| match card.kind {
-            CardKind::Group => GROUP_LINE,
-            _ => width(zoom),
-        };
         let sketch = (self.by_hand(card.style))
-            .then(|| CardSketch::new(&card.id, card.area, camera.zoom, line, false));
+            .then(|| CardSketch::new(&card.id, card.area, camera.zoom, width, false));
         let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
-        if let CardKind::Group = card.kind {
-            let color = changed.map(|(border, _)| border).or(color);
-            let label = (ctx.size(1.), label);
-            return group(
-                card,
-                area,
-                color,
-                label,
-                camera.zoom,
-                None,
-                self.files.background_refused(card),
-                sketch,
-                self.line,
-                p,
-            );
-        }
         let look = Look {
             border: changed.map_or(
                 if broken {
@@ -2504,7 +2472,117 @@ impl CanvasView {
             .into_any_element()
     }
 
-    /// Every card as a rectangle, in one element; outlined in red when it is broken, an image
+    /// The boxes of the groups among `shown`, to go below the edges, which an image would hide:
+    /// at every detail, on the board as on a canvas embedded in a page. Their words come later,
+    /// with the cards ([`CanvasView::group_words`]).
+    fn backdrops(
+        &self,
+        shown: &[&Card],
+        camera: Camera,
+        detail: Detail,
+        p: &Palette,
+    ) -> Vec<AnyElement> {
+        let groups: Vec<&Card> = shown
+            .iter()
+            .copied()
+            .filter(|card| matches!(card.kind, CardKind::Group))
+            .collect();
+        match detail {
+            Detail::Rects => vec![self.rects(&groups, camera, p)],
+            Detail::Full | Detail::Light => groups
+                .iter()
+                .map(|card| self.backdrop(card, camera, detail, p))
+                .collect(),
+        }
+    }
+
+    /// A group's box: a tinted background, its `background` image over it at the full detail,
+    /// from the bytes read and checked; outlined in its colour, or the board's line without one,
+    /// by hand when its style says so.
+    fn backdrop(&self, card: &Card, camera: Camera, detail: Detail, p: &Palette) -> AnyElement {
+        let (area, _) = self.changes.risen(&card.id, camera.on_screen(card.area));
+        let (color, zoom) = (self.group_color(card, p), camera.zoom);
+        let sketch = (self.by_hand(card.style))
+            .then(|| CardSketch::new(&card.id, card.area, zoom, |_| GROUP_LINE, false));
+        let sketch = sketch.as_ref().map(|sketch| (sketch, &self.sketches));
+        let look = Look {
+            border: color.map_or(self.line, |c| c.opacity(0.6)),
+            fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
+            width: GROUP_LINE,
+            radius: corner(card, zoom),
+        };
+        let image = match detail {
+            Detail::Full => self.files.background(card),
+            Detail::Light | Detail::Rects => None,
+        };
+        let image = image.map(|image| {
+            img(image.clone())
+                .absolute()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+        });
+        let frame = placed(div().id(("backdrop", card.index)), area);
+        let (frame, outline) = dressed(frame.overflow_hidden(), look, sketch);
+        frame.children(image).children(outline).into_any_element()
+    }
+
+    /// A group's words, above the edges: its label in the board's text size, at the place its
+    /// line has from the group's top in the canvas's pixels (`row`, [`canvas_text::label_rows`]),
+    /// cut by "…" at the group's width, drawn only where it has a place and is legible; why its
+    /// background is refused, when it is, in red at its foot, where legible.
+    fn group_words(
+        &self,
+        ctx: &Ctx<Self>,
+        card: &Card,
+        camera: Camera,
+        p: &Palette,
+        row: Option<f32>,
+    ) -> AnyElement {
+        let (area, _) = self.changes.risen(&card.id, camera.on_screen(card.area));
+        let label = ctx.size(1.);
+        let line = label * canvas_text::LABEL_LINE;
+        let legible = f32::from(label) >= canvas_text::LEGIBLE;
+        let words = || {
+            div()
+                .absolute()
+                .left_0()
+                .w_full()
+                .h(line)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(label)
+                .line_height(line)
+        };
+        let refused = self.files.background_refused(card);
+        let refused = refused.filter(|_| legible).map(|why| {
+            words()
+                .bottom_0()
+                .text_color(p.fail)
+                .child(format!("Background image. {why}"))
+        });
+        let title = row.filter(|_| legible).map(|top| {
+            words()
+                .top(px(top * camera.zoom))
+                .text_color(self.group_color(card, p).unwrap_or(p.mute))
+                .child(card.title.clone())
+        });
+        placed(div().id(("card", card.index)), area)
+            .children(refused)
+            .children(title)
+            .into_any_element()
+    }
+
+    /// A group's colour: its change's, or its own.
+    fn group_color(&self, card: &Card, p: &Palette) -> Option<Hsla> {
+        let marks = self.changes.changes();
+        let changed = marks.and_then(|c| c.card_colors(&card.id, p));
+        changed
+            .map(|(border, _)| border)
+            .or(card.tint.map(|t| tint(p, t)))
+    }
+
+    /// The `cards` as rectangles, in one element; one outlined in red when it is broken, an image
     /// tinted as in the light version; drawn by hand when its style says so.
     fn rects(&self, cards: &[&Card], camera: Camera, p: &Palette) -> AnyElement {
         let changes = self.changes.changes();
@@ -5267,89 +5345,6 @@ fn dressed<E: Styled + ParentElement>(
             None,
         ),
     }
-}
-
-/// A group at `area` on screen, seen at `zoom`: a tinted background, its `background` image over
-/// it when it is drawn, from the bytes read and checked; its label in `label`'s text size, at
-/// the place its line has from the group's top in the canvas's pixels
-/// ([`canvas_text::label_rows`]), cut by "…" at the group's width, drawn only where it has a
-/// place and is legible; why its background is `refused`, when it is, in red at its foot, where
-/// legible; outlined in its colour, or `outline` without one, by hand when `sketch`
-/// draws it, from the shapes kept with it.
-#[allow(clippy::too_many_arguments)]
-fn group(
-    card: &Card,
-    area: Area,
-    color: Option<Hsla>,
-    (label, row): (Pixels, Option<f32>),
-    zoom: f32,
-    background: Option<&Arc<Image>>,
-    refused: Option<&str>,
-    sketch: Option<(&CardSketch, &Sketches)>,
-    outline: Hsla,
-    p: &Palette,
-) -> AnyElement {
-    let line = label * canvas_text::LABEL_LINE;
-    let background = background.map(|image| {
-        img(image.clone())
-            .absolute()
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-    });
-    let look = Look {
-        border: color.map_or(outline, |c| c.opacity(0.6)),
-        fill: color.map_or(p.text.opacity(0.03), |c| c.opacity(0.08)),
-        width: GROUP_LINE,
-        radius: GROUP_RADIUS * zoom,
-    };
-    let inside = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .overflow_hidden();
-    let (inside, outline) = dressed(inside, look, sketch);
-    let legible = f32::from(label) >= canvas_text::LEGIBLE;
-    let refused = refused.filter(|_| legible).map(|why| {
-        div()
-            .absolute()
-            .left_0()
-            .bottom_0()
-            .w_full()
-            .h(line)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(label)
-            .line_height(line)
-            .text_color(p.fail)
-            .child(format!("Background image. {why}"))
-    });
-    let row = row.filter(|_| legible);
-    let title = row.map(|top| {
-        div()
-            .absolute()
-            .left_0()
-            .top(px(top * zoom))
-            .w_full()
-            .h(line)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(label)
-            .line_height(line)
-            .text_color(color.unwrap_or(p.mute))
-            .child(card.title.clone())
-    });
-    placed(div().id(("card", card.index)), area)
-        .child(
-            inside
-                .children(background)
-                .children(refused)
-                .children(outline),
-        )
-        .children(title)
-        .into_any_element()
 }
 
 /// Where an image `picture` is drawn in `area`: as large as it fits, its aspect kept, centred.
@@ -8219,6 +8214,7 @@ impl Render for CanvasView {
         self.players
             .show(wanted, window, cx, |board: &mut Self| &mut board.players);
         board = board.children(grid_layer(camera, config.canvas_grid, &p, self.line));
+        board = board.children(self.backdrops(&shown, camera, detail, &p));
         board = self.edges(board, &seen, camera, detail, config.font_size, &p, cx);
         // What was deleted or left its place lies below the cards.
         let marks = self.changes.changes();
@@ -8267,10 +8263,11 @@ impl Render for CanvasView {
                     )
             }
             Detail::Rects => {
+                // The groups are below the edges already, and have no words here.
                 let shown: Vec<&Card> = shown
                     .iter()
                     .copied()
-                    .filter(|card| !self.is_typed(card))
+                    .filter(|card| !matches!(card.kind, CardKind::Group) && !self.is_typed(card))
                     .collect();
                 let style = self.style;
                 board
@@ -8977,7 +8974,7 @@ mod tests {
     }
 
     /// A grey png `width` by `height`.
-    fn png(width: u32, height: u32) -> Vec<u8> {
+    pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
         use image::ImageEncoder as _;
         let mut encoded = Vec::new();
         let pixels = vec![0u8; (width * height) as usize];
@@ -11804,6 +11801,189 @@ mod bar_tests {
                 let ink = tool("tool", chosen, &p).text_style().color;
                 let ratio = contrast(ink.expect("an ink"), fill);
                 assert!(ratio >= SEEN, "{theme}, chosen {chosen}: {ratio:.2}");
+            }
+        }
+    }
+}
+
+/// What the board paints over what, read from the frame a window of GPUI's test platform painted.
+#[cfg(test)]
+mod order_tests {
+    use super::tests::png;
+    use super::{Area, CanvasFile, CanvasView, Detail, Tint, tint};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use gpui_design_system::Palette;
+    use gpui_design_system::theme::{Shade, set_palette};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Background, HeadlessAppContext, NoopTextSystem, WeakEntity, px, size,
+    };
+    use std::fs;
+    use std::sync::Arc;
+
+    /// A group with a background image; inside it two cards, the edge between them with its
+    /// label, and a red stroke of the pen from the first card onto the image.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","background":"sky.png","x":0,"y":0,"width":800,"height":300},
+        {"id":"a","type":"text","text":"A","x":40,"y":80,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":520,"y":80,"width":200,"height":100}
+    ],"edges":[{"id":"e","fromNode":"a","toNode":"b","label":"over"}],
+    "rature":{"strokes":[
+        {"id":"s","x":100,"y":160,"size":4,"color":"1","points":[[0,0],[100,40],[200,80]]}
+    ]}}"##;
+
+    /// Every detail, and how wide a window frames the board at it.
+    const DETAILS: [(Detail, f32); 3] = [
+        (Detail::Full, 1200.),
+        (Detail::Light, 456.),
+        (Detail::Rects, 216.),
+    ];
+
+    /// The orders a frame painted things in: of two that meet, the greater is over the other.
+    struct Painted {
+        detail: Detail,
+        /// The group's fill, and its image: at the full detail only.
+        group: u32,
+        images: Vec<u32>,
+        edge: Vec<u32>,
+        label: Vec<u32>,
+        cards: Vec<u32>,
+        stroke: Vec<u32>,
+    }
+
+    impl Painted {
+        /// Checks that `what`, painted as `orders`, is over the group's fill and its image.
+        fn is_over_the_background(&self, what: &str, orders: &[u32]) {
+            let detail = self.detail;
+            assert!(!orders.is_empty(), "{detail:?}: no {what}");
+            for under in self.images.iter().chain([&self.group]) {
+                assert!(
+                    orders.iter().all(|order| order > under),
+                    "{detail:?}: {what} at {orders:?}, the background at {under}"
+                );
+            }
+        }
+    }
+
+    /// The board drawn, embedded in a page or not, in a window for each detail.
+    fn painted(name: &str, embedded: bool) -> Vec<Painted> {
+        let folder = format!("rature-order-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("sky.png"), png(8, 3)).unwrap();
+        let file = CanvasFile::read(BOARD, "#000000", Some(&folder)).expect("a canvas");
+        let file = Arc::new(file);
+        let p = Palette::own(Shade::Dark);
+        let mut out = Vec::new();
+        for (detail, width) in DETAILS {
+            let mut cx =
+                HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), Arc::new(Assets));
+            // The image's folder is watched on a thread of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+                set_palette(p, cx);
+            });
+            let (file, path) = (file.clone(), folder.join("board.canvas"));
+            let handle = cx
+                .open_window(size(px(width), px(800.)), |_, cx| {
+                    let reader = WeakEntity::new_invalid();
+                    cx.new(|cx| match embedded {
+                        true => CanvasView::embedded(file, path, reader, cx),
+                        false => CanvasView::new(file, None, path, reader, cx),
+                    })
+                })
+                .expect("a window");
+            cx.run_until_parked();
+            // Laid out, then drawn, its image decoded meanwhile, then drawn with it.
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+                cx.run_until_parked();
+            }
+            let frame = handle.update(&mut cx, |view, window, _| {
+                let camera = view.camera().expect("no camera");
+                assert_eq!(Detail::at(camera.zoom, false), detail);
+                let (scale, scene) = (window.scale_factor(), window.painted_scene());
+                // The quads painted at a place of the window, to the pixel.
+                let quads = |place: Area| -> Vec<u32> {
+                    let near = |at: f32, wanted: f32| (at - wanted * scale).abs() < 2.;
+                    let there = scene.quads.iter().filter(|quad| {
+                        let (origin, size) = (quad.bounds.origin, quad.bounds.size);
+                        near(origin.x.0, place.x)
+                            && near(origin.y.0, place.y)
+                            && near(size.width.0, place.width)
+                            && near(size.height.0, place.height)
+                    });
+                    there.map(|quad| quad.order).collect()
+                };
+                let card = |id: &str| {
+                    let card = view.file.cards.iter().find(|card| card.id == id);
+                    quads(camera.on_screen(card.expect("no such card").area))
+                };
+                let paths = |color: Background| -> Vec<u32> {
+                    let drawn = scene.paths.iter().filter(|path| path.color == color);
+                    drawn.map(|path| path.order).collect()
+                };
+                let label = view.label_bounds("e").map(|at| Area {
+                    x: at.origin.x.into(),
+                    y: at.origin.y.into(),
+                    width: at.size.width.into(),
+                    height: at.size.height.into(),
+                });
+                let images = scene.polychrome_sprites.iter();
+                Painted {
+                    detail,
+                    // Its fill is painted first, its border last.
+                    group: card("g").into_iter().min().expect("no group"),
+                    images: images.map(|image| image.order).collect(),
+                    edge: paths(p.mute.into()),
+                    label: label.map(quads).unwrap_or_default(),
+                    cards: [card("a"), card("b")].concat(),
+                    stroke: paths(tint(&p, Tint::Preset(1)).into()),
+                }
+            });
+            let frame = frame.expect("the board");
+            // Further out, the group is its tint alone.
+            let drawn = usize::from(detail == Detail::Full);
+            assert_eq!(frame.images.len(), drawn, "{detail:?}: its image");
+            out.push(frame);
+        }
+        fs::remove_dir_all(folder).unwrap();
+        out
+    }
+
+    fn edges_are_over_the_background(frames: &[Painted]) {
+        for frame in frames {
+            frame.is_over_the_background("the edge", &frame.edge);
+            // As rectangles, no label is drawn.
+            if frame.detail != Detail::Rects {
+                frame.is_over_the_background("its label", &frame.label);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_and_its_label_are_drawn_over_a_groups_background() {
+        edges_are_over_the_background(&painted("edge", false));
+    }
+
+    #[test]
+    fn an_embedded_canvas_draws_an_edge_and_its_label_over_a_groups_background() {
+        edges_are_over_the_background(&painted("embedded", true));
+    }
+
+    #[test]
+    fn the_cards_and_strokes_in_a_group_are_drawn_over_its_background() {
+        for embedded in [false, true] {
+            for frame in painted(&format!("cards-{embedded}"), embedded) {
+                frame.is_over_the_background("a card", &frame.cards);
+                frame.is_over_the_background("the stroke", &frame.stroke);
             }
         }
     }
