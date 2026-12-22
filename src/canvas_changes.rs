@@ -491,10 +491,11 @@ impl BoardChanges {
             };
             let struck = div().opacity(0.55).line_through().text_color(p.text);
             let text = match (ctx, &gone.doc) {
-                (Some(ctx), Some(doc)) if whole => Some((
-                    ctx,
-                    struck.children(doc.blocks.iter().map(|block| render::block(ctx, block))),
-                )),
+                (Some(ctx), Some(doc)) if whole => {
+                    let blocks = doc.blocks.iter().map(|block| render::block(ctx, block));
+                    let room = canvas_view::body_room(gone.area);
+                    Some((ctx, ctx.across(room, || struck.children(blocks))))
+                }
                 (Some(ctx), _) => {
                     let area = gone.area;
                     let words = canvas_view::summary(ctx, area, &gone.title, gone.level, p.text);
