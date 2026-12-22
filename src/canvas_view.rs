@@ -12965,7 +12965,7 @@ mod zoom_tests {
     }
 
     /// The kinds of text of a canvas, each written in a letter of its own.
-    const KINDS: [(char, &str); 10] = [
+    const KINDS: [(char, &str); 11] = [
         ('a', "a card's text"),
         ('q', "a heading"),
         ('c', "code in a text"),
@@ -12976,6 +12976,7 @@ mod zoom_tests {
         ('i', "a group's title"),
         ('j', "an edge's label"),
         ('k', "an image's caption"),
+        ('w', "a text laid out word by word"),
     ];
     /// Those drawn as a summary, further out.
     const SUMMED: [char; 6] = ['a', 'q', 'f', 'g', 'i', 'j'];
@@ -13020,7 +13021,8 @@ mod zoom_tests {
                 {{"id":"i","type":"group","label":"{i}","x":0,"y":380,"width":560,"height":100}},
                 {{"id":"m","type":"text","text":"o","x":0,"y":520,"width":300,"height":60}},
                 {{"id":"n","type":"text","text":"o","x":760,"y":520,"width":300,"height":60}},
-                {{"id":"k","type":"file","file":"buoy.svg","rature-caption":"{k}","x":0,"y":640,"width":560,"height":120}}
+                {{"id":"k","type":"file","file":"buoy.svg","rature-caption":"{k}","x":0,"y":640,"width":560,"height":120}},
+                {{"id":"w","type":"text","text":"o<sub>o</sub> {w}","x":700,"y":640,"width":560,"height":120}}
                 ],"edges":[{{"id":"j","fromNode":"m","toNode":"n","label":"{j}"}}]}}"###,
                 a = words('a', 59),
                 q = words('q', 29),
@@ -13030,6 +13032,7 @@ mod zoom_tests {
                 i = words('i', 49),
                 j = words('j', 29),
                 k = words('k', 59),
+                w = words('w', 49),
             );
             fs::write(folder.join("board.canvas"), &text).unwrap();
             Self { folder, text }
@@ -13269,6 +13272,60 @@ mod zoom_tests {
         while zoom < super::MAX_ZOOM {
             assert_eq!(board.seen_at(zoom).lines('a'), lines, "at {zoom}");
             zoom *= 1.013;
+        }
+    }
+
+    #[test]
+    fn a_line_that_fills_its_card_breaks_alike_at_every_zoom() {
+        let mut broken = Vec::new();
+        for start in ["", "# ", "- ", "10. ", "> ", "> - ", "z<sub>z</sub> "] {
+            // Sixteen cards, each a pixel wider than the one before: lines fill some of them.
+            let card = |i: usize| {
+                let c = char::from(b'a' + i as u8);
+                let (text, x, y) = (words(c, 49), i % 4 * 270, i / 4 * 270);
+                format!(
+                    r#"{{"id":"{c}","type":"text","text":"{start}{text}","x":{x},"y":{y},"width":{},"height":250}}"#,
+                    232 + i
+                )
+            };
+            let cards: Vec<_> = (0..16).map(card).collect();
+            let text = format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+            let mut board = Board::new(&text, None, false, (1600., 1500.));
+            let first = board.seen_at(1.);
+            for zoom in [0.6, 0.617, 0.83, 1.013, 1.029, 1.2, 1.24, 1.29] {
+                let seen = board.seen_at(zoom);
+                for c in 'a'..='p' {
+                    let (lines, before) = (seen.lines(c), first.lines(c));
+                    if lines != before {
+                        broken.push(format!(
+                            "{start:?} {c} at {zoom}: {lines:?}, not {before:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(broken.is_empty(), "{} {broken:#?}", broken.len());
+    }
+
+    #[test]
+    fn a_text_typed_in_a_card_its_lines_fill_breaks_as_displayed() {
+        // 64 characters to a line, in a card with no room to spare, then a pixel, then two.
+        let mut kinds = Kinds::new("filled");
+        let (short, long) = (words('a', 59), words('a', 119));
+        let text = kinds.text.replace(&short, &long);
+        for width in 552..555 {
+            let card = r#""x":0,"y":0,"width":"#;
+            kinds.text = text.replace(&format!("{card}560"), &format!("{card}{width}"));
+            fs::write(kinds.folder.join("board.canvas"), &kinds.text).unwrap();
+            let mut displayed = kinds.open(false, (1600., 1000.));
+            let mut typed = kinds.open(false, (1600., 1000.));
+            type_in(&mut typed, 'a');
+            let lines = displayed.seen_at(1.).lines('a');
+            for zoom in [0.6, 0.83, 1., 1.013, 1.029, 1.2] {
+                let (one, other) = (displayed.seen_at(zoom), typed.seen_at(zoom));
+                assert_eq!(one.lines('a'), lines, "{width} at {zoom}");
+                assert_eq!(other.lines('a'), lines, "{width} at {zoom}, typed");
+            }
         }
     }
 
