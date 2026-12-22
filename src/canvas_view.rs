@@ -13789,9 +13789,11 @@ pub(crate) mod zoom_tests {
     #[test]
     fn what_follows_an_image_stays_as_the_image_becomes_a_box() {
         let kinds = Kinds::new("half-image");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><rect width="100" height="40"/></svg>"#;
+        fs::write(kinds.folder.join("mast.svg"), svg).unwrap();
         // The image whole, and cut to a card narrower than it is.
         for width in [300, 80] {
-            let text = one_card(r"![](buoy.svg)\n\nvvvv", width, "");
+            let text = one_card(r"![](mast.svg)\n\nvvvv", width, "");
             let mut board = Board::new(&text, Some(&kinds.folder), false, (1600., 1000.));
             let mut foot = |zoom| {
                 let seen = board.seen_at(zoom);
