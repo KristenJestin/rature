@@ -16,7 +16,7 @@
 //! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
 //! is GPUI's own text ([`StyledText`]).
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -175,12 +175,12 @@ pub struct Shaper {
     zoom: f32,
     /// What it was last asked: its box is measured several times a frame, and each shaping of a
     /// text looks for its fonts and its glyphs again.
-    whole: OnceCell<Lines>,
+    whole: RefCell<Option<Lines>>,
     broken: RefCell<Option<(f32, Lines)>>,
 }
 
 /// The lines of a text, shaped at zoom 1.
-type Lines = Rc<[WrappedLine]>;
+type Lines = Rc<Vec<WrappedLine>>;
 
 impl Shaper {
     fn shape(
@@ -194,13 +194,23 @@ impl Shaper {
         let lines = window
             .text_system()
             .shape_text(text, self.size, runs, room.map(px), clamp);
-        lines.map_or_else(|_| Rc::default(), |lines| lines.into_iter().collect())
+        lines.map_or_else(
+            |_| Rc::default(),
+            |lines| Rc::new(lines.into_iter().collect()),
+        )
     }
 
     /// Its lines at zoom 1, broken only where it says.
     fn whole(&self, window: &Window) -> Lines {
         let shape = || self.shape(self.text.clone(), &self.runs, None, window);
-        self.whole.get_or_init(shape).clone()
+        self.whole.borrow_mut().get_or_insert_with(shape).clone()
+    }
+
+    /// `lines`, the last asked of it, no more kept: GPUI's lines cannot be copied.
+    fn give(&self, lines: Lines) -> Vec<WrappedLine> {
+        self.whole.take();
+        self.broken.take();
+        Rc::into_inner(lines).unwrap_or_default()
     }
 
     /// Its lines at zoom 1, in a box `width` wide on screen.
@@ -442,7 +452,7 @@ impl Element for ZoomText {
             size: px((f32::from(size) / zoom * 1024.).round() / 1024.),
             room: self.room,
             zoom,
-            whole: OnceCell::new(),
+            whole: RefCell::default(),
             broken: RefCell::default(),
         });
         if shaper.style.white_space == WhiteSpace::Nowrap {
@@ -492,7 +502,8 @@ impl Element for ZoomText {
             *line_height * rows(&lines) as f32,
         );
         let bounds = zoom_place::text(bounds, self.text.len(), exact);
-        let lines = lines.iter().map(|line| zoomed(line.clone(), shaper.zoom));
+        let lines = shaper.give(lines).into_iter();
+        let lines = lines.map(|line| zoomed(line, shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
             line_height: *line_height,
