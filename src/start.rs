@@ -373,10 +373,12 @@ impl Start {
                     .size(px(16.))
                     .text_color(if chosen { p.text } else { p.mute }),
             )
+            // A name too long for the row is cut, once its place has given it all its room.
             .child(
                 div()
                     .debug_selector(|| format!("start-name-{ix}"))
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .ui_text()
                     .medium()
                     .text_color(p.text)
@@ -524,6 +526,8 @@ impl Render for Start {
                             .child(img(logo).size(px(52.)).flex_none())
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -559,8 +563,10 @@ impl Render for Start {
                     .child(enter(
                         "choosers",
                         listed.len() + 1,
+                        // The keys' help goes under the buttons when both do not fit.
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(space::SM)
                             .pt(space::XL)
@@ -569,8 +575,16 @@ impl Render for Start {
                             .child(chooser("open-file", "Open file", Icon::File, false))
                             .child(chooser("open-folder", "Open folder", Icon::Folder, true))
                             .child(div().flex_1())
-                            .child(key_hint("Ctrl-n", "new note", &p))
-                            .child(key_hint("f", "type a path", &p)),
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(space::SM)
+                                    .child(key_hint("Ctrl-n", "new note", &p))
+                                    .child(key_hint("f", "type a path", &p)),
+                            ),
                     )),
             )
     }
