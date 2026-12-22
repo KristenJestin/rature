@@ -2623,7 +2623,11 @@ impl Render for SlidesView {
                 view.update(cx, |this, cx| {
                     if this.room != bounds.size {
                         this.room = bounds.size;
-                        cx.notify();
+                        // Asked for while the window draws, another frame would be forgotten.
+                        let view = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            view.update(cx, |_, cx| cx.notify()).ok();
+                        });
                     }
                 })
                 .ok();
@@ -2676,9 +2680,11 @@ mod tests {
     use crate::workspace::Workspace;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext,
+        AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext, px, size,
     };
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::time::Duration;
 
     const DECK: &str = "---\nmarp: true\ntheme: moss\n---\n\n# Season\n\nThe plan\n\n---\n\n<!-- _transition: fade 1s -->\n\n# Beds\n\n- One\n- Two\n\n<!-- Smile -->\n\n---\n\n# End\n";
@@ -2986,6 +2992,21 @@ mod tests {
             all.filter(|other| other.window_id() != own.window_id())
                 .collect()
         })
+    }
+
+    #[gpui_kit::test]
+    fn the_slide_is_drawn_again_once_its_room_changes(cx: &mut TestAppContext) {
+        let folder = folder("room", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let before = slides.read_with(cx, |slides, _| slides.room);
+        let asked = Rc::new(Cell::new(false));
+        let seen = asked.clone();
+        let _watched = cx.update(|_, cx| cx.observe(&slides, move |_, _| seen.set(true)));
+        cx.simulate_resize(size(px(1500.), px(1000.)));
+        settle(cx);
+        assert_ne!(slides.read_with(cx, |slides, _| slides.room), before);
+        assert!(asked.get());
     }
 
     fn press_in(window: AnyWindowHandle, key: &str, cx: &mut VisualTestContext) {
