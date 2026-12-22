@@ -196,6 +196,8 @@ file open, the "Open" menu offers the same: the drafts, the recent files and fol
 shown left out), a new note, and a file or a folder through the chooser. Its button, with the
 settings' ⚙ beside it, stands in the tree's header, beside `+` and `⋯`; with no tree (a file
 opened alone) or the tree hidden, both are in the bar over the page, beside the path.
+The window's title is the name of the file shown, or of the folder when no file is, then
+` — Rature`; `Rature` alone on the start page.
 The recent ones are what you opened this way, or from the command line, `O` or a save under a
 new name: a file you go to from the folder or the file shown (its tree, `f`, `s`, a link, back
 and forward) stays out of them, and leaves the folder where it is. Both lists are read without

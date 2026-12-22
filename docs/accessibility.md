@@ -14,7 +14,7 @@ GPUI stack (see "What this says of Flottille").
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
    Rature drew had a role, and GPUI leaves out an element without one. Since then #172 gave some
-   of them one ("What has a role").
+   of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -98,8 +98,9 @@ GPUI adds an element to the tree when it has an id **and** a role
   one, but Rature does not use it.
 - The note's text is drawn by `StyledText`, which makes no node.
 
-The frame has no name because Rature gives its window no title. It has no size either
-(`-1x-1`): GPUI sets no bounds on the root node. That did not stop `agent-desktop` from listing
+The frame had no name because Rature gave its window no title. Since #171 it has one: the file's
+name, or the folder's when no file is shown, then ` — Rature`; `Rature` alone on the start page.
+It has no size either (`-1x-1`): GPUI sets no bounds on the root node. That did not stop `agent-desktop` from listing
 it. It is `gpui-fast`'s to fix.
 
 ## 4. What the views would have to expose
