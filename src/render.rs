@@ -281,6 +281,15 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
         })
     }
 
+    /// `div`, the space right of a quote's bar in it: on a canvas, less what the bar, as wide on
+    /// screen at most zooms, takes over its own width there.
+    fn beside_bar(&self, div: Div) -> Div {
+        match self.follows() {
+            true => div.pl(self.px(4. + 16.) - self.bar()),
+            false => div.pl_4(),
+        }
+    }
+
     /// `text`, plain, in the room it is drawn in.
     pub fn words(&self, text: impl Into<SharedString>) -> ZoomText {
         words(text).across(self.room.get())
@@ -849,7 +858,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .border_l(ctx.bar())
                 .border_color(t.line)
                 .children(ctx.noted(|| mark().lined(Line::Bar(t.line))))
-                .pl_4()
+                .map(|d| ctx.beside_bar(d))
                 .text_color(t.mute)
                 .flex()
                 .flex_col()
@@ -873,7 +882,8 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     .children(ctx.noted(|| mark().lined(Line::Bar(color))))
                     .bg(color.opacity(0.08))
                     .rounded_r_md()
-                    .px_4()
+                    .map(|d| ctx.beside_bar(d))
+                    .pr_4()
                     .py_2()
                     .flex()
                     .flex_col()
