@@ -84,7 +84,8 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
 
 - Text cards show their Markdown, file cards their note (cut to the heading they name) or their
   image, link cards their address, groups their label and background image; edges join them
-  with their arrows and labels. A file card whose file is not there is red. A double click or a
+  with their arrows and labels. A file card whose file is not there is red; a group whose
+  background image is not there, or cannot be drawn, says why at its foot. A double click or a
   `Ctrl`-click opens a file card's file in the reader (back returns to the board) or a link
   card's address; a `Ctrl`-click on a link or an image of a text card, or of a file card's
   preview, follows that link (or opens the image) instead.
@@ -379,7 +380,7 @@ is, then ` — Rature`; `Rature` alone on the start page.
 Started without a file (from the launcher, say), Rature opens the draft written last if one is
 kept, else lists the drafts and the recent files and folders, with a new note and buttons to the
 desktop's file chooser. With a file open, the "Open" menu of each window offers the same: the
-drafts, the recent files and folders (the one shown left out), a new note, and a file or a folder
+drafts, the recent files and folders (those shown left out), a new note, and a file or a folder
 through the chooser. Its button, with the settings' ⚙ beside it, stands in the tree's header,
 beside `+` and `⋯`; with no tree (a file opened alone) or the tree hidden, both are in the bar
 over the page, beside the path. In a narrow tree, the header makes room for the folder's name:
@@ -415,8 +416,9 @@ rature canvas --help                              # every operation, with an exa
   an edge to a missing node): such a canvas is not changed until it is mended. `--ids` keeps to
   the nodes, edges and strokes of those ids, `--summary` cuts each card's text to its first
   line. In a vault, a file card or a group whose file or background image is outside it is named
-  in `problems` too, as the window refuses to show it; that does not keep the canvas from being
-  changed. No folder is shown beside the command: outside a vault, none is named.
+  in `problems` too, as the window refuses to show it (no folder is shown beside the command:
+  outside a vault, none is refused). So is, in a vault or not, a group whose background image is
+  not there or cannot be drawn. That does not keep the canvas from being changed.
 - `edit` applies the operations (`-` reads them from stdin) in order, all or none, in one write.
   Each touches only the fields it names, replayed by id on the file as it is when it is written,
   under the same lock as the window's own writes: what changed meanwhile, in the window too,

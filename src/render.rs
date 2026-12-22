@@ -36,6 +36,7 @@ use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
+use crate::spoken::{self, Link, NODES, Said};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -55,6 +56,10 @@ pub trait Host: Sized + 'static {
     }
     /// Follows a link, Ctrl-clicked.
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
+    /// Follows a link assistive technology clicked, wherever the pointer and the keys are.
+    fn asked(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow(link, window, cx)
+    }
     /// A file embedded in the page was clicked, `link` what leads to it: a click on it opens it
     /// (`opens`, a canvas drawn), or a Ctrl-click does, unless a link inside it was clicked.
     fn embed_clicked(&mut self, link: String, opens: bool) {
@@ -90,6 +95,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
     ids: Cell<u64>,
+    /// Whether what is drawn is told to assistive technology, and how many nodes were.
+    telling: bool,
+    told: Cell<usize>,
 }
 
 impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
@@ -112,7 +120,28 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             boards: None,
             animations: None,
             ids: Cell::new(0),
+            telling: false,
+            told: Cell::new(0),
         }
+    }
+
+    /// Tells assistive technology what is drawn, when `on`: only while some reads it, the texts
+    /// being copied for it at every frame.
+    pub fn telling(mut self, on: bool) -> Self {
+        self.telling = on;
+        self
+    }
+
+    /// Whether one more node is told.
+    fn tells(&self) -> bool {
+        self.telling && self.told.get() < NODES
+    }
+
+    /// The id of the next node told, counted apart: the others keep theirs, told or not.
+    fn told_id(&self) -> ElementId {
+        let id = self.told.get();
+        self.told.set(id + 1);
+        ("told", id).into()
     }
 
     fn id(&self, name: &'static str) -> ElementId {
@@ -367,7 +396,130 @@ pub(crate) fn heading_scale(level: u8) -> f32 {
     }
 }
 
+/// A block, told to assistive technology as it is drawn.
 pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
+    let tells = ctx.tells();
+    let element = drawn(ctx, block);
+    match tells {
+        true => tell(ctx, block, None, element),
+        false => element,
+    }
+}
+
+/// A block inside another, which says the text of its paragraphs itself: of one, only the links
+/// are told.
+fn within<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
+    let Block::Paragraph(inlines) = block else {
+        return self::block(ctx, block);
+    };
+    let element = drawn(ctx, block);
+    let links = link_nodes(ctx, inlines);
+    if links.is_empty() {
+        return element;
+    }
+    div()
+        .relative()
+        .child(element)
+        .children(links)
+        .into_any_element()
+}
+
+/// `element`, which draws `block`, told to assistive technology as that block, with its links and
+/// what happened to it (`change`).
+pub fn tell<H: Host>(
+    ctx: &Ctx<H>,
+    block: &Block,
+    change: Option<&str>,
+    element: AnyElement,
+) -> AnyElement {
+    if !ctx.telling {
+        return element;
+    }
+    let Some(said) = Said::of(block) else {
+        return element;
+    };
+    let inlines = match block {
+        Block::Heading(_, inlines) | Block::Paragraph(inlines) => inlines.as_slice(),
+        _ => &[],
+    };
+    say(ctx, said.noted(change, !ctx.tells()), inlines, element)
+}
+
+/// `element` in a node that tells `said`, and in it one for each link of `inlines`.
+fn say<H: Host>(ctx: &Ctx<H>, said: Said, inlines: &[Inline], element: AnyElement) -> AnyElement {
+    let id = ctx.told_id();
+    let links = link_nodes(ctx, inlines);
+    node(id, said)
+        .relative()
+        .child(element)
+        .children(links)
+        .test_support()
+        .into_any_element()
+}
+
+fn node(id: ElementId, said: Said) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(said.role)
+        .when(!said.label.is_empty(), |d| d.aria_label(said.label))
+        .when_some(said.description, |d, text| d.aria_description(text))
+        .when_some(said.level, |d, level| d.aria_level(level))
+        .when_some(said.checked, |d, done| d.aria_toggled(done.into()))
+}
+
+/// The links of a text, for assistive technology alone: drawn as part of the text, they are no
+/// elements of their own.
+fn link_nodes<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Vec<AnyElement> {
+    if !ctx.tells() {
+        return Vec::new();
+    }
+    spoken::links(inlines)
+        .into_iter()
+        .map_while(|link| {
+            let id = ctx.tells().then(|| ctx.told_id())?;
+            let (host, target) = (ctx.cx.entity().downgrade(), link.target.clone());
+            let follow = move |window: &mut Window, cx: &mut App| {
+                host.update(cx, |this, cx| this.asked(&target, window, cx))
+                    .ok();
+            };
+            Some(
+                link_node(id, link, follow)
+                    .test_support()
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
+
+/// The node of a link, over the whole text it is in and hearing nothing of the pointer. Its
+/// `Click` follows it: a press on its middle, GPUI's own answer, would edit the block.
+fn link_node(
+    id: ElementId,
+    link: Link,
+    follow: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let url = link.target.to_string();
+    let leads = match link.broken {
+        true => format!("Not found: {url}"),
+        false => url.clone(),
+    };
+    div()
+        .id(id)
+        .role(Role::Link)
+        .aria_label(link.text)
+        .aria_description(leads)
+        .a11y_synthetic_children(move |node| node.parent_node().set_url(url))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            follow(window, cx)
+        })
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+/// A block as it is drawn, itself not told: `tell` does.
+pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let t = ctx.theme;
     match block {
         Block::Heading(level, inlines) => {
@@ -416,7 +568,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             .flex()
             .flex_col()
             .gap_2()
-            .children(blocks.iter().map(|b| self::block(ctx, b)))
+            .children(blocks.iter().map(|b| within(ctx, b)))
             .into_any_element(),
         Block::Alert(kind, blocks) => {
             let (color, label) = match kind {
@@ -442,7 +594,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                         .font_weight(FontWeight::BOLD)
                         .child(label),
                 )
-                .children(blocks.iter().map(|b| self::block(ctx, b)))
+                .children(blocks.iter().map(|b| within(ctx, b)))
                 .into_any_element()
         }
         Block::Table(rows) => grid(
@@ -450,12 +602,21 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             ctx.theme,
             ctx.px(TABLE_CELL),
             rows.iter()
-                .map(|row| {
+                .enumerate()
+                .map(|(ix, row)| {
                     row.iter()
-                        .map(|cell| flow(ctx, cell).into_any_element())
+                        .map(|cell| table_cell(ctx, ix == 0, cell))
                         .collect()
                 })
                 .collect(),
+            |row| match ctx.tells() {
+                true => row
+                    .id(ctx.told_id())
+                    .role(Role::Row)
+                    .test_support()
+                    .into_any_element(),
+                false => row.into_any_element(),
+            },
         )
         .into_any_element(),
         Block::FrontMatter(pairs) => div()
@@ -485,7 +646,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .children(blocks.iter().map(|b| self::block(ctx, b))),
+                    .children(blocks.iter().map(|b| within(ctx, b))),
             )
             .into_any_element(),
         // Found on disk when the file was read, not while it is drawn.
@@ -1084,9 +1245,24 @@ pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
         div().flex().flex_col().gap_2().children(
             images
                 .into_iter()
-                .map(|shown| image(ctx, shown.url, shown.alt, shown.file, shown.link)),
+                .map(|shown| told_image(ctx, shown.url, shown.alt, shown.file, shown.link)),
         )
     })
+}
+
+/// An image among a text, told apart from it.
+fn told_image<H: Host>(
+    ctx: &Ctx<H>,
+    url: &str,
+    alt: &str,
+    file: Option<&ImageFile>,
+    link: Option<&str>,
+) -> AnyElement {
+    let element = image(ctx, url, alt, file, link);
+    match ctx.tells() {
+        true => say(ctx, Said::image(url, alt, file), &[], element),
+        false => element,
+    }
 }
 
 /// An image of the document, as its file was found and checked when the document was read; its
@@ -1185,7 +1361,7 @@ fn centered(element: AnyElement) -> AnyElement {
 }
 
 /// A `source` in `lang` shown as it is written, under `error`, which says why.
-pub fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> Div {
+fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -1199,9 +1375,19 @@ pub fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> D
         .child(code(ctx, lang, source))
 }
 
-fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> impl IntoElement {
+/// A table's cell, `head` in its first row.
+fn table_cell<H: Host>(ctx: &Ctx<H>, head: bool, cell: &[Inline]) -> AnyElement {
+    let element = flow(ctx, cell).into_any_element();
+    match ctx.tells() {
+        true => say(ctx, Said::cell(head, cell), cell, element),
+        false => element,
+    }
+}
+
+fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> AnyElement {
+    let tells = ctx.tells();
     let size = ctx.size(1.);
-    bullet(
+    let line = bullet(
         size,
         marker(
             size,
@@ -1216,8 +1402,13 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> imp
             .flex_col()
             .gap_1()
             .when(item.checked == Some(true), |d| d.text_color(ctx.theme.mute))
-            .children(item.blocks.iter().map(|b| block(ctx, b))),
+            .children(item.blocks.iter().map(|b| within(ctx, b))),
     )
+    .into_any_element();
+    match tells {
+        true => say(ctx, Said::item(item), &[], line),
+        false => line,
+    }
 }
 
 /// A list's line: its marker in a column of its own, its text beside it. The list's editor
@@ -1313,7 +1504,8 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             continue;
         };
         column = column.children(text_between(ctx, std::mem::take(&mut text)));
-        column = column.child(image(ctx, url, alt, file.as_ref(), marks.link.as_deref()));
+        let link = marks.link.as_deref();
+        column = column.child(told_image(ctx, url, alt, file.as_ref(), link));
     }
     column.children(text_between(ctx, text))
 }
@@ -1712,7 +1904,20 @@ fn word<H: Host>(
         .into_any_element()
 }
 
-pub fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
+/// A file of code, told as a block of it is; under `why` its text is shown, when it is not drawn
+/// as its kind is, which is told in place of its language.
+pub fn code_file<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str, why: Option<&str>) -> AnyElement {
+    let element = match why {
+        Some(why) => broken(ctx, lang, text, why).into_any_element(),
+        None => code(ctx, lang, text).into_any_element(),
+    };
+    match ctx.tells() {
+        true => say(ctx, Said::code(why.unwrap_or(lang), text), &[], element),
+        false => element,
+    }
+}
+
+fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
     let t = ctx.theme;
     let lines = ctx
         .drawn
@@ -1800,8 +2005,15 @@ fn code_line<H: Host>(
         .into_any_element()
 }
 
-/// A table: its first row the header, the others under it, no cell narrower than `cell`.
-pub fn grid(id: ElementId, t: &Palette, cell: Pixels, rows: Vec<Vec<AnyElement>>) -> Stateful<Div> {
+/// A table: its first row the header, the others under it, no cell narrower than `cell`, each row
+/// finished by `dress`.
+pub fn grid(
+    id: ElementId,
+    t: &Palette,
+    cell: Pixels,
+    rows: Vec<Vec<AnyElement>>,
+    dress: impl Fn(Div) -> AnyElement,
+) -> Stateful<Div> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     div().id(id).overflow_x_scroll().child(
         div()
@@ -1814,7 +2026,7 @@ pub fn grid(id: ElementId, t: &Palette, cell: Pixels, rows: Vec<Vec<AnyElement>>
             .children(rows.into_iter().enumerate().map(|(ix, row)| {
                 let mut cells = row;
                 cells.resize_with(columns, || div().into_any_element());
-                div()
+                let row = div()
                     .flex()
                     .when(ix == 0, |row| row.bg(t.card).font_weight(FontWeight::BOLD))
                     .when(ix > 0, |row| row.border_t_1().border_color(t.line))
@@ -1822,7 +2034,8 @@ pub fn grid(id: ElementId, t: &Palette, cell: Pixels, rows: Vec<Vec<AnyElement>>
                         cells
                             .into_iter()
                             .map(|inner| div().flex_1().min_w(cell).px_3().py_1().child(inner)),
-                    )
+                    );
+                dress(row)
             })),
     )
 }
@@ -2157,14 +2370,12 @@ pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
 /// A block as it was, struck: what "what changed" shows of a removed block.
 pub fn ghost<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let t = ctx.theme;
+    let gone = tell(ctx, block, Some("Deleted"), drawn(ctx, block));
     marked(
         ctx,
         t.fail,
         t.fail_bg,
-        div()
-            .opacity(0.55)
-            .line_through()
-            .child(self::block(ctx, block)),
+        div().opacity(0.55).line_through().child(gone),
     )
 }
 
@@ -2216,14 +2427,18 @@ mod tests {
         ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
         address_under, block_cursor, click, click_in_page, data_lines, forget_link_press,
         formula_drop, hand_at, icon_after, icon_box, image_cursor, image_layer_cursor, laid_out,
-        line_height, lines, link_cursor, link_pressed, link_ranges, link_under, next_word, node_at,
-        note_press, one_line, redraws, sheet_column, shown_address,
+        line_height, lines, link_cursor, link_node, link_pressed, link_ranges, link_under,
+        next_word, node, node_at, note_press, one_line, redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
     use crate::document::{Block, Document, Inline, Marks, parse};
     use crate::formats::{Kind, Node, Value};
-    use gpui_kit::{CursorStyle, DefiniteLength, Modifiers, point, px, rems};
+    use crate::kit::told;
+    use crate::spoken::{Link, Said};
+    use gpui_kit::{
+        AccessibleAction, CursorStyle, DefiniteLength, Modifiers, Role, Toggled, point, px, rems,
+    };
     use std::collections::HashSet;
     use std::ops::Range;
 
@@ -2232,6 +2447,42 @@ mod tests {
             control: true,
             ..Modifiers::default()
         }
+    }
+
+    #[test]
+    fn a_block_s_node_says_its_role_its_text_its_level_and_its_change() {
+        let doc = parse("## Plan\n\n- [x] done", "#c0caf5", None);
+        let said = Said::of(&doc.blocks[0])
+            .unwrap()
+            .noted(Some("Added"), false);
+        let heading = told(&node("told".into(), said));
+        assert_eq!(heading.role(), Role::Heading);
+        assert_eq!(heading.label(), Some("Plan"));
+        assert_eq!(heading.level(), Some(2));
+        assert_eq!(heading.description(), Some("Added"));
+        let Block::List { items, .. } = &doc.blocks[1] else {
+            panic!("a list");
+        };
+        let item = told(&node("told".into(), Said::item(&items[0])));
+        assert_eq!(item.toggled(), Some(Toggled::True));
+    }
+
+    #[test]
+    fn a_link_s_node_says_where_it_leads_and_offers_a_click() {
+        let link = |broken| {
+            let link = Link {
+                text: "the plan".into(),
+                target: "plan.md".into(),
+                broken,
+            };
+            told(&link_node("told".into(), link, |_, _| {}))
+        };
+        let found = link(false);
+        assert_eq!(found.role(), Role::Link);
+        assert_eq!(found.label(), Some("the plan"));
+        assert_eq!(found.description(), Some("plan.md"));
+        assert!(found.supports_action(AccessibleAction::Click));
+        assert_eq!(link(true).description(), Some("Not found: plan.md"));
     }
 
     /// The cursor shown over a block a click edits, with `modifiers` held, over a link or not:
@@ -2966,7 +3217,8 @@ mod depth_tests {
     impl Render for Page {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let (theme, config, drawn) = (Palette::base(), Config::default(), Drawn::default());
-            let ctx = Ctx::new(&theme, &config, 1., &drawn, None, cx);
+            // Told to assistive technology too: each level lays out more elements then.
+            let ctx = Ctx::new(&theme, &config, 1., &drawn, None, cx).telling(true);
             let blocks: Vec<AnyElement> = self.0.blocks.iter().map(|b| block(&ctx, b)).collect();
             self.1.set(true);
             div().size_full().flex().flex_col().children(blocks)
