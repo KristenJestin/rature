@@ -268,7 +268,29 @@ impl Prepared {
     }
 }
 
-impl IntoElement for Prepared {
+/// The cards laid out for their picture in a frame. Empty or not, it asks for the same layout, one
+/// node, and lays them out as it is placed: else gpui-fast would build all that is around it, the
+/// board, again.
+pub struct Making {
+    cards: Vec<Prepared>,
+    /// Set until it is let go of, at the end of the frame.
+    under_way: Rc<Cell<bool>>,
+}
+
+impl Making {
+    pub fn new(cards: Vec<Prepared>, under_way: Rc<Cell<bool>>) -> Self {
+        under_way.set(!cards.is_empty());
+        Self { cards, under_way }
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.under_way.set(false);
+    }
+}
+
+impl IntoElement for Making {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -276,7 +298,7 @@ impl IntoElement for Prepared {
     }
 }
 
-impl Element for Prepared {
+impl Element for Making {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -295,10 +317,6 @@ impl Element for Prepared {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        self.within(window, |first, window| {
-            let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-            first.layout_as_root(any, window, cx);
-        });
         (window.request_layout(Style::default(), [], cx), ())
     }
 
@@ -311,9 +329,15 @@ impl Element for Prepared {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (_, picture) = self.within(window, |first, window| note(first, true, window, cx));
-        let picture = picture.and_then(|picture| picture.done(&self.budget));
-        *self.places.1.borrow_mut() = picture.map(Rc::new);
+        for card in &mut self.cards {
+            let (_, picture) = card.within(window, |first, window| {
+                let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+                first.layout_as_root(any, window, cx);
+                note(first, true, window, cx)
+            });
+            let picture = picture.and_then(|picture| picture.done(&card.budget));
+            *card.places.1.borrow_mut() = picture.map(Rc::new);
+        }
     }
 
     fn paint(

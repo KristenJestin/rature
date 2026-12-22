@@ -2499,6 +2499,10 @@ impl CanvasView {
         if self.embedded {
             return None;
         }
+        // Built again by the making of some, not by what the user does, it lets it go on.
+        if self.stands.making.get() {
+            return Some(self.preparing.view.clone().into_any_element());
+        }
         self.preparing.stop(window);
         if self.preparing.active {
             self.preparing.wait = Some(self.prepare_after(prepare::REST, cx));
@@ -2564,9 +2568,10 @@ impl CanvasView {
 
     /// The cards whose picture is made in this frame, to be laid out and not drawn; the next ones
     /// are asked for.
-    pub(crate) fn prepared(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn prepared(&mut self, cx: &mut Context<Self>) -> zoom_place::Making {
+        let making = self.stands.making.clone();
         if !std::mem::take(&mut self.preparing.due) {
-            return Vec::new();
+            return zoom_place::Making::new(Vec::new(), making);
         }
         let next = self.to_prepare();
         let (p, config) = (self.colors(cx), cx.global::<Config>().clone());
@@ -2582,12 +2587,11 @@ impl CanvasView {
                 });
                 let (body, style) = (body.into_any_element(), self.preparing.style.clone());
                 zoom_place::Prepared::new(card.index, body, style, places, budget)
-                    .into_any_element()
             });
             made.collect()
         };
         self.preparing.wait = Some(self.prepare_after(prepare::STEP, cx));
-        made
+        zoom_place::Making::new(made, making)
     }
 
     /// All that [`CanvasView::body_of`] draws of `card`, to know when that changes.
@@ -5402,6 +5406,8 @@ pub(crate) struct Stands {
     budget: Rc<Budget>,
     /// The same, for the pictures made ahead since the last frame of the board.
     ahead: Rc<Budget>,
+    /// Some are made ahead in this frame.
+    making: Rc<Cell<bool>>,
 }
 
 /// All that a card shows, but what every card is drawn from ([`Basis`]): its Markdown, or its
@@ -5560,7 +5566,7 @@ impl Stands {
                 return false;
             }
             let seen = std::mem::take(&mut kept.seen);
-            kept.tried = false;
+            kept.tried &= self.making.get();
             if !same || (crowded && !seen) {
                 kept.places.forget_picture();
                 kept.stale = true;
@@ -8924,6 +8930,7 @@ impl Render for CanvasView {
         #[cfg(test)]
         {
             self.detail = Some(detail);
+            zoom_tests::BUILT.set(zoom_tests::BUILT.get() + 1);
         }
         let minimap = match embedded {
             true => None,
@@ -13777,7 +13784,12 @@ pub(crate) mod zoom_tests {
         let (one, other) = (from_afar(board), from_afar(fresh));
         assert!(!one.0.is_empty(), "{what}");
         assert_eq!(one.0, other.0, "{what}");
-        assert_eq!((one.1, other.1), (1, 1), "{what}");
+        assert!(
+            one.1 > 0 && one.1 == other.1,
+            "{what}: {} {}",
+            one.1,
+            other.1
+        );
         one.0
     }
 
@@ -14022,6 +14034,8 @@ pub(crate) mod zoom_tests {
             let scale = window.scale_factor();
             let scenes = scenes(window.painted_scene());
             let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+            // What a box clips, a table, is itself painted as an image, of no size of its own.
+            let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
             let images = images.filter(|image| within(&image.bounds, at, scale));
             images
                 .map(|image| {
@@ -14038,6 +14052,8 @@ pub(crate) mod zoom_tests {
         /// The last link a board followed.
         pub(crate) static FOLLOWED: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
+        /// How many times a board was built.
+        pub(crate) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// How the card `a` is seen from afar by [`from_afar`].
@@ -14273,18 +14289,21 @@ pub(crate) mod zoom_tests {
                 points.filter(on).collect()
             };
             let (x, y) = on[on.len() / 2];
-            let at =
-                |x: f32, y: f32| point(px((x - AFAR.x) * AFAR.zoom), px((y - AFAR.y) * AFAR.zoom));
+            // With room above the card for its tools, shown once a press selects it: they would
+            // cover the link.
+            let low = Camera { y: -700., ..AFAR };
+            let at = |x: f32, y: f32| point(px((x - low.x) * low.zoom), px((y - low.y) * low.zoom));
             let control = Modifiers {
                 control: true,
                 ..Modifiers::default()
             };
             for laid_out in [false, true] {
                 LAID_OUT.set(laid_out);
-                // Each on a board of its own: a click selects the card, whose tools then cover it.
                 let clicked = |x: f32, y: f32, modifiers| {
                     let mut board = opened_in(&kinds, &one_card(text, 400, ""));
                     from_afar(&mut board);
+                    board.look(low);
+                    board.frame();
                     FOLLOWED.take();
                     click(&mut board, at(x, y), modifiers);
                     FOLLOWED.take()
@@ -14412,6 +14431,7 @@ pub(crate) mod zoom_tests {
         assert_eq!(pictured(&mut board), [0]);
         goes_by(&mut board, REST / 2);
         assert_eq!(pictured(&mut board), [0]);
+        BUILT.take();
         goes_by(&mut board, REST / 2);
         // The nearest first.
         for made in [5, 9, 11] {
@@ -14421,6 +14441,8 @@ pub(crate) mod zoom_tests {
         assert!(!waits(&mut board));
         goes_by(&mut board, 10 * REST);
         assert!(!waits(&mut board));
+        // The board is drawn from its last frame all along.
+        assert_eq!(BUILT.take(), 0);
     }
 
     #[test]

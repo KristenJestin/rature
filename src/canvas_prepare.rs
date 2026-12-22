@@ -6,15 +6,18 @@
 //! or a letter typed: it goes on once the board has had none for [`REST`]. Then a few cards are
 //! laid out a frame ([`AT_ONCE`]), the nearest to the view first, in a view of its own
 //! ([`Preparer`]) that shows nothing: gpui-fast builds that view alone, and draws the board again
-//! from its last frame. Nothing is made in a window that is not the active one, nor on a board
+//! from its last frame, as long as the view asks for the same layout ([`Making`]). Should the board
+//! be built again all the same in a frame that makes some, that frame does not stop it. Nothing is made in a window that is not the active one, nor on a board
 //! embedded in a page, which never zooms; and once no card lacks its picture, or none more may be
 //! kept, no timer is left.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
 
 use crate::canvas_view::{Area, CanvasView};
+use crate::zoom_place::Making;
 
 /// How long the board has drawn nothing before pictures are made.
 pub const REST: Duration = Duration::from_millis(400);
@@ -71,8 +74,10 @@ pub struct Preparer {
 
 impl Render for Preparer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Not as it is placed: gpui-fast would take it for a change of the board.
         let made = self.board.update(cx, |board, cx| board.prepared(cx));
-        div().absolute().size_0().children(made.unwrap_or_default())
+        let made = made.unwrap_or_else(|_| Making::new(Vec::new(), Rc::default()));
+        div().absolute().size_0().child(made)
     }
 }
 
