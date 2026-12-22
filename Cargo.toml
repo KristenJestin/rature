@@ -15,6 +15,8 @@ dprint-plugin-markdown = "0.29.0"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 gpui-design-system = { git = "https://github.com/KristenJestin/gpui-design-system", tag = "v0.1.0" }
 gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast"] }
+# An HTML file's page, rendered by Servo: about 100 MiB of the binary.
+gpui-servo = { path = "crates/gpui-servo" }
 ignore = "0.4.34"
 # Already built for GPUI: a rename that never replaces (`renameat2`), and the local time a
 # trashed file's `.trashinfo` is dated in.
@@ -51,6 +53,16 @@ yaml-rust2 = "0.13.0"
 # GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened,
 # for the tests of the tree and of the settings.
 gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast", "test-support"] }
+
+# Both by default: `cargo test` and `cargo clippy` check the page's crate too.
+[workspace]
+members = ["crates/gpui-servo"]
+default-members = [".", "crates/gpui-servo"]
+
+# What Servo and gpui-fast cannot share as published: `patches/*/Cargo.toml` says why each.
+[patch.crates-io]
+gpui-fast-web = { path = "patches/gpui-fast-web" }
+zed-font-kit = { path = "patches/zed-font-kit" }
 
 [profile.release]
 # The symbol tables (22 MB of the 96) are never loaded: start-up is the same without them. A
