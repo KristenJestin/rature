@@ -3187,6 +3187,37 @@ mod tests {
         assert_eq!(folder.text(), DECK);
     }
 
+    #[gpui_kit::test]
+    fn an_image_not_drawn_is_labelled_alike_on_a_slide_and_while_presenting(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "---\nmarp: true\n---\n\n# Shelf\n\n![](art/shelf.png)\n\n---\n\n\
+                    # Named\n\n![A shelf](art/shelf.png)\n";
+        let folder = folder("image-label", text);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        let labelled = |on: AnyWindowHandle, label: &'static str, cx: &mut VisualTestContext| {
+            on.update(cx, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            let mut on = VisualTestContext::from_window(on, cx);
+            on.debug_bounds(label).is_some()
+        };
+        let bare = "image-label art/shelf.png";
+        let brackets = "image-label [] art/shelf.png";
+        let named = "image-label [A shelf] art/shelf.png";
+        let editor = cx.update(|window, _| window.window_handle());
+        assert!(labelled(editor, bare, cx));
+        assert!(!labelled(editor, brackets, cx));
+        press(cx, "f5");
+        let show = shows(cx)[0];
+        assert!(labelled(show, bare, cx));
+        assert!(!labelled(show, brackets, cx));
+        press_in(show, "right", cx);
+        assert!(labelled(show, named, cx));
+        assert!(!labelled(show, bare, cx));
+        press_in(show, "escape", cx);
+        settle(cx);
+    }
+
     /// The titles of the slides, in the file's order.
     fn titles(deck: &Deck) -> Vec<String> {
         let slides = 0..deck.slides.len();
