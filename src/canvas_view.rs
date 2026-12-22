@@ -116,7 +116,7 @@ pub const MAX_ZOOM: f32 = 4.;
 /// A step of zoom: a key, a notch of the wheel.
 pub const STEP: f32 = 1.1;
 /// From this zoom up, images are drawn; below it, tinted boxes.
-const FULL: f32 = 0.5;
+pub(crate) const FULL: f32 = 0.5;
 /// The least size of a group's title being typed, on screen: what is typed is read.
 const TYPED_LEAST: f32 = 6.;
 /// How round a card's and a group's corners are, in the canvas's pixels: as round on screen as
@@ -13774,6 +13774,22 @@ pub(crate) mod zoom_tests {
                 assert!(written.apart(&seen[0], c) <= APART, "{name} at {zoom}");
                 assert_eq!(written.lines(c), seen[0].lines(c), "{name} at {zoom}");
             }
+        }
+    }
+
+    #[test]
+    fn what_follows_an_image_stays_as_the_image_becomes_a_box() {
+        let kinds = Kinds::new("half-image");
+        // The image whole, and cut to a card narrower than it is.
+        for width in [300, 80] {
+            let text = one_card(r"![](buoy.svg)\n\nvvvv", width, "");
+            let mut board = Board::new(&text, Some(&kinds.folder), false, (1600., 1000.));
+            let mut foot = |zoom| {
+                let seen = board.seen_at(zoom);
+                seen.letters[&'v'][0].1 / seen.scale
+            };
+            let (close, far) = (foot(0.5), foot(0.4998));
+            assert!((close - far).abs() <= 1., "{width}: {close} then {far}");
         }
     }
 

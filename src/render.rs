@@ -1701,9 +1701,10 @@ fn image<H: Host>(
 fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
     if let Some((width, height)) = file.size.filter(|_| ctx.boxes) {
         let ratio = width / height;
+        // Drawn, it is as large on screen whatever the zoom: its box goes smaller from there.
         return Ok(div()
-            .w(ctx.px(width))
-            .h(ctx.px(height))
+            .w(ctx.px(width / canvas_view::FULL))
+            .h(ctx.px(height / canvas_view::FULL))
             .max_w_full()
             .when(ratio.is_normal(), |shown| shown.aspect_ratio(ratio))
             .bg(canvas_view::image_tint(ctx.theme))
