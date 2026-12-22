@@ -410,11 +410,11 @@ fn common(a: &Style, b: &Style) -> Style {
     }
 }
 
-/// `cells` with one space, or line break, between two words and none around them, in the style both
-/// words have: Markdown has no form for a mark that starts or ends with a space.
+/// `cells` with one space, or line break, between two words and none around them, in the style it
+/// and both words have: Markdown has no form for a mark that starts or ends with a space.
 fn tidy(cells: &[Cell], one_line: bool) -> Vec<Cell> {
     let mut out: Vec<Cell> = Vec::new();
-    let mut gap = None;
+    let mut gap: Option<(usize, Style)> = None;
     for cell in cells {
         let wide = match cell.c {
             '\n' if one_line => Some(1),
@@ -423,13 +423,20 @@ fn tidy(cells: &[Cell], one_line: bool) -> Vec<Cell> {
             c if c.is_whitespace() => Some(1),
             _ => None,
         };
-        if wide.is_some() {
-            gap = gap.max(wide);
+        if let Some(wide) = wide {
+            let (widest, style) = gap.get_or_insert_with(|| (wide, cell.style.clone()));
+            *widest = wide.max(*widest);
+            style.bold |= cell.style.bold;
+            style.italic |= cell.style.italic;
+            style.code |= cell.style.code;
+            if style.link.is_none() {
+                style.link = cell.style.link.clone();
+            }
             continue;
         }
-        if let (Some(gap), Some(last)) = (gap.take(), out.last()) {
-            let style = common(&last.style, &cell.style);
-            let c = [' ', '\u{a0}', '\n'][gap - 1];
+        if let (Some((wide, style)), Some(last)) = (gap.take(), out.last()) {
+            let style = common(&style, &common(&last.style, &cell.style));
+            let c = [' ', '\u{a0}', '\n'][wide - 1];
             out.push(Cell { c, style });
         }
         out.push(cell.clone());
@@ -778,7 +785,10 @@ impl Page {
         match name {
             "br" => {
                 if !frame.hidden {
-                    self.space('\n');
+                    self.cells.push(Cell {
+                        c: '\n',
+                        style: frame.style,
+                    });
                 }
                 return Some(());
             }
@@ -1037,6 +1047,7 @@ mod tests {
     fn inline_code_is_kept() {
         gives("Run <code>water --all</code> now", "Run `water --all` now");
         gives("<code>a`b</code> c", "``a`b`` c");
+        gives("<code>a</code> <code>b c</code>", "`a` `b c`");
         gives("<pre>water *all*</pre>", "`water *all*`");
         gives("<pre>one\n  two\n</pre>", "```\none\n  two\n```");
     }
