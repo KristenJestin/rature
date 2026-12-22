@@ -48,6 +48,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `render.rs` | What the reader shows, built from a file's content: GPUI elements, nothing kept; after a link that leaves Rature, its icon, and its address under `Ctrl`, cut and escaped |
 | `spoken.rs` | What assistive technology is told of a note's blocks (`docs/accessibility.md`), free of GPUI's elements: the role, the text and the links of each, bounded; `render.rs` puts it in the page; and of a canvas's cards and edges, which `canvas_view.rs` puts on the board |
 | `document.rs` | Markdown parsed (markdown-rs) into blocks and inlines, its links and anchors |
+| `html.rs` | The HTML of a Markdown file, free of GPUI: the few elements drawn as what they mean, their tags paired, an HTML block cut at its `<details>` sections; any other stays its source, and nothing is run |
 | `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |

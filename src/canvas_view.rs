@@ -4642,6 +4642,12 @@ impl Host for CanvasView {
         });
     }
 
+    fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.clicked_link = None;
+        self.drawn.toggle(key);
+        cx.notify();
+    }
+
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         toast(Toast::success(what.to_string()), cx);

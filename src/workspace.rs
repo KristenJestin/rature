@@ -578,6 +578,7 @@ impl Workspace {
                     Some(Target::Block(block)) => {
                         this.leave_settings(window, cx);
                         this.reader.update(cx, |reader, cx| {
+                            reader.reveal(block);
                             reader.jump(Jump::Block(block, 0.), window, cx)
                         })
                     }
@@ -1045,7 +1046,7 @@ mod tests {
     use crate::state::{Opening, State};
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{App, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
+    use gpui_kit::{App, ElementId, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -1249,6 +1250,60 @@ mod tests {
         ] {
             assert_eq!(named(role, cx), names, "{role:?}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_section_opens_and_folds_by_a_click_and_by_keys(cx: &mut TestAppContext) {
+        let root = notes("section");
+        let plan = root.join("docs/plan.md");
+        let text = "# Plan\n\n<details>\n<summary>Original notes</summary>\n\n\
+                    ![A box](box.svg)\n\n## Part\n\n</details>\n\nEnd.\n";
+        std::fs::write(&plan, text).unwrap();
+        let (workspace, cx) = window(&plan, cx);
+        let reader = workspace.read_with(cx, |workspace, _| workspace.reader.clone());
+        // Whether the section is said unfolded, once what it holds was checked to follow.
+        let unfolded = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            assert_eq!(named(Role::Details, cx), ["Original notes"]);
+            let images = named(Role::Image, cx);
+            let open = cx.update(|window, _| {
+                let sections = window.find_all_by_role(Role::Details);
+                sections[0].expanded().expect("said folded or not")
+            });
+            assert_eq!(images.len(), usize::from(open), "its image");
+            open
+        };
+        assert!(!unfolded(cx), "folded at first");
+
+        let summary = ElementId::NamedInteger("summary".into(), 0);
+        cx.update(|window, cx| window.click(summary.clone(), cx));
+        assert!(unfolded(cx), "by a click");
+        assert!(named(Role::MultilineTextInput, cx).is_empty(), "not edited");
+        cx.update(|window, cx| window.click(summary, cx));
+        assert!(!unfolded(cx), "by another");
+
+        cx.update(|window, cx| {
+            let focus = reader.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        });
+        for (keys, open) in [
+            ("z a", true),
+            ("z a", false),
+            ("z shift-r", true),
+            ("z shift-m", false),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(unfolded(cx), open, "{keys}");
+        }
+
+        // Gone to, a heading inside it shows.
+        cx.update(|window, cx| {
+            reader.update(cx, |reader, cx| {
+                reader.jump(Jump::Anchor("part".into()), window, cx)
+            });
+        });
+        assert!(unfolded(cx), "by a link to what it holds");
         std::fs::remove_dir_all(root).unwrap();
     }
 
