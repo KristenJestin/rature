@@ -217,6 +217,33 @@ A large board:
   right. The cards found are outlined, on the board and in the minimap, until `Esc`.
 - The camera moves smoothly to a card found, a change, or the cards of `--show`.
 
+**Slides**
+
+A Markdown file whose front matter says `marp: true` is a presentation: it opens as slides, built
+there without typing any syntax, and shown full screen. The file stays plain Markdown following
+[Marp](https://marp.app)'s conventions, so Marp presents it too; what Rature reads of it, and what
+it keeps as it is, are in [docs/slides.md](docs/slides.md).
+
+- "New presentation", in the tree's `+` or a right click on a folder, makes one; so does the button
+  the bar shows over an empty note.
+- The slides are listed on the left: `+` adds one after the current one, in the layout chosen (a
+  title slide, a title and text, two columns, an image and text, a full-slide image); a drag
+  reorders them, a right click duplicates, moves, deletes one or changes its layout.
+- The current slide is typed in place: a click on its title or a text, and type. `Enter` in a
+  title goes on to its text; in a text, it starts a paragraph or a list's next item. The bar gives
+  bold, italic, a headline, a list, code and a link, each unavailable, with why, where Markdown has
+  no form for it or where Marp would show no difference. A click on the picture's place, or an
+  image dropped on the slide, sets it.
+- Speaker notes are typed under the slide. The theme and the font are chosen in the bar; page
+  numbers, footer and transitions (none, fade, slide, and how long), for the deck or for one slide,
+  in the source panel (`Ctrl-Shift-u`), beside the slide's Markdown and the whole file's.
+- `F5` presents from the current slide, letterboxed to the deck's ratio; the pointer hides once it
+  rests. `p`, or `Shift-F5` from the editor, shows the presenter's view: the slide, the next one,
+  the notes and the time elapsed. With a second screen, `Shift-F5` puts the slide there and the
+  presenter's view here.
+- Each change is written as it is made (typing once it rests 800 ms) and touches nothing else of the
+  file; a change made on disk meanwhile is merged slide by slide. `Ctrl-z` undoes it.
+
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
@@ -261,7 +288,7 @@ A large board:
   ignores, and shows its README. A click on the folder's name at the top of the tree, or its
   `⋯` button, copies its path or opens it in the file manager, and has what `+` makes and the
   settings too.
-- New notes, canvases and folders from the tree: its `+` button, or a right click on a folder
+- New notes, presentations, canvases and folders from the tree: its `+` button, or a right click on a folder
   or under the rows. The name is typed in place (`.md` and `.canvas` are added); a note opens
   to be written, a canvas as an empty board. A right click on a file or a folder renames it
   (`F2`) or deletes it (`Delete`): once confirmed, it goes to the desktop's trash, whence it can
@@ -570,6 +597,27 @@ Rature, but Obsidian does not find it.
 | `o` | show or hide the minimap; in it, a click or a drag moves the view |
 | `Ctrl-f`, `Enter`, `n` `N`, `Esc` | find a card, frame the first one found, the next and previous, clear |
 
+**Slides**
+
+| Keys | Action |
+|---|---|
+| `j` `k`, arrows, `Space` `Shift-Space`, `PageDown` `PageUp` | next, previous slide |
+| `gg` `G`, `Home` `End` | first, last slide |
+| `Enter`, `i`, click | type the title; the text clicked |
+| `Esc`, `Ctrl-Enter` | stop typing |
+| `Ctrl-b` `Ctrl-i` `Ctrl-k` | bold, italic, a link, on what is selected or the word at the caret |
+| `Ctrl-m` | a slide after this one, its layout chosen |
+| `Ctrl-d`, `Delete` | duplicate, delete the slide |
+| `Alt-Up` `Alt-Down` | move the slide up, down |
+| `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
+| `Ctrl-Shift-u` | the source panel: the slide's settings and Markdown, or the whole file |
+| `r` | the whole file's raw text, or back to the slides |
+| `F5`, `Shift-F5` | present from this slide; with the presenter's view |
+| presenting: `Right` `Down` `Space` `PageDown` `Enter`, a click | next slide |
+| presenting: `Left` `Up` `Shift-Space` `PageUp` `Backspace` | previous slide |
+| presenting: `Home` `End` | first, last slide |
+| presenting: `p`, `Esc` | the presenter's view or the slide (on one screen); leave |
+
 **Folder tree**
 
 | Keys | Action |
@@ -582,7 +630,7 @@ Rature, but Obsidian does not find it.
 | `gg` `G` | first, last |
 | `F2` | rename the file or folder selected; `Enter` or a click elsewhere gives the name, `Esc` leaves it |
 | `Delete` | move the file or folder selected to the trash, once confirmed |
-| right click, `+` | a new note, canvas or folder; rename, delete |
+| right click, `+` | a new note, presentation, canvas or folder; rename, delete |
 | in a menu of the tree (right click, `+`, `⋯`): `Esc` | close (the keys go back where they were) |
 
 ## Config
@@ -670,6 +718,14 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 
 ## Limits
 
+- A deck's layouts are Rature's own: elsewhere, Marp included, a slide shows its content in one
+  column. Marp's CSS themes are not drawn, and there is no export: see
+  [docs/slides.md](docs/slides.md#limits).
+- A deck's transitions are none, fade and slide. Another of Marp's is kept in the file and shown by
+  its name, but played as a fade, where Marp plays it as written.
+- The slide goes to a second screen by itself only on a Wayland compositor with layer surfaces
+  (Hyprland, Sway, KDE Plasma). On GNOME it opens where the desktop chooses, to be moved; on X11,
+  the slide and the presenter's view share one window (`p`).
 - The file finder lists the first 50,000 files of a folder and shows the 200 best matches.
 - Linux only: one process per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.

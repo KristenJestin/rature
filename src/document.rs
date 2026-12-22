@@ -261,6 +261,11 @@ fn span_of(group: &[html::Piece]) -> Range<usize> {
     group[0].span.start..group[group.len() - 1].span.end
 }
 
+/// `source` parsed as a page is, nothing drawn nor checked: what finds a deck's slides.
+pub(crate) fn tree(source: &str) -> Tree {
+    Tree::read(source, &options(), nesting::MOST)
+}
+
 /// Whether something in `source` is nested deeper than a page draws it.
 pub fn too_deep(source: &str) -> bool {
     Tree::read(source, &options(), nesting::MOST).cut

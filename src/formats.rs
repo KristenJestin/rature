@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::canvas_view::CanvasFile;
 use crate::delimited::{self, Sheet};
 use crate::document::{self, Document, ImageFile};
-use crate::{fsio, icons, nesting};
+use crate::slide_draw::DeckFile;
+use crate::{fsio, icons, nesting, slides};
 use gpui_design_system::Icon;
 
 /// Larger than this, a file is not read: Rature is for reading, not for logs.
@@ -30,6 +31,8 @@ pub enum Content {
     Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
+    /// A Markdown file whose front matter says it is a deck, shown as slides.
+    Slides(Arc<DeckFile>),
     /// An HTML file, shown as its page: Servo reads the file itself (`gpui_servo`).
     Html,
     /// A file's text as it is written, read only, coloured as `lang`: its raw view. Shared, so
@@ -116,6 +119,7 @@ pub fn has_raw_view(path: &Path, content: &Content) -> bool {
                 | Content::Data(_)
                 | Content::Table(_)
                 | Content::Canvas(_)
+                | Content::Slides(_)
                 | Content::Html
                 // An image with a raw language is an SVG.
                 | Content::Image(_)
@@ -275,6 +279,10 @@ fn load_in(
             lang,
             text: text.into(),
         },
+        // A deck is read as slides on the page the reader shows; embedded or on a card, as a note.
+        (None, true) if is_markdown(path) && slides::is_deck(&text) => {
+            Content::Slides(Arc::new(DeckFile::read(text, path.parent(), shown, None)))
+        }
         (None, true) if is_markdown(path) => {
             Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
         }
@@ -656,6 +664,24 @@ mod tests {
         let refused = load_page(&large, "#ffffff", View::Drawn, None).unwrap();
         assert!(matches!(&refused.content, Content::Message(m) if m.contains("too large")));
         assert!(!has_raw_view(&large, &refused.content));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Each opens drawn, its text a key away: a page's source typed in, a deck's read only.
+    #[test]
+    fn an_html_page_and_a_deck_open_drawn_with_their_source_a_key_away() {
+        let folder = folder("page-and-deck");
+        let page = folder.join("beds.html");
+        std::fs::write(&page, "<h1>Beds</h1>\n").unwrap();
+        let deck = folder.join("beds.md");
+        std::fs::write(&deck, "---\nmarp: true\n---\n\n# Beds\n").unwrap();
+        let shown = |path: &Path, view| load_page(path, "#ffffff", view, None).unwrap().content;
+        let (drawn, raw) = (shown(&page, View::Drawn), shown(&page, View::Raw));
+        assert!(matches!(drawn, Content::Html) && has_raw_view(&page, &drawn));
+        assert!(matches!(raw, Content::Code { .. }));
+        let (drawn, raw) = (shown(&deck, View::Drawn), shown(&deck, View::Raw));
+        assert!(matches!(drawn, Content::Slides(_)) && has_raw_view(&deck, &drawn));
+        assert!(matches!(raw, Content::Raw { .. }) && has_raw_view(&deck, &raw));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

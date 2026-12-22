@@ -51,6 +51,12 @@ mod picker;
 mod reader;
 mod render;
 mod settings;
+mod slide_draw;
+mod slide_editor;
+mod slide_format;
+mod slide_show;
+mod slide_themes;
+mod slides;
 mod spoken;
 mod start;
 mod state;
@@ -247,6 +253,8 @@ fn main() {
         timing::time("keys bound", || {
             reader::bind_keys(cx);
             canvas_view::bind_keys(cx);
+            slide_editor::bind_keys(cx);
+            slide_show::bind_keys(cx);
             live::bind_keys(cx);
             list::bind_keys(cx);
             table::bind_keys(cx);

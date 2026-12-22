@@ -31,13 +31,14 @@ use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
+use crate::slide_editor::{self, SlidesView};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, timing, watch, wikilink};
+use crate::{drafts, files, format, slides, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -53,7 +54,8 @@ const OVERDRAW: f32 = 800.;
 /// How long typing rests before the block being edited is written.
 const AUTOSAVE: Duration = Duration::from_millis(800);
 /// Why a file that is not UTF-8 is not edited.
-const NOT_UTF8: &str = "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
+pub(crate) const NOT_UTF8: &str =
+    "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
 
 actions!(
     reader,
@@ -399,6 +401,8 @@ pub struct Reader {
     html: Option<(Entity<HtmlView>, Subscription)>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// The slides a deck is shown and built on, while one is.
+    deck: Option<Entity<SlidesView>>,
     /// The folder shown beside the reader, the tree's: where a page's wikilinks' names are looked
     /// for.
     shown: Option<PathBuf>,
@@ -522,6 +526,7 @@ impl Reader {
             raw: None,
             html: None,
             board: None,
+            deck: None,
             shown: None,
             boards: HashMap::new(),
             embedded: HashSet::new(),
@@ -582,7 +587,7 @@ impl Reader {
             return;
         }
         self.shown = shown;
-        if matches!(self.content, Content::Markdown(_)) {
+        if matches!(self.content, Content::Markdown(_) | Content::Slides(_)) {
             self.reload(cx);
         }
     }
@@ -753,7 +758,7 @@ impl Reader {
         let Some(new) = self.path.as_deref().and_then(|p| files::moved(p, from, to)) else {
             return;
         };
-        let (block, within) = self.position();
+        let (block, within) = self.position(cx);
         // The old path is not there any more: nothing is put down, nor kept, under it.
         self.abandon_editing(cx);
         self.path = None;
@@ -864,6 +869,7 @@ impl Reader {
             self.entrances.changed(&self.prints, &done.prints, now);
         }
         timing::time("  put in place: content set", || {
+            self.set_deck(&content, window, cx);
             self.set_content(content, done.prints, cx)
         });
         // Changed by a format on save, or by another program: what the whole note's
@@ -957,6 +963,9 @@ impl Reader {
         // Its colours too.
         self.raw = None;
         self.drawn.clear();
+        if let Some(deck) = &self.deck {
+            deck.update(cx, |deck, cx| deck.restyle(cx));
+        }
         let embedded = self.boards.values().map(|(_, board)| board);
         for board in self.board.iter().chain(embedded) {
             board.update(cx, |board, _| board.restyle());
@@ -970,7 +979,37 @@ impl Reader {
         self.reload(cx);
     }
 
+    /// The slides of a deck read, the same view kept while it is the same file; let go, what was
+    /// typed on them written, once the file is a deck no more.
+    fn set_deck(&mut self, content: &Content, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Slides(file) = content else {
+            return self.close_deck(cx);
+        };
+        let (file, shown, editable) = (file.clone(), self.shown.clone(), self.editable);
+        if let Some(deck) = &self.deck {
+            return deck.update(cx, |deck, cx| deck.set_file(file, shown, editable, cx));
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let at = cx.global::<State>().positions.get(&path).copied();
+        let (reader, page) = (cx.entity().downgrade(), self.focus.clone());
+        self.deck = Some(cx.new(|cx| {
+            let at = at.map_or(0, |(slide, _)| slide);
+            SlidesView::new(file, path, shown, editable, at, reader, page, window, cx)
+        }));
+    }
+
+    fn close_deck(&mut self, cx: &mut Context<Self>) {
+        if let Some(deck) = self.deck.take() {
+            deck.update(cx, |deck, cx| deck.put_down(cx));
+        }
+    }
+
     fn set_content(&mut self, content: Content, prints: Vec<u64>, cx: &mut Context<Self>) {
+        if !matches!(content, Content::Slides(_)) {
+            self.close_deck(cx);
+        }
         // Diagrams and code's colours, drawn in the background.
         let wanted = match &content {
             Content::Markdown(doc) => Wanted::of(&doc.blocks),
@@ -1227,6 +1266,7 @@ impl Reader {
                 let read = match (&self.content, &self.board) {
                     (_, Some(board)) => Some(board.read(cx).as_read()),
                     (Content::Markdown(doc), _) => Some(doc.source.clone()),
+                    (Content::Slides(file), _) => Some(file.deck.text.clone()),
                     _ => None,
                 };
                 if let (Some(path), Some(read)) = (self.path.clone(), read) {
@@ -1292,6 +1332,9 @@ impl Reader {
         };
         self.write_edit(cx);
         self.write_code(cx);
+        if let Some(deck) = &self.deck {
+            deck.update(cx, |deck, cx| deck.put_down(cx));
+        }
         // A draft keeps no position, and goes when nothing was written in it.
         if self.draft {
             if drafts::drop_if_empty(&path) {
@@ -1327,7 +1370,7 @@ impl Reader {
         // Not read yet: where it was read up to stays as it was. A raw view scrolls its editor:
         // the place kept is the drawn view's, which it leaves as it was.
         if !self.loading && !matches!(self.content, Content::Raw { .. }) {
-            let position = self.position();
+            let position = self.position(cx);
             cx.global_mut::<State>().set_position(path, position);
         }
         let camera = self.board.as_ref().and_then(|b| b.read(cx).camera());
@@ -1392,6 +1435,15 @@ impl Reader {
         if self.loading {
             self.pending_jump = Some(jump);
             return;
+        }
+        // A deck goes to its slides: opened again, it stands on the one it was left on.
+        if let Some(deck) = &self.deck {
+            let slide = match jump {
+                Jump::Top => 0,
+                Jump::Block(slide, _) => slide,
+                Jump::Restore | Jump::Anchor(_) | Jump::Line(_) => return,
+            };
+            return deck.update(cx, |deck, cx| deck.select(slide, cx));
         }
         // A raw view has no blocks nor anchors: it shows its text from the top. An HTML page
         // scrolls itself.
@@ -1493,7 +1545,10 @@ impl Reader {
     }
 
     /// Where the page is read up to: the top-level block at its top, and how far into it.
-    fn position(&self) -> (usize, f32) {
+    fn position(&self, cx: &App) -> (usize, f32) {
+        if let Some(deck) = &self.deck {
+            return (deck.read(cx).at(), 0.);
+        }
         if self.in_rows() {
             let offset = self.rows.0.borrow().base_handle.offset();
             return (0, -f32::from(offset.y));
@@ -1566,13 +1621,13 @@ impl Reader {
         }
     }
 
-    fn here(&self) -> Option<(PathBuf, usize, f32)> {
-        let (block, within) = self.position();
+    fn here(&self, cx: &App) -> Option<(PathBuf, usize, f32)> {
+        let (block, within) = self.position(cx);
         self.path.clone().map(|p| (p, block, within))
     }
 
-    fn remember(&mut self, _: &mut Context<Self>) {
-        if let Some(here) = self.here() {
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        if let Some(here) = self.here(cx) {
             self.back.push(here);
         }
     }
@@ -1593,7 +1648,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let here = self.here();
+        let here = self.here(cx);
         let (back, forward) = (&mut self.back, &mut self.forward);
         if let Some((path, block, within)) = step(direction, back, forward, here) {
             self.open(
@@ -1690,7 +1745,7 @@ impl Reader {
         let Content::Markdown(doc) = &self.content else {
             return;
         };
-        let (top, _) = self.position();
+        let (top, _) = self.position(cx);
         let bottom = self.list.viewport_bounds().bottom();
         let in_sight = |ix: &usize| {
             let bounds = self.list.bounds_for_item(*ix);
@@ -1712,7 +1767,7 @@ impl Reader {
 
     /// A section may have folded: when the page was read from inside it, it is from its summary.
     fn section_folded(&mut self, cx: &mut Context<Self>) {
-        let (top, _) = self.position();
+        let (top, _) = self.position(cx);
         let block = self.document().and_then(|doc| doc.blocks.get(top));
         if matches!(block, Some(Block::Details { .. })) {
             self.list.scroll_to(ListOffset {
@@ -1825,7 +1880,7 @@ impl Reader {
     /// Opens the file in nvim, in the desktop's terminal.
     fn open_in_nvim(&mut self, _: &OpenInNvim, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = &self.path else { return };
-        let (block, _) = self.position();
+        let (block, _) = self.position(cx);
         let line = self
             .document()
             .and_then(|d| d.lines.get(block).copied())
@@ -1871,6 +1926,10 @@ impl Reader {
                 .filter(|(_, text)| text.contains(&self.query))
                 .map(|(ix, _)| ix)
                 .collect(),
+            // The slides that hold it, their notes too.
+            (Content::Slides(file), false) => (0..file.deck.slides.len())
+                .filter(|ix| file.deck.source(*ix).to_lowercase().contains(&self.query))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1895,7 +1954,7 @@ impl Reader {
         if stops.is_empty() {
             return self.say(none.to_string(), cx);
         }
-        let (top, within) = self.position();
+        let (top, within) = self.position(cx);
         let next = if forward {
             stops
                 .iter()
@@ -2051,7 +2110,7 @@ impl Reader {
             let focus = page.read(cx).focus_handle(cx);
             return window.focus(&focus, cx);
         }
-        let (top, within) = self.position();
+        let (top, within) = self.position(cx);
         // A block more than half gone above is not the one being read.
         let block = if within > 40. { top + 1 } else { top };
         self.edit_block(block, Caret::Start, window, cx);
@@ -2604,31 +2663,7 @@ impl Reader {
             return;
         }
         let (lang, text) = (*lang, text.clone());
-        let dark = render::is_dark(cx);
-        let style = InputEditorStyle {
-            background: palette(cx).bg,
-            ..field_style(cx)
-        };
-        let field = cx.new(|cx| {
-            let mut field = EditorState::new(window, cx)
-                .line_number(false)
-                .indent_guides(false)
-                .folding(false)
-                // Its long lines wrap at the window's width, as a page's do.
-                .soft_wrap(true)
-                .language(lang);
-            field.set_highlighter_factory(
-                Rc::new(move |lang: &str| {
-                    Some(Box::new(Highlighter::new(lang, dark)) as Box<dyn InputHighlighter>)
-                }),
-                cx,
-            );
-            field.set_editor_style(style);
-            field.set_value(text.clone(), window, cx);
-            // Selected and copied, never typed in: what it shows is the file.
-            field.set_readonly(true, cx);
-            field
-        });
+        let field = read_only(lang, &text, palette(cx).bg, window, cx);
         self.raw = Some(RawFile {
             field,
             text,
@@ -2750,8 +2785,13 @@ impl Reader {
         if self.draft {
             return self.save_as(cx);
         }
+        // A deck is written, never formatted: its text is the editor's own.
+        if let Some(deck) = &self.deck {
+            return deck.update(cx, |deck, cx| deck.save(cx));
+        }
         match self.content {
             Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
+            Content::Slides(_) => return,
             // A raw view is read only: its file is formatted from the view it is drawn in.
             Content::Raw { .. } => return self.say("The raw view is read only", cx),
             Content::Image(_)
@@ -2811,6 +2851,7 @@ impl Reader {
             | Content::Code { .. }
             | Content::Data(_)
             | Content::Table(_)
+            | Content::Slides(_)
             | Content::Raw { .. } => {}
             _ => return self.say("Only text is saved as another file", cx),
         }
@@ -2838,6 +2879,9 @@ impl Reader {
             let still = this.update(cx, |this, cx| {
                 this.write_edit(cx);
                 this.write_code(cx);
+                if let Some(deck) = &this.deck {
+                    deck.update(cx, |deck, cx| deck.save(cx));
+                }
                 this.path.as_deref() == Some(path.as_path())
             });
             if !matches!(still, Ok(true)) {
@@ -2884,7 +2928,7 @@ impl Reader {
         if self.path.as_deref() != Some(from.as_path()) {
             return self.say(saved, cx);
         }
-        let (block, within) = self.position();
+        let (block, within) = self.position(cx);
         if draft {
             // Its draft is gone: nothing is left to write in it.
             self.abandon_editing(cx);
@@ -2900,6 +2944,28 @@ impl Reader {
         // Its place chosen in the save dialog, as a file is in the chooser: at the top.
         self.open(target, Jump::Block(block, within), Opening::Top, window, cx);
         self.say(saved, cx);
+    }
+
+    /// Whether the file shown is a note with nothing in it.
+    fn is_blank(&self) -> bool {
+        self.editable
+            && !self.loading
+            && self
+                .document()
+                .is_some_and(|doc| doc.source.trim().is_empty())
+    }
+
+    /// Makes the empty note shown a deck, unless something was written in it meanwhile.
+    fn make_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_editing(window, cx);
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        match fsio::update(&path, |now| now.trim().is_empty().then(slides::blank)) {
+            Ok(Update::Written { .. }) => self.reload(cx),
+            Ok(_) => self.say("The note is not empty any more", cx),
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
     }
 
     /// The bar over the page: where the file is, what changed, and the search.
@@ -3115,6 +3181,15 @@ impl Reader {
             .child(div().flex_1())
             .child(status)
             .children(draft_actions)
+            // An empty note may be a deck: built on slides then, never typed as one.
+            .when(self.is_blank(), |d| {
+                d.child(act(
+                    "make-deck",
+                    icons::NEW_DECK,
+                    "Make it a presentation",
+                    |this, window, cx| this.make_deck(window, cx),
+                ))
+            })
             .when(self.has_two_views(), |d| {
                 let html = self.path.as_deref().is_some_and(formats::is_html);
                 let (glyph, tip) = match (self.view, html) {
@@ -3296,10 +3371,12 @@ impl Reader {
             Content::Code { lang, text, why } => {
                 wrap(render::code_file(ctx, lang, text, why.as_deref()))
             }
-            // Shown as rows, by `rows_view`, on the board, by Servo, or in the raw view's editor.
+            // Shown as rows, by `rows_view`, on the board, as slides, by Servo, or in the raw view's
+            // editor.
             Content::Data(_)
             | Content::Table(_)
             | Content::Canvas(_)
+            | Content::Slides(_)
             | Content::Html
             | Content::Raw { .. } => div().into_any_element(),
             Content::Image(file) => wrap(render::image_file(ctx, file)),
@@ -3565,6 +3642,42 @@ impl Reader {
     }
 }
 
+/// An editor that shows `text`, coloured as `lang` on `background`: selected and copied, never typed
+/// in. A file's raw view, or a deck's source.
+pub(crate) fn read_only(
+    lang: &'static str,
+    text: &str,
+    background: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<EditorState> {
+    let dark = render::is_dark(cx);
+    let style = InputEditorStyle {
+        background,
+        ..field_style(cx)
+    };
+    let text = text.to_string();
+    cx.new(|cx| {
+        let mut field = EditorState::new(window, cx)
+            .line_number(false)
+            .indent_guides(false)
+            .folding(false)
+            // Its long lines wrap at its width, as a page's do.
+            .soft_wrap(true)
+            .language(lang);
+        field.set_highlighter_factory(
+            Rc::new(move |lang: &str| {
+                Some(Box::new(Highlighter::new(lang, dark)) as Box<dyn InputHighlighter>)
+            }),
+            cx,
+        );
+        field.set_editor_style(style);
+        field.set_value(text, window, cx);
+        field.set_readonly(true, cx);
+        field
+    })
+}
+
 /// Where a draft's save dialog opens: the folder of what was read last, else the home folder.
 fn save_folder(cx: &App) -> PathBuf {
     cx.global::<State>()
@@ -3721,6 +3834,10 @@ impl Render for Reader {
                 .is_some_and(|field| field.read(cx).focus_handle(cx).contains_focused(window, cx))
             // A canvas card's text typed: the board's keys and the reader's keep off it too.
             || self.board.as_ref().is_some_and(|board| board.read(cx).typing())
+            || self
+                .deck
+                .as_ref()
+                .is_some_and(|deck| deck.read(cx).holds_keys(window, cx))
             || self.page_has_keys(window, cx);
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
@@ -3731,8 +3848,11 @@ impl Render for Reader {
         // `Esc` leaves a tool of the board's bar (the pen...) for the selection, rather than
         // clearing the search, while one is chosen.
         let tool = board.as_ref().is_some_and(|board| board.read(cx).tool_on());
+        let deck = self.deck.clone();
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
+        } else if let Some(deck) = &deck {
+            deck.clone().into_any_element()
         } else if let Some((page, _)) = &self.html {
             page.clone().into_any_element()
         } else if self.in_rows() {
@@ -3768,9 +3888,11 @@ impl Render for Reader {
                         d.key_context(match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
                             (Some(_), false) => "Reader Canvas",
+                            (None, _) if deck.is_some() => "Reader Slides",
                             (None, _) => "Reader",
                         })
                     })
+                    .when_some(deck.clone(), |d, deck| slide_editor::on_keys(d, &deck))
                     .when_some(board, |d, board| {
                         let d = canvas_view::on_keys(d, &board);
                         let (pressed, released) = (board.clone(), board);
@@ -3892,6 +4014,11 @@ impl Render for Reader {
 
 #[cfg(test)]
 impl Reader {
+    /// The slides of the deck shown.
+    pub fn deck(&self) -> Option<Entity<SlidesView>> {
+        self.deck.clone()
+    }
+
     /// The board of the canvas shown.
     pub fn board(&self) -> Option<Entity<CanvasView>> {
         self.board.clone()
