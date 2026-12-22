@@ -30,7 +30,8 @@ pub struct Said {
     /// Its name, all AT-SPI reads of it: its text.
     pub label: String,
     pub description: Option<String>,
-    /// A card's text. AT-SPI does not read it: the description says it too.
+    /// A card's text, which AT-SPI does not read: the description says it too. An edge's name,
+    /// which AT-SPI reads here alone for its role.
     pub value: Option<String>,
     /// A heading's.
     pub level: Option<usize>,
@@ -163,7 +164,10 @@ impl Said {
             (true, true) => format!("{from}, leads to and from, {to}"),
             (false, false) => format!("{from}, linked to, {to}"),
         };
-        Self::new(Role::Label, &said).described(label.unwrap_or_default())
+        Self {
+            value: Some(said.clone()),
+            ..Self::new(Role::Label, &said).described(label.unwrap_or_default())
+        }
     }
 
     /// Said with what happened to it since the version it is compared to, and, when `full`, that
@@ -401,6 +405,7 @@ mod tests {
         ] {
             let edge = Said::edge("First", "Second", arrows, None);
             assert_eq!((edge.role, edge.label.as_str()), (Role::Label, label));
+            assert_eq!(edge.value.as_deref(), Some(label), "the name AT-SPI reads");
             assert_eq!(edge.description, None);
         }
         let named = Said::edge("First", "Second", (false, true), Some("then"));

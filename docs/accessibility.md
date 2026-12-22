@@ -130,6 +130,8 @@ Traps:
   `.aria_numeric_value()`. A text is given by focusing the field, then typing.
 - **A field's `.aria_value()` is not read either**: its `Text` interface is made from `TextRun`
   nodes inside it, given by `.a11y_synthetic_children()`.
+- **A `Label`'s name is read from its value**, never from its `.aria_label()`: without
+  `.aria_value()`, it has none on the bus.
 - **AT-SPI is not told a row's level, nor whether it is expanded**, and an element's only action
   there is `click`: `accesskit_atspi_common` 0.19.1 passes on none of `.aria_level()`,
   `.aria_expanded()`, `Expand` and `Collapse`. What it does pass on is `.accessibility_id()`.
