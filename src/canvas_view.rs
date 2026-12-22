@@ -12348,7 +12348,7 @@ mod order_tests {
 }
 
 /// What a card shows while the camera moves, against what it shows at rest there: read from the
-/// frames a window of GPUI's test platform painted, its text in the real fonts' glyphs.
+/// frames a window of GPUI's test platform painted, its text read back from its glyphs.
 #[cfg(test)]
 mod zoom_tests {
     use super::{Area, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
@@ -12359,10 +12359,13 @@ mod zoom_tests {
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
     use gpui_kit::{
-        AppContext as _, Bounds, HeadlessAppContext, InputEvent, Modifiers, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScaledPixels, ScrollDelta, ScrollWheelEvent,
-        TouchPhase, WeakEntity, WindowHandle, point, px, size,
+        AppContext as _, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle,
+        GlyphId, HeadlessAppContext, InputEvent, LineLayout, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, PlatformTextSystem,
+        RenderGlyphParams, Result, ScaledPixels, ScrollDelta, ScrollWheelEvent, ShapedGlyph,
+        ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity, WindowHandle, point, px, size,
     };
+    use std::borrow::Cow;
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
@@ -12374,10 +12377,123 @@ mod zoom_tests {
         {"id":"b","type":"text","x":400,"y":0,"width":300,"height":260,
          "text":"# Tides\n\nHigh at noon."}
     ],"edges":[]}"##;
-    /// All that the card `a` says.
-    const SAID: &str = "Harbour plan The north quay is closed, see quay north. Buoys Lamps";
+    /// All that the card `a` says: its title, its text, its code, the rest.
+    const SAID: [&str; 4] = [
+        "Harbour plan",
+        "The north quay is closed, see",
+        "quay north",
+        ". Buoys Lamps",
+    ];
     /// Where the pointer is as it zooms: over the card `a`.
     const POINTER: (f32, f32) = (100., 200.);
+
+    /// The faces [`Letters`] tells apart: bold, slanted, code's, and those together.
+    const BOLD: usize = 1;
+    const SLANTED: usize = 2;
+    const CODE: usize = 4;
+    /// The letters it tells apart: ASCII's from the space, and one for any other.
+    const KNOWN: usize = 96;
+    /// The sides its glyphs have, in device pixels, at most.
+    const SIDE: usize = 28;
+
+    /// A text system whose glyphs are boxes, each of a size that says its letter and its face:
+    /// what a frame painted is read back from its sprites ([`letter`]). The test platform's own
+    /// has no glyph to paint.
+    struct Letters;
+
+    fn boxed(face: usize, glyph: u32) -> Size<DevicePixels> {
+        let code = face * KNOWN + (glyph as usize).wrapping_sub(32).min(KNOWN - 1);
+        size(
+            DevicePixels((code % SIDE) as i32 + 1),
+            DevicePixels((code / SIDE) as i32 + 1),
+        )
+    }
+
+    /// The letter, and its face, of a glyph of [`Letters`] painted `size` large.
+    fn letter(size: Size<ScaledPixels>) -> (char, usize) {
+        let code = (size.height.0 as usize - 1) * SIDE + size.width.0 as usize - 1;
+        let letter = match code % KNOWN {
+            c if c == KNOWN - 1 => char::REPLACEMENT_CHARACTER,
+            c => char::from(c as u8 + 32),
+        };
+        (letter, code / KNOWN)
+    }
+
+    impl PlatformTextSystem for Letters {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            let bold = usize::from(font.weight.0 >= 600.) * BOLD;
+            let slanted = usize::from(font.style != FontStyle::Normal) * SLANTED;
+            let code = usize::from(font.family.contains("Mono")) * CODE;
+            Ok(FontId(bold + slanted + code))
+        }
+
+        fn font_metrics(&self, font: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font)
+        }
+
+        fn typographic_bounds(&self, font: FontId, glyph: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font, glyph)
+        }
+
+        fn advance(&self, _: FontId, _: GlyphId) -> Result<Size<f32>> {
+            Ok(size(500., 0.))
+        }
+
+        fn glyph_for_char(&self, _: FontId, c: char) -> Option<GlyphId> {
+            Some(GlyphId(c.into()))
+        }
+
+        fn glyph_raster_bounds(&self, glyph: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            let size = boxed(glyph.font_id.0, glyph.glyph_id.0);
+            let origin = point(DevicePixels(0), DevicePixels(-size.height.0));
+            Ok(Bounds { origin, size })
+        }
+
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            let area = bounds.size.width.0 * bounds.size.height.0;
+            Ok((bounds.size, vec![u8::MAX; area as usize]))
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let mut layout = NoopTextSystem.layout_line(text, font_size, &[]);
+            let mut letters = text.char_indices().peekable();
+            let (mut end, mut x) = (0, px(0.));
+            layout.runs.clear();
+            for run in runs {
+                end += run.len;
+                let mut glyphs = Vec::new();
+                while let Some((index, c)) = letters.next_if(|(index, _)| *index < end) {
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(c.into()),
+                        position: point(x, px(0.)),
+                        index,
+                        is_emoji: false,
+                    });
+                    x += font_size * 0.5;
+                }
+                let font_id = run.font_id;
+                layout.runs.push(ShapedRun { font_id, glyphs });
+            }
+            layout.width = x;
+            layout
+        }
+
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            TextRenderingMode::Grayscale
+        }
+    }
 
     struct Board {
         cx: HeadlessAppContext,
@@ -12392,8 +12508,9 @@ mod zoom_tests {
         gesturing: bool,
         /// Every box, letter and line of it: its place, its colours, its glyph.
         painted: Vec<String>,
-        /// How many letters the card `a` shows, and what is painted inside it.
-        letters: usize,
+        /// The letters the card `a` shows, in the order they are read, each with its face; and
+        /// what is painted inside it.
+        letters: Vec<(char, usize)>,
         card: Vec<String>,
         /// How many images it shows.
         images: usize,
@@ -12401,9 +12518,7 @@ mod zoom_tests {
 
     impl Board {
         fn new(text: &str, folder: Option<&Path>, embedded: bool, window: (f32, f32)) -> Self {
-            let fonts = gpui_kit::platform::current_platform(true).text_system();
-            let probe = fonts.clone();
-            let mut cx = HeadlessAppContext::with_asset_source(fonts, Arc::new(Assets));
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
             // A folder of images is watched on a thread of the system's.
             cx.allow_parking();
             cx.update(|cx| {
@@ -12411,30 +12526,6 @@ mod zoom_tests {
                 cx.set_global(Config::default());
                 cx.set_reduce_motion(true);
                 set_palette(Palette::own(Shade::Dark), cx);
-            });
-            cx.update(|cx| {
-                let id = cx.text_system().resolve_font(&gpui_kit::font("Geist"));
-                let run = gpui_kit::FontRun {
-                    len: 7,
-                    font_id: id,
-                };
-                let line = probe.layout_line("Harbour", px(16.), &[run]);
-                eprintln!("probe font {id:?}, line {line:?}");
-                for run in &line.runs {
-                    for glyph in run.glyphs.iter().take(2) {
-                        let params = gpui_kit::RenderGlyphParams {
-                            font_id: run.font_id,
-                            glyph_id: glyph.id,
-                            font_size: px(16.),
-                            subpixel_variant: point(0, 0),
-                            scale_factor: 2.,
-                            is_emoji: false,
-                            subpixel_rendering: false,
-                            dilation: 0,
-                        };
-                        eprintln!("probe glyph {:?}", probe.glyph_raster_bounds(&params));
-                    }
-                }
             });
             let file = Arc::new(CanvasFile::read(text, "#000000", folder).expect("a canvas"));
             let path = folder.unwrap_or(Path::new("")).join("board.canvas");
@@ -12504,7 +12595,7 @@ mod zoom_tests {
                 let inside = |bounds: &Bounds<ScaledPixels>| within(bounds, at, scale);
                 let mut painted = Vec::new();
                 let mut card = Vec::new();
-                let mut letters = 0;
+                let mut letters = Vec::new();
                 for quad in &scene.quads {
                     painted.push(format!("{quad:?}"));
                     if inside(&quad.bounds) {
@@ -12524,21 +12615,14 @@ mod zoom_tests {
                 let subpixel = subpixel.map(|s| (s.bounds, s.color, format!("{s:?}")));
                 for (bounds, color, sprite) in mono.chain(subpixel) {
                     painted.push(sprite);
-                    if inside(&bounds) {
-                        letters += 1;
+                    if inside(&Bounds::new(bounds.origin, Default::default())) {
+                        let foot = bounds.origin.y.0 + bounds.size.height.0;
+                        letters.push((foot as i32, bounds.origin.x.0 as i32, letter(bounds.size)));
                         card.push(format!("{bounds:?} {color:?}"));
                     }
                 }
                 painted.extend(scene.underlines.iter().map(|line| format!("{line:?}")));
-                eprintln!(
-                    "probe frame: scale {scale}, card {at:?}, {} quads, {} mono, {} subpixel, {} inside; {:?} {:?}",
-                    scene.quads.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    card.len(),
-                    scene.monochrome_sprites.first(),
-                    scene.subpixel_sprites.first(),
-                );
+                letters.sort();
                 // Painted in another order among those that do not meet, it is the same picture.
                 card.sort();
                 Frame {
@@ -12546,7 +12630,7 @@ mod zoom_tests {
                     detail: view.detail.unwrap_or(Detail::Rects),
                     gesturing: view.gesturing,
                     painted,
-                    letters,
+                    letters: letters.into_iter().map(|(_, _, letter)| letter).collect(),
                     card,
                     images: scene.polychrome_sprites.len(),
                 }
@@ -12564,6 +12648,22 @@ mod zoom_tests {
             && origin.y.0 + size.height.0 <= (area.y + area.height) * scale + 1.
     }
 
+    /// Checks that the card `a` shows all its text, its title bold and its code in code's font.
+    fn says_it_all(frame: &Frame) {
+        let zoom = frame.camera.zoom;
+        // A list's bullet is no letter.
+        let letters = frame.letters.iter().filter(|(c, _)| c.is_ascii_graphic());
+        let (read, faces): (String, Vec<usize>) = letters.copied().unzip();
+        let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+        assert_eq!(read, squeezed(&SAID.concat()), "at {zoom}");
+        let drawn_in = |face: usize| -> String {
+            let pairs = read.chars().zip(&faces);
+            pairs.filter(|(_, f)| **f == face).map(|(c, _)| c).collect()
+        };
+        assert_eq!(drawn_in(BOLD), squeezed(SAID[0]), "bold at {zoom}");
+        assert_eq!(drawn_in(CODE), squeezed(SAID[2]), "code at {zoom}");
+    }
+
     /// Checks that `moving` shows what `resting` does, the whole of the card `a` included.
     fn is_the_same_picture(moving: &Frame, resting: &Frame) {
         let zoom = moving.camera.zoom;
@@ -12571,11 +12671,8 @@ mod zoom_tests {
         assert!(!resting.gesturing);
         assert_eq!(resting.detail, Detail::Full, "at rest at {zoom}");
         assert_eq!(moving.detail, resting.detail, "at {zoom}");
-        let said = SAID.chars().filter(|c| !c.is_whitespace()).count();
-        for (when, frame) in [("moving", moving), ("at rest", resting)] {
-            let letters = frame.letters;
-            assert!(letters >= said, "{when} at {zoom}: {letters} of {said}");
-        }
+        says_it_all(moving);
+        says_it_all(resting);
         let mut pairs = moving.painted.iter().zip(&resting.painted);
         let apart = pairs.find(|(moving, resting)| moving != resting);
         assert_eq!(apart, None, "at {zoom}");
@@ -12707,7 +12804,7 @@ mod zoom_tests {
         let moving = board.frame();
         assert!(moving.gesturing);
         assert_eq!(moving.detail, embedded.detail);
-        assert!(moving.letters >= SAID.chars().filter(|c| !c.is_whitespace()).count());
+        says_it_all(&moving);
         assert_eq!(moving.card, embedded.card);
     }
 
