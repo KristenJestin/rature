@@ -13,8 +13,8 @@ GPUI stack (see "What this says of Flottille").
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
-   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 gave some
-   of them one ("What has a role"), and #171 gave the frame its name.
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 and #173
+   gave some of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -142,7 +142,7 @@ screen, and for acting on it.
 
 ## What has a role
 
-Since #172, read on a private bus from an alpha of its pull request:
+Since #172, and #173 for the tree, read on a private bus from an alpha of each pull request:
 
 | Element | Said | Can be done |
 |---|---|---|
@@ -150,6 +150,13 @@ Since #172, read on a private bus from an alpha of its pull request:
 | any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
 | the finder's field, the search in the file, a name typed in the tree | `entry`: its name and its text | focus |
 | the finder's rows | `list item`: the file, its folder, the one selected | click |
+| the folder's tree | `tree`: the folder's name | focus, not tried |
+| its rows, those out of sight too | `tree item`: the name; its path from the folder as its accessible id; `selected`, the file being read; `focused`, the row the keys are on; described when it changed since it was last read | click: opens the file, or opens or closes the folder |
+
+The tree's rows are all children of the `tree`, whatever their folder. AT-SPI says neither their
+level nor whether a folder is open (see the traps above): the accessible id gives the first
+(`docs/plan.md`), and a folder's rows are there only while it is open. The menu of a right click in
+the tree (`Menu`, `MenuItem`) has roles too, tested without a bus.
 
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
