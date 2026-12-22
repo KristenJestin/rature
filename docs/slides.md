@@ -95,7 +95,7 @@ theme of yours would style them.
 - Background images, and canvases, are Marp's: `![bg](file)`, with `left` or `right` and a width (`right:42%`),
   `contain` or `fit`. A slide with one on a side and no class is laid out as an image and its text.
   Image filters, sizes (`w:200px`, `bg 150%`) and `vertical` are kept, not drawn. An image of the
-  web is not fetched.
+  web is not fetched; one that is not there is said not to be found, by the name in its link.
 - Changing a slide's layout loses nothing: two columns go one under the other, and an image with no
   place of its own any more stands in the text.
 
@@ -122,7 +122,8 @@ on the slide does too. It is stored as an image's link, nothing of Rature's own:
 - While presenting, a click on a canvas does nothing: the keys, or a click beside it, go on.
 - One out of the folder shown, or of the deck's vault, is refused, even through a symbolic link, as
   an image is; for a deck opened alone, with neither, one beside its folder is drawn, as an image
-  is. One that is missing, or is no canvas, says so in its place. A slide draws 8 at most.
+  is. One that is missing, or is no canvas, says so in its place, by the name in its link, never by
+  its full path. A slide draws 8 at most.
 
 ## Themes and fonts
 

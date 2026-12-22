@@ -1399,7 +1399,7 @@ fn address_layer(
 }
 
 /// The images a block draws, as they are read, to stand under its source while it is edited:
-/// the page below does not move up when the source takes their place. An image not found is
+/// the page below does not move up when the source takes their place. An image of the web is
 /// left out, its address no more than its source says. None when none is left.
 pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
     let mut images = document::block_images(block);
@@ -1429,7 +1429,7 @@ fn told_image<H: Host>(
 }
 
 /// An image of the document, as its file was found and checked when the document was read; its
-/// address when it was not, or is on the web, and why it is not drawn when its file was refused.
+/// address when it is on the web, and why it is not drawn when its file was not found or refused.
 /// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
 /// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
 /// block, which shows what to correct.

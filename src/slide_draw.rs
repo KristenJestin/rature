@@ -63,7 +63,7 @@ pub struct SlideDoc {
 
 /// What a background image shows.
 enum Behind {
-    /// None for one of the web, or not there.
+    /// None for one of the web.
     Image(Option<ImageFile>),
     Canvas(Box<Embed>),
 }
@@ -717,24 +717,26 @@ fn picture(
         true => ObjectFit::Contain,
         false => ObjectFit::Cover,
     };
-    let why = match image.map(|image| &image.draw) {
-        Some(Draw::Image(image)) => {
-            return img(image.clone())
-                .size_full()
-                .object_fit(fit)
-                .into_any_element();
-        }
-        Some(Draw::Frames(frames)) => {
-            return img(frames.clone())
-                .size_full()
-                .object_fit(fit)
-                .id(("background", nth))
-                .into_any_element();
-        }
+    match image.map(|image| &image.draw) {
+        Some(Draw::Image(image)) => img(image.clone())
+            .size_full()
+            .object_fit(fit)
+            .into_any_element(),
+        Some(Draw::Frames(frames)) => img(frames.clone())
+            .size_full()
+            .object_fit(fit)
+            .id(("background", nth))
+            .into_any_element(),
+        Some(Draw::Refused(_)) | None => not_drawn(&media.url, why_not(image), scale, theme),
+    }
+}
+
+/// Why the background `image` is not drawn; none was read of one of the web.
+fn why_not(image: Option<&ImageFile>) -> String {
+    match image.map(|image| &image.draw) {
         Some(Draw::Refused(why)) => why.clone(),
-        None => "An image of the web is not fetched.".to_string(),
-    };
-    not_drawn(&media.url, why, scale, theme)
+        _ => "An image of the web is not fetched.".to_string(),
+    }
 }
 
 /// In the place of what the slide's `url` names, `why` it is not drawn.
@@ -758,7 +760,7 @@ fn not_drawn(url: &str, why: String, scale: f32, theme: &Palette) -> AnyElement 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's own `test` attribute would come with it.
-    use super::{Arc, Behind, Block, DeckFile, Draw, Embedded, canvas_height};
+    use super::{Arc, Behind, Block, DeckFile, Draw, Embedded, canvas_height, why_not};
     use crate::canvas_view::Area;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -878,7 +880,10 @@ mod tests {
         slides.push("![bg](empty.canvas)");
         let file = DeckFile::read(deck(&slides), Some(&folder), None, None);
         for ix in 0..8 {
-            assert!(why(&file, ix).is_some_and(|why| !why.is_empty()), "{ix}");
+            // By the name in its link: the audience is not told of the folders it is in.
+            let why = why(&file, ix).expect("not drawn");
+            assert!(why.contains(&format!("{}.canvas", names[ix % 4])), "{why}");
+            assert!(!why.contains(&*folder.to_string_lossy()), "{why}");
             assert!(cards(&file, ix).is_empty());
         }
         // Nothing on it is no fault.
@@ -953,6 +958,33 @@ mod tests {
         };
         assert!(matches!(draw(0), Some(Draw::Image(_))));
         assert!(!matches!(draw(1), Some(Draw::Image(_) | Draw::Frames(_))));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_missing_image_of_a_slide_is_not_found_and_one_of_the_web_is_not_fetched() {
+        let folder = folder("missing");
+        let text = deck(&[
+            "![bg](art/gone.png)",
+            "![](art/gone.png)",
+            "![bg](https://x.org/c.png)",
+            "![](https://x.org/c.png)",
+        ]);
+        let file = DeckFile::read(text, Some(&folder), None, None);
+        let behind = |ix: usize| match &file.docs[ix].behind[0] {
+            Behind::Image(image) => why_not(image.as_ref()),
+            Behind::Canvas(_) => panic!("a canvas"),
+        };
+        let inside = |ix: usize| match &file.docs[ix].body.blocks[0] {
+            Block::Image { file, .. } => file.as_ref().map(|file| file.draw.clone()),
+            _ => panic!("no image"),
+        };
+        let missing = "art/gone.png was not found.";
+        assert_eq!(behind(0), missing);
+        assert_eq!(inside(1), Some(Draw::Refused(missing.into())));
+        // In the text, one of the web is its address alone, as in a note.
+        assert_eq!(behind(2), "An image of the web is not fetched.");
+        assert_eq!(inside(3), None);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

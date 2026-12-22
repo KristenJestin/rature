@@ -121,6 +121,13 @@ impl ImageFile {
         };
         Self { path, draw }
     }
+
+    /// An image that is not at `path`, named by its address as `written`: a page is shown to
+    /// others, who are not told of the folders it is in.
+    fn missing(path: PathBuf, written: &str) -> Self {
+        let draw = Draw::Refused(format!("{written} was not found."));
+        Self { path, draw }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1016,7 +1023,10 @@ fn check_links(block: &mut Block, links: &Links) {
                             *url = wikilink::refused(&wiki.file);
                             *file = Some(links.image_outside(PathBuf::from(&wiki.file)));
                         }
-                        Err(Missing::Nowhere) => {}
+                        Err(Missing::Nowhere) => {
+                            let path = links.folder.join(&wiki.file);
+                            *file = Some(ImageFile::missing(path, &wiki.file));
+                        }
                     },
                     None => {
                         *file = links.image(url);
@@ -1081,7 +1091,7 @@ pub fn read_canvases(
             Block::Embed(embed) => match &embed.path {
                 Some(path) if formats::is_canvas(path) => {
                     seen(Some(path));
-                    embed.shown = embed::read(path, None, ink, page);
+                    embed.shown = embed::read(path, &embed.target, None, ink, page);
                 }
                 Some(_) => {}
                 None => seen(None),
@@ -1244,7 +1254,7 @@ impl Links {
         embed.path = Some(path.clone());
         if formats::is_image(&path) {
             if !self.exists(&path) {
-                embed.shown = Embedded::Broken(format!("{} is not there.", path.display()));
+                embed.shown = Embedded::Broken(format!("{} is not there.", embed.target));
                 return;
             }
             if let Some(page) = &self.page {
@@ -1254,7 +1264,10 @@ impl Links {
             return;
         }
         embed.shown = match &self.page {
-            Some(page) => embed::read(&path, embed.subpath.as_deref(), &self.ink, page),
+            Some(page) => {
+                let subpath = embed.subpath.as_deref();
+                embed::read(&path, &embed.target, subpath, &self.ink, page)
+            }
             None => Embedded::Unread,
         };
     }
@@ -1284,14 +1297,17 @@ impl Links {
         }
     }
 
-    /// The file an image shows, when it is on this disk, checked; never one on the web.
+    /// The file an image shows, checked, or that it was not found; none for one that is not of this
+    /// disk, as one of the web, never fetched.
     fn image(&self, url: &str) -> Option<ImageFile> {
         if url.contains("://") {
             return None;
         }
         let file = self.folder.join(decode(url));
         if !self.exists(&file) {
-            return None;
+            // `//host/a.png` is of the web too, without its scheme.
+            let local = target(url) == Target::Local && !url.starts_with("//");
+            return local.then(|| ImageFile::missing(file, url));
         }
         if self.outside(&file) {
             return Some(self.image_outside(file));
@@ -2300,7 +2316,10 @@ mod tests {
                 _ => panic!("not an image"),
             })
             .collect();
-        assert_eq!(paths, [Some(folder.join("a.png")), None]);
+        assert_eq!(
+            paths,
+            [Some(folder.join("a.png")), Some(folder.join("gone.png"))]
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -2379,6 +2398,7 @@ mod tests {
             path: folder.join("a.png"),
             draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
         };
+        let b = ImageFile::missing(folder.join("b.png"), "b.png");
         assert_eq!(
             block_images(&doc.blocks[0]),
             [
@@ -2391,7 +2411,7 @@ mod tests {
                 Shown {
                     url: "b.png",
                     alt: "Gauge",
-                    file: None,
+                    file: Some(&b),
                     link: Some("notes.md"),
                 },
             ]
@@ -2409,7 +2429,7 @@ mod tests {
         assert!(block_images(&doc.blocks[3]).is_empty());
         // Read once: the two images of `a.png` share its bytes.
         let (first, second) = (draws(&doc.blocks[0]), draws(&doc.blocks[1]));
-        let ([Some(Draw::Image(valve)), None], [Some(Draw::Image(tank))]) =
+        let ([Some(Draw::Image(valve)), Some(Draw::Refused(_))], [Some(Draw::Image(tank))]) =
             (first.as_slice(), second.as_slice())
         else {
             panic!("a.png not drawn")
@@ -2430,10 +2450,29 @@ mod tests {
             images(&doc.blocks[0]),
             [
                 ("a".into(), Some(folder.join("a.png")), None),
-                ("b".into(), None, None),
+                ("b".into(), Some(folder.join("gone.png")), None),
                 ("c".into(), None, None),
             ]
         );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_missing_image_in_a_note_is_not_found_and_one_of_the_web_is_its_address() {
+        let folder = images_folder("missing");
+        let text = "![b](far%20away/gone.png)\n\nSee ![b](gone.png).\n\nSee ![[gone.png]].\n\n\
+                    ![c](https://x.org/c.png)\n\n![c](//x.org/c.png)\n";
+        let doc = parse(text, INK, Some(&folder));
+        let written = ["far%20away/gone.png", "gone.png", "gone.png"];
+        for (block, written) in doc.blocks.iter().zip(written) {
+            assert_eq!(refused(block), format!("{written} was not found."));
+        }
+        // Of the web, there is no message: its address alone, as before.
+        assert_eq!(draws(&doc.blocks[3]), [None]);
+        assert_eq!(draws(&doc.blocks[4]), [None]);
+        // Read without its folder, nothing was looked for, and nothing is said to be missing.
+        let unread = parse(text, INK, None);
+        assert_eq!(draws(&unread.blocks[0]), [None]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -3198,7 +3237,7 @@ mod tests {
         assert_eq!(
             images(&doc.blocks[1]),
             [
-                (String::new(), None, None),
+                (String::new(), Some(folder.join("gone.png")), None),
                 (String::new(), a, Some("b.md".into()))
             ]
         );
