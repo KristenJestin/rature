@@ -1517,7 +1517,7 @@ mod tests {
 
     /// A group holding a text, a file that is not there and an address; a text in the middle of
     /// everything; and one far off, which the first leads to.
-    const BOARD: &str = r##"{"nodes":[
+    const TOLD: &str = r##"{"nodes":[
         {"id":"g","type":"group","label":"Season","x":-40,"y":-40,"width":500,"height":520},
         {"id":"a","type":"text","text":"# Plan\n\nSow in **May**.","x":0,"y":0,"width":200,"height":100},
         {"id":"f","type":"file","file":"gone.md","x":0,"y":150,"width":200,"height":50},
@@ -1542,7 +1542,7 @@ mod tests {
     fn a_board_tells_the_cards_in_sight_whatever_the_zoom(cx: &mut TestAppContext) {
         let root = notes("told-board");
         let path = root.join("docs/plan.canvas");
-        std::fs::write(&path, BOARD).unwrap();
+        std::fs::write(&path, TOLD).unwrap();
         let (workspace, cx) = window(&path, cx);
         let board = workspace.read_with(cx, |workspace, cx| workspace.reader.read(cx).board());
         let board = board.expect("the board");
@@ -1590,7 +1590,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_canvas_embedded_in_a_note_tells_its_cards_too(cx: &mut TestAppContext) {
         let root = notes("told-embedded");
-        std::fs::write(root.join("docs/plan.canvas"), BOARD).unwrap();
+        std::fs::write(root.join("docs/plan.canvas"), TOLD).unwrap();
         let note = root.join("docs/plan.md");
         std::fs::write(&note, "![[plan.canvas]]\n").unwrap();
         let (_workspace, cx) = window(&note, cx);
@@ -1613,7 +1613,7 @@ mod tests {
     fn a_card_asked_for_is_selected_alone_and_the_keys_go_to_it(cx: &mut TestAppContext) {
         let root = notes("told-select");
         let path = root.join("docs/plan.canvas");
-        std::fs::write(&path, BOARD).unwrap();
+        std::fs::write(&path, TOLD).unwrap();
         let (workspace, cx) = window(&path, cx);
         let reader = workspace.read_with(cx, |workspace, _| workspace.reader.clone());
         let board = reader.read_with(cx, |reader, _| reader.board()).unwrap();
