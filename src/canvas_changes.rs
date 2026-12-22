@@ -497,7 +497,8 @@ impl BoardChanges {
                 })
             };
             let inset = if sketch.is_some() { 0. } else { width(zoom) };
-            let stand = stands.stand((true, ix), (place.x + inset, place.y + inset));
+            let at = (place.x + inset, place.y + inset);
+            let stand = stands.stand((true, ix), at, gone.doc.as_ref(), area);
             let shown = frame.child(canvas_view::card_body(ctx, area, stand, text));
             out.push(shown.children(outline).into_any_element());
         }
@@ -771,6 +772,11 @@ impl OnBoard {
 
     pub fn changes(&self) -> Option<&BoardChanges> {
         self.changes.as_deref()
+    }
+
+    /// The same, held.
+    pub fn held(&self) -> Option<Arc<BoardChanges>> {
+        self.changes.clone()
     }
 
     /// The canvas was read again, from `before` to `after`: the cards it did not have rise.

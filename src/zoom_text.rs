@@ -16,7 +16,7 @@
 //! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
 //! is GPUI's own text ([`StyledText`]).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -173,7 +173,14 @@ pub struct Shaper {
     /// [`ZoomText::across`].
     room: Option<f32>,
     zoom: f32,
+    /// What it was last asked: its box is measured several times a frame, and each shaping of a
+    /// text looks for its fonts and its glyphs again.
+    whole: OnceCell<Lines>,
+    broken: RefCell<Option<(f32, Lines)>>,
 }
+
+/// The lines of a text, shaped at zoom 1.
+type Lines = Rc<[WrappedLine]>;
 
 impl Shaper {
     fn shape(
@@ -182,21 +189,22 @@ impl Shaper {
         runs: &[TextRun],
         room: Option<f32>,
         window: &Window,
-    ) -> Vec<WrappedLine> {
+    ) -> Lines {
         let clamp = self.style.line_clamp;
         let lines = window
             .text_system()
             .shape_text(text, self.size, runs, room.map(px), clamp);
-        lines.map_or_else(|_| Vec::new(), |lines| lines.into_iter().collect())
+        lines.map_or_else(|_| Rc::default(), |lines| lines.into_iter().collect())
     }
 
     /// Its lines at zoom 1, broken only where it says.
-    fn whole(&self, window: &Window) -> Vec<WrappedLine> {
-        self.shape(self.text.clone(), &self.runs, None, window)
+    fn whole(&self, window: &Window) -> Lines {
+        let shape = || self.shape(self.text.clone(), &self.runs, None, window);
+        self.whole.get_or_init(shape).clone()
     }
 
     /// Its lines at zoom 1, in a box `width` wide on screen.
-    fn lines(&self, width: Option<Pixels>, window: &Window, cx: &App) -> Vec<WrappedLine> {
+    fn lines(&self, width: Option<Pixels>, window: &Window, cx: &App) -> Lines {
         if let Some(room) = self.room {
             let lines = self.broken(room + EVEN, window, cx);
             let wide = widest(&lines) * self.zoom;
@@ -213,11 +221,23 @@ impl Shaper {
     }
 
     /// Its lines at zoom 1, broken or cut to `room` when they are wider.
-    fn broken(&self, room: f32, window: &Window, cx: &App) -> Vec<WrappedLine> {
+    fn broken(&self, room: f32, window: &Window, cx: &App) -> Lines {
         let whole = self.whole(window);
         if widest(&whole) <= room {
             return whole;
         }
+        if let Some((at, lines)) = &*self.broken.borrow()
+            && *at == room
+        {
+            return lines.clone();
+        }
+        let lines = self.cut(whole, room, window, cx);
+        *self.broken.borrow_mut() = Some((room, lines.clone()));
+        lines
+    }
+
+    /// Its lines, `whole` when they are not broken, too wide for `room`.
+    fn cut(&self, whole: Lines, room: f32, window: &Window, cx: &App) -> Lines {
         if self.style.white_space == WhiteSpace::Normal {
             return self.shape(self.text.clone(), &self.runs, Some(room), window);
         }
@@ -422,6 +442,8 @@ impl Element for ZoomText {
             size: px((f32::from(size) / zoom * 1024.).round() / 1024.),
             room: self.room,
             zoom,
+            whole: OnceCell::new(),
+            broken: RefCell::default(),
         });
         if shaper.style.white_space == WhiteSpace::Nowrap {
             self.layout.1.set(widest(&shaper.whole(window)));
@@ -470,7 +492,7 @@ impl Element for ZoomText {
             *line_height * rows(&lines) as f32,
         );
         let bounds = zoom_place::text(bounds, self.text.len(), exact);
-        let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
+        let lines = lines.iter().map(|line| zoomed(line.clone(), shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
             line_height: *line_height,

@@ -2374,7 +2374,14 @@ impl CanvasView {
         let inset = if sketch.is_some() { 0. } else { width(zoom) };
         let stand = || match self.is_typed(card) {
             true => self.stands.typed((area.x + inset, area.y + inset), zoom),
-            false => (self.stands).stand((false, card.index), (area.x + inset, area.y + inset)),
+            false => {
+                let doc = match &card.kind {
+                    CardKind::Text(doc) => Some(doc),
+                    _ => None,
+                };
+                let at = (area.x + inset, area.y + inset);
+                (self.stands).stand((false, card.index), at, doc, card.area)
+            }
         };
         match &card.kind {
             CardKind::Group => self.group_words(ctx, card, camera, p, label),
@@ -5254,7 +5261,42 @@ const BODY_TOP: f32 = 16.;
 pub(crate) struct Stands {
     board: Origin,
     /// The places at zoom 1 of each body drawn: a ghost's or a card's, by its rank.
-    kept: RefCell<HashMap<(bool, usize), zoom_place::Places>>,
+    kept: RefCell<HashMap<(bool, usize), Kept>>,
+    /// What they were laid out with, when the board last rested.
+    basis: RefCell<Option<Basis>>,
+}
+
+/// The places of a body, kept while it is the same: a text card's Markdown, and its card's width
+/// and height. `None` for what may show something else at any frame.
+#[derive(Default)]
+struct Kept {
+    of: Option<(Arc<Document>, f32, f32)>,
+    places: zoom_place::Places,
+}
+
+/// All that a text card is laid out from, but its Markdown and its size.
+struct Basis {
+    config: Config,
+    /// What the search looks for: its places in a text are drawn apart.
+    query: Option<String>,
+    changes: Option<Arc<BoardChanges>>,
+    /// [`render::Drawn::stamp`].
+    drawn: u64,
+    scale: f32,
+}
+
+impl Basis {
+    fn is(&self, other: &Self) -> bool {
+        let changes = match (&self.changes, &other.changes) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            (one, other) => one.is_none() && other.is_none(),
+        };
+        changes
+            && self.config == other.config
+            && self.query == other.query
+            && self.drawn == other.drawn
+            && self.scale == other.scale
+    }
 }
 
 /// Where a card's body stands.
@@ -5266,13 +5308,40 @@ pub(crate) enum Stand {
 }
 
 impl Stands {
-    fn forget(&self) {
-        self.kept.borrow_mut().clear();
+    /// At rest, what a card shows may have changed: it is laid out again at zoom 1, but for the
+    /// text cards when nothing they are laid out from did, `basis` telling it; `None`, all are.
+    fn rest(&self, basis: Option<Basis>) {
+        let mut last = self.basis.borrow_mut();
+        let same = matches!((&*last, &basis), (Some(last), Some(basis)) if last.is(basis));
+        let mut kept = self.kept.borrow_mut();
+        kept.retain(|_, kept| same && kept.of.is_some());
+        *last = basis;
     }
 
-    /// The body `which`, its corner `at` on the board.
-    pub(crate) fn stand(&self, which: (bool, usize), at: (f32, f32)) -> Stand {
-        let places = self.kept.borrow_mut().entry(which).or_default().clone();
+    /// The body `which`, its corner `at` on the board; `doc`, all it shows when it is a text
+    /// card's, of a card at `area` of the canvas.
+    pub(crate) fn stand(
+        &self,
+        which: (bool, usize),
+        at: (f32, f32),
+        doc: Option<&Arc<Document>>,
+        area: Area,
+    ) -> Stand {
+        let mut kept = self.kept.borrow_mut();
+        let kept = kept.entry(which).or_default();
+        let same = match (&kept.of, doc) {
+            (Some((of, width, height)), Some(doc)) => {
+                Arc::ptr_eq(of, doc) && (*width, *height) == (area.width, area.height)
+            }
+            (of, doc) => of.is_none() && doc.is_none(),
+        };
+        if !same {
+            *kept = Kept {
+                of: doc.map(|doc| (doc.clone(), area.width, area.height)),
+                places: Default::default(),
+            };
+        }
+        let places = kept.places.clone();
         Stand::Read(self.board.clone(), point(px(at.0), px(at.1)), places)
     }
 
@@ -8384,17 +8453,31 @@ impl Render for CanvasView {
         self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.
         self.sketches.borrow_mut().next_frame();
-        // At rest, what a card shows may have changed since: it is laid out again.
         if !self.gesturing && self.flight.is_none() {
-            self.stands.forget();
+            // Images, drawn close up, take their room once decoded, which nothing tells.
+            let boxes = |camera: Camera| Detail::at(camera.zoom) == Detail::Light;
+            let basis = self.camera.is_some_and(boxes).then(|| Basis {
+                config: config.clone(),
+                query: self.find.query().map(str::to_owned),
+                changes: self.changes.held(),
+                drawn: self.drawn.stamp,
+                scale: window.scale_factor(),
+            });
+            self.stands.rest(basis);
         }
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
         let embedded = self.embedded;
         // Where the board is: what the camera frames, and the cards it shows.
         let corner = self.stands.board.clone();
+        // When the frame was laid out, then placed: the first of the board to be, as it is drawn.
+        let phases = started.map(|started| (started, Rc::new(Cell::new([Duration::ZERO; 2]))));
+        let (laid, placed) = (phases.clone(), phases.clone());
         let tracker = canvas(
             move |bounds, window, cx| {
+                if let Some((started, phases)) = &laid {
+                    phases.set([started.elapsed(); 2]);
+                }
                 corner.set(bounds.origin);
                 let moved = watch
                     .update(cx, |this, cx| {
@@ -8414,6 +8497,9 @@ impl Render for CanvasView {
             // Listened to at every frame, whatever is held: gpui-fast does not draw between two
             // events, and a tap's press and release come together.
             move |_, _, window, _| {
+                if let Some((started, phases)) = &placed {
+                    phases.set([phases.get()[0], started.elapsed()]);
+                }
                 // Embedded, nothing is held, nothing pans.
                 if embedded {
                     return;
@@ -8604,7 +8690,7 @@ impl Render for CanvasView {
             board = board.children(self.framing(&p));
             board = board.child(self.toolbar(bounds, mapped, cx));
         }
-        if let Some(started) = started {
+        if let Some((started, phases)) = phases {
             let (count, total, built) = (shown.len(), self.file.cards.len(), started.elapsed());
             let sketches = self.sketches.clone();
             // Painted last: the frame's cost on the main thread, its layout included.
@@ -8616,12 +8702,14 @@ impl Render for CanvasView {
                         // This frame's included: it is painted last.
                         let sketched = sketches.borrow().built();
                         eprintln!(
-                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after; {sketched} shapes drawn by hand built so far",
+                            "rature: canvas frame: {count} of {total} cards, {detail:?} at zoom {:.2} from ({:.0}, {:.0}): built in {:.2} ms, painted {:.2} ms after (laid out at {:.2}, placed at {:.2}); {sketched} shapes drawn by hand built so far",
                             camera.zoom,
                             camera.x,
                             camera.y,
                             ms(built),
                             ms(started.elapsed()),
+                            ms(phases.get()[0]),
+                            ms(phases.get()[1]),
                         );
                     },
                 )
@@ -13242,6 +13330,43 @@ pub(crate) mod zoom_tests {
         assert_eq!(close[0].1, close[1].1);
         assert!(close[0].1 > 40, "{close:?}");
         assert_eq!(counted(&board.seen_at(super::MIN_ZOOM), &['a', 'd']), close);
+    }
+
+    /// Checks that `board`, seen from afar at rest, draws its text as one just opened on `text`.
+    fn is_as_just_opened(board: &mut Board, text: &str, config: &Config, what: &str) {
+        let mut fresh = Board::new(text, None, false, (1600., 1000.));
+        fresh.cx.update(|cx| cx.set_global(config.clone()));
+        fresh.seen_at(1.);
+        let (one, other) = (board.seen_at(0.3), fresh.seen_at(0.3));
+        assert_eq!(one.letters, other.letters, "{what}");
+    }
+
+    #[test]
+    fn a_card_changed_as_the_board_rests_from_afar_is_laid_out_again() {
+        let board = |text: &str, width: usize| {
+            format!(
+                r#"{{"nodes":[{{"id":"a","type":"text","text":"{text}","x":0,"y":0,"width":{width},"height":600}}],"edges":[]}}"#
+            )
+        };
+        // As many bytes, in as many blocks: only their places tell them apart.
+        let (one, two) = (words('a', 99), words('b', 49));
+        let first = board(&format!("{one}\\n\\n{two}"), 300);
+        let other = board(&format!("{two}\\n\\n{one}"), 300);
+        let wider = board(&format!("{two}\\n\\n{one}"), 500);
+        let mut config = Config::default();
+        let mut seen = Board::new(&first, None, false, (1600., 1000.));
+        is_as_just_opened(&mut seen, &first, &config, "as it was");
+        is_as_just_opened(&mut seen, &first, &config, "again");
+        for (text, what) in [(&other, "another text"), (&wider, "a wider card")] {
+            let file = Arc::new(CanvasFile::read(text, "#000000", None).expect("a canvas"));
+            (seen.handle)
+                .update(&mut seen.cx, |view, _, cx| view.set_file(file, cx))
+                .expect("the board");
+            is_as_just_opened(&mut seen, text, &config, what);
+        }
+        config.font_size = 20.;
+        seen.cx.update(|cx| cx.set_global(config.clone()));
+        is_as_just_opened(&mut seen, &wider, &config, "a larger text");
     }
 
     #[test]

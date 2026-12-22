@@ -288,6 +288,8 @@ pub struct Drawn {
     /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
     /// when written `open`.
     pub toggled: HashSet<String>,
+    /// Another each time one of these changes: what they are drawn in is laid out again.
+    pub stamp: u64,
 }
 
 /// What a view shows that is drawn off the main thread.
@@ -319,6 +321,7 @@ impl Drawn {
         if !self.toggled.remove(key) {
             self.toggled.insert(key.to_string());
         }
+        self.stamp += 1;
     }
 
     /// Unfolds every section of `blocks`, or folds them.
@@ -335,6 +338,7 @@ impl Drawn {
     pub fn clear(&mut self) {
         self.diagrams.clear();
         self.highlights.clear();
+        self.stamp += 1;
     }
 
     /// Here is what a view shows now: what is not drawn yet is started off the main thread,
@@ -393,6 +397,7 @@ impl Drawn {
                 this.update(cx, |this, cx| {
                     if let Some(place) = of(this).diagrams.get_mut(&source) {
                         *place = slot;
+                        of(this).stamp += 1;
                         cx.notify();
                     }
                 })
@@ -416,6 +421,7 @@ impl Drawn {
                 this.update(cx, |this, cx| {
                     if let Some(place) = of(this).highlights.get_mut(&key) {
                         *place = Slot::Done(lines);
+                        of(this).stamp += 1;
                         cx.notify();
                     }
                 })
