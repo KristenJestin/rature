@@ -375,6 +375,7 @@ impl Start {
             )
             .child(
                 div()
+                    .debug_selector(|| format!("start-name-{ix}"))
                     .flex_none()
                     .ui_text()
                     .medium()
@@ -383,6 +384,7 @@ impl Start {
             )
             .child(
                 div()
+                    .debug_selector(|| format!("start-place-{ix}"))
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -394,6 +396,7 @@ impl Start {
             )
             .child(
                 div()
+                    .debug_selector(|| format!("start-ago-{ix}"))
                     .flex_none()
                     .mono(11.5)
                     .text_color(p.faint)
@@ -429,6 +432,9 @@ fn ago(at: u64) -> String {
         _ => format!("{}w", seconds / 604_800),
     }
 }
+
+/// What Rature is for, under its name.
+const TAGLINE: &str = "Read what changed, and fix it where you read it.";
 
 /// Rature's icon, `assets/brand/icon.svg`: its tile and its ink are put in the theme's colours.
 const ICON: &str = include_str!("../assets/brand/icon.svg");
@@ -471,6 +477,7 @@ impl Render for Start {
         let empty = recent.is_empty();
         let heading = |label: &'static str| {
             div()
+                .debug_selector(|| label.to_string())
                 .px(space::MD)
                 .pb(space::SM)
                 .mono(11.)
@@ -522,6 +529,7 @@ impl Render for Start {
                                     .gap(px(2.))
                                     .child(
                                         div()
+                                            .debug_selector(|| "start-title".to_string())
                                             .ui_text()
                                             .semibold()
                                             .text_size(px(26.))
@@ -530,9 +538,11 @@ impl Render for Start {
                                             .child("Rature"),
                                     )
                                     .child(
-                                        div().ui_text().text_color(p.mute).child(
-                                            "Read what changed, and fix it where you read it.",
-                                        ),
+                                        div()
+                                            .debug_selector(|| "start-tagline".to_string())
+                                            .ui_text()
+                                            .text_color(p.mute)
+                                            .child(TAGLINE),
                                     ),
                             ),
                     ))
@@ -569,6 +579,7 @@ impl Render for Start {
 /// A key in a small frame and what it does: `[f] type a path`.
 pub fn key_hint(key: &'static str, what: &'static str, p: &Palette) -> impl IntoElement {
     div()
+        .debug_selector(|| format!("hint-{what}"))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -597,7 +608,151 @@ pub fn key_hint(key: &'static str, what: &'static str, p: &Palette) -> impl Into
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON, ICON_INK, ICON_TILE};
+    use super::{ICON, ICON_INK, ICON_TILE, Row, Start};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, Pixels, Task, TestAppContext, VisualTestContext, px, size};
+    use std::path::PathBuf;
+
+    /// The window of the README's capture.
+    const CAPTURED: f32 = 640.;
+    /// Rature asks the desktop for no minimum width: this one, narrower than any window of use,
+    /// stands for it.
+    const NARROWEST: f32 = 240.;
+
+    const LONG: &str = "observations of the weather station over the last ten years, corrected.md";
+
+    /// The page alone in its window, its lists given: a draft and a file of a long name, and a
+    /// file of a short one.
+    fn page(cx: &mut TestAppContext) -> &mut VisualTestContext {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+        });
+        let row = |path: String, draft| Row {
+            path: PathBuf::from(path),
+            at: Some(0),
+            draft,
+        };
+        let rows = vec![
+            row(format!("/drafts/{LONG}"), true),
+            row(format!("/station/{LONG}"), false),
+            row("/station/plan.md".to_string(), false),
+        ];
+        let (_, cx) = cx.add_window_view(|_, cx| Start {
+            rows,
+            drafts: 1,
+            selected: 0,
+            moved: false,
+            read: true,
+            _reading: Task::ready(()),
+            focus: cx.focus_handle(),
+            logo: None,
+        });
+        cx
+    }
+
+    /// Gives the window that width and draws it: the list's bounds, its rows' own.
+    fn list_at(width: f32, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let list = window.find(("recent-enter", 0usize)).bounds();
+            assert!(list.left() >= px(0.) && list.right() <= px(width));
+            list
+        })
+    }
+
+    fn drawn(name: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.debug_bounds(name).expect(name)
+    }
+
+    fn assert_inside(name: &str, bounds: Bounds<Pixels>, list: Bounds<Pixels>, width: f32) {
+        assert!(
+            bounds.left() >= list.left() && bounds.right() <= list.right(),
+            "{name} at {width}: {bounds:?} out of {list:?}"
+        );
+    }
+
+    /// The keys' help is inside the list, and whole: as wide as in a window with room to spare.
+    fn assert_help_fits(width: f32, cx: &mut VisualTestContext) {
+        for name in ["hint-new note", "hint-type a path"] {
+            list_at(1180., cx);
+            let whole = drawn(name, cx).size.width;
+            let list = list_at(width, cx);
+            let help = drawn(name, cx);
+            assert_inside(name, help, list, width);
+            assert_eq!(help.size.width, whole, "{name} at {width}");
+        }
+    }
+
+    /// Every other line is inside the list, what ends a row included.
+    fn assert_lines_fit(width: f32, cx: &mut VisualTestContext) {
+        let list = list_at(width, cx);
+        for name in [
+            "start-title",
+            "start-tagline",
+            "DRAFTS",
+            "RECENT",
+            "start-name-0",
+            "start-place-0",
+            "start-ago-0",
+            "start-name-1",
+            "start-place-1",
+            "start-ago-1",
+            "start-name-2",
+            "start-place-2",
+            "start-ago-2",
+        ] {
+            assert_inside(name, drawn(name, cx), list, width);
+        }
+        cx.update(|window, _| {
+            for id in ["new-note", "open-file", "open-folder"] {
+                assert_inside(id, window.find(id).bounds(), list, width);
+            }
+            let discard = window.find(("discard-draft", 0usize)).bounds();
+            assert_inside("discard-draft", discard, list, width);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_help_fits_the_list_at_640_px(cx: &mut TestAppContext) {
+        assert_help_fits(CAPTURED, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_help_fits_the_list_in_the_narrowest_window(cx: &mut TestAppContext) {
+        assert_help_fits(NARROWEST, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_other_lines_fit_the_list_at_640_px(cx: &mut TestAppContext) {
+        assert_lines_fit(CAPTURED, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_other_lines_fit_the_list_in_the_narrowest_window(cx: &mut TestAppContext) {
+        assert_lines_fit(NARROWEST, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn every_line_fits_the_list_at_any_width(cx: &mut TestAppContext) {
+        let cx = page(cx);
+        for width in (240..=1200).step_by(40) {
+            assert_help_fits(width as f32, cx);
+            assert_lines_fit(width as f32, cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_short_name_leaves_its_place_beside_it(cx: &mut TestAppContext) {
+        let cx = page(cx);
+        list_at(1180., cx);
+        let whole = drawn("start-name-2", cx).size.width;
+        list_at(CAPTURED, cx);
+        assert_eq!(drawn("start-name-2", cx).size.width, whole);
+        assert!(drawn("start-place-2", cx).size.width > px(200.));
+    }
 
     #[test]
     fn the_logo_takes_the_icon_in_the_theme_s_colours() {
