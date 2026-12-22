@@ -2462,11 +2462,22 @@ impl CanvasView {
     /// a type the board does not know its type's name. `broken`: a file card whose file is not
     /// there.
     fn body_of(&self, ctx: &Ctx<Self>, card: &Card, broken: bool) -> Div {
+        match &self.edits.typing {
+            Some(typing) if self.is_typed(card) => {
+                ctx.across(body_room(card.area), || typed_body(ctx, typing, card.area))
+            }
+            _ => self.body_read(ctx, card, broken),
+        }
+    }
+
+    /// [`CanvasView::body_of`] a card that is not typed in, by the board or for the pictures made
+    /// ahead.
+    fn body_read<H: Host>(&self, ctx: &Ctx<H>, card: &Card, broken: bool) -> Div {
         ctx.across(body_room(card.area), || self.body_inside(ctx, card, broken))
     }
 
-    /// [`CanvasView::body_of`], in the room of the card's body.
-    fn body_inside(&self, ctx: &Ctx<Self>, card: &Card, broken: bool) -> Div {
+    /// [`CanvasView::body_read`], in the room of the card's body.
+    fn body_inside<H: Host>(&self, ctx: &Ctx<H>, card: &Card, broken: bool) -> Div {
         let (body, p) = (div(), ctx.theme);
         match &card.kind {
             CardKind::Text(doc) => self.card_text(ctx, card, doc, body),
@@ -2505,23 +2516,23 @@ impl CanvasView {
         }
         self.preparing.stop(window);
         if self.preparing.active {
-            self.preparing.wait = Some(self.prepare_after(prepare::REST, cx));
+            let board = cx.weak_entity();
+            self.preparing.wait_for(prepare::REST, board, cx);
         }
         Some(self.preparing.view.clone().into_any_element())
     }
 
-    fn prepare_after(&self, wait: Duration, cx: &Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            this.update(cx, |this, cx| {
-                this.preparing.wait = None;
-                this.preparing.due = this.may_prepare() && !this.to_prepare().is_empty();
-                if this.preparing.due {
-                    this.preparing.view.update(cx, |_, cx| cx.notify());
-                }
-            })
-            .ok();
-        })
+    pub(crate) fn preparing(&self) -> &Preparing {
+        &self.preparing
+    }
+
+    /// The wait is over: a frame that makes some is asked for, if any is to be made.
+    pub(crate) fn prepare_next(&mut self, cx: &mut Context<Self>) {
+        let due = self.may_prepare() && !self.to_prepare().is_empty();
+        self.preparing.due.set(due);
+        if due {
+            self.preparing.view.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// Whether nothing is under way on the board.
@@ -2567,10 +2578,15 @@ impl CanvasView {
     }
 
     /// The cards whose picture is made in this frame, to be laid out and not drawn; the next ones
-    /// are asked for.
-    pub(crate) fn prepared(&mut self, cx: &mut Context<Self>) -> zoom_place::Making {
+    /// are asked for. The board is only read, by the view that makes them: written while a frame is
+    /// drawn, gpui-fast would build it again at the next one.
+    pub(crate) fn prepared(
+        &self,
+        board: WeakEntity<Self>,
+        cx: &Context<prepare::Preparer>,
+    ) -> zoom_place::Making {
         let making = self.stands.making.clone();
-        if !std::mem::take(&mut self.preparing.due) {
+        if !self.preparing.due.take() {
             return zoom_place::Making::new(Vec::new(), making);
         }
         let next = self.to_prepare();
@@ -2582,15 +2598,15 @@ impl CanvasView {
                 let card = &self.file.cards[*at];
                 let shown = self.content_of(card);
                 let (places, budget) = self.stands.prepare(card.index, shown, card.area);
-                let body = body_at(&ctx, card.area, &|ctx: &Ctx<Self>| {
-                    self.body_of(ctx, card, self.broken(card))
+                let body = body_at(&ctx, card.area, &|ctx: &Ctx<prepare::Preparer>| {
+                    self.body_read(ctx, card, self.broken(card))
                 });
                 let (body, style) = (body.into_any_element(), self.preparing.style.clone());
                 zoom_place::Prepared::new(card.index, body, style, places, budget)
             });
             made.collect()
         };
-        self.preparing.wait = Some(self.prepare_after(prepare::STEP, cx));
+        self.preparing.wait_for(prepare::STEP, board, cx);
         zoom_place::Making::new(made, making)
     }
 
@@ -2639,9 +2655,9 @@ impl CanvasView {
 
     /// A file card's body: its file's name, and its Markdown cut to its heading, or why it
     /// shows nothing more.
-    fn file_body(
+    fn file_body<H: Host>(
         &self,
-        ctx: &Ctx<Self>,
+        ctx: &Ctx<H>,
         card: &Card,
         file: &FileCard,
         broken: bool,
@@ -2678,9 +2694,9 @@ impl CanvasView {
 
     /// A file card's first line: its file's name, and why it
     /// shows nothing more when its file is not there or has no such heading.
-    fn file_name(
+    fn file_name<H: Host>(
         &self,
-        ctx: &Ctx<Self>,
+        ctx: &Ctx<H>,
         card: &Card,
         file: &FileCard,
         broken: bool,
@@ -4631,32 +4647,20 @@ impl CanvasView {
             .is_some_and(|typing| typing.what == Typed::Text && typing.id == card.id)
     }
 
-    /// A text card's body: its Markdown read, or the field it is typed in.
-    fn card_text(&self, ctx: &Ctx<Self>, card: &Card, doc: &Arc<Document>, body: Div) -> Div {
-        match &self.edits.typing {
-            Some(typing) if typing.what == Typed::Text && typing.id == card.id => {
-                typing.field.read(ctx.cx).across(body_room(card.area));
-                body.key_context("CanvasCard")
-                    .on_action(
-                        ctx.cx
-                            .listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)),
-                    )
-                    .on_action(ctx.cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
-                    .child(typing.field.clone())
-            }
-            // With the marks of what changed in its text since it was read, if it did.
-            _ => body.children(
-                self.changes
-                    .changes()
-                    .and_then(|c| c.blocks(ctx, &card.id, doc))
-                    .unwrap_or_else(|| {
-                        doc.blocks
-                            .iter()
-                            .map(|block| render::block(ctx, block))
-                            .collect()
-                    }),
-            ),
-        }
+    /// A text card's Markdown read, with the marks of what changed in its text since it was read,
+    /// if it did.
+    fn card_text<H: Host>(&self, ctx: &Ctx<H>, card: &Card, doc: &Arc<Document>, body: Div) -> Div {
+        body.children(
+            self.changes
+                .changes()
+                .and_then(|c| c.blocks(ctx, &card.id, doc))
+                .unwrap_or_else(|| {
+                    doc.blocks
+                        .iter()
+                        .map(|block| render::block(ctx, block))
+                        .collect()
+                }),
+        )
     }
 
     /// The field of the group's title typed in, over the title it changes: where `rows` has it
@@ -5738,6 +5742,19 @@ pub(crate) fn card_body<H: Host>(
         }
     };
     drawn.placing(placing).into_any_element()
+}
+
+/// The body of a text card at `area` being typed in: the field of `typing`.
+fn typed_body(ctx: &Ctx<CanvasView>, typing: &Typing, area: Area) -> Div {
+    typing.field.read(ctx.cx).across(body_room(area));
+    div()
+        .key_context("CanvasCard")
+        .on_action(
+            ctx.cx
+                .listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)),
+        )
+        .on_action(ctx.cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+        .child(typing.field.clone())
 }
 
 /// The body of a card at `area`, what `draw` draws laid out in it at the zoom of `ctx`.
@@ -14306,15 +14323,20 @@ pub(crate) mod zoom_tests {
                     board.frame();
                     FOLLOWED.take();
                     click(&mut board, at(x, y), modifiers);
-                    FOLLOWED.take()
+                    let left = board.handle.update(&mut board.cx, |view, _, _| {
+                        let (link, held) = (view.clicked_link.clone(), view.edits.held.is_some());
+                        let (over, selected) = (&view.hovered_card, &view.edits.selected);
+                        format!("{link:?} {held} {over:?} {selected:?}")
+                    });
+                    (FOLLOWED.take(), left.expect("the board"))
                 };
-                assert_eq!(clicked(x, y, Modifiers::default()), None, "{text}");
-                let followed = clicked(x, y, control);
+                assert_eq!(clicked(x, y, Modifiers::default()).0, None, "{text}");
+                let (followed, left) = clicked(x, y, control);
                 assert!(
                     followed.as_ref().is_some_and(|link| link.ends_with(to)),
-                    "{text}: {followed:?}, laid out: {laid_out}"
+                    "{text}: {followed:?} at {x}, {y}, laid out: {laid_out}, left: {left}"
                 );
-                assert_eq!(clicked(390., 690., control), None, "{text}");
+                assert_eq!(clicked(390., 690., control).0, None, "{text}");
             }
             LAID_OUT.set(false);
         }
@@ -14405,7 +14427,7 @@ pub(crate) mod zoom_tests {
     /// Whether something is still to be made ahead.
     fn waits(board: &mut Board) -> bool {
         let waits = (board.handle).update(&mut board.cx, |view, _, _| {
-            view.preparing.wait.is_some() || view.preparing.due
+            view.preparing.wait.borrow().is_some() || view.preparing.due.get()
         });
         waits.expect("the board")
     }
@@ -14414,7 +14436,7 @@ pub(crate) mod zoom_tests {
     fn goes_by(board: &mut Board, wait: Duration) {
         board.cx.advance_clock(wait);
         board.cx.run_until_parked();
-        let due = (board.handle).update(&mut board.cx, |view, _, _| view.preparing.due);
+        let due = (board.handle).update(&mut board.cx, |view, _, _| view.preparing.due.get());
         if due.expect("the board") {
             (board.cx)
                 .update_window(board.handle.into(), |_, window, cx| {

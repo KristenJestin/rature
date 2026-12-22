@@ -11,12 +11,14 @@
 //! embedded in a page, which never zooms; and once no card lacks its picture, or none more may be
 //! kept, no timer is left.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
 
 use crate::canvas_view::{Area, CanvasView};
+use crate::render::Host;
 use crate::zoom_place::Making;
 
 /// How long the board has drawn nothing before pictures are made.
@@ -30,9 +32,9 @@ pub const AT_ONCE: usize = 4;
 pub struct Preparing {
     pub view: Entity<Preparer>,
     /// The wait for the board to rest, or for the next frame.
-    pub wait: Option<Task<()>>,
+    pub wait: RefCell<Option<Task<()>>>,
     /// The next frame of the view makes some.
-    pub due: bool,
+    pub due: Cell<bool>,
     /// The window is the active one.
     pub active: bool,
     /// The text's style on the board, which its cards are laid out in.
@@ -44,8 +46,8 @@ impl Preparing {
         let board = cx.weak_entity();
         Self {
             view: cx.new(|_| Preparer { board }),
-            wait: None,
-            due: false,
+            wait: RefCell::default(),
+            due: Cell::default(),
             active: false,
             style: TextStyleRefinement::default(),
         }
@@ -53,8 +55,8 @@ impl Preparing {
 
     /// The board draws a frame in `window`: what was being made waits.
     pub fn stop(&mut self, window: &Window) {
-        self.wait = None;
-        self.due = false;
+        self.wait.take();
+        self.due.set(false);
         self.active = window.is_window_active();
         let style = window.text_style();
         self.style = TextStyleRefinement {
@@ -65,6 +67,20 @@ impl Preparing {
             ..TextStyleRefinement::default()
         };
     }
+
+    /// `board` is asked for the next ones after `wait`, in place of any wait before.
+    pub fn wait_for(&self, wait: Duration, board: WeakEntity<CanvasView>, cx: &App) {
+        let waiting = cx.spawn(async move |cx| {
+            cx.background_executor().timer(wait).await;
+            board
+                .update(cx, |board, cx| {
+                    board.preparing().wait.take();
+                    board.prepare_next(cx);
+                })
+                .ok();
+        });
+        *self.wait.borrow_mut() = Some(waiting);
+    }
 }
 
 /// The view the cards are laid out in: nothing is seen of it.
@@ -74,11 +90,25 @@ pub struct Preparer {
 
 impl Render for Preparer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Not as it is placed: gpui-fast would take it for a change of the board.
-        let made = self.board.update(cx, |board, cx| board.prepared(cx));
-        let made = made.unwrap_or_else(|_| Making::new(Vec::new(), Rc::default()));
+        let made = match self.board.upgrade() {
+            Some(board) => board.read(cx).prepared(self.board.clone(), cx),
+            None => Making::new(Vec::new(), Rc::default()),
+        };
         div().absolute().size_0().child(made)
     }
+}
+
+/// Nothing of what it lays out is seen, nor clicked.
+impl Host for Preparer {
+    const PLAYS: bool = false;
+
+    fn link_clicked(&mut self, _: String) {}
+
+    fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn summary_clicked(&mut self, _: &str, _: &mut Context<Self>) {}
+
+    fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
 }
 
 /// How far `area` is from what is `seen`: 0 when it is in it, even in part.
