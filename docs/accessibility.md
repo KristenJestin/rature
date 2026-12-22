@@ -1,0 +1,185 @@
+# The window's accessibility tree
+
+What an agent or a screen reader sees of Rature's window through AT-SPI, Linux's accessibility
+bus, and what it would take for it to see more. Findings of #149, on 2026-12-22. They answer
+[flottille#2104](https://github.com/KristenJestin/flottille/issues/2104) too, which has the same
+GPUI stack (see "What this says of Flottille").
+
+## In short
+
+1. **The adapter is in the build**: it comes with the X11 and Wayland features, both on.
+2. **The window shows up and stays**, for as long as accessibility is on. What removes it is
+   `at-spi-bus-launcher`: it turns accessibility off when the last program listening to AT-SPI
+   events leaves. Each `agent-desktop` command is such a program, so the window goes when the
+   command ends.
+3. **The window is empty**: a frame with no name and no child, in every view tried. No element
+   Rature draws has a role, and GPUI leaves out an element without one.
+
+## What was tested
+
+Rature 0.2.0-next.155, `agent-desktop` 1.4.1, at-spi2-core 2.62.2, in a nested headless Weston
+15.0.1, on a private session bus. That the window stays, and leaves with the last listener, was
+seen through X11 and through Wayland; the rest was tried through X11 only. `dev` and `next/0.2` lock the same
+`gpui-fast` 0.1.10 and the same `gpui-design-system` v0.1.0. Not tested: Hyprland, the user's own
+session, a screen reader.
+
+## 1. Is the adapter enabled?
+
+Yes. In `gpui-fast-linux` 0.1.10, `accesskit_unix` is an optional dependency that the `x11` feature
+and the `wayland` feature each turn on (`"dep:accesskit_unix"`). `gpui-kit` 0.8.0 asks
+`gpui-fast-platform` for both. `Cargo.lock` has it at 0.22.1, and the released binary holds its
+code. Both of its windows, X11 and Wayland, make the adapter (`a11y_init`), and GPUI calls
+it for each window it opens, unless the application was made with `Application::new_inaccessible`,
+which Rature does not use.
+
+The adapter sleeps until `org.a11y.Status.IsEnabled` is true, and follows it: false takes the
+application off the bus, true puts it back. No restart is needed.
+
+## 2. Does the window show up, and stay?
+
+With accessibility on and nothing else running, the tree was the same for 20 seconds:
+
+```
+application 'rature'
+  frame '' active,showing,visible,focused,focusable
+```
+
+It stayed too when another window took the focus, then closed. So the adapter is not dropped, and
+the window is marked `visible` and `showing`.
+
+It leaves when `IsEnabled` goes back to false. Set to true by hand, then:
+
+```
+$ agent-desktop list-apps      -> rature
+  IsEnabled                    -> false
+$ agent-desktop list-apps      -> (empty)
+```
+
+No program asks for that `false`: the session bus shows no `Set` call. The launcher does it itself
+(`bus/at-spi-bus-launcher.c`, 2.62.2, `event_listener_vanished_callback`): when a program that had
+registered an event listener leaves, `IsEnabled` becomes "is any listener left?", whatever was set
+by hand. The next command registers a listener, which turns accessibility on again, but it reads
+the list before the application is back.
+
+With one listener held open by another program, everything stays:
+
+```
+$ agent-desktop list-apps                    -> rature, three times out of three
+$ agent-desktop list-windows --app rature    -> one window, "title":""
+$ agent-desktop snapshot --app rature        -> {"role":"window","states":["focused"]}, "ref_count":0
+```
+
+**So an agent needs a listener held open for its whole session**, not `IsEnabled` set to true.
+This does it (python-gobject and at-spi2-core):
+
+```python
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+Atspi.init()
+listener = Atspi.EventListener.new(lambda event: None)
+listener.register("window:activate")
+Atspi.event_main()
+```
+
+A screen reader left running should have the same effect (not tested).
+
+## 3. Why is it empty?
+
+GPUI adds an element to the tree when it has an id **and** a role
+(`gpui-fast`, `src/element.rs`, `prepaint`). Then:
+
+- Rature's `src/` sets no role, and no `aria_*` property.
+- `gpui-design-system` gives its controls an `aria_label` and no role, so the labels are dropped.
+  The settings page was open during the test, and nothing of it was exposed.
+- Rature's text fields are `gpui-base`'s bare `Input`, which has no role. `gpui-component`'s has
+  one, but Rature does not use it.
+- The note's text is drawn by `StyledText`, which makes no node.
+
+The frame has no name because Rature gives its window no title. It has no size either
+(`-1x-1`): GPUI sets no bounds on the root node. That did not stop `agent-desktop` from listing
+it. It is `gpui-fast`'s to fix.
+
+## 4. What the views would have to expose
+
+GPUI has what is needed: `.role()`, `.aria_label()`, `.aria_value()`, `.aria_level()`,
+`.aria_expanded()`, `.aria_selected()`, `.aria_toggled()`, `.on_a11y_action()`. An element with an
+`on_click` advertises the `Click` action by itself, and GPUI answers it with a click on the
+element's centre.
+
+| To | Roles | Name | Value and state | Action |
+|---|---|---|---|---|
+| read a note | `Document`; `Heading`, `Paragraph`, `ListItem`, `Table`, `Code`, `Image`; `Link` | the file; a link's text | the block's text, the heading's level | `Click` on a link, declared for it: the block's own click looks for the link under the pointer |
+| click a tree row | `Tree`, `TreeItem` | the file or folder | level, expanded, selected | `Click`, already there |
+| read a canvas | `Canvas` or `Group`; `Article` for a card | the card's title or file | the card's text, selected | `Click`, to declare: the board takes the pointer itself |
+| change a setting | `Switch`, `RadioGroup` and `RadioButton`, `ComboBox`, `TextInput` | the setting | toggled, or the value; its hint as description | `Click`; `Focus` and `SetValue` on a field, to declare |
+
+Two traps:
+
+- **Ids are unique within a window's tree.** A second node with the same id is dropped without a
+  word in a release build, and panics in a debug build.
+- **Only what is built is exposed.** The page is a virtual list and the board builds only the
+  cards in sight: an agent would see the part on screen, unless the text is given from the
+  document rather than from what is drawn.
+
+To read a canvas, `rature canvas read` (0.2) needs no window. Accessibility is for what is on
+screen, and for acting on it.
+
+## The fix proposed
+
+| Ticket | What |
+|---|---|
+| #172 | Roles in the design kit and on the text fields: opens the settings. **First**: it is what will prove that a role reaches AT-SPI |
+| #171 | The window's title |
+| #173 | The tree's rows |
+| #174 | The note's text and links |
+| #175 | The canvas's cards |
+| #176 | A tool that prints the tree on a private bus, to check the others |
+
+Nothing is to change in the adapter. Holding the listener is the agent's side, not Rature's.
+
+## What this says of Flottille
+
+Flottille was not run for this. What flottille#2104 saw has the same shape: found once by
+`agent-desktop wait`, then no window, `WINDOW_NOT_FOUND`, and gone from `list-apps`. The launcher's
+behaviour above explains each step, and depends on nothing of Rature's. To confirm it there: hold a
+listener open, then run the same commands.
+
+Its three questions, then:
+
+1. The adapter is enabled if Flottille takes `gpui-fast` with its `x11` or `wayland` feature: it
+   could not open a window without one.
+2. The window drops out because accessibility is turned off when `agent-desktop` ends.
+3. Its views need roles, as here. #172's part in `gpui-design-system` would serve both; the
+   conversation is like the note (#174), and the sidebar's rows like the tree's (#173).
+
+## Testing it again
+
+Never on the user's session. `tools/capture.sh`'s private bus offers no service, so the
+accessibility bus cannot start there. What made it work:
+
+- The nested Weston of `tools/capture.sh`, and a private `HOME`, XDG folders and
+  `XDG_RUNTIME_DIR`.
+- A `dbus-daemon` whose configuration has a `<servicedir>` holding one file:
+
+  ```
+  [D-BUS Service]
+  Name=org.a11y.Bus
+  Exec=/usr/lib/at-spi-bus-launcher
+  ```
+
+- `ATSPI_DBUS_IMPLEMENTATION=dbus-daemon`. Without it the launcher picks `dbus-broker`, which
+  starts the registry through the user's systemd, and fails: `Could not activate remote peer
+  'org.a11y.atspi.Registry': unit failed`.
+- `GSETTINGS_BACKEND=memory`: the launcher writes the desktop's `toolkit-accessibility` setting
+  when accessibility is turned on.
+- The listener above, held for the whole run.
+- `AGENT_DESKTOP_HOME` on a folder in mode `0700`.
+
+## Not verified
+
+- That a role set in a view does reach AT-SPI. The code says so, but nothing Rature draws has a
+  role, and nothing was built for this research.
+- That a `Click` from AT-SPI works in Rature, for the same reason.
+- The cost of the tree on a long note or a large canvas.
