@@ -2139,7 +2139,8 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         let (high, low) = (up.max(line - below), down.max(below));
         let within = up <= line - below && down <= below;
         let drawn = match within || lone {
-            true => div().flex().items_start().h(px(high + low)).child(
+            // Not a flex box, whose baseline would be its formula's foot: the row takes its own.
+            true => div().h(px(high + low)).child(
                 div()
                     .relative()
                     .top(px(high - up))
