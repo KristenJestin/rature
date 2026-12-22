@@ -8,6 +8,7 @@
 //!   keys and the input method sent to it.
 
 pub mod engine;
+mod hold;
 mod keys;
 pub mod sandbox;
 pub mod view;

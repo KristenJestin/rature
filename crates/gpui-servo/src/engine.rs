@@ -9,7 +9,8 @@
 //! A page is drawn into a software GL context (Mesa's llvmpipe through EGL, from surfman), each
 //! new frame painted, read back to memory and sent: a copy per frame, which [`Frame`] times. Only
 //! one frame of a page is ever on its way: a frame that comes while the last one is not shown yet
-//! is painted, and read once that one is ([`Page::frame_shown`]).
+//! is painted, and read once that one is ([`Page::frame_shown`]). While the page's inline SVGs
+//! are being drawn, its frames are painted and not sent ([`crate::hold`]).
 //!
 //! Servo must be stopped before the process exits ([`shutdown`]): left running, its script
 //! thread is still inside SpiderMonkey when the exit tears the process's statics down, and the
@@ -20,22 +21,23 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use euclid::Scale;
+use euclid::{Box2D, Scale, Size2D};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use servo::{
-    ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, JSValue, LoadStatus,
-    NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder,
-    SoftwareRenderingContext, Theme, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
-    WebViewDelegate,
+    CSSPixel, ConsoleLogLevel, Cursor, DeviceIntRect, EventLoopWaker, InputEvent, JSValue,
+    LoadStatus, NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
+    ServoBuilder, SoftwareRenderingContext, Theme, WebResourceLoad, WebResourceResponse, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewRect,
 };
 use url::Url;
 
+use crate::hold::{self, Hold};
 use crate::sandbox::{DOMAIN, Roots};
 
 /// Where Servo's HTTP goes, should a request ever get past the delegate: a port nothing listens
@@ -374,8 +376,25 @@ fn run(roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
     let mut pages: HashMap<u64, Open> = HashMap::new();
     let mut stopped = None;
     // Servo's waker holds a sender: the channel never closes, only `Shutdown` ends the loop.
-    'commands: while let Ok(command) = commands.recv() {
-        let mut next = Some(command);
+    'commands: loop {
+        // Woken by a command, or by the end of the longest a page's frames may be held.
+        let until = pages
+            .values()
+            .filter_map(|open| open.delegate.hold.borrow().until())
+            .min();
+        let mut next = match until {
+            None => match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+            Some(until) => {
+                match commands.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
         while let Some(command) = next {
             if let Command::Shutdown(done) = command {
                 stopped = Some(done);
@@ -390,6 +409,7 @@ fn run(roots: Roots, waker: Sender<Command>, commands: Receiver<Command>) {
             if let Some(state) = open.delegate.reload_with.take() {
                 reload(&roots, open, state);
             }
+            open.delegate.follow_icons(&open.webview);
         }
     }
     // The pages first: their webviews hold Servo. Its last handle dropped, Servo asks its
@@ -637,6 +657,8 @@ fn open(
         events,
         in_flight,
         dirty: Cell::new(false),
+        loaded: Cell::new(false),
+        hold: Rc::default(),
     });
     if debug() {
         eprintln!("gpui-servo: page {id}: {url}, {width}x{height} at {scale}");
@@ -675,8 +697,12 @@ struct PageDelegate {
     context: Rc<SoftwareRenderingContext>,
     events: UnboundedSender<PageEvent>,
     in_flight: Arc<AtomicBool>,
-    /// A frame was painted and not read: the last one sent was not shown yet.
+    /// A frame was painted and not read: the last one sent was not shown yet, or it is held.
     dirty: Cell<bool>,
+    /// The page is loaded: its frames may be held.
+    loaded: Cell<bool>,
+    /// Whether its frames are held, its inline SVGs being drawn.
+    hold: Rc<RefCell<Hold>>,
 }
 
 impl PageDelegate {
@@ -713,12 +739,39 @@ impl PageDelegate {
         url.scheme() == self.scheme && url.host_str() == Some(self.host.as_str())
     }
 
-    /// The frame Servo has ready painted, then read and sent unless one is still on its way.
+    /// Servo asked, when the page changed its inline SVGs, to say when they are drawn; the frame
+    /// held sent when it took too long. Called between two spins of Servo's loop.
+    fn follow_icons(&self, webview: &WebView) {
+        if self.hold.borrow_mut().ask() {
+            // Servo takes a screenshot once every image of the page is loaded and drawn, and at
+            // the end of a paint, so within `frame`: a corner is enough, only the moment counts.
+            let corner = Box2D::<f32, CSSPixel>::from_size(Size2D::new(4., 4.));
+            let hold = self.hold.clone();
+            webview.take_screenshot(Some(WebViewRect::from(corner)), move |_| {
+                hold.borrow_mut().settled();
+            });
+        }
+        if self.hold.borrow_mut().expired(Instant::now()) {
+            if debug() {
+                eprintln!(
+                    "gpui-servo: page {}: its icons are late, shown without",
+                    self.id
+                );
+            }
+            if self.dirty.get() {
+                self.frame(webview);
+            }
+        }
+    }
+
+    /// The frame Servo has ready painted, then read and sent unless one is still on its way or
+    /// it is held.
     fn frame(&self, webview: &WebView) {
         let started = Instant::now();
+        // It may end the hold: the frame painted is then the first with its icons.
         webview.paint();
         let paint = started.elapsed();
-        if self.in_flight.load(Ordering::Acquire) {
+        if self.in_flight.load(Ordering::Acquire) || self.hold.borrow().holds() {
             self.dirty.set(true);
             self.context.present();
             return;
@@ -763,6 +816,7 @@ impl WebViewDelegate for PageDelegate {
         if debug() {
             eprintln!("gpui-servo: page {}: {status:?}", self.id);
         }
+        self.loaded.set(matches!(status, LoadStatus::Complete));
         self.send(PageEvent::Status(format!("{status:?}")));
         if matches!(status, LoadStatus::Complete) {
             self.send(PageEvent::Loaded);
@@ -778,6 +832,14 @@ impl WebViewDelegate for PageDelegate {
     }
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
+        // Said by `page.js` before Servo lays the page out, so before the frame without the icons.
+        // A page still loading is shown as it comes.
+        if message == hold::CHANGED {
+            if self.loaded.get() {
+                self.hold.borrow_mut().changed(Instant::now());
+            }
+            return;
+        }
         self.send(PageEvent::Console(format!("{level:?}: {message}")));
     }
 

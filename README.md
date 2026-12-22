@@ -747,9 +747,10 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   top. A page has no clipboard and plays no video, its frames and the forms it sends are refused,
   and a file over 64 MiB is not given to it (the page itself: 10 MB). An input method's window
   stands at the page's corner, not at its caret.
-- An SVG written in an HTML page takes the page's colours one frame late, so an icon made again by
-  a script may flash black; its colour does not follow `:hover`
-  ([#29](https://github.com/KristenJestin/rature/issues/29)).
+- When an SVG written in an HTML page is made again or changes colour, the page stays as it was
+  until the new one is drawn, for a quarter of a second at most. Under the pointer (`:hover`), an SVG
+  takes its new colour when it is inside the element pointed at, not beside it, and at the end of
+  a transition, not along it; it does not follow `:focus`, `:active` or `:checked`.
 - Assistive technology is told the name of an HTML page's file, and nothing of what it holds: its
   source has to be read from the file.
 - On a canvas, an HTML file's card shows its source.
