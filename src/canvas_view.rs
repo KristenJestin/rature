@@ -12453,6 +12453,7 @@ mod zoom_tests {
 
         fn glyph_raster_bounds(&self, glyph: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
             let size = boxed(glyph.font_id.0, glyph.glyph_id.0);
+            eprintln!("DIAG raster {:?} {size:?}", glyph.glyph_id);
             let origin = point(DevicePixels(0), DevicePixels(-size.height.0));
             Ok(Bounds { origin, size })
         }
@@ -12467,6 +12468,7 @@ mod zoom_tests {
         }
 
         fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            eprintln!("DIAG layout {text:?} {font_size:?} {runs:?}");
             let mut layout = NoopTextSystem.layout_line(text, font_size, &[]);
             let mut letters = text.char_indices().peekable();
             let (mut end, mut x) = (0, px(0.));
@@ -12483,8 +12485,10 @@ mod zoom_tests {
                     });
                     x += font_size * 0.5;
                 }
-                let font_id = run.font_id;
-                layout.runs.push(ShapedRun { font_id, glyphs });
+                if !glyphs.is_empty() {
+                    let font_id = run.font_id;
+                    layout.runs.push(ShapedRun { font_id, glyphs });
+                }
             }
             layout.width = x;
             layout
@@ -12699,6 +12703,61 @@ mod zoom_tests {
         assert!((moving.camera.zoom - zoom).abs() < 1e-3);
         board.rest();
         is_the_same_picture(&moving, &board.frame());
+    }
+
+    struct Plain(bool);
+
+    impl gpui_kit::Render for Plain {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _};
+            let text = gpui_kit::div().w(px(300.)).h(px(100.)).child("Plain");
+            let text = match self.0 {
+                true => text.overflow_hidden().rounded(px(8.)),
+                false => text,
+            };
+            gpui_kit::div().size_full().child(text)
+        }
+    }
+
+    #[test]
+    fn diagnosis() {
+        for clipped in [false, true] {
+            let mut cx = HeadlessAppContext::new(Arc::new(Letters));
+            let handle = cx
+                .open_window(size(px(400.), px(300.)), |_, cx| cx.new(|_| Plain(clipped)))
+                .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let scene = window.painted_scene();
+                eprintln!(
+                    "DIAG plain clipped {clipped}: {}",
+                    scene.monochrome_sprites.len()
+                );
+            })
+            .unwrap();
+        }
+        eprintln!("DIAG board");
+        let mut board = Board::new(
+            r##"{"nodes":[{"id":"a","type":"text","text":"Hi","x":0,"y":0,"width":300,"height":100}],"edges":[]}"##,
+            None,
+            false,
+            (1200., 800.),
+        );
+        let frame = board.frame();
+        eprintln!("DIAG {:?} letters {:?}", frame.detail, frame.letters);
+        for line in frame.painted.iter().filter(|line| line.starts_with("Mono")) {
+            eprintln!("DIAG {line}");
+        }
+        for line in &frame.card {
+            if !line.contains("size: Size { 2px") {
+                eprintln!("DIAG in card {line}");
+            }
+        }
+        panic!("DIAG end");
     }
 
     #[test]
