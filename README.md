@@ -48,7 +48,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   blocks in green, changed ones in yellow with their changed words, removed ones struck in red.
 - The first opening takes a snapshot. Leaving the file (for another one, or by quitting) marks
   what you saw as read; `m` does it at once.
-- In a folder, a dot in the tree marks the Markdown files changed since you last read them.
+- In a folder, a dot in the tree marks the Markdown files and the canvases changed since you last
+  read them. A canvas only laid out another way (its spaces, the order of its keys) has none.
 
 **Editing in place**
 

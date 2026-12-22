@@ -1,5 +1,6 @@
 //! A folder's tree, beside the reader: what `.gitignore` hides is not there, it follows the
-//! folder as files come and go, and a dot marks a Markdown file changed since it was last read.
+//! folder as files come and go, and a dot marks a Markdown file or a canvas changed since it was
+//! last read.
 //!
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
@@ -15,7 +16,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::accesskit::ActionData;
@@ -32,7 +33,7 @@ use crate::kit::{placeholder, text_input, text_width};
 use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
-use crate::{config::Config, state, watch};
+use crate::{canvas_changes, config::Config, fsio, state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing, Placement};
@@ -61,6 +62,9 @@ const NEW: [(&str, &str, Icon, Kind); 3] = [
 
 /// What the dot of a changed file says to who does not see it.
 const CHANGED: &str = "Changed since it was last read";
+
+/// How long a canvas's check waits before it looks again whether Rature still writes it.
+const WRITING: Duration = Duration::from_millis(20);
 
 /// A row's height, which the highlight of the file being read is placed by.
 const ROW: f32 = 28.;
@@ -283,6 +287,10 @@ pub struct Tree {
     selected: Option<PathBuf>,
     current: Option<PathBuf>,
     changed: HashSet<PathBuf>,
+    /// The files being checked, each with the number of its latest check: the only one whose
+    /// answer counts, as an older one may end after it.
+    checking: HashMap<PathBuf, u64>,
+    checks: u64,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// The selected row is asked into view: the next frame scrolls to it, which alone knows its
@@ -384,6 +392,8 @@ impl Tree {
             selected: None,
             current: None,
             changed: HashSet::new(),
+            checking: HashMap::new(),
+            checks: 0,
             focus,
             scroll: ScrollHandle::new(),
             aim: false,
@@ -517,13 +527,13 @@ impl Tree {
 
     fn load(&mut self, folder: &Path, cx: &mut Context<Self>) {
         let entries = list(folder);
-        let markdown: Vec<PathBuf> = entries
+        let files: Vec<PathBuf> = entries
             .iter()
-            .filter(|e| !e.dir && is_markdown(&e.path))
+            .filter(|e| !e.dir && has_dot(&e.path))
             .map(|e| e.path.clone())
             .collect();
         self.children.insert(folder.to_path_buf(), entries);
-        self.check(markdown, cx);
+        self.check(files, cx);
     }
 
     /// Finds, off the main thread, which of `files` changed since they were last read.
@@ -531,22 +541,36 @@ impl Tree {
         if files.is_empty() {
             return;
         }
+        self.checks += 1;
+        let check = self.checks;
+        for path in &files {
+            self.checking.insert(path.clone(), check);
+        }
+        let executor = cx.background_executor().clone();
         let checked = cx.background_executor().spawn(async move {
-            files
-                .into_iter()
-                .map(|path| {
-                    let changed = state::last_read(&path).is_some_and(|old| {
-                        let now = std::fs::read_to_string(&path);
-                        now.is_ok_and(|now| differs(&path, &old, &now))
-                    });
-                    (path, changed)
-                })
-                .collect::<Vec<_>>()
+            let mut checked = Vec::with_capacity(files.len());
+            for path in files {
+                // On the disk before it is marked read: looked at between the two, the user's own
+                // change would have the dot.
+                while canvas_changes::being_written(&path) {
+                    executor.timer(WRITING).await;
+                }
+                let changed = match state::last_read(&path) {
+                    Some(old) => text_of(&path).is_ok_and(|now| differs(&path, &old, &now)),
+                    None => false,
+                };
+                checked.push((path, changed));
+            }
+            checked
         });
         cx.spawn(async move |this, cx| {
             let checked = checked.await;
             this.update(cx, |this, cx| {
                 for (path, changed) in checked {
+                    if this.checking.get(&path) != Some(&check) {
+                        continue;
+                    }
+                    this.checking.remove(&path);
                     if changed {
                         this.changed.insert(path);
                     } else {
@@ -570,7 +594,7 @@ impl Tree {
             {
                 folders.insert(parent.to_path_buf());
             }
-            if is_markdown(&path) {
+            if has_dot(&path) {
                 files.push(path);
             }
         }
@@ -1128,6 +1152,23 @@ fn shown_folders(
         }
     }
     shown
+}
+
+/// Whether the file at `path` is of a kind kept as it was last read, which the dot compares to.
+fn has_dot(path: &Path) -> bool {
+    is_markdown(path) || formats::is_canvas(path)
+}
+
+/// The text of the file at `path`, to compare. A canvas is parsed for it: only a regular file the
+/// reader would open is read.
+fn text_of(path: &Path) -> std::io::Result<String> {
+    match formats::is_canvas(path) {
+        true => {
+            let bytes = fsio::read_regular(path, formats::LARGEST)?;
+            String::from_utf8(bytes).map_err(std::io::Error::other)
+        }
+        false => std::fs::read_to_string(path),
+    }
 }
 
 /// Whether the file at `path`, last read as `read`, holds something else `now`. A canvas is kept
@@ -1854,6 +1895,11 @@ impl Tree {
         self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
     }
 
+    /// The folders' watcher tells of a change to `path`.
+    pub fn told_of(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.touched(vec![path.to_path_buf()], cx);
+    }
+
     /// Whether `path` has the dot of a file changed since it was last read.
     pub fn is_changed(&self, path: &Path) -> bool {
         self.changed.contains(path)
@@ -1877,7 +1923,7 @@ mod tests {
         not_openable, opens_as_click, path_text, shown_folders,
     };
     use crate::canvas::Canvas;
-    use crate::state;
+    use crate::{canvas_changes, state};
     use gpui_design_system::motion::PANEL;
     use gpui_kit::accesskit::Node;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -2360,11 +2406,99 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A canvas of one card, not laid out as Rature writes one.
+    const BOARD: &str = r#"{"nodes":[
+        {"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50}
+    ],"edges":[]}"#;
+
+    /// `BOARD` with its card's text changed.
+    fn reworded() -> String {
+        BOARD.replace(r#""text":"A""#, r#""text":"B""#)
+    }
+
+    /// A canvas in `root`, read once as `BOARD` and closed, its file now holding `now`.
+    fn closed_canvas(root: &Path, now: &str) -> PathBuf {
+        let file = root.join("board.canvas");
+        state::mark_read(&file, &Canvas::read(BOARD).snapshot());
+        std::fs::write(&file, now).unwrap();
+        file
+    }
+
+    /// Another program writes `now` in `file`, and the watcher tells of it: whether it has the dot.
+    fn written_outside(
+        tree: &Entity<Tree>,
+        file: &Path,
+        now: &str,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        std::fs::write(file, now).unwrap();
+        cx.update(|_, cx| {
+            tree.update(cx, |tree, cx| tree.told_of(file, cx));
+        });
+        cx.run_until_parked();
+        tree.read_with(cx, |tree, _| tree.is_changed(file))
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_canvas_whose_card_changes_on_disk_gets_the_dot(cx: &mut TestAppContext) {
+        let root = notes("canvas-changed", 0);
+        let file = closed_canvas(&root, BOARD);
+        let (tree, cx) = tree(&root, true, cx);
+        assert!(!tree.read_with(cx, |tree, _| tree.is_changed(&file)));
+        assert!(written_outside(&tree, &file, &reworded(), cx));
+        // Put back as it was read, it has nothing to show.
+        assert!(!written_outside(&tree, &file, BOARD, cx));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_changed_before_its_folder_is_shown_has_the_dot(cx: &mut TestAppContext) {
+        let root = notes("canvas-before", 0);
+        let file = closed_canvas(&root, &reworded());
+        // Never read: nothing to compare it to.
+        let unread = root.join("unread.canvas");
+        std::fs::write(&unread, BOARD).unwrap();
+        let (tree, cx) = tree(&root, true, cx);
+        tree.read_with(cx, |tree, _| {
+            assert!(tree.is_changed(&file));
+            assert!(!tree.is_changed(&unread));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_canvas_only_laid_out_again_gets_no_dot(cx: &mut TestAppContext) {
+        let root = notes("canvas-laid-out", 0);
+        let file = closed_canvas(&root, BOARD);
+        let (tree, cx) = tree(&root, true, cx);
+        let one_line = BOARD.replace('\n', "");
+        let spaced = BOARD.replace(':', ": ").replace(',', ",\n  ");
+        for same in [one_line, spaced, format!("{BOARD}\n")] {
+            assert!(!written_outside(&tree, &file, &same, cx), "{same}");
+        }
+        // It is watched all along.
+        assert!(written_outside(&tree, &file, &reworded(), cx));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_rature_writes_gets_no_dot_before_it_is_marked_read(cx: &mut TestAppContext) {
+        let root = notes("canvas-own", 0);
+        let file = closed_canvas(&root, BOARD);
+        let (tree, cx) = tree(&root, true, cx);
+        let writing = canvas_changes::own_write(&file);
+        assert!(!written_outside(&tree, &file, &reworded(), cx));
+        state::mark_read(&file, &Canvas::read(&reworded()).snapshot());
+        drop(writing);
+        advance(cx, Duration::from_millis(100));
+        assert!(!tree.read_with(cx, |tree, _| tree.is_changed(&file)));
+        // What another program writes next is seen.
+        assert!(written_outside(&tree, &file, BOARD, cx));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui_kit::test]
     fn a_file_changed_outside_has_the_dot_a_canvas_laid_out_again_none(cx: &mut TestAppContext) {
-        const BOARD: &str = r#"{"nodes":[
-            {"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50}
-        ],"edges":[]}"#;
         let root = notes("dot", 0);
         let (tree, cx) = tree(&root, true, cx);
         // Whether `name` has the dot, last read as `read` and holding `now`.
