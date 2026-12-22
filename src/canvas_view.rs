@@ -13773,8 +13773,7 @@ pub(crate) mod zoom_tests {
 
     /// A letter is where its card has it through a slow zoom, but for what GPUI draws it on: a
     /// quarter of a pixel across, half a pixel down, and hinting, which moves its ink by as much
-    /// again. Measured before the fix: up to 2.7 px off across and 5 px down, and a whole line
-    /// jumps by as much from a frame to the next.
+    /// again. Where GPUI's layout put it, it was up to 6.4 px off across and 4.8 px down.
     #[test]
     fn every_letter_stays_at_its_place_through_a_slow_zoom() {
         // On a screen of that scale, how far across and down, in its pixels: what the grid and
