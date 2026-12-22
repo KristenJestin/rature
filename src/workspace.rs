@@ -1865,14 +1865,16 @@ mod tests {
         // A folder with no page to show first, its tree shown, then hidden.
         go(&docs, &workspace, cx);
         assert_eq!(shown(&workspace, cx), None);
-        assert_eq!(recent_listed(&workspace, cx), [readme.clone()]);
+        let only = std::slice::from_ref(&readme);
+        assert_eq!(recent_listed(&workspace, cx), only);
         cx.simulate_keystrokes("t");
         assert!(!tree_shown(&workspace, cx));
-        assert_eq!(recent_listed(&workspace, cx), [readme.clone()]);
+        assert_eq!(recent_listed(&workspace, cx), only);
         // A folder that opens on its README: both are shown.
         go(&root, &workspace, cx);
         assert_eq!(shown(&workspace, cx), Some(readme.clone()));
-        assert_eq!(recent_listed(&workspace, cx), [docs.clone()]);
+        let only = std::slice::from_ref(&docs);
+        assert_eq!(recent_listed(&workspace, cx), only);
         // The folder left for a file from elsewhere: it is listed again.
         go(&docs, &workspace, cx);
         go(&readme, &workspace, cx);
