@@ -176,7 +176,7 @@ impl Placing {
             let noted = window.with_element_namespace("first", |window| {
                 // Nothing of it stays in the window: neither what the pointer meets, nor focus.
                 window.transact(|window| {
-                    let picture = budget.is_some().then(Drawing::default);
+                    let picture = budget.is_some().then(Box::<Drawing>::default);
                     let holding = Holding::Noting(Vec::new(), picture);
                     let (_, noted) = within(holding, || {
                         first.prepaint_at(Point::default(), window, cx);
@@ -220,7 +220,7 @@ impl Placing {
 /// What the element being placed is in.
 enum Holding {
     /// A body at zoom 1, whose corner is the window's, and what it shows when it is noted.
-    Noting(Vec<Place>, Option<Drawing>),
+    Noting(Vec<Place>, Option<Box<Drawing>>),
     Following(Following),
     /// The corner in the window.
     One(Corner),
