@@ -4171,7 +4171,7 @@ mod formula_tests {
     use crate::config::Config;
     use crate::document::{Block, Inline, Picture, parse};
     use crate::icons::Assets;
-    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
+    use crate::render::cell_tests::{self, BESIDE, Middle, Row, SHORT, Set, TALL, misplaced};
     use crate::render::heading_scale;
     use crate::state::State;
     use crate::workspace::{ToggleTree, Workspace};
@@ -4629,5 +4629,84 @@ mod formula_tests {
                 assert!(formula.top + formula.height <= foot - under + 1., "{said}");
             }
         }
+    }
+
+    /// The feet of the lines that hold the letter `c`, from the top down.
+    fn feet(letters: &[(char, f32, f32)], c: char) -> Vec<f32> {
+        let here = letters.iter().filter(|(letter, ..)| *letter == c);
+        let mut feet: Vec<_> = here.map(|&(.., foot)| foot).collect();
+        feet.sort_by(f32::total_cmp);
+        feet.dedup();
+        feet
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_of_a_note() {
+        let mut wrong = Vec::new();
+        for (width, zoom) in [
+            (1000., 1.),
+            (640., 1.),
+            (500., 1.),
+            (1000., 0.6),
+            (640., 1.5),
+        ] {
+            let letters = (text_of(width, 0.).1 / (LETTER * TEXT * zoom)) as usize - 1;
+            for middles in cell_tests::middles().chunks(4) {
+                let block = |middle: &Middle| cell_tests::wrapped(&middle.text, letters);
+                let blocks: Vec<_> = middles.iter().map(block).collect();
+                let mut note = Note::new("wrapped", &(blocks.join("\n\n") + "\n"), "");
+                note.resize(width);
+                note.zoom(zoom);
+                let (mut formulas, letters) = note.painted();
+                formulas.sort_by(|a, b| a.left.total_cmp(&b.left));
+                let (before, after) = (feet(&letters, 'q'), feet(&letters, 'z'));
+                let count = middles.len();
+                assert_eq!((before.len(), after.len()), (count, count), "{letters:?}");
+                for (middle, (before, after)) in middles.iter().zip(before.into_iter().zip(after)) {
+                    let within = |at: f32| (before + 1. ..after - 1.).contains(&at);
+                    let here = formulas.iter().filter(|f| within(f.top + f.height / 2.));
+                    let ends: Vec<_> = here.map(|f| (f.top, f.top + f.height)).collect();
+                    let beside = feet(&letters, 'j').into_iter().find(|foot| within(*foot));
+                    assert_eq!(beside.is_some(), middle.beside, "{}", middle.text);
+                    let around = (before, beside, after);
+                    let set = (TEXT * zoom, 1.6 * TEXT * zoom);
+                    let why = cell_tests::touching(&middle.pictures, &ends, around, set);
+                    let said = format!("{width} px wide at {zoom}: {}", middle.text);
+                    wrong.extend(why.map(|why| format!("{said}: {why}")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// The window made narrower a pixel at a time, from where the formula is beside text to where
+    /// it is alone.
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_as_the_window_is_resized() {
+        let count = 50;
+        let formulas = [picture(TALL)];
+        let text = format!("{} {}", "j".repeat(count), cell_tests::wrapped(TALL, count));
+        let mut note = Note::new("narrowed", &text, "");
+        let word = (count + 1) as f32 * LETTER * TEXT;
+        let edge = (word + formulas[0].width + 2. * SIDE).round();
+        let (mut wrong, mut alone) = (Vec::new(), 0);
+        for by in -5..=5 {
+            let width = edge + by as f32;
+            note.resize(width);
+            let (painted, letters) = note.painted();
+            let ends = [(painted[0].top, painted[0].top + painted[0].height)];
+            let [above, words, after] = ['j', 'q', 'z'].map(|c| feet(&letters, c)[0]);
+            let around = match painted[0].left > text_of(width, 0.).0 + 2. {
+                true => (above, Some(words), after),
+                false => {
+                    alone += 1;
+                    (words, None, after)
+                }
+            };
+            let why = cell_tests::touching(&formulas, &ends, around, (TEXT, 1.6 * TEXT));
+            wrong.extend(why.map(|why| format!("{width} px wide: {why}")));
+        }
+        assert!((1..11).contains(&alone), "alone at {alone} widths of 11");
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 }

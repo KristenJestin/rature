@@ -1073,7 +1073,7 @@ mod size_tests {
     use crate::config::Config;
     use crate::document::{Block, Document, Inline, Picture, parse};
     use crate::icons::Assets;
-    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
+    use crate::render::cell_tests::{self, BESIDE, Middle, Row, SHORT, Set, TALL, misplaced};
     use crate::slide_canvas::{Boards, Spot};
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
@@ -1473,6 +1473,88 @@ mod size_tests {
                     .map(|wrong| format!("at {scale}: {wrong}")),
             );
         }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_of_a_slide() {
+        let count = (ACROSS / (themes::TEXT / 2.)) as usize - 1;
+        let middles = cell_tests::middles();
+        let slide = |middle: &Middle| cell_tests::wrapped(&middle.text, count);
+        let slides: Vec<_> = middles.iter().map(slide).collect();
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let mut screen = Slides::new(DeckFile::read(text, None, None, None));
+        let mut wrong = Vec::new();
+        for (ix, middle) in middles.iter().enumerate() {
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                let places = screen.at(ix, (spot, scale), 3);
+                let size = themes::TEXT * scale;
+                let why = astray(&mut screen, &places, middle, (size, 1.42 * size));
+                wrong.extend(why.map(|why| format!("at {scale}: {}: {why}", middle.text)));
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// What is wrong with the formulas of `middle` on what `screen` shows, its letters at `places`,
+    /// in a text of the size and on lines of the height `set`.
+    fn astray(
+        screen: &mut Slides,
+        places: &Places,
+        middle: &Middle,
+        set: (f32, f32),
+    ) -> Option<String> {
+        let whole = (lines(places, 'q').len(), lines(places, 'z').len());
+        assert_eq!(whole, (1, 1), "{}", middle.text);
+        let beside = places.get(&'j').map(|places| places[0].1);
+        assert_eq!(beside.is_some(), middle.beside, "{}", middle.text);
+        let mut formulas = screen.formulas();
+        formulas.sort_by(|a, b| a.left.total_cmp(&b.left));
+        let ends = formulas.iter().map(|f| (f.top, f.top + f.height));
+        let ends: Vec<_> = ends.collect();
+        let around = (places[&'q'][0].1, beside, places[&'z'][0].1);
+        cell_tests::touching(&middle.pictures, &ends, around, set)
+    }
+
+    /// A canvas's card, drawn by the board a slide shows.
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_of_a_card() {
+        let folder = std::env::temp_dir().join(format!("rature-card-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let middles = cell_tests::middles();
+        let mut slides = Vec::new();
+        // Its text is 40 px narrower than the card, and a border.
+        let cards = [(300, 31), (420, 46)];
+        for (width, count) in cards {
+            for middle in &middles {
+                let name = format!("{}.canvas", slides.len());
+                let card = serde_json::json!({
+                    "id": "a", "type": "text", "text": cell_tests::wrapped(&middle.text, count),
+                    "x": 0, "y": 0, "width": width, "height": 220,
+                });
+                let board = serde_json::json!({ "nodes": [card], "edges": [] });
+                std::fs::write(folder.join(&name), board.to_string()).unwrap();
+                slides.push(format!("![]({name})"));
+            }
+        }
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let mut screen = Slides::new(DeckFile::read(text, Some(&folder), None, None));
+        let mut wrong = Vec::new();
+        for ix in 0..slides.len() {
+            let middle = &middles[ix % middles.len()];
+            let (width, count) = cards[ix / middles.len()];
+            for (spot, scale) in [(Spot::Preview, 1.), SIZES[1], SIZES[2]] {
+                let places = screen.at(ix, (spot, scale), 5);
+                // The board's zoom, from how far apart its letters are.
+                let letters = &places[&'q'];
+                let size = 2. * (letters[count - 1].0 - letters[0].0) / (count - 1) as f32;
+                let why = astray(&mut screen, &places, middle, (size, 1.6 * size));
+                let said = format!("a card {width} px wide at {scale}: {}", middle.text);
+                wrong.extend(why.map(|why| format!("{said}: {why}, text {size:.1} px high")));
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 

@@ -594,6 +594,9 @@ pub struct Piece {
     pub words: Option<ZoomLayout>,
     /// How wide what is not its text is, in the canvas's pixels.
     pub more: f32,
+    /// How far what it draws goes under the foot of its line's text, in pixels on screen: the line
+    /// is as much higher.
+    pub under: f32,
     /// Nothing but the end of a line.
     ends: bool,
 }
@@ -604,8 +607,14 @@ impl Piece {
             element,
             words,
             more,
+            under: 0.,
             ends: false,
         }
+    }
+
+    /// The same, what it draws going `under` pixels under the foot of its line's text.
+    pub fn reaching(self, under: f32) -> Self {
+        Self { under, ..self }
     }
 
     /// The end of a line: an element as wide as a row that wraps.
@@ -680,8 +689,8 @@ impl Element for ZoomWords {
             width: AvailableSpace::MaxContent,
             height: AvailableSpace::MaxContent,
         };
-        // Each piece's left on the canvas and its height on screen, by line.
-        let mut lines: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
+        // Each piece's left on the canvas, its height on screen and what is under it, by line.
+        let mut lines: Vec<Vec<(f32, f32, f32)>> = vec![Vec::new()];
         let (mut x, mut wide) = (0_f32, 0_f32);
         for piece in &mut self.pieces {
             let high = match piece.ends {
@@ -694,7 +703,7 @@ impl Element for ZoomWords {
                 x = 0.;
             }
             if let Some(last) = lines.last_mut() {
-                last.push((x, high));
+                last.push((x, high, piece.under));
             }
             x += width;
             wide = wide.max(x);
@@ -705,15 +714,20 @@ impl Element for ZoomWords {
         }
         let (mut places, mut top) = (Vec::with_capacity(self.pieces.len()), 0.);
         for pieces in &lines {
-            let mut tall = pieces.iter().fold(0_f32, |tall, (_, high)| tall.max(*high));
+            let mut tall = pieces
+                .iter()
+                .fold(0_f32, |tall, (_, high, _)| tall.max(*high));
+            let under = pieces
+                .iter()
+                .fold(0_f32, |most, (.., under)| most.max(*under));
             // A word is a whole number of pixels high: its line is not, or they would drift.
             if (tall - line).abs() <= 1. {
                 tall = line;
             }
-            for (x, high) in pieces {
+            for (x, high, _) in pieces {
                 places.push(point(px(x * zoom), px(top + tall - high)));
             }
-            top += tall;
+            top += tall + under;
         }
         let mut style = Style::default();
         style.size.width = px(wide * zoom).into();
