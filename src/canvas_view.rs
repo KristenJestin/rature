@@ -13112,8 +13112,18 @@ mod zoom_tests {
                 }
                 for places in letters.values_mut() {
                     places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
-                    // A group's title being typed is painted over the title: the same letters.
-                    places.dedup();
+                    // A group's title being typed is painted over the title, which its ground hides:
+                    // the same letters, a device pixel away at most, each rounded to one on its own.
+                    let mut met = Vec::<(f32, f32)>::new();
+                    places.retain(|&(x, y)| {
+                        let near =
+                            |at: &(f32, f32)| (at.0 - x).abs() <= 1. && (at.1 - y).abs() <= 1.;
+                        let new = !met.iter().any(near);
+                        if new {
+                            met.push((x, y));
+                        }
+                        new
+                    });
                 }
                 Written {
                     camera: view.camera().expect("no camera"),
