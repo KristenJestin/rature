@@ -12,8 +12,9 @@ GPUI stack (see "What this says of Flottille").
    `at-spi-bus-launcher`: it turns accessibility off when the last program listening to AT-SPI
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
-3. **The window is empty**: a frame with no name and no child, in every view tried. No element
-   Rature draws has a role, and GPUI leaves out an element without one.
+3. **The window was empty**: a frame with no name and no child, in every view tried. No element
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172 gave some
+   of them one ("What has a role").
 
 ## What was tested
 
@@ -90,7 +91,7 @@ A screen reader left running should have the same effect (not tested).
 GPUI adds an element to the tree when it has an id **and** a role
 (`gpui-fast`, `src/element.rs`, `prepaint`). Then:
 
-- Rature's `src/` sets no role, and no `aria_*` property.
+- Rature's `src/` set no role, and no `aria_*` property.
 - `gpui-design-system` gives its controls an `aria_label` and no role, so the labels are dropped.
   The settings page was open during the test, and nothing of it was exposed.
 - Rature's text fields are `gpui-base`'s bare `Input`, which has no role. `gpui-component`'s has
@@ -115,7 +116,7 @@ element's centre.
 | read a canvas | `Canvas` or `Group`; `Article` for a card | the card's title or file | the card's text, selected | `Click`, to declare: the board takes the pointer itself |
 | change a setting | `Switch`, `RadioGroup` and `RadioButton`, `ComboBox`, `TextInput` | the setting | toggled, or the value; its hint as description | `Click`; `Focus` and `SetValue` on a field, to declare |
 
-Two traps:
+Traps:
 
 - **Ids are unique within a window's tree.** A second node with the same id is dropped without a
   word in a release build, and panics in a debug build.
@@ -123,8 +124,32 @@ Two traps:
   cards in sight: an agent would see the part on screen, unless the text is given from the
   document rather than from what is drawn.
 
+- **AT-SPI cannot set a text.** `accesskit_atspi_common` 0.19.1 has no `EditableText`: a field's
+  `SetValue` is reached for a number only, through the `Value` interface, which needs
+  `.aria_numeric_value()`. A text is given by focusing the field, then typing.
+- **A field's `.aria_value()` is not read either**: its `Text` interface is made from `TextRun`
+  nodes inside it, given by `.a11y_synthetic_children()`.
+- **A focus handle tracked twice breaks `Shift-Tab`**, by the reading of GPUI's tab order: an
+  element around the kit's `Input` cannot track the field's handle. So the field that has the keys
+  is not said to be focused.
+
 To read a canvas, `rature canvas read` (0.2) needs no window. Accessibility is for what is on
 screen, and for acting on it.
+
+## What has a role
+
+Since #172, read on a private bus from an alpha of its pull request:
+
+| Element | Said | Can be done |
+|---|---|---|
+| a setting typed in a field | `entry`: its name, its text, its hint, and why a value is refused | focus; set, for the three numbers, and written at once |
+| any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
+| the finder's field, the search in the file, a name typed in the tree | `entry`: its name and its text | focus |
+| the finder's rows | `list item`: the file, its folder, the one selected | click |
+
+The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
+have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
+dialogs) has none yet.
 
 ## The fix proposed
 
@@ -179,7 +204,7 @@ accessibility bus cannot start there. What made it work:
 
 ## Not verified
 
-- That a role set in a view does reach AT-SPI. The code says so, but nothing Rature draws has a
-  role, and nothing was built for this research.
-- That a `Click` from AT-SPI works in Rature, for the same reason.
+- That GPUI's own answer to a `Click`, a press on the element's centre, works in Rature: the
+  finder's rows, clicked from AT-SPI in #172, answer it themselves.
+- `Shift-Tab` with a focus handle tracked twice: read in GPUI's code, not tried.
 - The cost of the tree on a long note or a large canvas.
