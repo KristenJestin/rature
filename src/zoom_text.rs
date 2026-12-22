@@ -185,30 +185,24 @@ impl Shaper {
 
     /// Its lines at zoom 1, in a box `width` wide on screen.
     fn lines(&self, width: Option<Pixels>, window: &Window, cx: &App) -> Vec<WrappedLine> {
-        let whole = self.whole(window);
         if let Some(room) = self.room {
-            let lines = self.broken(whole.clone(), room + EVEN, window, cx);
+            let lines = self.broken(room + EVEN, window, cx);
             let wide = widest(&lines) * self.zoom;
             if width.is_none_or(|width| wide <= f32::from(width) + SPARE) {
                 return lines;
             }
         }
         let Some(width) = width else {
-            return whole;
+            return self.whole(window);
         };
         // GPUI rounds a box to a pixel of the screen: a text that fills it still fits it.
         let hair = 1. / (self.zoom * window.scale_factor());
-        self.broken(whole, f32::from(width) / self.zoom + hair, window, cx)
+        self.broken(f32::from(width) / self.zoom + hair, window, cx)
     }
 
-    /// Its lines at zoom 1, `whole` unless they are wider than `room`: broken or cut to it then.
-    fn broken(
-        &self,
-        whole: Vec<WrappedLine>,
-        room: f32,
-        window: &Window,
-        cx: &App,
-    ) -> Vec<WrappedLine> {
+    /// Its lines at zoom 1, broken or cut to `room` when they are wider.
+    fn broken(&self, room: f32, window: &Window, cx: &App) -> Vec<WrappedLine> {
+        let whole = self.whole(window);
         if widest(&whole) <= room {
             return whole;
         }
