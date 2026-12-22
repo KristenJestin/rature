@@ -576,7 +576,7 @@ pub fn line_height(rems_at_1: f32, font_size: f32, zoom: f32) -> Pixels {
 }
 
 /// A heading's size, against the text's.
-fn heading_scale(level: u8) -> f32 {
+pub(crate) fn heading_scale(level: u8) -> f32 {
     match level {
         1 => 1.85,
         2 => 1.5,
