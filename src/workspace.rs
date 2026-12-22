@@ -1004,7 +1004,8 @@ mod tests {
     use crate::reader::settings_button;
     use crate::state::State;
     use crate::tree::TreeEvent;
-    use gpui_kit::{App, Entity, Keystroke, TestAppContext, VisualTestContext};
+    use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{App, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -1103,6 +1104,59 @@ mod tests {
         cx.simulate_keystrokes("ctrl-k");
         let (rows, _) = finder(&workspace, cx).unwrap();
         assert_eq!(rows, ["docs/tasks.md", "README.md", "docs/plan.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_finder_says_its_field_its_rows_and_the_one_selected(cx: &mut TestAppContext) {
+        let root = notes("find-roles");
+        let (_workspace, cx) = window(&root, cx);
+        let rows = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let rows = window.find_all_by_role(Role::ListBoxOption);
+                let said = |row: &ElementSnapshot| {
+                    let mark = if row.selected() == Some(true) { ">" } else { "" };
+                    format!("{mark}{}", row.label().unwrap())
+                };
+                rows.iter().map(said).collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(rows(cx), [">README.md", "plan.md", "tasks.md"]);
+        cx.simulate_keystrokes("down");
+        assert_eq!(rows(cx), ["README.md", ">plan.md", "tasks.md"]);
+        cx.simulate_keystrokes("t a s");
+        cx.update(|window, _| {
+            let field = window.find("picker-input");
+            assert_eq!(field.role(), Some(Role::TextInput));
+            assert_eq!(field.label(), Some("Find a file"));
+            assert_eq!(field.value(), Some("tas"));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_search_and_the_name_typed_in_the_tree_are_text_fields(cx: &mut TestAppContext) {
+        let root = notes("field-roles");
+        let (_workspace, cx) = window(&root, cx);
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_keystrokes("t e x t");
+        cx.update(|window, _| {
+            let field = window.find("search-field");
+            assert_eq!(field.role(), Some(Role::TextInput));
+            assert_eq!(field.label(), Some("Search this file"));
+            assert_eq!(field.value(), Some("text"));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("ctrl-h");
+        cx.simulate_keystrokes("down f2");
+        cx.update(|window, _| {
+            let field = window.find("tree-name");
+            assert_eq!(field.role(), Some(Role::TextInput));
+            assert_eq!(field.label(), Some("New name"));
+            assert!([Some("docs"), Some("README.md")].contains(&field.value()));
+        });
         std::fs::remove_dir_all(root).unwrap();
     }
 

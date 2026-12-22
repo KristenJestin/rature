@@ -18,7 +18,7 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use crate::config::home;
 use crate::formats;
 use crate::icons;
-use crate::kit::focus_frame;
+use crate::kit::{focus_frame, list_option, text_input};
 use crate::tree;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing};
@@ -1046,6 +1046,9 @@ fn field_frame(field: &Entity<InputState>, window: &mut Window, cx: &mut App) ->
         .px(space::MD)
         .rounded(px(8.))
         .bg(p.field);
+    // Named by its placeholder, which says what is looked for.
+    let label = field.read(cx).placeholder().clone();
+    let frame = text_input(frame, field, label, window, cx);
     focus_frame("picker-input", frame, focused, window, cx)
         .flex()
         .items_center()
@@ -1054,6 +1057,7 @@ fn field_frame(field: &Entity<InputState>, window: &mut Window, cx: &mut App) ->
         .text_color(p.text)
         .child(icon(Icon::Search).text_color(p.faint))
         .child(div().flex_1().min_w_0().child(Input::new(field)))
+        .test_support()
 }
 
 impl Render for Picker {
@@ -1084,6 +1088,9 @@ impl Render for Picker {
                 let on_click = this.clone();
                 let on_enter = this.clone();
                 let enter_key = key.clone();
+                let (on_action, action_key) = (this.clone(), key.clone());
+                let selected = marked.as_deref() == Some(key.as_str());
+                let (name, line) = (choice.label.clone(), choice.detail.clone());
                 let leading = div()
                     .flex()
                     .items_center()
@@ -1099,7 +1106,16 @@ impl Render for Picker {
                 .when(!choice.detail.is_empty(), |row| {
                     row.line(choice.detail.clone()).mono_line()
                 })
-                .marked(marked.as_deref() == Some(key.as_str()))
+                .marked(selected)
+                .decorate(move |row| {
+                    let row = list_option(row, name, line, selected);
+                    // By its key: a click at its middle would miss a row scrolled out of sight.
+                    row.on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        on_action
+                            .update(cx, |this, cx| this.pick_key(&action_key, cx))
+                            .ok();
+                    })
+                })
                 .on_click(move |_, _, cx| {
                     on_click.update(cx, |this, cx| this.pick_key(&key, cx)).ok();
                 })

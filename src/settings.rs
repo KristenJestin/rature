@@ -9,10 +9,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::base::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::{self, Config, Key, Problem, Side, Theme, Value};
-use crate::kit::focus_frame;
+use crate::kit::{focus_frame, text_input};
 use gpui_design_system::appearance;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::{
@@ -223,18 +224,41 @@ impl Settings {
         self.shown = config;
     }
 
+    /// `commit`, once what the field says of its change was heard: it takes a complaint away.
+    fn commit_later(this: WeakEntity<Self>, key: Key, cx: &mut App) {
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| {
+                this.commit(key, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// What is read under the control of `key`, for assistive technology: why a value was refused
+    /// first, then a warning, then what it does and its default.
+    fn description(&self, key: Key, warning: Option<&SharedString>) -> String {
+        let hint = hint(key);
+        let refused = self.refused.get(&key);
+        let mut said: Vec<&str> = refused.into_iter().chain(warning).map(|w| &**w).collect();
+        said.push(&hint);
+        said.join(" ")
+    }
+
     /// The field of `key`: its control, the way back to its default, what it does and its default
-    /// under it, then why a value was refused.
+    /// under it, then why a value was refused. A key that is not typed is a group, which says what
+    /// the kit's control cannot.
     fn row(
         &self,
         key: Key,
         control: impl IntoElement,
         warning: Option<SharedString>,
         cx: &mut Context<Self>,
-    ) -> Field {
+    ) -> AnyElement {
         let defaults = Config::default();
         let this = cx.entity().downgrade();
         let field = self.field(key).cloned();
+        let typed = field.is_some();
+        let described = self.description(key, warning.as_ref());
         let reset = Button::quiet(id(key, "reset"), "Reset")
             .tooltip(format!("Back to {}", defaults.shown(key)))
             .disabled(cx.global::<Config>().is_default(key))
@@ -248,8 +272,8 @@ impl Settings {
                 this.update(cx, |this, cx| this.ask(key, defaults.value(key), cx))
                     .ok();
             });
-        let (label, line) = words(key);
-        Field::new(
+        let label = words(key).0;
+        let field = Field::new(
             id(key, ""),
             label,
             div()
@@ -259,9 +283,19 @@ impl Settings {
                 .child(control)
                 .child(reset),
         )
-        .hint(format!("{line} Default: {}.", defaults.shown(key)))
+        .hint(hint(key))
         .error(self.refused.get(&key).cloned())
-        .warning(warning)
+        .warning(warning);
+        div()
+            .id(id(key, "setting"))
+            .when(!typed, |d| {
+                d.role(Role::Group)
+                    .aria_label(label)
+                    .aria_description(described)
+            })
+            .child(field)
+            .test_support()
+            .into_any_element()
     }
 
     fn typed(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -272,18 +306,40 @@ impl Settings {
             return div().into_any_element();
         };
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let number = field
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite());
         let frame = div()
+            .id(id(key, "frame"))
             .h(px(32.))
             .w(px(*width))
             .px(space::SM)
             .rounded(px(7.))
             .bg(p.field);
+        let this = cx.entity().downgrade();
+        let frame = text_input(frame, field, words(key).0, window, cx)
+            .aria_description(self.description(key, None))
+            // A value given is the change asked for: nobody is there to press Enter.
+            .on_a11y_action(AccessibleAction::SetValue, move |_, _, cx| {
+                Self::commit_later(this.clone(), key, cx);
+            })
+            // As a number too: AT-SPI can set a number, and no text.
+            .when_some(key.bounds().zip(number), |d, ((low, high), number)| {
+                d.aria_numeric_value(number)
+                    .aria_min_numeric_value(low)
+                    .aria_max_numeric_value(high)
+            });
         focus_frame(id(key, "frame"), frame, focused, window, cx)
             .flex()
             .items_center()
             .text_size(px(13.))
             .text_color(p.text)
             .child(div().flex_1().min_w_0().child(Input::new(field)))
+            .test_support()
             .into_any_element()
     }
 
@@ -368,6 +424,12 @@ fn words(key: Key) -> (&'static str, String) {
                 .into(),
         ),
     }
+}
+
+/// The line under a key's control: what it does, and its default.
+fn hint(key: Key) -> String {
+    let default = Config::default().shown(key);
+    format!("{} Default: {default}.", words(key).1)
 }
 
 /// The element `settings-<key>-<part>`, the field itself without a part.
@@ -507,7 +569,56 @@ impl Render for Settings {
 #[cfg(test)]
 mod tests {
     // Not the glob: gpui_kit's own `test` attribute would come with it.
-    use super::{ElementId, Key, Path, TYPED, config, id, shown_path, words};
+    use super::{ElementId, Key, Path, Settings, TYPED, config, hint, id, shown_path, words};
+    use crate::config::Config;
+    use crate::kit::set_value;
+    use gpui_kit::accesskit::ActionData;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Role, TestAppContext};
+
+    #[gpui_kit::test]
+    fn each_setting_says_its_name_its_value_and_why_one_is_refused(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config::default());
+        });
+        let (settings, cx) = cx.add_window_view(Settings::new);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            for key in Key::ALL {
+                let typed = TYPED.iter().any(|(at, _)| *at == key);
+                let (part, role) = match typed {
+                    true => ("frame", Role::TextInput),
+                    false => ("setting", Role::Group),
+                };
+                let shown = window.find(id(key, part));
+                assert_eq!(shown.role(), Some(role), "{key:?}");
+                assert_eq!(shown.label(), Some(words(key).0), "{key:?}");
+                if typed {
+                    let value = Config::default().shown(key);
+                    assert_eq!(shown.value(), Some(value.as_str()), "{key:?}");
+                }
+                assert_eq!(settings.read(cx).description(key, None), hint(key));
+            }
+        });
+
+        // Out of its bounds: refused, so nothing is written.
+        let key = Key::TreeWidth;
+        cx.update(|window, cx| {
+            let field = settings.read(cx).field(key).unwrap().clone();
+            set_value(&field, Some(&ActionData::NumericValue(9999.)), window, cx);
+            Settings::commit_later(settings.downgrade(), key, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(window.find(id(key, "frame")).value(), Some("9999"));
+            let settings = settings.read(cx);
+            let why = settings.refused.get(&key).expect("refused");
+            let said = format!("{why} {}", hint(key));
+            assert_eq!(settings.description(key, None), said);
+        });
+    }
 
     #[test]
     fn every_key_of_the_config_is_on_the_page_with_its_words() {

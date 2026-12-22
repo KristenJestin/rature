@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kit::list_option;
 use crate::picker::shown;
 use crate::render::hex;
 use crate::state::State;
@@ -358,8 +359,8 @@ impl Start {
                 cx.emit(StartEvent::Discard(doomed.clone()))
             }))
         });
-        let element = div()
-            .id(("recent", ix))
+        let element = div().id(("recent", ix));
+        let element = list_option(element, name.clone(), place.clone(), chosen)
             .flex()
             .items_center()
             .gap(space::MD)
