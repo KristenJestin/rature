@@ -51,6 +51,8 @@ mod reader;
 mod render;
 mod settings;
 #[allow(dead_code)]
+mod slide_draw;
+#[allow(dead_code)]
 mod slide_format;
 #[allow(dead_code)]
 mod slide_themes;

@@ -192,10 +192,10 @@ pub fn is_on(format: Format, text: &str, selected: &Range<usize>) -> bool {
                 .filter(|line| !line.trim().is_empty())
                 .peekable();
             lines.peek().is_some()
-                && lines.all(|line| match (marker(line).0, format) {
-                    (Marker::Heading, Format::Heading) => true,
-                    (Marker::Item(_), Format::List) => true,
-                    _ => false,
+                && lines.all(|line| match marker(line).0 {
+                    Marker::Heading => format == Format::Heading,
+                    Marker::Item(_) => format == Format::List,
+                    Marker::None | Marker::Quote => false,
                 })
         }
         _ => {

@@ -241,10 +241,25 @@ impl Drawn {
         of: fn(&mut T) -> &mut Drawn,
         cx: &mut Context<T>,
     ) {
-        let dark = is_dark(cx);
+        let theme = gpui_design_system::theme::target_palette(cx);
+        let font = cx.global::<Config>().font.clone();
+        self.fill_in(wanted, before, of, &theme, font, cx);
+    }
+
+    /// [`Drawn::fill`], in the colours of `theme` and the text's `font`: a slide has its own.
+    pub fn fill_in<T: 'static>(
+        &mut self,
+        wanted: Wanted,
+        before: &[String],
+        of: fn(&mut T) -> &mut Drawn,
+        theme: &Palette,
+        font: String,
+        cx: &mut Context<T>,
+    ) {
+        let dark = theme.bg.l < 0.5;
         let colors = diagram::Colors {
-            font: cx.global::<Config>().font.clone(),
-            ..diagram::Colors::of(&gpui_design_system::theme::target_palette(cx))
+            font,
+            ..diagram::Colors::of(theme)
         };
         let shown: Vec<Option<Picture>> = before
             .iter()

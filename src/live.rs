@@ -18,7 +18,7 @@ use crate::highlight;
 use crate::nesting::{self, Tree};
 use crate::whole::Key;
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
-use gpui_design_system::palette;
+use gpui_design_system::{Palette, palette};
 
 actions!(
     live,
@@ -180,8 +180,15 @@ pub struct LiveBlock {
     whole: bool,
     /// What its links are checked against: a broken one is drawn as reading draws it.
     links: Rc<Links>,
+    /// The colours and the code font it is drawn in, when they are not the window's: a slide's.
+    dress: Option<(Palette, SharedString)>,
+    /// What Enter does to the text and its selection, when it is more than a line break.
+    enter: Option<Enter>,
     _blur: Subscription,
 }
+
+/// The text and the selection after Enter.
+pub type Enter = fn(&str, &Range<usize>) -> (String, Range<usize>);
 
 impl LiveBlock {
     pub fn new(
@@ -221,8 +228,43 @@ impl LiveBlock {
             in_note: false,
             whole: false,
             links,
+            dress: None,
+            enter: None,
             _blur: blur,
         }
+    }
+
+    /// Drawn in the colours of `palette`, its code in `code_font`: a slide's, not the window's.
+    pub fn dressed(mut self, palette: Palette, code_font: SharedString) -> Self {
+        self.dress = Some((palette, code_font));
+        self
+    }
+
+    /// Enter goes on as `enter` says: a new paragraph, the next item of a list.
+    pub fn entering(mut self, enter: Enter) -> Self {
+        self.enter = Some(enter);
+        self
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.selected.clone()
+    }
+
+    /// The text and its selection changed at once, by a button: undone alone.
+    pub fn rewrite(&mut self, text: String, selected: Range<usize>, cx: &mut Context<Self>) {
+        if text != self.text {
+            self.undo.push((self.text.clone(), self.selected.clone()));
+            self.redo.clear();
+        }
+        self.last_edit = None;
+        self.text = text;
+        self.selected =
+            floor_char(&self.text, selected.start)..floor_char(&self.text, selected.end);
+        self.reversed = false;
+        self.marked = None;
+        self.goal = None;
+        cx.emit(LiveEvent::Change);
+        cx.notify();
     }
 
     /// Fades the marks out, the way they came: the block is read again once they are gone.
@@ -613,6 +655,10 @@ impl LiveBlock {
         if self.single_line {
             return cx.emit(LiveEvent::Break(self.caret()));
         }
+        if let Some(enter) = self.enter {
+            let (text, selected) = enter(&self.text, &self.selected);
+            return self.rewrite(text, selected, cx);
+        }
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
@@ -971,7 +1017,10 @@ fn selection(layout: &TextLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
 
 impl Render for LiveBlock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(cx);
+        let (p, code_font) = match &self.dress {
+            Some((palette, code_font)) => (*palette, code_font.clone()),
+            None => (palette(cx), cx.global::<Config>().code_font.clone().into()),
+        };
         let link = crate::kit::link(&p);
         let now = cx.background_executor().now();
         if self.shown.is_running(now) {
@@ -980,8 +1029,10 @@ impl Render for LiveBlock {
         let shown = self.shown.value(now);
         let closing = self.shown.target() == 0.;
         let base = window.text_style();
-        let code_font: SharedString = cx.global::<Config>().code_font.clone().into();
-        let dark = crate::render::is_dark(cx);
+        let dark = match self.dress {
+            Some(_) => p.bg.l < 0.5,
+            None => crate::render::is_dark(cx),
+        };
         if self
             .looks
             .as_ref()
