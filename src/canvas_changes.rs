@@ -7,7 +7,8 @@
 //! change; a card that arrives while the canvas is shown rises into place.
 //!
 //! What Rature writes itself is marked read at once ([`mark_written`]), and the reader holds a
-//! comparison made while the board writes until it is: what stays marked is what others wrote.
+//! comparison made while the board writes until it is: what stays marked is what others wrote. The
+//! tree holds its check likewise ([`being_written`]).
 //!
 //! Whatever the change marks, a card that a write from outside the window added or changed
 //! ([`outside`]) is fresh: lit for [`FRESH`], fading out, and a stop of `]c` when no change is
@@ -17,8 +18,8 @@
 //! the place it left dashed, and its ghost in red when deleted.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui_design_system::Palette;
@@ -849,6 +850,36 @@ impl OnBoard {
         self.at = Some(at);
         Some(stops[at])
     }
+}
+
+/// A write of Rature's own to a canvas, from before it touches the disk until it is marked read.
+pub struct OwnWrite(PathBuf);
+
+/// Rature writes the canvas at `path`, in whichever window, until what this gives is dropped.
+#[must_use]
+pub fn own_write(path: &Path) -> OwnWrite {
+    own_writes().push(path.to_path_buf());
+    OwnWrite(path.to_path_buf())
+}
+
+impl Drop for OwnWrite {
+    fn drop(&mut self) {
+        let mut writes = own_writes();
+        if let Some(at) = writes.iter().position(|path| *path == self.0) {
+            writes.swap_remove(at);
+        }
+    }
+}
+
+/// Whether Rature writes the canvas at `path` now: what the disk holds may not be marked read yet.
+pub fn being_written(path: &Path) -> bool {
+    own_writes().iter().any(|written| written == path)
+}
+
+/// The canvases being written, once for each write.
+fn own_writes() -> MutexGuard<'static, Vec<PathBuf>> {
+    static WRITES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Rature's own operations, just written to the canvas at `path`: replayed on the canvas as it
