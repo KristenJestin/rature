@@ -665,7 +665,7 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   apart. The images decoded to be drawn take more: up to four bytes a pixel. What is wrong is
   said by what the file holds, not by its name: it is empty, it is not an image, it is a broken
   SVG, or it is a PNG, a JPEG, a GIF or a WebP whose end is missing; a group says it at its foot.
-  A JPEG without its end marker is not drawn, even if only that is missing. An SVG
+  A JPEG is said so only when it ends before its pixels: cut among them, it is drawn. An SVG
   that names an image file (`<image href="photo.png">`) is not drawn either, only its own images,
   in `data:` addresses, are; nor is a compressed SVG (`.svgz`), or one that holds a compressed
   SVG; nor one whose elements nest more than 100 deep, or that holds images three deep. In a page, QOI, OpenEXR, HDR, DDS and Farbfeld images are not drawn.

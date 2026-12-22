@@ -55,8 +55,9 @@ fn after<'a>(text: &'a [u8], end: &[u8]) -> Option<&'a [u8]> {
 
 /// The kind of image `bytes` are, when they end before it does: a png, a jpeg, a gif or a webp
 /// whose file was cut short. None for a whole one, and for anything else. What comes after a
-/// png's pixels may be missing: they are all there to be drawn. A jpeg's end is its only sign
-/// that they are, so one without it is cut short.
+/// png's pixels may be missing: they are all there to be drawn. A jpeg is cut short only before
+/// its pixels: cameras write some without an end marker, which are drawn whole, and nothing but
+/// decoding them tells those from one cut among its pixels.
 pub fn cut_short(bytes: &[u8]) -> Option<&'static str> {
     let (kind, whole) = match image::guess_format(bytes) {
         Ok(ImageFormat::Png) => ("PNG", png_is_whole(bytes)),
@@ -89,8 +90,8 @@ fn png_is_whole(bytes: &[u8]) -> bool {
     false
 }
 
-/// Whether the jpeg's end marker comes after the start of its pixels. The segments before them
-/// are skipped by their lengths: a thumbnail in one has an end of its own.
+/// Whether the jpeg's pixels are at least begun. The segments before them are skipped by their
+/// lengths: a thumbnail in one has pixels of its own.
 fn jpeg_is_whole(bytes: &[u8]) -> bool {
     let mut at = 2;
     loop {
@@ -105,8 +106,13 @@ fn jpeg_is_whole(bytes: &[u8]) -> bool {
         let marker = rest[marked + filled];
         at += marked + filled + 1;
         match marker {
-            // The pixels, in which 0xFF is always followed by a zero or a restart marker.
-            0xDA => return after(&bytes[at..], &[0xFF, 0xD9]).is_some(),
+            // The pixels, after a header of their own.
+            0xDA => {
+                let Some(length) = bytes_at::<2>(bytes, at) else {
+                    return false;
+                };
+                return at + usize::from(u16::from_be_bytes(length)) < bytes.len();
+            }
             // An end with no pixels: the decoder says what is wrong.
             0xD9 => return true,
             // Markers with no length.
@@ -125,7 +131,7 @@ fn webp_is_whole(bytes: &[u8]) -> bool {
         .is_some_and(|size| bytes.len() + 1 >= 8 + u32::from_le_bytes(size) as usize)
 }
 
-/// Images for the tests, and the same cut in the middle.
+/// Images for the tests, and the same cut short.
 #[cfg(test)]
 pub mod samples {
     use std::io::Cursor;
@@ -157,12 +163,24 @@ pub mod samples {
         ]
     }
 
-    /// The images of [`whole`], their second half missing.
+    /// The images of [`whole`], their second half missing; the jpeg cut in its tables, before its
+    /// pixels.
     pub fn cut() -> [(&'static str, &'static str, Vec<u8>); 4] {
         whole().map(|(kind, extension, mut bytes)| {
-            bytes.truncate(bytes.len() / 2);
+            bytes.truncate(match kind {
+                "JPEG" => 200,
+                _ => bytes.len() / 2,
+            });
             (kind, extension, bytes)
         })
+    }
+
+    /// A jpeg that lacks only its end marker.
+    pub fn endless_jpeg() -> Vec<u8> {
+        let [_, (_, _, mut bytes), ..] = whole();
+        assert!(bytes.ends_with(&[0xFF, 0xD9]));
+        bytes.truncate(bytes.len() - 2);
+        bytes
     }
 }
 
@@ -179,6 +197,12 @@ mod tests {
                 // The name of the chunk after the pixels, but neither its data nor its checksum.
                 "PNG" => all - 4,
                 "WebP" => all - 1,
+                // The first byte of the pixels, after the marker and their header.
+                "JPEG" => {
+                    let mut pairs = bytes.windows(2);
+                    let scan = pairs.position(|pair| pair == [0xFF, 0xDA]).unwrap();
+                    scan + 2 + usize::from(bytes[scan + 3]) + 1
+                }
                 _ => all,
             };
             // Shorter than 12 bytes, a webp is not known as one.
@@ -196,12 +220,17 @@ mod tests {
     }
 
     #[test]
-    fn a_jpegs_thumbnail_does_not_end_it() {
+    fn a_jpeg_that_lacks_only_its_end_marker_is_not_cut_short() {
+        assert_eq!(cut_short(&samples::endless_jpeg()), None);
+    }
+
+    #[test]
+    fn a_jpegs_thumbnail_does_not_stand_for_its_pixels() {
         let [_, (_, _, mut bytes), ..] = samples::whole();
-        // An APP1 segment of 6 bytes, its length counted, holding an end marker.
-        bytes.splice(2..2, [0xFF, 0xE1, 0, 6, 0xFF, 0xD8, 0xFF, 0xD9]);
+        // An APP1 segment of 8 bytes, its length counted, holding pixels of its own.
+        bytes.splice(2..2, [0xFF, 0xE1, 0, 8, 0xFF, 0xDA, 0, 2, 1, 1]);
         assert_eq!(cut_short(&bytes), None);
-        bytes.truncate(bytes.len() - 2);
+        bytes.truncate(200);
         assert_eq!(cut_short(&bytes), Some("JPEG"));
     }
 

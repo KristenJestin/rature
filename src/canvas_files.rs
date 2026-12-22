@@ -866,6 +866,17 @@ mod tests {
     }
 
     #[test]
+    fn a_cards_jpeg_that_lacks_only_its_end_marker_is_drawn() {
+        let root = folder("endless");
+        let path = root.join("a.jpg");
+        std::fs::write(&path, image_kind::samples::endless_jpeg()).unwrap();
+        let (size, _) = drawn(&path);
+        assert_eq!((size.width, size.height), (32., 32.));
+        assert_eq!(picture(&path).unwrap(), size);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_cards_animated_gif_is_bounded_as_a_pages_is() {
         use crate::animation::{MOST_FRAMES, samples};
         let root = folder("animated");

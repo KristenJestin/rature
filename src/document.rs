@@ -2335,6 +2335,19 @@ mod tests {
     }
 
     #[test]
+    fn a_jpeg_in_a_note_that_lacks_only_its_end_marker_is_drawn() {
+        let folder = images_folder("page-endless");
+        let bytes = crate::image_kind::samples::endless_jpeg();
+        std::fs::write(folder.join("endless.jpg"), bytes).unwrap();
+        let doc = parse("![A](endless.jpg)\n", INK, Some(&folder));
+        assert!(matches!(
+            draws(&doc.blocks[0]).as_slice(),
+            [Some(Draw::Image(image))] if image.format == ImageFormat::Jpeg
+        ));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn an_animated_image_in_a_page_plays_and_one_past_the_bound_is_refused_with_why() {
         use crate::animation::{MOST_FRAMES, samples::*};
         let folder = images_folder("page-animated");
