@@ -385,10 +385,22 @@ The workflows cannot set these; the maintainer does, once, in the repository's s
 ## The archive
 
 `tools/package.sh <version> <binary> <out folder>` makes `rature-<version>-x86_64-linux.tar.gz`:
-one folder `rature-<version>/` with `rature`, `LICENSE`, `LICENSE-fonts.txt` and `share/` (the
-desktop entry and the icons of `packaging/linux`, the launcher's and the symbolic one), the same
-bytes from the same files. Its `.sha256` beside it is read by `sha256sum --check`. Linux x86_64
-only. `tests/packaging.rs` checks the archive's list of files.
+one folder `rature-<version>/` with `rature`, `LICENSE`, `LICENSE-fonts.txt`,
+`LICENSE-third-party.txt` and `share/` (the desktop entry and the icons of `packaging/linux`, the
+launcher's and the symbolic one), the same bytes from the same files. Its `.sha256` beside it is
+read by `sha256sum --check`. Linux x86_64 only. `tests/packaging.rs` checks the archive's list of
+files.
+
+**`LICENSE-third-party.txt`** is the notice the MPL-2.0 asks for: the crates under it built into
+the binary, Servo first of all, each with its version and the address of its source, what Rature
+adds of its own, and the licence's text (`packaging/MPL-2.0.txt`). `tools/notice.sh` writes it from
+`Cargo.lock` and the licence each crate's manifest names, through `cargo tree`, so an update of
+Servo needs nothing here. It fails on a crate that names no licence, and on one under the MPL whose
+source it cannot say. A crate that offers the MPL as one choice of several is not in it.
+
+**`tools/check-package.sh <archive>`**, run by `build` on the archive to publish, fails when the
+notice is missing, does not name the Servo of `Cargo.lock` or lacks the licence, and when the
+binary needs a library to start (`readelf -d`) that the README's requirements do not name.
 
 ## Installing
 
