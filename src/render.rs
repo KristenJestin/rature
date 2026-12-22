@@ -379,7 +379,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         }
         Block::Picture(picture) => centered(picture_element(ctx, picture)),
         Block::Diagram(source) => match ctx.drawn.diagrams.get(source) {
-            Some(Slot::Failed(error)) => broken(ctx, source, error).into_any_element(),
+            Some(Slot::Failed(error)) => broken(ctx, "", source, error).into_any_element(),
             Some(slot) if slot.shown().is_some() => {
                 centered(picture_element(ctx, slot.shown().expect("checked")))
             }
@@ -392,7 +392,7 @@ pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .child("Drawing the diagram…")
                 .into_any_element(),
         },
-        Block::Broken { source, error } => broken(ctx, source, error).into_any_element(),
+        Block::Broken { source, error } => broken(ctx, "", source, error).into_any_element(),
         Block::List {
             ordered,
             start,
@@ -1184,7 +1184,8 @@ fn centered(element: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn broken<H: Host>(ctx: &Ctx<H>, source: &str, error: &str) -> Div {
+/// A `source` in `lang` shown as it is written, under `error`, which says why.
+pub fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -1195,7 +1196,7 @@ fn broken<H: Host>(ctx: &Ctx<H>, source: &str, error: &str) -> Div {
                 .text_size(ctx.size(0.8))
                 .child(error.to_string()),
         )
-        .child(code(ctx, "", source))
+        .child(code(ctx, lang, source))
 }
 
 fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> impl IntoElement {

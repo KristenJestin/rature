@@ -949,7 +949,7 @@ impl Reader {
         // Diagrams and code's colours, drawn in the background.
         let wanted = match &content {
             Content::Markdown(doc) => Wanted::of(&doc.blocks),
-            Content::Code { lang, text } => Wanted {
+            Content::Code { lang, text, .. } => Wanted {
                 code: vec![(lang.clone(), text.clone())],
                 ..Wanted::default()
             },
@@ -2426,7 +2426,7 @@ impl Reader {
     /// The code editor of the file shown, made the first time it is drawn and given the file's
     /// text again when something else changes it on disk.
     fn sync_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Content::Code { lang, text } = &self.content else {
+        let Content::Code { lang, text, .. } = &self.content else {
             self.code = None;
             return;
         };
@@ -3119,7 +3119,10 @@ impl Reader {
                     wrap(item.into_any_element())
                 }
             }
-            Content::Code { lang, text } => wrap(render::code(ctx, lang, text).into_any_element()),
+            Content::Code { lang, text, why } => wrap(match why {
+                Some(why) => render::broken(ctx, lang, text, why).into_any_element(),
+                None => render::code(ctx, lang, text).into_any_element(),
+            }),
             // Shown as rows, by `rows_view`, on the board, or in the raw view's editor.
             Content::Data(_) | Content::Table(_) | Content::Canvas(_) | Content::Raw { .. } => {
                 div().into_any_element()
@@ -3509,6 +3512,10 @@ impl Render for Reader {
         self.sync_code(window, cx);
         self.sync_raw(window, cx);
         let code = self.code.as_ref().map(|code| code.field.clone());
+        let why = match &self.content {
+            Content::Code { why, .. } => why.clone(),
+            _ => None,
+        };
         // Under the bar and the room above the editor: what a page of the keys scrolls.
         let raw = self.raw.as_mut().map(|raw| {
             raw.height = (window.viewport_size().height - px(44.) - space::XL).max(px(LINE));
@@ -3633,17 +3640,37 @@ impl Render for Reader {
                     ))
                     .map(|d| match (code, raw) {
                         // The editor scrolls itself.
-                        (Some(field), _) => d.pt(space::XL).px_8().child(
-                            div()
-                                .key_context("Editing")
-                                .on_action(cx.listener(Self::stop_editing))
-                                .on_action(cx.listener(Self::save))
-                                .size_full()
-                                .font_family(config.code_font.clone())
-                                .text_size(px(config.font_size * 0.9 * self.zoom))
-                                .line_height(render::line_height(1.5, config.font_size, self.zoom))
-                                .child(Editor::new(&field)),
-                        ),
+                        (Some(field), _) => d
+                            .flex()
+                            .flex_col()
+                            .pt(space::XL)
+                            .px_8()
+                            // Why it is not drawn as its kind is, said above its text.
+                            .children(why.map(|why| {
+                                div()
+                                    .flex_none()
+                                    .pb_2()
+                                    .text_color(t.fail)
+                                    .text_size(px(config.font_size * 0.8 * self.zoom))
+                                    .child(why)
+                            }))
+                            .child(
+                                div()
+                                    .key_context("Editing")
+                                    .on_action(cx.listener(Self::stop_editing))
+                                    .on_action(cx.listener(Self::save))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .font_family(config.code_font.clone())
+                                    .text_size(px(config.font_size * 0.9 * self.zoom))
+                                    .line_height(render::line_height(
+                                        1.5,
+                                        config.font_size,
+                                        self.zoom,
+                                    ))
+                                    .child(Editor::new(&field)),
+                            ),
                         // Read only, the page's keys still heard while its text is selected.
                         (None, Some(field)) => d.pt(space::XL).px_8().child(
                             div()

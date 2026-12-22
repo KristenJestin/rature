@@ -13,8 +13,8 @@ use std::ffi::OsStr;
 use std::io::{self, Cursor, ErrorKind};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{Image, ImageFormat, RenderImage};
 use image::ImageDecoder as _;
@@ -282,21 +282,21 @@ const MOST_INSIDE: usize = 2;
 /// one (`<image href="other.png">`, not a `data:` one: GPUI's parser, which draws it, would read
 /// that file, whatever it is, `/dev/zero`), and when it is compressed (svgz), or holds a
 /// compressed one in a `data:` image: usvg would inflate it without bound. Refused too when its
-/// elements nest too deep for a worker's stack ([`nesting::svg_too_deep`]), or its `data:` SVGs.
+/// elements nest too deep for a worker's stack or draw one another too many times
+/// ([`nesting::svg_refused`]), or those of its `data:` SVGs.
 pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     if bytes.starts_with(GZIP) {
         return Err(invalid("it is compressed, which is not read".into()));
     }
-    let too_deep = |bytes: &[u8]| std::str::from_utf8(bytes).is_ok_and(nesting::svg_too_deep);
-    let refused = || {
-        let most = nesting::MOST_SVG;
-        invalid(format!("its elements nest more than {most} deep"))
+    let past = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).ok()?;
+        nesting::svg_refused(text)
     };
-    if too_deep(bytes) {
-        return Err(refused());
+    if let Some(why) = past(bytes) {
+        return Err(invalid(why));
     }
-    // Whether a `data:` SVG is too deep, and how many the one being parsed is inside of.
-    let deep = Arc::new(AtomicBool::new(false));
+    // Why a `data:` SVG is refused, and how many the one being parsed is inside of.
+    let refused = Arc::new(OnceLock::new());
     let inside = AtomicUsize::new(0);
     let named = Arc::new(AtomicBool::new(false));
     let compressed = Arc::new(AtomicBool::new(false));
@@ -311,15 +311,21 @@ pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     // An SVG inside it is parsed with these same options, its own inside it too.
     options.image_href_resolver.resolve_data = Box::new({
         let compressed = compressed.clone();
-        let deep = deep.clone();
+        let refused = refused.clone();
         let resolve = usvg::ImageHrefResolver::default_data_resolver();
         move |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options| {
             if data.starts_with(GZIP) {
                 compressed.store(true, Ordering::Relaxed);
                 return None;
             }
-            if inside.load(Ordering::Relaxed) >= MOST_INSIDE || too_deep(&data) {
-                deep.store(true, Ordering::Relaxed);
+            let why = if inside.load(Ordering::Relaxed) >= MOST_INSIDE {
+                Some(nesting::svg_too_deep())
+            } else {
+                past(&data)
+            };
+            if let Some(why) = why {
+                // The first one says why.
+                let _ = refused.set(why);
                 return None;
             }
             inside.fetch_add(1, Ordering::Relaxed);
@@ -330,8 +336,8 @@ pub fn svg_size(bytes: &[u8]) -> io::Result<(f32, f32)> {
     });
     let tree = usvg::Tree::from_data(bytes, &options)
         .map_err(|error| invalid(format!("it is a broken SVG ({error})")))?;
-    if deep.load(Ordering::Relaxed) {
-        return Err(refused());
+    if let Some(why) = refused.get() {
+        return Err(invalid(why.clone()));
     }
     if compressed.load(Ordering::Relaxed) {
         return Err(invalid(
@@ -464,6 +470,103 @@ mod tests {
         for deep in [groups(past), groups(1000), groups(100_000), uses(500)] {
             let error = svg_size(deep.as_bytes()).unwrap_err().to_string();
             assert!(error.contains("nest more than 100 deep"), "{error}");
+        }
+    }
+
+    /// An SVG with a style sheet, `sheet`.
+    fn styled(sheet: &str, inside: &str) -> String {
+        let head = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">"#;
+        format!("{head}<style>{sheet}</style>{inside}</svg>")
+    }
+
+    /// `levels` masks, each holding `rects` rectangles masked by the one before it, by a class.
+    fn masks(levels: usize, rects: usize) -> String {
+        let rect = |class: usize| format!("<rect class=\"m{class}\" width=\"9\" height=\"9\"/>");
+        let sheet: String = (1..=levels)
+            .map(|n| format!(".m{n} {{ mask: url(#m{n}) }}"))
+            .collect();
+        let each: String = (1..=levels)
+            .map(|n| format!("<mask id=\"m{n}\">{}</mask>", rect(n - 1).repeat(rects)))
+            .collect();
+        styled(&sheet, &(each + &rect(levels)))
+    }
+
+    #[test]
+    fn an_svg_whose_style_sheet_names_too_deep_is_refused() {
+        // The image and the rectangle, then a mask and its rectangle each time.
+        assert_eq!(svg_size(masks(45, 1).as_bytes()).unwrap(), (20., 10.));
+        let rect = r#"<rect width="9" height="9"/>"#;
+        let pattern = |id: &str, inside: &str| {
+            format!(r#"<pattern id="{id}" width="2" height="2">{inside}</pattern>"#)
+        };
+        // A pattern whose rectangle takes from the image the fill that is the pattern.
+        let inherited = styled("svg { fill: url(#p) }", &(pattern("p", rect) + rect));
+        let classed = |class: &str| format!(r#"<rect class="{class}" width="9" height="9"/>"#);
+        let in_turn: String = [("a", "b"), ("b", "c"), ("c", "a")]
+            .map(|(id, next)| pattern(id, &classed(next)))
+            .concat();
+        let in_turn = styled(
+            ".a { fill: url(#a) } .b { fill: url('#b') } .c { fill: url( \"#c\" ) }",
+            &(in_turn + &classed("a")),
+        );
+        for deep in [masks(49, 1), masks(500, 1), inherited, in_turn] {
+            let error = svg_size(deep.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("nest more than 100 deep"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_svg_whose_style_sheet_names_too_many_times_is_refused() {
+        assert_eq!(svg_size(masks(3, 9).as_bytes()).unwrap(), (20., 10.));
+        // A marker of ten elements at each point of a line.
+        let marked = |points: usize| {
+            let marker = r#"<rect width="1" height="1"/>"#.repeat(10);
+            let line = "1,2 3,4 ".repeat(points / 2);
+            styled(
+                "polyline { marker-mid: url(#m) }",
+                &format!(r#"<marker id="m">{marker}</marker><polyline points="{line}"/>"#),
+            )
+        };
+        assert_eq!(svg_size(marked(100).as_bytes()).unwrap(), (20., 10.));
+        let start = std::time::Instant::now();
+        for repeated in [masks(9, 9), masks(40, 9), marked(100_000)] {
+            let error = svg_size(repeated.as_bytes()).unwrap_err().to_string();
+            assert!(
+                error.contains("draw one another more than 500000 times"),
+                "{error}"
+            );
+        }
+        assert!(start.elapsed().as_secs() < 30);
+    }
+
+    #[test]
+    fn ordinary_svgs_with_styles_are_read() {
+        let rect = r#"<rect width="9" height="9"/>"#;
+        let line = r#"<path d="M0 0L5 5L9 0"/>"#;
+        let shapes = |name: &str, tag: &str, inside: &str| {
+            format!(r#"<{tag} id="{name}" width="4" height="4">{inside}</{tag}>"#)
+        };
+        for (sheet, inside) in [
+            (
+                ".sky { fill: url(#sky); stroke: #123 }",
+                r##"<linearGradient id="sky"><stop stop-color="#fff"/><stop offset="1"/></linearGradient><rect class="sky" width="9" height="9"/>"##.to_string(),
+            ),
+            // Each rule reaches the shape inside what it names too, which usvg leaves out.
+            (
+                "path { marker-end: url(#arrow) }",
+                shapes("arrow", "marker", line) + &line.repeat(200),
+            ),
+            (
+                "rect { clip-path: url(#cut) }",
+                shapes("cut", "clipPath", rect) + &rect.repeat(200),
+            ),
+            (
+                "rect { fill: url(#hatch) } path { fill: none }",
+                shapes("hatch", "pattern", &(line.to_string() + rect)) + &rect.repeat(200),
+            ),
+        ] {
+            let svg = styled(sheet, &inside);
+            assert_eq!(svg_size(svg.as_bytes()).unwrap(), (20., 10.), "{sheet}");
         }
     }
 
