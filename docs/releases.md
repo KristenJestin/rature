@@ -190,7 +190,9 @@ build, and the newer run publishes the tip.
   it, nor on a run started by hand or by a workflow: what they build was judged on its push. On a
   pull request from a `forward/*` branch and on a push to `next/*`, the commits `dev` holds are
   left out: they were judged on their own pull requests, and their squash's ` (#n)` may pass the
-  limit.
+  limit. On the pull request that brings this repository's own `next/X.Y` into `dev`, the title
+  alone is checked: its commits were judged on their way into `next/X.Y`, and its squash alone
+  enters `dev`. A fork's branch of that name has its commits checked as any other.
 - **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
   -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
   runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy

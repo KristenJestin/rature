@@ -43,13 +43,21 @@ jobs:
       # started by hand or by a workflow, which has no `before`: what it builds was judged on its
       # push. A forward pull request (`forward/*`) and the push of its merge into next/X.Y bring
       # dev's commits, judged already on their own pull requests and squashed with ` (#n)` added:
-      # only the commits dev lacks are checked there.
+      # only the commits dev lacks are checked there. The pull request that brings this repository's
+      # own next/X.Y into dev has its title alone checked, below: its commits were judged on the way
+      # into next/X.Y, and its squash alone enters dev. A fork's branch of that name gets no such
+      # pass.
       - name: Check the Angular commit convention
         if: github.base_ref != 'main' && github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
+          if [[ $GITHUB_EVENT_NAME == pull_request && ${GITHUB_BASE_REF:-} == dev && $HEAD_REPO == "$GITHUB_REPOSITORY" && ${GITHUB_HEAD_REF:-} =~ ^next/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::notice::The commits of $GITHUB_HEAD_REF were judged on their way into it: the title alone is checked."
+            exit 0
+          fi
           judged=()
           if [[ ${GITHUB_HEAD_REF:-} == forward/* || ( $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME == next/* ) ]]; then
             judged=(--not origin/dev)
