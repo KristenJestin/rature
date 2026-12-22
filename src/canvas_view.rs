@@ -2331,6 +2331,13 @@ impl CanvasView {
     /// legible size, soft lines stand for its words. `broken`: a file card whose file is not
     /// there.
     fn body_of(&self, ctx: &Ctx<Self>, card: &Card, whole: bool, broken: bool) -> Div {
+        ctx.across(body_room(card.area), || {
+            self.body_inside(ctx, card, whole, broken)
+        })
+    }
+
+    /// [`CanvasView::body_of`], in the room of the card's body.
+    fn body_inside(&self, ctx: &Ctx<Self>, card: &Card, whole: bool, broken: bool) -> Div {
         let (body, p) = (div(), ctx.theme);
         let ink = if broken { p.fail } else { p.text };
         let legible = whole || canvas_text::legible(ctx.config.font_size, ctx.zoom);
@@ -2351,11 +2358,15 @@ impl CanvasView {
                         .text_size(ctx.size(0.85))
                         .text_color(p.mute)
                         .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
-                        .child(words(link_host(&card.title))),
+                        .child(ctx.inside(ctx.em(0.9) + 8., || ctx.words(link_host(&card.title)))),
                 )
-                .child(div().text_color(ctx.link).child(words(card.title.clone()))),
+                .child(
+                    div()
+                        .text_color(ctx.link)
+                        .child(ctx.words(card.title.clone())),
+                ),
             CardKind::Group | CardKind::Other => {
-                body.text_color(p.mute).child(words(card.title.clone()))
+                body.text_color(p.mute).child(ctx.words(card.title.clone()))
             }
         }
     }
@@ -2390,7 +2401,7 @@ impl CanvasView {
         let said = |text: String| {
             div()
                 .text_color(p.mute)
-                .child(words(text))
+                .child(ctx.words(text))
                 .into_any_element()
         };
         match (preview, section) {
@@ -2448,7 +2459,7 @@ impl CanvasView {
                     .size(ctx.size(0.9))
                     .text_color(ink),
             )
-            .child(words(name))
+            .child(ctx.inside(ctx.em(0.9) + 8., || ctx.words(name)))
             .into_any_element()
     }
 
@@ -2595,14 +2606,14 @@ impl CanvasView {
             let said = line_of_words()
                 .bottom_0()
                 .text_color(p.fail)
-                .child(words(format!("Background image. {why}")));
+                .child(words(format!("Background image. {why}")).across(Some(card.area.width)));
             render::scaled(ctx.zoom, said)
         });
         let title = row.filter(|_| legible).map(|top| {
             let title = line_of_words()
                 .top(px(top * camera.zoom))
                 .text_color(self.group_color(card, p).unwrap_or(p.mute))
-                .child(words(card.title.clone()));
+                .child(words(card.title.clone()).across(Some(card.area.width)));
             render::scaled(ctx.zoom, title)
         });
         placed(div().id(("card", card.index)), area)
@@ -4528,14 +4539,16 @@ impl CanvasView {
     /// A text card's body: its Markdown read, or the field it is typed in.
     fn card_text(&self, ctx: &Ctx<Self>, card: &Card, doc: &Arc<Document>, body: Div) -> Div {
         match &self.edits.typing {
-            Some(typing) if typing.what == Typed::Text && typing.id == card.id => body
-                .key_context("CanvasCard")
-                .on_action(
-                    ctx.cx
-                        .listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)),
-                )
-                .on_action(ctx.cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
-                .child(typing.field.clone()),
+            Some(typing) if typing.what == Typed::Text && typing.id == card.id => {
+                typing.field.read(ctx.cx).across(body_room(card.area));
+                body.key_context("CanvasCard")
+                    .on_action(
+                        ctx.cx
+                            .listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)),
+                    )
+                    .on_action(ctx.cx.listener(|this, _: &WriteCard, _, cx| this.save(cx)))
+                    .child(typing.field.clone())
+            }
             // With the marks of what changed in its text since it was read, if it did.
             _ => body.children(
                 self.changes
@@ -4715,7 +4728,10 @@ impl CanvasView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(words(card.caption.clone().unwrap_or_default()))
+                            .child(
+                                words(card.caption.clone().unwrap_or_default())
+                                    .across(Some(card.area.width)),
+                            )
                             .child(
                                 canvas(
                                     move |bounds, _, _| drawn.borrow_mut().push((id, spot(bounds))),
@@ -5297,6 +5313,15 @@ fn corner(card: &Card, zoom: f32) -> f32 {
     }
 }
 
+/// The space either side of a card's text, at zoom 1.
+const BODY_PAD: f32 = 20.;
+
+/// How wide the text of a card at `area` may be, in the canvas's pixels: its lines break for it
+/// ([`Ctx::across`]), not for what GPUI rounds it to on screen.
+pub(crate) fn body_room(area: Area) -> Option<f32> {
+    Some((area.width - 2. * BODY_PAD).max(1.))
+}
+
 /// A card's body: its text laid out in `area`, the card's in the canvas's pixels, at the
 /// board's zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
 /// the board's text size times the zoom, never a size of its own on screen. Every card's text
@@ -5310,7 +5335,7 @@ pub(crate) fn card_body<H: Host>(ctx: &Ctx<H>, area: Area, inner: Div) -> render
         inner
             .w(px(laid.width))
             .h(px(laid.height))
-            .px_5()
+            .px(ctx.px(BODY_PAD))
             .py_4()
             .flex()
             .flex_col()
@@ -5333,7 +5358,7 @@ pub(crate) fn summary<H: Host>(
     if !canvas_text::legible(ctx.config.font_size, ctx.zoom) {
         return soft(ctx, area, text, level, ink);
     }
-    let line = div().child(words(text.to_string()));
+    let line = div().child(words(text.to_string()).across(body_room(area)));
     match level {
         Some(level) => render::heading(ctx, level, line).into_any_element(),
         None => line.into_any_element(),
@@ -5946,6 +5971,8 @@ impl CanvasView {
                 let mut place = placed_label(edge, &text, font_size, window);
                 // Its field breaks its lines itself, never under a card.
                 (place.filled, place.raised) = (false, true);
+                let room = place.room - 2. * canvas_text::LABEL_PAD_X;
+                typing.field.read(cx).across(Some(room));
                 let field = div()
                     .key_context("CanvasCard")
                     .on_action(cx.listener(|this, _: &StopTyping, _, cx| this.stop_typing(cx)))

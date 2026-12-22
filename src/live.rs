@@ -3,6 +3,7 @@
 //! bold, the code in the code font. The text is laid out by a `ZoomText`, as it is where it is
 //! read, on a page as on a canvas at any zoom; this module adds the caret, the selection, the keys and the input of text.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -157,6 +158,8 @@ pub struct LiveBlock {
     goal: Option<Point<Pixels>>,
     focus: FocusHandle,
     layout: Option<ZoomLayout>,
+    /// How wide its text may be on the canvas it is typed on ([`ZoomText::across`]).
+    room: Cell<Option<f32>>,
     /// The marks left out of the layout: those away from the caret, so the block reads as it
     /// does when it is not edited.
     hidden: Vec<Range<usize>>,
@@ -209,6 +212,7 @@ impl LiveBlock {
             goal: None,
             focus,
             layout: None,
+            room: Cell::new(None),
             hidden: Vec::new(),
             looks: None,
             pending: Some(caret),
@@ -236,6 +240,11 @@ impl LiveBlock {
             cx.reduce_motion(),
         );
         cx.notify();
+    }
+
+    /// Breaks its lines, on a canvas, for `room` of the canvas's pixels, as the text it stands for.
+    pub fn across(&self, room: Option<f32>) {
+        self.room.set(room);
     }
 
     pub fn single_line(mut self) -> Self {
@@ -1064,7 +1073,9 @@ impl Render for LiveBlock {
                     )
                     .width
             });
-        let text = ZoomText::new(shown_text).with_runs(runs);
+        let text = ZoomText::new(shown_text)
+            .across(self.room.get())
+            .with_runs(runs);
         let layout = text.layout().clone();
         self.layout = Some(layout.clone());
         let entity = cx.entity();
