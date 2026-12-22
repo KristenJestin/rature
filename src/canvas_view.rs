@@ -13098,7 +13098,12 @@ mod zoom_tests {
                     let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
                     for bounds in mono.chain(subpixel) {
                         let foot = bounds.origin.y.0 + bounds.size.height.0;
-                        let (c, _) = letter(bounds.size);
+                        let (c, face) = letter(bounds.size);
+                        // An icon is a sprite too, whose size reads as a letter of a face that
+                        // none of the kinds is written in.
+                        if face > BOLD && (c, face) != ('c', CODE) {
+                            continue;
+                        }
                         letters
                             .entry(c)
                             .or_default()
@@ -13107,6 +13112,8 @@ mod zoom_tests {
                 }
                 for places in letters.values_mut() {
                     places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
+                    // A group's title being typed is painted over the title: the same letters.
+                    places.dedup();
                 }
                 Written {
                     camera: view.camera().expect("no camera"),
@@ -13204,12 +13211,15 @@ mod zoom_tests {
     #[test]
     fn a_text_being_typed_follows_its_card_through_a_slow_zoom() {
         let kinds = Kinds::new("typed");
+        let mut far = Vec::new();
         for c in TYPED {
             let mut board = kinds.open(false, (1600., 1000.));
             type_in(&mut board, c);
             let seen: Vec<_> = slowly(1.).map(|zoom| board.seen_at(zoom)).collect();
-            stays_on_its_card(&seen, &[c], Detail::Full);
+            let apart = seen.iter().map(|w| w.apart(&seen[0], c));
+            far.push((c, apart.fold(0., f32::max)));
         }
+        assert!(far.iter().all(|(_, far)| *far <= APART), "{far:?}");
     }
 
     #[test]
