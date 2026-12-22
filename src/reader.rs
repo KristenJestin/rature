@@ -4402,10 +4402,11 @@ mod formula_tests {
         let (formulas, letters) = note.painted();
         let said = format!("{width} px wide, {tree} of tree, at {zoom}");
         assert_eq!(formulas.len(), places.len() + 1, "{said}: {formulas:?}");
-        // The point after a formula: the nearest to its right, on its line.
+        // The point after a formula: the nearest to its right, on its line. Those of the lines around
+        // are as far right, a line and the space between two blocks away.
         let after = |formula: &Painted| {
             let points = letters.iter().filter(|(c, _, foot)| {
-                *c == '.' && (foot - formula.top - formula.height).abs() < 2. * TEXT * zoom
+                *c == '.' && (foot - formula.top - formula.height).abs() < TEXT * zoom
             });
             let away = |x: f32| (x - formula.right()).abs();
             let nearest = points.min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
@@ -4438,8 +4439,7 @@ mod formula_tests {
             // A heading's letters are larger, its formulas are not.
             if what != "a heading" {
                 let off = (formula.above(&long, foot) - above).abs();
-                // Each of the two is told from a top, a height and a foot rounded to a pixel.
-                check(off <= 3., "off its line");
+                check(off <= 2., &format!("{off} px off its line"));
             }
         }
         wrong
