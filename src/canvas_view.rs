@@ -8977,7 +8977,7 @@ mod tests {
     }
 
     /// A grey png `width` by `height`.
-    fn png(width: u32, height: u32) -> Vec<u8> {
+    pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
         use image::ImageEncoder as _;
         let mut encoded = Vec::new();
         let pixels = vec![0u8; (width * height) as usize];
@@ -11804,6 +11804,189 @@ mod bar_tests {
                 let ink = tool("tool", chosen, &p).text_style().color;
                 let ratio = contrast(ink.expect("an ink"), fill);
                 assert!(ratio >= SEEN, "{theme}, chosen {chosen}: {ratio:.2}");
+            }
+        }
+    }
+}
+
+/// What the board paints over what, read from the frame a window of GPUI's test platform painted.
+#[cfg(test)]
+mod order_tests {
+    use super::tests::png;
+    use super::{Area, CanvasFile, CanvasView, Detail, Tint, tint};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use gpui_design_system::Palette;
+    use gpui_design_system::theme::{Shade, set_palette};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Background, HeadlessAppContext, NoopTextSystem, WeakEntity, px, size,
+    };
+    use std::fs;
+    use std::sync::Arc;
+
+    /// A group with a background image; inside it two cards, the edge between them with its
+    /// label, and a red stroke of the pen from the first card onto the image.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","background":"sky.png","x":0,"y":0,"width":800,"height":300},
+        {"id":"a","type":"text","text":"A","x":40,"y":80,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":520,"y":80,"width":200,"height":100}
+    ],"edges":[{"id":"e","fromNode":"a","toNode":"b","label":"over"}],
+    "rature":{"strokes":[
+        {"id":"s","x":100,"y":160,"size":4,"color":"1","points":[[0,0],[100,40],[200,80]]}
+    ]}}"##;
+
+    /// Every detail, and how wide a window frames the board at it.
+    const DETAILS: [(Detail, f32); 3] = [
+        (Detail::Full, 1200.),
+        (Detail::Light, 456.),
+        (Detail::Rects, 216.),
+    ];
+
+    /// The orders a frame painted things in: of two that meet, the greater is over the other.
+    struct Painted {
+        detail: Detail,
+        /// The group's fill, and its image: at the full detail only.
+        group: u32,
+        images: Vec<u32>,
+        edge: Vec<u32>,
+        label: Vec<u32>,
+        cards: Vec<u32>,
+        stroke: Vec<u32>,
+    }
+
+    impl Painted {
+        /// Checks that `what`, painted as `orders`, is over the group's fill and its image.
+        fn is_over_the_background(&self, what: &str, orders: &[u32]) {
+            let detail = self.detail;
+            assert!(!orders.is_empty(), "{detail:?}: no {what}");
+            for under in self.images.iter().chain([&self.group]) {
+                assert!(
+                    orders.iter().all(|order| order > under),
+                    "{detail:?}: {what} at {orders:?}, the background at {under}"
+                );
+            }
+        }
+    }
+
+    /// The board drawn, embedded in a page or not, in a window for each detail.
+    fn painted(name: &str, embedded: bool) -> Vec<Painted> {
+        let folder = format!("rature-order-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("sky.png"), png(8, 3)).unwrap();
+        let file = CanvasFile::read(BOARD, "#000000", Some(&folder)).expect("a canvas");
+        let file = Arc::new(file);
+        let p = Palette::own(Shade::Dark);
+        let mut out = Vec::new();
+        for (detail, width) in DETAILS {
+            let mut cx =
+                HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), Arc::new(Assets));
+            // The image's folder is watched on a thread of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+                set_palette(p, cx);
+            });
+            let (file, path) = (file.clone(), folder.join("board.canvas"));
+            let handle = cx
+                .open_window(size(px(width), px(800.)), |_, cx| {
+                    let reader = WeakEntity::new_invalid();
+                    cx.new(|cx| match embedded {
+                        true => CanvasView::embedded(file, path, reader, cx),
+                        false => CanvasView::new(file, None, path, reader, cx),
+                    })
+                })
+                .expect("a window");
+            cx.run_until_parked();
+            // Laid out, then drawn, its image decoded meanwhile, then drawn with it.
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+                cx.run_until_parked();
+            }
+            let frame = handle.update(&mut cx, |view, window, _| {
+                let camera = view.camera().expect("no camera");
+                assert_eq!(Detail::at(camera.zoom, false), detail);
+                let (scale, scene) = (window.scale_factor(), window.painted_scene());
+                // The quads painted at a place of the window, to the pixel.
+                let quads = |place: Area| -> Vec<u32> {
+                    let near = |at: f32, wanted: f32| (at - wanted * scale).abs() < 2.;
+                    let there = scene.quads.iter().filter(|quad| {
+                        let (origin, size) = (quad.bounds.origin, quad.bounds.size);
+                        near(origin.x.0, place.x)
+                            && near(origin.y.0, place.y)
+                            && near(size.width.0, place.width)
+                            && near(size.height.0, place.height)
+                    });
+                    there.map(|quad| quad.order).collect()
+                };
+                let card = |id: &str| {
+                    let card = view.file.cards.iter().find(|card| card.id == id);
+                    quads(camera.on_screen(card.expect("no such card").area))
+                };
+                let paths = |color: Background| -> Vec<u32> {
+                    let drawn = scene.paths.iter().filter(|path| path.color == color);
+                    drawn.map(|path| path.order).collect()
+                };
+                let label = view.label_bounds("e").map(|at| Area {
+                    x: at.origin.x.into(),
+                    y: at.origin.y.into(),
+                    width: at.size.width.into(),
+                    height: at.size.height.into(),
+                });
+                let images = scene.polychrome_sprites.iter();
+                Painted {
+                    detail,
+                    // Its fill is painted first, its border last.
+                    group: card("g").into_iter().min().expect("no group"),
+                    images: images.map(|image| image.order).collect(),
+                    edge: paths(p.mute.into()),
+                    label: label.map(quads).unwrap_or_default(),
+                    cards: [card("a"), card("b")].concat(),
+                    stroke: paths(tint(&p, Tint::Preset(1)).into()),
+                }
+            });
+            let frame = frame.expect("the board");
+            // Further out, the group is its tint alone.
+            let drawn = usize::from(detail == Detail::Full);
+            assert_eq!(frame.images.len(), drawn, "{detail:?}: its image");
+            out.push(frame);
+        }
+        fs::remove_dir_all(folder).unwrap();
+        out
+    }
+
+    fn edges_are_over_the_background(frames: &[Painted]) {
+        for frame in frames {
+            frame.is_over_the_background("the edge", &frame.edge);
+            // As rectangles, no label is drawn.
+            if frame.detail != Detail::Rects {
+                frame.is_over_the_background("its label", &frame.label);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_and_its_label_are_drawn_over_a_groups_background() {
+        edges_are_over_the_background(&painted("edge", false));
+    }
+
+    #[test]
+    fn an_embedded_canvas_draws_an_edge_and_its_label_over_a_groups_background() {
+        edges_are_over_the_background(&painted("embedded", true));
+    }
+
+    #[test]
+    fn the_cards_and_strokes_in_a_group_are_drawn_over_its_background() {
+        for embedded in [false, true] {
+            for frame in painted(&format!("cards-{embedded}"), embedded) {
+                frame.is_over_the_background("a card", &frame.cards);
+                frame.is_over_the_background("the stroke", &frame.stroke);
             }
         }
     }
