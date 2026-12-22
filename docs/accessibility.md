@@ -13,8 +13,8 @@ GPUI stack (see "What this says of Flottille").
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
-   Rature drew had a role, and GPUI leaves out an element without one. Since then #172, #173 and
-   #174 gave some of them one ("What has a role"), and #171 gave the frame its name.
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172, #173,
+   #174 and #175 gave some of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -188,6 +188,31 @@ a canvas. In a note, each block in sight is a node in it:
 
 JSON, YAML and CSV files, and the editors of code and of the raw view, tell only the `Document`.
 
+### The canvas
+
+Since #175, the board is a `Canvas` named after the file. Each card and edge in sight is a node
+in it:
+
+| On the board | Role | Name | Description |
+|---|---|---|---|
+| text card | `Article` | its first heading, else its first line | its Markdown, as the canvas holds it; its value too |
+| file card | `Article` | its path, and its heading | `File`, `Image` or `File not found` |
+| link card | `Article` | its address | `Link` |
+| group | `Group` | its label | |
+| edge | `Label` | `First card, leads to, Second card`; `leads to and from` with two arrows, `linked to` with none | its label |
+
+- **The text is the canvas's, not what is drawn**: it is the same at every zoom, those that draw
+  only titles or rectangles too, and it includes what is typed and not yet written. It is the
+  description because AT-SPI does not read a value.
+- **Only what is in sight is told**, 2,000 cards and edges at most, then the board says so. A text
+  is cut at 10,000 characters. To read a whole canvas, `rature canvas read` stays the better way.
+- **`Click` on a card or a group selects it alone** and gives the page the keys: `Enter` then types
+  in a text card. A selected one is `selected`. A card without an id cannot be selected.
+- **What changed** comes first in the description: `Added`, `Changed`, or `Moved or resized`.
+- Not told: the Markdown a file card shows (its file, opened, tells it), what was deleted, and the
+  tools of a selected edge, which wait for the kit's roles.
+- Nothing is worked out while no program reads the tree.
+
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
 dialogs) has none yet.
@@ -248,5 +273,5 @@ accessibility bus cannot start there. What made it work:
 - That GPUI's own answer to a `Click`, a press on the element's centre, works in Rature: the
   finder's rows, clicked from AT-SPI in #172, answer it themselves.
 - `Shift-Tab` with a focus handle tracked twice: read in GPUI's code, not tried.
-- The cost of the tree on a large canvas, and of a note's in milliseconds: what is told of a note is
-  bounded instead ("The open note").
+- The cost of the tree on a large canvas, and of a note's in milliseconds: what is told is bounded
+  instead ("The open note", "The canvas").

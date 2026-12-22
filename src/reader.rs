@@ -538,6 +538,11 @@ impl Reader {
         self.path.as_deref()
     }
 
+    #[cfg(test)]
+    pub fn board(&self) -> Option<Entity<CanvasView>> {
+        self.board.clone()
+    }
+
     /// The name of the file at `path`, as the bar shows it.
     fn name(&self, path: &Path) -> String {
         match self.draft {
@@ -3345,7 +3350,7 @@ impl Render for Reader {
             window.request_animation_frame();
         }
         let bar = self.bar(window, cx);
-        // A canvas is no document: its board has nothing to tell yet.
+        // A canvas is no document: its board tells its own cards.
         let named = self.path.as_deref().filter(|_| board.is_none());
         let named = named.map(|path| self.name(path));
         div()
