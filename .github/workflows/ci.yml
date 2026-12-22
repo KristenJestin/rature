@@ -175,6 +175,28 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR=$(mktemp -d)
           HOME=$(mktemp -d) timeout 600 xvfb-run -a target/debug/examples/headless tests/fixtures/html/greenhouse/index.html
+      # MEASURE (removed before review): the same machine, dependencies built without debug info.
+      - name: Measure
+        env:
+          CARGO_TARGET_DIR: target-nodebug
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|MHz'
+          both() {
+            for what in "clippy --all-targets --locked -- -D warnings" "test --locked"; do
+              s=$SECONDS; cargo $what > out.log 2>&1 || { tail -50 out.log; exit 1; }
+              echo "MEASURE $1: cargo ${what%% *} $((SECONDS - s)) s, $(grep -cE '^ +(Compiling|Checking) ' out.log) crates"
+            done
+          }
+          size() { echo "MEASURE size $1: $(du -sm "$1" | cut -f1) MB, zstd $(tar -cf - "$1" | zstd -T0 -3 | wc -c) B"; }
+          own() { cargo clean -p rature -p gpui-servo; CARGO_TARGET_DIR=target cargo clean -p rature -p gpui-servo; }
+          both "nodebug cold"
+          own; size target; size target-nodebug
+          (export CARGO_TARGET_DIR=target; unset CARGO_PROFILE_DEV_DEBUG; both "debug warm, patches kept")
+          # As a checkout does: files newer than what the cache holds.
+          find patches -type f -exec touch {} +
+          both "nodebug warm, patches touched"
+          own; both "nodebug warm, patches kept"
       # The margin left on the runner, read even when a step above failed.
       - name: Disk left
         if: always()
@@ -345,6 +367,13 @@ jobs:
           name: release
           path: ${{ runner.temp }}/release
           retention-days: 1
+      # MEASURE (removed before review)
+      - name: Measure
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|MHz'
+          cargo clean --release -p rature -p gpui-servo
+          s=$SECONDS; cargo build --release --locked 2>&1 | tail -20
+          echo "MEASURE release warm, patches kept: $((SECONDS - s)) s"
 
   # The packaged binary's window on an HTML file, in a nested headless Weston: opened, clicked, typed
   # in, its source and back, then quit with exit code 0 (tools/html-window.py). Drawn by Mesa's
