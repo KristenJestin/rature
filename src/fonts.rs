@@ -184,7 +184,7 @@ mod tests {
     /// faces are those of the font files.
     fn with_real_fonts(check: impl FnOnce(&TextSystem)) {
         let platform = gpui_kit::platform::current_platform(true);
-        let mut cx = TestAppContext::build_with_text_system(
+        let cx = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
             None,
             platform.text_system(),
