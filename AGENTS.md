@@ -97,7 +97,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code |
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread; each line coloured up to a bound, the rest drawn plain |
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
-| `math.rs` | Formulas drawn to SVG by RaTeX |
+| `math.rs` | Formulas drawn to SVG by RaTeX, then, off the main thread, in the very device pixels they are seen in, so that no thin bar (a `-`, a `+`) is lost by shrinking a larger drawing; what is partly covered shown stronger where the bars are thinner than a pixel; a few sizes kept per formula |
 | `animation.rs` | An animated gif or webp decoded off the main thread into the frames GPUI plays, from the bytes read and checked: bounded in frames (1000) and in pixels, a side (8192) and in all (8192 by 8192), refused with why past them; a frame of 10 ms or less shown 100 ms; the frames of one read again unchanged, while still held, given back rather than decoded again |
 | `timing.rs` | The start-up timings asked for with `RATURE_TIMING` |
 | `transition.rs` | The move to another file: the page fading in as it rises, the breadcrumb's fade, the tree's highlight sliding; free of GPUI |

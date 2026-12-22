@@ -176,6 +176,7 @@ pub fn picture(svg: String, width: f32, height: f32) -> Picture {
         width,
         height,
         depth: 0.,
+        sharp: None,
     }
 }
 

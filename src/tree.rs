@@ -1608,6 +1608,15 @@ impl Tree {
     pub fn menu_open(&self, cx: &App) -> bool {
         self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
     }
+
+    /// Where the row of `path` is drawn, in the window.
+    pub fn row_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
+        let key = path.display().to_string();
+        let row = self.list.rows().position(|row| *row.key == *key)?;
+        // The highlight is drawn before the rows.
+        let first = usize::from(self.highlight.is_shown());
+        self.scroll.bounds_for_item(first + row)
+    }
 }
 
 #[cfg(test)]
