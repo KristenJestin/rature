@@ -3663,6 +3663,7 @@ mod tests {
 /// What a table's formulas are checked against, in a note as on a slide.
 #[cfg(test)]
 pub(crate) mod cell_tests {
+    use crate::document::Picture;
     use gpui_kit::Scene;
 
     /// A formula that fits its cell, and one of three lines, higher than a line of text.
@@ -3720,6 +3721,55 @@ pub(crate) mod cell_tests {
             }
         }
         wrong
+    }
+
+    /// Formulas higher than a line of text: a matrix, two fractions, a sum.
+    pub(crate) const HIGH: [&str; 4] = [
+        TALL,
+        r"$\dfrac{a}{\dfrac{b}{c}}$",
+        r"$\dfrac{\dfrac{a}{b}}{c}$",
+        r"$\displaystyle\sum_{i=1}^{n} a_i$",
+    ];
+    /// How far under its text's baseline the foot of a letter of the tests is, for text 1 px high:
+    /// they sit lower on their line than a real font's.
+    pub(crate) const LOW: f32 = 0.262;
+
+    /// A paragraph whose words, `count` letters long, leave `formula` alone on its line.
+    pub(crate) fn wrapped(formula: &str, count: usize) -> String {
+        format!("{} {formula} {}", "q".repeat(count), "z".repeat(count))
+    }
+
+    /// What is wrong with `picture`, painted from `top` to `foot` alone on its line, between a line
+    /// whose letters' foot is at `before` and one whose is at `after`, in a text `size` px high on
+    /// lines `line` px high: it is to stay out of both, in no more room than it takes.
+    pub(crate) fn touching(
+        picture: &Picture,
+        (top, foot): (f32, f32),
+        (before, after): (f32, f32),
+        (size, line): (f32, f32),
+    ) -> Option<String> {
+        let below = super::formula_drop(size, line);
+        let start = before - LOW * size + below;
+        let end = after - LOW * size + below - line;
+        let depth = picture.depth * (foot - top) / picture.height;
+        let room = (foot - top - depth).max(line - below) + depth.max(below);
+        let (over, under) = (top - start, end - foot);
+        let right = over >= -1. && under >= -1. && (end - start - room).abs() <= 2.;
+        // From the foot of a `p` above it, and to the top of an `l` under it.
+        let ink = (
+            over + below - 0.22 * size,
+            under + line - below - 0.73 * size,
+        );
+        (!right).then(|| {
+            format!(
+                "{:.1} px high: {over:.1} px under the line above ({:.1} from its ink), {under:.1} px \
+                 over the line below ({:.1} from its ink), in {:.1} px for {room:.1}",
+                foot - top,
+                ink.0,
+                ink.1,
+                end - start
+            )
+        })
     }
 
     /// A table's row under its head, in the window's pixels, its rule left out.

@@ -1073,7 +1073,7 @@ mod size_tests {
     use crate::config::Config;
     use crate::document::{Block, Document, Inline, Picture, parse};
     use crate::icons::Assets;
-    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
+    use crate::render::cell_tests::{self, BESIDE, HIGH, Row, SHORT, Set, TALL, misplaced};
     use crate::slide_canvas::{Boards, Spot};
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
@@ -1473,6 +1473,85 @@ mod size_tests {
                     .map(|wrong| format!("at {scale}: {wrong}")),
             );
         }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_and_left_alone_by_a_slide_s_wrap_touches_no_other_line() {
+        let count = (ACROSS / (themes::TEXT / 2.)) as usize - 1;
+        let slides = HIGH.map(|source| cell_tests::wrapped(source, count));
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let file = DeckFile::read(text, None, None, None);
+        let docs = file.docs.clone();
+        let mut screen = Slides::new(file);
+        let mut wrong = Vec::new();
+        for (doc, (ix, source)) in docs.iter().zip(HIGH.iter().enumerate()) {
+            let picture = formula(&doc.body).expect("a formula");
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                let places = screen.at(ix, (spot, scale), 3);
+                assert_eq!(
+                    (lines(&places, 'q').len(), lines(&places, 'z').len()),
+                    (1, 1)
+                );
+                let drawn = &screen.formulas()[0];
+                let ends = (drawn.top, drawn.top + drawn.height);
+                let around = (places[&'q'][0].1, places[&'z'][0].1);
+                let size = themes::TEXT * scale;
+                let why = cell_tests::touching(picture, ends, around, (size, 1.42 * size));
+                wrong.extend(why.map(|why| format!("at {scale}: {source}: {why}")));
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// A canvas's card, drawn by the board a slide shows.
+    #[test]
+    fn a_formula_higher_than_a_line_and_left_alone_by_a_card_s_wrap_touches_no_other_line() {
+        let folder = std::env::temp_dir().join(format!("rature-card-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut slides = Vec::new();
+        // Its text is 40 px narrower than the card, and a border.
+        let cards = [(300, 31), (420, 46)];
+        for (width, count) in cards {
+            for source in HIGH {
+                let name = format!("{}.canvas", slides.len());
+                let card = serde_json::json!({
+                    "id": "a", "type": "text", "text": cell_tests::wrapped(source, count),
+                    "x": 0, "y": 0, "width": width, "height": 220,
+                });
+                let board = serde_json::json!({ "nodes": [card], "edges": [] });
+                std::fs::write(folder.join(&name), board.to_string()).unwrap();
+                slides.push(format!("![]({name})"));
+            }
+        }
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let mut screen = Slides::new(DeckFile::read(text, Some(&folder), None, None));
+        let mut wrong = Vec::new();
+        for ix in 0..slides.len() {
+            let (source, (width, count)) = (HIGH[ix % 4], cards[ix / 4]);
+            let doc = parse(source, "#000000", None);
+            let picture = formula(&doc).expect("a formula");
+            for (spot, scale) in [(Spot::Preview, 1.), SIZES[1], SIZES[2]] {
+                let places = screen.at(ix, (spot, scale), 5);
+                let said = format!("a card {width} px wide at {scale}: {source}");
+                let (before, after) = (&places[&'q'], &places[&'z']);
+                assert_eq!(
+                    (lines(&places, 'q'), lines(&places, 'z')),
+                    (vec![count], vec![count]),
+                    "{said}"
+                );
+                // The board's zoom, from how far apart its letters are.
+                let size = 2. * (before[count - 1].0 - before[0].0) / (count - 1) as f32;
+                let formulas = screen.formulas();
+                assert_eq!(formulas.len(), 1, "{said}: {formulas:?}");
+                let ends = (formulas[0].top, formulas[0].top + formulas[0].height);
+                let around = (before[0].1, after[0].1);
+                let why = cell_tests::touching(picture, ends, around, (size, 1.6 * size));
+                wrong.extend(why.map(|why| format!("{said}: {why}, text {size:.1} px high")));
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 
