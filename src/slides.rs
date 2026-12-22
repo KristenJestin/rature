@@ -2143,6 +2143,34 @@ mod tests {
         );
     }
 
+    /// The example's deck: a dozen slides of every layout, read and written back.
+    #[test]
+    fn the_example_deck_is_written_back_byte_for_byte() {
+        let text = include_str!("../examples/weather-station/talk.md");
+        assert!(is_deck(text));
+        let before = deck(text);
+        assert_eq!(before.slides.len(), 12);
+        for layout in Layout::ALL {
+            assert!(before.slides.iter().any(|slide| slide.layout() == layout));
+        }
+        for ix in 0..12 {
+            for part in [Part::Title, Part::Body, Part::Right, Part::Notes] {
+                let value = before.field(ix, part);
+                assert_eq!(before.typed(ix, part, &value).as_deref(), Some(text));
+                // Changed and changed back.
+                if !value.is_empty() {
+                    let more = format!("{value} more");
+                    let changed = before.typed(ix, part, &more).expect("typed");
+                    let back = deck(&changed).typed(ix, part, &value).expect("typed");
+                    assert_eq!(back, text, "slide {ix}, {part:?}");
+                }
+            }
+            let there = before.move_slide(ix, 11 - ix);
+            assert_eq!(deck(&there).move_slide(11 - ix, ix), text);
+            assert_eq!(deck(&before.duplicate(ix)).delete(ix + 1), text);
+        }
+    }
+
     #[test]
     fn a_new_deck_is_built_without_typing_any_syntax() {
         let mut text = blank();
