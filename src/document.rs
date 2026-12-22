@@ -2672,7 +2672,15 @@ mod tests {
         assert!(doc.blocks.iter().any(|block| written(block).is_some()));
         let doc = parse(&samples::marks(500), INK, None);
         assert!(plain(&doc.blocks[0]).contains('x'));
-        let yaml = format!("a: {}{}", "[".repeat(5000), "]".repeat(5000));
+        let nested = |levels: usize| format!("a: {}{}", "[".repeat(levels), "]".repeat(levels));
+        // So deep that the parser itself says no: its text, as any that does not parse.
+        let yaml = nested(5000);
+        let doc = parse(&format!("---\n{yaml}\n---\n"), INK, None);
+        let Block::FrontMatter(pairs) = &doc.blocks[0] else {
+            panic!("not front matter")
+        };
+        assert_eq!(*pairs, [(String::new(), yaml)]);
+        let yaml = nested(200);
         let doc = parse(&format!("---\n{yaml}\n---\n"), INK, None);
         let (text, why) = written(&doc.blocks[0]).expect("drawn");
         assert_eq!(text, yaml);

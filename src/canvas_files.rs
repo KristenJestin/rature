@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn an_svg_whose_style_sheet_names_too_deep_is_refused() {
         // The image and the rectangle, then a mask and its rectangle each time.
-        assert_eq!(svg_size(masks(45, 1).as_bytes()).unwrap(), (20., 10.));
+        assert_eq!(svg_size(masks(49, 1).as_bytes()).unwrap(), (20., 10.));
         let rect = r#"<rect width="9" height="9"/>"#;
         let pattern = |id: &str, inside: &str| {
             format!(r#"<pattern id="{id}" width="2" height="2">{inside}</pattern>"#)
@@ -509,7 +509,7 @@ mod tests {
             ".a { fill: url(#a) } .b { fill: url('#b') } .c { fill: url( \"#c\" ) }",
             &(in_turn + &classed("a")),
         );
-        for deep in [masks(49, 1), masks(500, 1), inherited, in_turn] {
+        for deep in [masks(50, 1), masks(500, 1), inherited, in_turn] {
             let error = svg_size(deep.as_bytes()).unwrap_err().to_string();
             assert!(error.contains("nest more than 100 deep"), "{error}");
         }
