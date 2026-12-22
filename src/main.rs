@@ -189,6 +189,11 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1180.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Its name until something is open: the workspace gives it the others.
+            titlebar: Some(TitlebarOptions {
+                title: Some(workspace::APP_NAME.into()),
+                ..Default::default()
+            }),
             app_id: Some("rature".into()),
             ..Default::default()
         };
