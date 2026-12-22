@@ -131,9 +131,11 @@ by default:
 - **The beta and alpha numbers** count those commits: each squash into `dev` makes the next beta,
   and the first one after a release is `-beta.1`.
 - **On `next/X.Y`** the beta is `X.Y.0-next.N`, `N` counted as for `dev` (the line's first
-  parents since the last release, a merge of `dev` being one), and refused (exit 1) when `X.Y.0` is
-  not above the version computed as for `dev` on the line's own commits: `next` is always above
-  `dev`. A branch named otherwise (`next/0.2.1`, `next/00.2`) is no line, and computes as `dev`.
+  parents since the last release, a merge of `dev` being one). `X.Y.0` is compared with the
+  version computed as for `dev` on the line's own commits, since `next` is always above `dev`:
+  above it, the build is published; **equal to it, every channel exits 3**, the reason on the
+  standard error, and CI publishes nothing, its run passing with that reason in its log and its
+  summary; below it, it is refused (exit 1) and the build fails. A branch named otherwise (`next/0.2.1`, `next/00.2`) is no line, and computes as `dev`.
   Once `dev` is released, `N` counts from that release and drops below the numbers already
   published, which then publish nothing: that lasts only until `next/X.Y` is merged into `dev` and
   deleted, right after the release. The rule "above `dev`" reads the line's own first parents,
@@ -190,7 +192,9 @@ build, and the newer run publishes the tip.
   it, nor on a run started by hand or by a workflow: what they build was judged on its push. On a
   pull request from a `forward/*` branch and on a push to `next/*`, the commits `dev` holds are
   left out: they were judged on their own pull requests, and their squash's ` (#n)` may pass the
-  limit.
+  limit. On the pull request that brings this repository's own `next/X.Y` into `dev`, the title
+  alone is checked: its commits were judged on their way into `next/X.Y`, and its squash alone
+  enters `dev`. A fork's branch of that name has its commits checked as any other.
 - **`verify`**, the required check: `cargo fmt --check`, `cargo clippy --all-targets --locked --
   -D warnings` and `cargo test --locked`, on Rust 1.95. No test opens a window. **A pull request
   runs the same `verify` as a push, the whole test suite**: Rature is one crate, which `clippy
@@ -307,6 +311,8 @@ the commits, not from the tags, so pruning moves no number.
   failure, a branch made whose pull request was not is given it.
 - **Its builds** are the pre-releases `vX.Y.0-next.N` (see "The version"), never latest, their
   notes installing that very version (`--version`): no channel of `install.sh` offers them.
+  Once `dev`'s version is released, a line whose `X.Y.0` is what `dev` computes next publishes
+  nothing more: its runs pass, saying so, until it is merged into `dev` (below).
 - **The `release` workflow never releases a commit of `next/*`.**
 - **When `dev`'s version is released**, `next/X.Y` is merged into `dev` once and deleted, and
   `dev` becomes that version:
@@ -414,8 +420,8 @@ shell).
 
 ## What only a real push proves
 
-The version and changelog scripts were tried by hand on throwaway repositories, no test of them
-is committed; the archive is made from a binary, and `install.sh` runs against a fake API. What
+The version and changelog scripts were tried by hand on throwaway repositories; only what
+`version.sh` says of a `next/X.Y` line has committed tests (`tests/version.rs`); the archive is made from a binary, and `install.sh` runs against a fake API. What
 cannot run off GitHub is the workflows themselves: deleting a branch removing its alphas; the
 first squash into `dev`
 publishing `0.1.0-beta.N`; the first `release` run moving `main` with the workflow's token, the
@@ -442,4 +448,5 @@ the API, its pull request and the `ci.yml` it starts taken as that pull request'
 that does not apply commented on. For the betas: `beta-cleanup.yml` deleting with the job's token
 under the tag ruleset, which must let it. The rulesets themselves are the maintainer's to set
 ("GitHub settings"). The version, changelog and commit-message scripts, and `ci.yml`'s version
-step, were run by hand on throwaway repositories for this; none of these checks is committed.
+step, were run by hand on throwaway repositories for this; but for `tests/version.rs`, none of
+these checks is committed.
