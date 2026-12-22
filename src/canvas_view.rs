@@ -13546,13 +13546,16 @@ pub(crate) mod zoom_tests {
     }
 
     /// What moves a letter from its place, in the order it adds up.
-    const CAUSES: [&str; 6] = [
+    const CAUSES: [&str; 9] = [
         "text's box on a whole pixel",
         "glyph on its grid (1/4, 1)",
         "glyph drawn off its quarter",
         "glyph's size by eighths",
         "hinting",
         "all together",
+        "left: text's place exact",
+        "left: and quarters down",
+        "left: and no hinting",
     ];
 
     /// The middle of a glyph's ink from its origin, and how high the ink is, in device pixels.
@@ -13651,7 +13654,12 @@ pub(crate) mod zoom_tests {
             assert!(first.len() > 200, "{}", first.len());
             for from in [0.6, 1., 1.5] {
                 // By glyph, then frame, then cause: how far, across and down.
-                let mut far = vec![vec![[[0_f32; 2]; 6]; FRAMES]; first.len()];
+                let mut far = vec![vec![[[0_f32; 2]; 9]; FRAMES]; first.len()];
+                let mut inky = std::collections::HashSet::new();
+                // The glyphs to draw, as now, with exact places, with quarters down as well: all
+                // of the zoom's, and the most a frame brings.
+                let mut drawings = [(); 3].map(|()| std::collections::HashSet::new());
+                let mut most = [0; 3];
                 let mut high = vec![vec![[0_f32; 2]; FRAMES]; first.len()];
                 for frame in 0..FRAMES {
                     let zoom = from * (1. + frame as f32 * 0.0025);
@@ -13662,6 +13670,7 @@ pub(crate) mod zoom_tests {
                     };
                     let seen = asked(camera);
                     assert_eq!(seen.len(), first.len(), "at {zoom}");
+                    let before = [0, 1, 2].map(|way| drawings[way].len());
                     for (i, (glyph, at_first)) in seen.iter().zip(&first).enumerate() {
                         assert_eq!(glyph.glyph, at_first.glyph, "at {zoom}");
                         let place = (at_first.at.0 + rest.x, at_first.at.1 + rest.y);
@@ -13674,10 +13683,21 @@ pub(crate) mod zoom_tests {
                         let (nominal, whole) = (quarters / 4., at[1].round());
                         let variant = quarters.rem_euclid(4.) as u8;
                         let large = inks.of(glyph, LARGE, (0, 1.));
+                        if large[2] == 0. {
+                            continue;
+                        }
+                        inky.insert(i);
                         let exact = at_first.size * zoom * scale;
                         let still = inks.of(glyph, glyph.size, (0, scale));
                         let drawn = inks.of(glyph, glyph.size, (variant, scale));
                         let part = f32::from(variant) / 4.;
+                        let sharp = wanted.map(|at| (at * 4.).round());
+                        let turned = sharp.map(|quarters| quarters.rem_euclid(4.) as u8);
+                        let moved_right = inks.of(glyph, glyph.size, (turned[0], scale));
+                        let key = (glyph.font.0, glyph.glyph.0, glyph.size.to_bits());
+                        drawings[0].insert((key, variant, 0));
+                        drawings[1].insert((key, turned[0], 0));
+                        drawings[2].insert((key, turned[0], turned[1]));
                         let each = |axis: usize| {
                             let (grid, moved) = match axis {
                                 0 => (nominal - at[0], drawn[0] - still[0] - part),
@@ -13687,6 +13707,14 @@ pub(crate) mod zoom_tests {
                             let sized = ideal * (glyph.size * scale - exact);
                             let hinted = still[axis] - ideal * glyph.size * scale;
                             let boxed = at[axis] - wanted[axis];
+                            let quarter = sharp[axis] / 4. - wanted[axis];
+                            let exact = match axis {
+                                0 => {
+                                    let part = f32::from(turned[0]) / 4.;
+                                    quarter + moved_right[0] - still[0] - part
+                                }
+                                _ => wanted[1].round() - wanted[1],
+                            };
                             [
                                 boxed,
                                 grid,
@@ -13694,16 +13722,26 @@ pub(crate) mod zoom_tests {
                                 sized,
                                 hinted,
                                 boxed + grid + moved + sized + hinted,
+                                exact + sized + hinted,
+                                quarter + sized + hinted,
+                                quarter + sized,
                             ]
                         };
                         let (across, down) = (each(0), each(1));
-                        for cause in 0..6 {
+                        for cause in 0..9 {
                             far[i][frame][cause] = [across[cause], down[cause]];
                         }
                         high[i][frame] = [drawn[2], large[2] / LARGE * exact];
                     }
+                    for way in 0..3 {
+                        most[way] = most[way].max(drawings[way].len() - before[way]);
+                    }
                 }
-                report += &format!("\n{} glyphs, scale {scale}, from {from}\n", first.len());
+                report += &format!(
+                    "\n{} glyphs with ink, scale {scale}, from {from}; drawings {:?}, a frame {most:?}\n",
+                    inky.len(),
+                    [0, 1, 2].map(|way| drawings[way].len()),
+                );
                 report += "cause | X rms, worst, step rms, step worst | Y the same\n";
                 for (cause, name) in CAUSES.iter().enumerate() {
                     report += &format!("{name:<28}");
@@ -13721,7 +13759,7 @@ pub(crate) mod zoom_tests {
                                 }
                             }
                         }
-                        let all = (far.len() * FRAMES) as f32;
+                        let all = (inky.len() * FRAMES) as f32;
                         let (rms, step) = ((sum / all).sqrt(), (steps / all).sqrt());
                         report += &format!(" | {rms:.3} {worst:.3} {step:.3} {leap:.3}");
                     }
@@ -13739,7 +13777,7 @@ pub(crate) mod zoom_tests {
                         }
                     }
                 }
-                let rms = (sum / (high.len() * FRAMES) as f32).sqrt();
+                let rms = (sum / (inky.len() * FRAMES) as f32).sqrt();
                 report += &format!(
                     "ink's height: rms {rms:.3}, worst {worst:.3}, step worst {leap:.3}\n"
                 );
