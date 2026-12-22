@@ -1844,7 +1844,12 @@ mod tests {
     /// menu closed.
     fn recent_listed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
         draw(cx);
-        let button = cx.update(|window, _| window.find("open-menu-tip").bounds().center());
+        // An icon alone when the folder's name leaves no room for its label.
+        let button = cx.update(|window, _| {
+            let labelled = window.try_find("open-menu-tip");
+            let button = labelled.unwrap_or_else(|| window.find("open-menu-button"));
+            button.bounds().center()
+        });
         press_at(button, MouseButton::Left, cx);
         draw(cx);
         let menu = workspace.read_with(cx, |workspace, _| workspace.open_menu.clone());
