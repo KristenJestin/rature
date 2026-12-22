@@ -13719,10 +13719,15 @@ pub(crate) mod zoom_tests {
         let mut fresh = opened(&text);
         let (unmarked, pictures) = from_afar(&mut board);
         assert_eq!(pictures, 1);
-        let file = CanvasFile::read(&text, "#000000", None).expect("a canvas");
-        let mark = |board: &mut Board, changes: Option<Arc<super::BoardChanges>>| {
+        let letters = board.frame().letters.len();
+        let mark = |board: &mut Board, was: Option<&super::Canvas>| {
             (board.handle)
-                .update(&mut board.cx, |view, _, cx| view.set_changes(changes, cx))
+                .update(&mut board.cx, |view, _, cx| {
+                    // Of the very text the board holds: the words of another reading are not marked.
+                    let since = |was| super::BoardChanges::new(was, &view.file, "#000000", None);
+                    let changes = was.map(|was| Arc::new(since(was)));
+                    view.set_changes(changes, cx);
+                })
                 .expect("the board");
         };
         for (was, what) in [
@@ -13734,18 +13739,22 @@ pub(crate) mod zoom_tests {
             ),
         ] {
             let was = super::Canvas::read(&one_card(&was, 400, ""));
-            let changes = Arc::new(super::BoardChanges::new(&was, &file, "#000000", None));
-            mark(&mut board, Some(changes.clone()));
-            mark(&mut fresh, Some(changes));
+            mark(&mut board, Some(&was));
+            mark(&mut fresh, Some(&was));
             // The very first frame, to the part of a pixel: a text put at the place of another is
             // put right at the next one.
-            let first = board.frame().painted;
+            let mut first = board.frame().painted;
             // Its words marked, it is laid out at every frame.
             let marked = from_afar(&mut board);
             assert_eq!(marked, from_afar(&mut fresh), "{what}");
             assert_eq!(marked.1, 0, "{what}");
             assert_ne!(marked.0, unmarked, "{what}");
-            let settled = board.frame().painted;
+            let settled = board.frame();
+            // What went is struck beside the rest.
+            assert!(settled.letters.len() > letters, "{what}");
+            let mut settled = settled.painted;
+            first.sort();
+            settled.sort();
             let apart = first.iter().zip(&settled).find(|(one, other)| one != other);
             assert_eq!(apart, None, "{what}");
             assert_eq!(first.len(), settled.len(), "{what}");
