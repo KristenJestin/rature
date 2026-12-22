@@ -13,11 +13,16 @@
 //! what changed since the board was read, what is drawn off the main thread (a diagram, code's
 //! colours) and the screen's scale; for one, its Markdown as parsed, or its file's, its size, and
 //! the words it says of its file. A card typed in shows its field, never a picture. A formula is
-//! kept as itself, drawn at each size when it is painted; an image is a box from afar, so that a
-//! card with one is noted only from there.
+//! kept as itself, drawn at each size when it is painted; an image is a box from afar, and is noted
+//! as one.
+//!
+//! **When it is made**: as its card is drawn; and, while the board rests in the active window,
+//! ahead of the first zoom out, a few cards a frame, those nearest the view first
+//! (`crate::canvas_prepare`).
 //!
 //! **When it is let go of**: with its card, with the board, and, once the board's pictures hold
-//! [`MOST_LETTERS`], those of the cards out of sight first.
+//! [`MOST_LETTERS`], those of the cards out of sight first; at rest, only for those of cards nearer
+//! the view.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -30,6 +35,15 @@ use crate::{document, math, render, zoom_text};
 
 /// How many letters a board's pictures hold at most, all together: some 25 MB of them.
 pub const MOST_LETTERS: usize = 400_000;
+/// [`MOST_LETTERS`], or what a test sets.
+pub fn most_letters() -> usize {
+    #[cfg(test)]
+    if let Some(most) = MOST.get() {
+        return most;
+    }
+    MOST_LETTERS
+}
+
 /// How many letters a box, an icon or a formula counts for.
 const A_THING: usize = 4;
 /// Higher and lower than any card, for what is cut on its sides alone.
@@ -321,6 +335,8 @@ pub struct Links {
 
 #[cfg(test)]
 thread_local! {
+    /// How many letters a board's pictures hold at most, in place of [`MOST_LETTERS`].
+    pub(crate) static MOST: Cell<Option<usize>> = const { Cell::new(None) };
     /// How many pictures were painted.
     pub(crate) static PAINTED: Cell<usize> = const { Cell::new(0) };
     /// No card is painted from its picture: each is laid out, to be compared.

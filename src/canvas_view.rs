@@ -94,6 +94,7 @@ use crate::canvas_grid as grid;
 use crate::canvas_minimap::{self as minimap, Minimap};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Drawing, Ink, Pen};
+use crate::canvas_prepare::{self as prepare, Preparing};
 use crate::canvas_selection::{self as selecting, Order};
 use crate::canvas_sketch::{self as sketch, Style};
 use crate::canvas_text::{self, Broken, EdgeLabel};
@@ -1141,6 +1142,8 @@ pub struct CanvasView {
     sketches: Sketches,
     /// Where the texts of the cards' bodies are at zoom 1, kept through a gesture.
     stands: Stands,
+    /// The pictures of its cards made ahead, while it rests.
+    preparing: Preparing,
     /// Where each label was last drawn, in the window.
     labels: Labels,
     /// Where the caption or the group's title typed in was last drawn, in the window.
@@ -1726,6 +1729,7 @@ impl CanvasView {
             line: card_line(&palette(cx)),
             sketches: Rc::default(),
             stands: Stands::default(),
+            preparing: Preparing::new(cx),
             labels: Rc::default(),
             caption_drawn: Rc::default(),
             captions_drawn: Rc::default(),
@@ -2487,6 +2491,103 @@ impl CanvasView {
                 body.text_color(p.mute).child(ctx.words(card.title.clone()))
             }
         }
+    }
+
+    /// A frame of the board is drawn in `window`: the pictures made ahead wait until it has rested
+    /// ([`crate::canvas_prepare`]). The view they are made in, empty in this frame.
+    fn wait_to_prepare(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.embedded {
+            return None;
+        }
+        self.preparing.stop(window);
+        if self.preparing.active {
+            self.preparing.wait = Some(self.prepare_after(prepare::REST, cx));
+        }
+        Some(self.preparing.view.clone().into_any_element())
+    }
+
+    fn prepare_after(&self, wait: Duration, cx: &Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.preparing.wait = None;
+                this.preparing.due = this.may_prepare() && !this.to_prepare().is_empty();
+                if this.preparing.due {
+                    this.preparing.view.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .ok();
+        })
+    }
+
+    /// Whether nothing is under way on the board.
+    fn may_prepare(&self) -> bool {
+        let held = self.panning.is_some() || self.edits.held.is_some();
+        self.preparing.active && !self.gesturing && self.flight.is_none() && !held && !self.typing()
+    }
+
+    /// The cards whose picture is to be made next, by their place in the file's: the nearest to the
+    /// view that lack it, a few. None when no more may be kept.
+    fn to_prepare(&self) -> Vec<usize> {
+        let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
+            return Vec::new();
+        };
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let seen = camera.seen(width, height, 0.);
+        let away = |card: &Card| prepare::away(card.area, seen);
+        let cards = &self.file.cards;
+        let full = self.stands.is_refused();
+        let marks = self.changes.changes();
+        let mut lacking: Vec<(f32, usize)> = (cards.iter().enumerate())
+            .filter(|(_, card)| {
+                // Neither has a body from afar.
+                let boxed = matches!(card.kind, CardKind::Group) || self.is_image(card);
+                !boxed
+                    && !marks.is_some_and(|marks| marks.marks_words(&card.id))
+                    && (self.stands).lacks(card.index, &self.content_of(card), card.area)
+            })
+            .map(|(at, card)| (away(card), at))
+            .collect();
+        lacking.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+        if full
+            && let Some((nearest, _)) = lacking.first()
+            && !self.stands.make_room(*nearest, |index| {
+                let at = cards.binary_search_by_key(&index, |card| card.index);
+                at.map_or(f32::INFINITY, |at| away(&cards[at]))
+            })
+        {
+            return Vec::new();
+        }
+        lacking.truncate(prepare::AT_ONCE);
+        lacking.into_iter().map(|(_, at)| at).collect()
+    }
+
+    /// The cards whose picture is made in this frame, to be laid out and not drawn; the next ones
+    /// are asked for.
+    pub(crate) fn prepared(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !std::mem::take(&mut self.preparing.due) {
+            return Vec::new();
+        }
+        let next = self.to_prepare();
+        let (p, config) = (self.colors(cx), cx.global::<Config>().clone());
+        let made = {
+            let mut ctx = Ctx::new(&p, &config, 1., &self.drawn, self.find.query(), cx);
+            (ctx.boxes, ctx.noting) = (true, true);
+            let made = next.iter().map(|at| {
+                let card = &self.file.cards[*at];
+                let shown = self.content_of(card);
+                let (places, budget) = self.stands.prepare(card.index, shown, card.area);
+                let body = body_at(&ctx, card.area, &|ctx: &Ctx<Self>| {
+                    self.body_of(ctx, card, self.broken(card))
+                });
+                let (body, style) = (body.into_any_element(), self.preparing.style.clone());
+                zoom_place::Prepared::new(card.index, body, style, places, budget)
+                    .into_any_element()
+            });
+            made.collect()
+        };
+        self.preparing.wait = Some(self.prepare_after(prepare::STEP, cx));
+        made
     }
 
     /// All that [`CanvasView::body_of`] draws of `card`, to know when that changes.
@@ -5299,6 +5400,8 @@ pub(crate) struct Stands {
     basis: RefCell<Option<(Basis, bool)>>,
     /// How many more letters their pictures may hold.
     budget: Rc<Budget>,
+    /// The same, for the pictures made ahead since the last frame of the board.
+    ahead: Rc<Budget>,
 }
 
 /// All that a card shows, but what every card is drawn from ([`Basis`]): its Markdown, or its
@@ -5357,6 +5460,31 @@ struct Kept {
     stale: bool,
     /// Whether the last frame drew it.
     seen: bool,
+    /// Its picture was asked for ahead since the last frame of the board.
+    tried: bool,
+}
+
+impl Kept {
+    fn is(&self, shown: Option<&Content>, area: Area) -> bool {
+        match (&self.of, shown) {
+            (Some((of, width, height)), Some(shown)) => {
+                of.is(shown) && (*width, *height) == (area.width, area.height)
+            }
+            (of, shown) => of.is_none() && shown.is_none(),
+        }
+    }
+
+    /// Another, unless it is still `shown` in a card at `area`.
+    fn keep(&mut self, shown: Option<Content>, area: Area) {
+        if self.is(shown.as_ref(), area) {
+            return;
+        }
+        *self = Self {
+            redrawn: shown.as_ref().map(Content::redrawn).unwrap_or_default(),
+            of: shown.map(|shown| (shown, area.width, area.height)),
+            ..Self::default()
+        };
+    }
 }
 
 /// All that a card is drawn from, but what it shows and its size.
@@ -5432,12 +5560,13 @@ impl Stands {
                 return false;
             }
             let seen = std::mem::take(&mut kept.seen);
+            kept.tried = false;
             if !same || (crowded && !seen) {
                 kept.places.forget_picture();
                 kept.stale = true;
             }
+            // Its picture has the box, the only way it is painted.
             if kept.redrawn.images && afar != was {
-                kept.places.forget_picture();
                 kept.places.forget();
             }
             if resting && (kept.stale || !still) {
@@ -5447,8 +5576,58 @@ impl Stands {
             letters += kept.places.picture().map_or(0, |picture| picture.letters);
             true
         });
-        let left = zoom_picture::MOST_LETTERS.saturating_sub(letters);
+        let left = zoom_picture::most_letters().saturating_sub(letters);
         self.budget.left.set(left);
+        self.ahead.left.set(left);
+        self.ahead.refused.set(false);
+    }
+
+    /// Whether the card of index `ix`, `shown` at `area`, has no picture, and may have one.
+    fn lacks(&self, ix: usize, shown: &Content, area: Area) -> bool {
+        match self.kept.borrow().get(&(false, ix)) {
+            Some(kept) if kept.is(Some(shown), area) => {
+                kept.redrawn.whole && !kept.tried && kept.places.picture().is_none()
+            }
+            _ => shown.redrawn().whole,
+        }
+    }
+
+    /// Where the picture of the card of index `ix`, `shown` at `area`, is to be kept, and within
+    /// what.
+    fn prepare(&self, ix: usize, shown: Content, area: Area) -> (zoom_place::Places, Rc<Budget>) {
+        let mut kept = self.kept.borrow_mut();
+        let kept = kept.entry((false, ix)).or_default();
+        kept.keep(Some(shown), area);
+        kept.tried = true;
+        (kept.places.clone(), self.ahead.clone())
+    }
+
+    /// Whether a picture made ahead was not kept for want of room: those are to be tried again.
+    fn is_refused(&self) -> bool {
+        let refused = self.ahead.refused.take();
+        if refused {
+            for kept in self.kept.borrow_mut().values_mut() {
+                kept.tried = false;
+            }
+        }
+        refused
+    }
+
+    /// Lets go of the picture of the card the furthest from the view, `away` from it by its index,
+    /// for one that is `nearer`; false when all those kept are as near.
+    fn make_room(&self, nearer: f32, away: impl Fn(usize) -> f32) -> bool {
+        let kept = self.kept.borrow();
+        let furthest = (kept.iter())
+            .filter(|((ghost, _), _)| !ghost)
+            .filter_map(|((_, ix), kept)| Some((away(*ix), kept, kept.places.picture()?.letters)))
+            .filter(|(far, ..)| *far > nearer)
+            .max_by(|(one, ..), (other, ..)| one.total_cmp(other));
+        let Some((_, kept, letters)) = furthest else {
+            return false;
+        };
+        kept.places.forget_picture();
+        self.ahead.left.set(self.ahead.left.get() + letters);
+        true
     }
 
     /// The pictures kept.
@@ -5471,19 +5650,7 @@ impl Stands {
     ) -> Stand {
         let mut kept = self.kept.borrow_mut();
         let kept = kept.entry(which).or_default();
-        let same = match (&kept.of, &shown) {
-            (Some((of, width, height)), Some(shown)) => {
-                of.is(shown) && (*width, *height) == (area.width, area.height)
-            }
-            (of, shown) => of.is_none() && shown.is_none(),
-        };
-        if !same {
-            *kept = Kept {
-                redrawn: shown.as_ref().map(Content::redrawn).unwrap_or_default(),
-                of: shown.map(|shown| (shown, area.width, area.height)),
-                ..Kept::default()
-            };
-        }
+        kept.keep(shown, area);
         kept.seen = true;
         // Close up, an image is drawn, not a box.
         let afar = self.basis.borrow().as_ref().is_some_and(|(_, afar)| *afar);
@@ -5549,23 +5716,7 @@ pub(crate) fn card_body<H: Host>(
         let laid = size(px(laid.width), px(laid.height));
         return render::pictured(ctx, picture, move || board.get() + at, laid);
     }
-    let body = |ctx: &Ctx<H>| {
-        let laid = canvas_text::body(area.width, area.height, ctx.zoom);
-        render::scaled(
-            ctx.zoom,
-            draw(ctx)
-                .w(px(laid.width))
-                .h(px(laid.height))
-                .px(ctx.px(BODY_PAD))
-                .py_4()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .text_size(ctx.size(1.))
-                .line_height(ctx.line_height(render::LINE)),
-        )
-    };
-    let drawn = body(ctx);
+    let drawn = body_at(ctx, area, &draw);
     let placing = match stand {
         Stand::Typed(placing) => placing,
         Stand::Read(board, at, places, budget) => {
@@ -5574,13 +5725,31 @@ pub(crate) fn card_body<H: Host>(
             let first = places.are_new().then(|| {
                 let mut ctx = ctx.at_zoom_1();
                 ctx.noting = budget.is_some();
-                let first = body(&ctx).named("at zoom 1");
+                let first = body_at(&ctx, area, &draw).named("at zoom 1");
                 first.into_any_element()
             });
             Placing::body(board, at, places, first, budget)
         }
     };
     drawn.placing(placing).into_any_element()
+}
+
+/// The body of a card at `area`, what `draw` draws laid out in it at the zoom of `ctx`.
+fn body_at<H: Host>(ctx: &Ctx<H>, area: Area, draw: &impl Fn(&Ctx<H>) -> Div) -> render::Scaled {
+    let laid = canvas_text::body(area.width, area.height, ctx.zoom);
+    render::scaled(
+        ctx.zoom,
+        draw(ctx)
+            .w(px(laid.width))
+            .h(px(laid.height))
+            .px(ctx.px(BODY_PAD))
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ctx.size(1.))
+            .line_height(ctx.line_height(render::LINE)),
+    )
 }
 
 /// Whether every card is laid out, none painted from its picture: in a test that compares them.
@@ -8761,6 +8930,7 @@ impl Render for CanvasView {
             false => self.minimap_layer(camera, bounds, &p, cx),
         };
         let mapped = minimap.is_some();
+        let preparer = self.wait_to_prepare(window, cx);
         if self.slide(cx.background_executor().now()) {
             window.request_animation_frame();
         }
@@ -8867,6 +9037,7 @@ impl Render for CanvasView {
             board = board.children(self.pen.tools(&p, cx));
         }
         board = board.children(minimap);
+        board = board.children(preparer);
         if !embedded {
             board = board.children(self.framing(&p));
             board = board.child(self.toolbar(bounds, mapped, cx));
@@ -12652,10 +12823,13 @@ mod order_tests {
 pub(crate) mod zoom_tests {
     use super::{
         Area, BODY_PAD, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP, edge_width,
+        prepare,
     };
+    use crate::canvas_prepare::REST;
     use crate::config::{Config, Grid};
     use crate::icons::Assets;
-    use crate::zoom_picture::{LAID_OUT, PAINTED};
+    use crate::live::Caret;
+    use crate::zoom_picture::{LAID_OUT, MOST, PAINTED};
     use crate::zoom_text::probe::{ASKED, Asked};
     use gpui_design_system::Palette;
     use gpui_design_system::theme::{Shade, set_palette};
@@ -12672,6 +12846,7 @@ pub(crate) mod zoom_tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// A coloured card with a bold title, a paragraph with inline code and a list; a plain one.
     const BOARD: &str = r##"{"nodes":[
@@ -12933,7 +13108,11 @@ pub(crate) mod zoom_tests {
                     painted.push(sprite);
                     if inside(&Bounds::new(bounds.origin, Default::default())) {
                         let foot = bounds.origin.y.0 + bounds.size.height.0;
-                        letters.push((foot as i32, bounds.origin.x.0 as i32, letter(bounds.size)));
+                        // The button over a block of code is there without being seen.
+                        if color.a > 0. {
+                            let (x, foot) = (bounds.origin.x.0 as i32, foot as i32);
+                            letters.push((foot, x, letter(bounds.size)));
+                        }
                         card.push(format!("{bounds:?} {color:?}"));
                     }
                 }
@@ -14014,10 +14193,10 @@ pub(crate) mod zoom_tests {
     fn long_tables_long_code_and_tall_formulas_stay_as_the_board_goes_past_half_its_size() {
         let rows = "| v | w |\\n".repeat(10);
         let table = format!("| a | b |\\n|---|---|\\n{rows}");
-        let code = format!("```\\n{}```", "v = 1\\n".repeat(30));
+        let code = format!("```\\n{}```", "c = 1\\n".repeat(30));
         let formula = r"$\\begin{pmatrix}a\\\\b\\\\c\\end{pmatrix}$";
         let formulas = format!("so {formula} then\\n\\n{formula}\\n\\nv");
-        for (text, drawn) in [(table, 0), (code, 0), (formulas, 2)] {
+        for (text, last, drawn) in [(table, 'v', 0), (code, 'c', 0), (formulas, 'v', 2)] {
             let mut board = opened(&one_card(&text, 400, ""));
             without_grid(&mut board);
             let at = |zoom| Camera { zoom, ..AFAR };
@@ -14032,7 +14211,7 @@ pub(crate) mod zoom_tests {
                 let images = images(&mut board, at(zoom));
                 assert_eq!(images.len(), drawn, "{text}");
                 let written = board.seen_at(zoom);
-                let last = *written.letters[&'v'].last().expect("its last line");
+                let last = *written.letters[&last].last().expect("its last line");
                 (boxes, last, written.scale, images)
             };
             let (close, far) = (seen(0.5), seen(0.4998));
@@ -14052,6 +14231,7 @@ pub(crate) mod zoom_tests {
             pressed_button: None,
             modifiers,
         });
+        board.frame();
         board.send(MouseDownEvent {
             button,
             position: at,
@@ -14059,6 +14239,7 @@ pub(crate) mod zoom_tests {
             click_count: 1,
             first_mouse: false,
         });
+        board.frame();
         board.send(MouseUpEvent {
             button,
             position: at,
@@ -14148,6 +14329,248 @@ pub(crate) mod zoom_tests {
         read(&mut board, &image);
         let now = is_up_to_date(&mut board, &mut opened_in(&kinds, &image), "an image");
         assert_ne!(now, before);
+    }
+
+    /// A canvas of cards `text`, in a row, further and further from the first, `a`.
+    fn row(text: &str, cards: usize) -> String {
+        let card = |ix: usize| {
+            let id = if ix == 0 {
+                "a".into()
+            } else {
+                format!("b{ix}")
+            };
+            format!(
+                r#"{{"id":"{id}","type":"text","text":"{text}","x":{},"y":0,"width":400,"height":700}}"#,
+                ix * 3000
+            )
+        };
+        let cards: Vec<String> = (0..cards).map(card).collect();
+        format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","))
+    }
+
+    /// `board` seen close up, its first card alone in sight, in the active window, as if it had
+    /// just been opened there: no picture is kept from what it showed before.
+    fn in_front(mut board: Board, camera: Camera) -> Board {
+        (board.handle)
+            .update(&mut board.cx, |view, window, _| {
+                view.stands.kept.borrow_mut().clear();
+                window.activate_window();
+            })
+            .expect("the board");
+        board.look(camera);
+        board.cx.run_until_parked();
+        board.frame();
+        board
+    }
+
+    const CLOSE: Camera = Camera {
+        x: -100.,
+        y: -100.,
+        zoom: 1.,
+    };
+
+    /// Which cards have their picture, by their place among the canvas's.
+    fn pictured(board: &mut Board) -> Vec<usize> {
+        let pictured = board.handle.update(&mut board.cx, |view, _, _| {
+            let kept = view.stands.kept.borrow();
+            let pictured = kept
+                .iter()
+                .filter(|(_, kept)| kept.places.picture().is_some());
+            let mut pictured: Vec<usize> = pictured.map(|((_, ix), _)| *ix).collect();
+            pictured.sort_unstable();
+            pictured
+        });
+        pictured.expect("the board")
+    }
+
+    /// Whether something is still to be made ahead.
+    fn waits(board: &mut Board) -> bool {
+        let waits = (board.handle).update(&mut board.cx, |view, _, _| {
+            view.preparing.wait.is_some() || view.preparing.due
+        });
+        waits.expect("the board")
+    }
+
+    /// Lets `wait` go by, then draws the frame asked for, and only what asked for it.
+    fn goes_by(board: &mut Board, wait: Duration) {
+        board.cx.advance_clock(wait);
+        board.cx.run_until_parked();
+        let due = (board.handle).update(&mut board.cx, |view, _, _| view.preparing.due);
+        if due.expect("the board") {
+            (board.cx)
+                .update_window(board.handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .expect("the window");
+        }
+    }
+
+    #[test]
+    fn the_pictures_are_made_a_few_a_frame_while_the_board_rests_then_nothing_is() {
+        let text = row(KEPT, 11);
+        let mut board = in_front(opened(&text), CLOSE);
+        assert_eq!(pictured(&mut board), [0]);
+        goes_by(&mut board, REST / 2);
+        assert_eq!(pictured(&mut board), [0]);
+        goes_by(&mut board, REST / 2);
+        // The nearest first.
+        for made in [5, 9, 11] {
+            assert_eq!(pictured(&mut board), (0..made).collect::<Vec<_>>());
+            goes_by(&mut board, prepare::STEP);
+        }
+        assert!(!waits(&mut board));
+        goes_by(&mut board, 10 * REST);
+        assert!(!waits(&mut board));
+    }
+
+    #[test]
+    fn a_picture_made_ahead_is_the_one_made_as_its_card_is_drawn() {
+        let text = row(KEPT, 3);
+        // The last card in sight, the first one's is made ahead.
+        let last = Camera { x: 5900., ..CLOSE };
+        let mut board = in_front(opened(&text), last);
+        assert_eq!(pictured(&mut board), [2]);
+        goes_by(&mut board, REST);
+        assert_eq!(pictured(&mut board), [0, 1, 2]);
+        is_up_to_date(&mut board, &mut opened(&text), "made ahead");
+    }
+
+    #[test]
+    fn the_first_frame_from_afar_paints_the_pictures_made_ahead() {
+        let kinds = harbour("ahead");
+        for text in [KEPT, r"![](mast.svg)\n\nafter", r"[the plan](plan.md)"] {
+            let mut board = in_front(opened_in(&kinds, &row(text, 3)), CLOSE);
+            goes_by(&mut board, REST);
+            goes_by(&mut board, prepare::STEP);
+            assert_eq!(pictured(&mut board), [0, 1, 2], "{text}");
+            board.look(Camera {
+                x: -130.,
+                y: -130.,
+                zoom: 0.2,
+            });
+            PAINTED.take();
+            board.frame();
+            assert_eq!(PAINTED.take(), 3, "{text}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_made_ahead_once_the_user_acts() {
+        // Typed in, a card is one of a canvas on the disk.
+        let kinds = harbour("acts");
+        let text = row(KEPT, 11);
+        fs::write(kinds.folder.join("board.canvas"), &text).unwrap();
+        let acts: [(&str, fn(&mut Board)); 3] = [
+            ("a zoom", |board| board.zoom(1.)),
+            ("a pan", |board| {
+                board.send(ScrollWheelEvent {
+                    position: point(px(POINTER.0), px(POINTER.1)),
+                    delta: ScrollDelta::Pixels(point(px(4.), px(2.))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: TouchPhase::Moved,
+                })
+            }),
+            ("a letter", |board| {
+                (board.handle)
+                    .update(&mut board.cx, |view, window, cx| {
+                        view.type_in("a".into(), Caret::End, window, cx);
+                        assert!(view.typing());
+                    })
+                    .expect("the board")
+            }),
+        ];
+        for (what, act) in acts {
+            let mut board = in_front(opened_in(&kinds, &text), CLOSE);
+            goes_by(&mut board, REST);
+            assert_eq!(pictured(&mut board).len(), 5, "{what}");
+            act(&mut board);
+            board.frame();
+            goes_by(&mut board, prepare::STEP);
+            goes_by(&mut board, REST / 2);
+            assert_eq!(pictured(&mut board).len(), 5, "{what}");
+            // Typed in still, the card keeps the board from it; else it goes on once it rests.
+            for _ in 0..4 {
+                board.cx.advance_clock(REST);
+                board.cx.run_until_parked();
+                board.frame();
+                goes_by(&mut board, REST);
+            }
+            assert_eq!(pictured(&mut board).len() > 5, what != "a letter", "{what}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_made_ahead_in_a_window_behind_nor_once_the_board_is_closed() {
+        let text = row(KEPT, 11);
+        let mut board = in_front(opened(&text), CLOSE);
+        goes_by(&mut board, REST);
+        assert_eq!(pictured(&mut board).len(), 5);
+        // Another window comes in front.
+        let file = Arc::new(CanvasFile::read(BOARD, "#000000", None).expect("a canvas"));
+        let front = (board.cx)
+            .open_window(size(px(400.), px(300.)), |_, cx| {
+                let reader = WeakEntity::new_invalid();
+                cx.new(|cx| CanvasView::new(file, None, "front.canvas".into(), reader, cx))
+            })
+            .expect("a window");
+        (board.cx)
+            .update_window(front.into(), |_, window, _| window.activate_window())
+            .expect("the window");
+        board.cx.run_until_parked();
+        board.frame();
+        assert!(!waits(&mut board));
+        goes_by(&mut board, 10 * REST);
+        assert_eq!(pictured(&mut board).len(), 5);
+        // It goes on as it comes back, and stops for good with the board.
+        (board.cx)
+            .update_window(board.handle.into(), |_, window, _| window.activate_window())
+            .expect("the window");
+        board.cx.run_until_parked();
+        board.frame();
+        goes_by(&mut board, REST);
+        assert_eq!(pictured(&mut board).len(), 9);
+        let kept = (board.handle)
+            .update(&mut board.cx, |view, _, _| view.stands.pictures())
+            .expect("the board");
+        (board.cx)
+            .update_window(board.handle.into(), |_, window, _| window.remove_window())
+            .expect("the window");
+        board.cx.advance_clock(10 * REST);
+        board.cx.run_until_parked();
+        assert!(kept.iter().all(|picture| picture.strong_count() == 0));
+    }
+
+    #[test]
+    fn the_nearest_cards_have_their_pictures_first_when_not_all_may() {
+        let text = row(KEPT, 11);
+        let mut board = in_front(opened(&text), CLOSE);
+        let one = (board.handle)
+            .update(&mut board.cx, |view, _, _| {
+                view.stands.pictures()[0].upgrade()
+            })
+            .expect("the board");
+        let letters = one.expect("kept").letters;
+        // Room for four.
+        MOST.set(Some(4 * letters + letters / 2));
+        let rests = |board: &mut Board| {
+            board.frame();
+            goes_by(board, REST);
+            for _ in 0..40 {
+                goes_by(board, prepare::STEP);
+            }
+            assert!(!waits(board));
+        };
+        rests(&mut board);
+        assert_eq!(pictured(&mut board), [0, 1, 2, 3]);
+        // Seen from the fourth, those near it take the place of the furthest.
+        board.look(Camera { x: 8900., ..CLOSE });
+        rests(&mut board);
+        assert_eq!(pictured(&mut board), [2, 3, 4, 5]);
+        // From the last, whose picture finds no room.
+        board.look(Camera { x: 29900., ..CLOSE });
+        rests(&mut board);
+        assert_eq!(pictured(&mut board), [7, 8, 9, 10]);
+        MOST.set(None);
     }
 
     #[test]

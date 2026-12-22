@@ -1,0 +1,118 @@
+//! The pictures of a board's cards ([`crate::zoom_picture`]) made ahead, while the board rests: seen
+//! from afar for the first time, a card is painted, not laid out. The board says which cards lack
+//! theirs (`CanvasView::prepared`); here is when it is asked, and the view it answers in.
+//!
+//! Every frame of the board stops it, since all that the user does has one, a zoom, a pan, a press
+//! or a letter typed: it goes on once the board has had none for [`REST`]. Then a few cards are
+//! laid out a frame ([`AT_ONCE`]), the nearest to the view first, in a view of its own
+//! ([`Preparer`]) that shows nothing: gpui-fast builds that view alone, and draws the board again
+//! from its last frame. Nothing is made in a window that is not the active one, nor on a board
+//! embedded in a page, which never zooms; and once no card lacks its picture, or none more may be
+//! kept, no timer is left.
+
+use std::time::Duration;
+
+use gpui_kit::*;
+
+use crate::canvas_view::{Area, CanvasView};
+
+/// How long the board has drawn nothing before pictures are made.
+pub const REST: Duration = Duration::from_millis(400);
+/// How long after a frame that made some the next one is asked for.
+pub const STEP: Duration = Duration::from_millis(8);
+/// How many cards are laid out in a frame.
+pub const AT_ONCE: usize = 4;
+
+/// Where the making of a board's pictures stands.
+pub struct Preparing {
+    pub view: Entity<Preparer>,
+    /// The wait for the board to rest, or for the next frame.
+    pub wait: Option<Task<()>>,
+    /// The next frame of the view makes some.
+    pub due: bool,
+    /// The window is the active one.
+    pub active: bool,
+    /// The text's style on the board, which its cards are laid out in.
+    pub style: TextStyleRefinement,
+}
+
+impl Preparing {
+    pub fn new(cx: &mut Context<CanvasView>) -> Self {
+        let board = cx.weak_entity();
+        Self {
+            view: cx.new(|_| Preparer { board }),
+            wait: None,
+            due: false,
+            active: false,
+            style: TextStyleRefinement::default(),
+        }
+    }
+
+    /// The board draws a frame in `window`: what was being made waits.
+    pub fn stop(&mut self, window: &Window) {
+        self.wait = None;
+        self.due = false;
+        self.active = window.is_window_active();
+        let style = window.text_style();
+        self.style = TextStyleRefinement {
+            color: Some(style.color),
+            font_family: Some(style.font_family),
+            font_features: Some(style.font_features),
+            font_weight: Some(style.font_weight),
+            ..TextStyleRefinement::default()
+        };
+    }
+}
+
+/// The view the cards are laid out in: nothing is seen of it.
+pub struct Preparer {
+    board: WeakEntity<CanvasView>,
+}
+
+impl Render for Preparer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let made = self.board.update(cx, |board, cx| board.prepared(cx));
+        div().absolute().size_0().children(made.unwrap_or_default())
+    }
+}
+
+/// How far `area` is from what is `seen`: 0 when it is in it, even in part.
+pub fn away(area: Area, seen: Area) -> f32 {
+    let gap = |from: f32, long: f32, start: f32, wide: f32| {
+        (start - (from + long)).max(from - (start + wide)).max(0.)
+    };
+    let across = gap(area.x, area.width, seen.x, seen.width);
+    let down = gap(area.y, area.height, seen.y, seen.height);
+    across.hypot(down)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::away;
+    use crate::canvas_view::Area;
+
+    #[test]
+    fn a_card_is_as_far_as_its_nearest_side() {
+        let area = |x, y| Area {
+            x,
+            y,
+            width: 100.,
+            height: 50.,
+        };
+        let seen = Area {
+            x: 0.,
+            y: 0.,
+            width: 1000.,
+            height: 500.,
+        };
+        for (x, y, far) in [
+            (10., 10., 0.),
+            (-90., -40., 0.),
+            (1040., 100., 40.),
+            (100., -80., 30.),
+            (-130., 540., 50.),
+        ] {
+            assert_eq!(away(area(x, y), seen), far, "{x}, {y}");
+        }
+    }
+}

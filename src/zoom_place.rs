@@ -171,22 +171,12 @@ impl Placing {
         };
         let fresh = first.is_some();
         if let Some(mut first) = first {
-            let noted = window.with_element_namespace("first", |window| {
-                // Nothing of it stays in the window: neither what the pointer meets, nor focus.
-                window.transact(|window| {
-                    let picture = budget.is_some().then(Box::<Drawing>::default);
-                    let holding = Holding::Noting(Vec::new(), picture);
-                    let (_, noted) = within(holding, || {
-                        first.prepaint_at(Point::default(), window, cx);
-                    });
-                    Err::<(), _>(noted)
-                })
+            let (noted, picture) = window.with_element_namespace("first", |window| {
+                note(&mut first, budget.is_some(), window, cx)
             });
-            if let Err(Holding::Noting(noted, picture)) = noted {
-                *places.0.borrow_mut() = Some(noted.into());
-                if let (Some(picture), Some(budget)) = (picture, budget) {
-                    *places.1.borrow_mut() = picture.done(&budget).map(Rc::new);
-                }
+            *places.0.borrow_mut() = Some(noted.into());
+            if let (Some(picture), Some(budget)) = (picture, budget) {
+                *places.1.borrow_mut() = picture.done(&budget).map(Rc::new);
             }
         }
         let Some(kept) = places.0.borrow().clone() else {
@@ -212,6 +202,130 @@ impl Placing {
                 window.request_animation_frame();
             }
         }
+    }
+}
+
+/// Places `first`, a body laid out at zoom 1: where what it holds is, and what it shows when that
+/// is `pictured`.
+fn note(
+    first: &mut AnyElement,
+    pictured: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Vec<Place>, Option<Box<Drawing>>) {
+    // Nothing of it stays in the window: neither what the pointer meets, nor focus.
+    let noted = window.transact(|window| {
+        let picture = pictured.then(Box::<Drawing>::default);
+        let (_, noted) = within(Holding::Noting(Vec::new(), picture), || {
+            first.prepaint_at(Point::default(), window, cx);
+        });
+        Err::<(), _>(noted)
+    });
+    match noted {
+        Err(Holding::Noting(places, picture)) => (places, picture),
+        _ => (Vec::new(), None),
+    }
+}
+
+/// The body of a card that is not drawn, laid out at zoom 1 for its picture alone, which is kept
+/// with its `places` for when the card is seen from afar.
+pub struct Prepared {
+    card: usize,
+    first: AnyElement,
+    /// The text's style on the board, in which the card would be laid out.
+    style: TextStyleRefinement,
+    places: Places,
+    budget: Rc<Budget>,
+}
+
+impl Prepared {
+    /// `first`, the body of the card of index `card`.
+    pub fn new(
+        card: usize,
+        first: AnyElement,
+        style: TextStyleRefinement,
+        places: Places,
+        budget: Rc<Budget>,
+    ) -> Self {
+        Self {
+            card,
+            first,
+            style,
+            places,
+            budget,
+        }
+    }
+
+    fn within<R>(
+        &mut self,
+        window: &mut Window,
+        f: impl FnOnce(&mut AnyElement, &mut Window) -> R,
+    ) -> R {
+        let (first, style) = (&mut self.first, self.style.clone());
+        window.with_element_namespace(("prepared", self.card), |window| {
+            window.with_text_style(Some(style), |window| f(first, window))
+        })
+    }
+}
+
+impl IntoElement for Prepared {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Prepared {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        self.within(window, |first, window| {
+            let any = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+            first.layout_as_root(any, window, cx);
+        });
+        (window.request_layout(Style::default(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (_, picture) = self.within(window, |first, window| note(first, true, window, cx));
+        let picture = picture.and_then(|picture| picture.done(&self.budget));
+        *self.places.1.borrow_mut() = picture.map(Rc::new);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
     }
 }
 
