@@ -36,7 +36,7 @@ use crate::canvas_pen::{self, Paths};
 use crate::canvas_sketch::Style;
 use crate::canvas_text::{self, Summary};
 use crate::canvas_view::{
-    self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
+    self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches, Stands,
 };
 use crate::diff::{self, Mark};
 use crate::document::{self, Block, Document};
@@ -367,7 +367,8 @@ impl BoardChanges {
     /// places cards left, dashed; the edges and cards deleted, in red, a card's text struck as
     /// the board draws a card's ([`canvas_view::card_body`]): its Markdown when `whole`, else its
     /// summary; no text without `ctx`, as rectangles. Each drawn by hand when its own style, or
-    /// `style` for one without, says so, from the shapes `sketches` keeps.
+    /// `style` for one without, says so, from the shapes `sketches` keeps, and its text where
+    /// `stands` has it.
     #[allow(clippy::too_many_arguments)]
     pub fn ghosts<H: Host>(
         &self,
@@ -377,7 +378,7 @@ impl BoardChanges {
         seen: &Area,
         p: &Palette,
         style: Style,
-        sketches: &Sketches,
+        (sketches, stands): (&Sketches, &Stands),
     ) -> Vec<AnyElement> {
         let zoom = camera.zoom;
         let drawn = |own: Option<Style>| own.unwrap_or(style) == Style::Draw;
@@ -490,22 +491,26 @@ impl BoardChanges {
                     None,
                 ),
             };
-            let struck = div().opacity(0.55).line_through().text_color(p.text);
-            let text = match (ctx, &gone.doc) {
-                (Some(ctx), Some(doc)) if whole => {
-                    let blocks = doc.blocks.iter().map(|block| render::block(ctx, block));
-                    let room = canvas_view::body_room(gone.area);
-                    Some((ctx, ctx.across(room, || struck.children(blocks))))
+            let area = gone.area;
+            let text = |ctx: &Ctx<H>| {
+                let struck = div().opacity(0.55).line_through().text_color(p.text);
+                match &gone.doc {
+                    Some(doc) if whole => {
+                        let blocks = doc.blocks.iter().map(|block| render::block(ctx, block));
+                        let room = canvas_view::body_room(area);
+                        ctx.across(room, || struck.children(blocks))
+                    }
+                    _ => {
+                        let (title, level) = (&gone.title, gone.level);
+                        struck.child(canvas_view::summary(ctx, area, title, level, p.text))
+                    }
                 }
-                (Some(ctx), _) => {
-                    let area = gone.area;
-                    let words = canvas_view::summary(ctx, area, &gone.title, gone.level, p.text);
-                    Some((ctx, struck.child(words)))
-                }
-                (None, _) => None,
             };
-            let shown = frame
-                .children(text.map(|(ctx, text)| canvas_view::card_body(ctx, gone.area, text)));
+            let inset = if sketch.is_some() { 0. } else { width(zoom) };
+            let shown = frame.children(ctx.map(|ctx| {
+                let stand = stands.stand((true, whole, ix), (place.x + inset, place.y + inset));
+                canvas_view::card_body(ctx, area, stand, text)
+            }));
             out.push(shown.children(outline).into_any_element());
         }
         out

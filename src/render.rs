@@ -40,6 +40,7 @@ use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
+use crate::zoom_place::{self, Placing};
 use crate::zoom_text::{Piece, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
@@ -198,6 +199,31 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     /// What `draw` draws beside or inside what takes `by` of the canvas's pixels of the room.
     pub fn inside<R>(&self, by: f32, draw: impl FnOnce() -> R) -> R {
         self.across(self.room.get().map(|room| (room - by).max(1.)), draw)
+    }
+
+    /// The same, for a canvas's card laid out at zoom 1 and never drawn
+    /// ([`crate::zoom_place`]): it says nothing, and plays nothing.
+    pub fn at_zoom_1(&self) -> Self {
+        Self {
+            zoom: 1.,
+            boards: self.boards,
+            set: self.set.clone(),
+            room: self.room.clone(),
+            ..Self::new(self.theme, self.config, 1., self.drawn, self.query, self.cx)
+        }
+    }
+
+    /// `element`, a block or a part of one that repeats, following its place on a canvas's card;
+    /// what is in it `slack` pixels from its own there at most.
+    fn held(&self, element: AnyElement, slack: Option<f32>) -> AnyElement {
+        if self.room.get().is_none() {
+            return element;
+        }
+        let held = zoom_place::held(element);
+        match slack {
+            Some(slack) => held.tight(slack).into_any_element(),
+            None => held.into_any_element(),
+        }
     }
 
     /// `text`, plain, in the room it is drawn in.
@@ -385,6 +411,15 @@ impl Drawn {
 pub struct Scaled {
     rem: Pixels,
     child: AnyElement,
+    placing: Option<Placing>,
+}
+
+impl Scaled {
+    /// Its texts where `placing` has them, not where GPUI rounds them.
+    pub fn placing(mut self, placing: Placing) -> Self {
+        self.placing = Some(placing);
+        self
+    }
 }
 
 pub fn scaled(zoom: f32, child: impl IntoElement) -> Scaled {
@@ -397,6 +432,7 @@ pub fn scaled(zoom: f32, child: impl IntoElement) -> Scaled {
     Scaled {
         rem: px(rem),
         child: child.into_any_element(),
+        placing: None,
     }
 }
 
@@ -433,6 +469,9 @@ impl Element for Scaled {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        if let Some(placing) = &mut self.placing {
+            placing.request_layout(window, cx);
+        }
         let child = &mut self.child;
         let layout =
             window.with_rem_size(Some(self.rem), |window| child.request_layout(window, cx));
@@ -448,10 +487,16 @@ impl Element for Scaled {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let child = &mut self.child;
-        window.with_rem_size(Some(self.rem), |window| {
-            child.prepaint(window, cx);
-        });
+        let (child, rem) = (&mut self.child, self.rem);
+        let prepaint = |window: &mut Window, cx: &mut App| {
+            window.with_rem_size(Some(rem), |window| {
+                child.prepaint(window, cx);
+            });
+        };
+        match self.placing.take() {
+            Some(placing) => placing.prepaint(rem / px(REM), window, cx, prepaint),
+            None => prepaint(window, cx),
+        }
     }
 
     fn paint(
@@ -514,10 +559,18 @@ pub(crate) fn heading_scale(level: u8) -> f32 {
 pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let tells = ctx.tells();
     let element = drawn(ctx, block);
-    match tells {
+    let element = match tells {
         true => tell(ctx, block, None, element),
         false => element,
-    }
+    };
+    let slack = match block {
+        Block::Table(_) => Some(zoom_place::IN_A_TABLE),
+        Block::Quote(_) | Block::Alert(..) | Block::Code { .. } | Block::Embed(_) => {
+            Some(zoom_place::IN_A_BOX)
+        }
+        _ => None,
+    };
+    ctx.held(element, slack)
 }
 
 /// A block inside another, which says the text of its paragraphs itself: of one, only the links
@@ -526,7 +579,7 @@ fn within<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let Block::Paragraph(inlines) = block else {
         return self::block(ctx, block);
     };
-    let element = drawn(ctx, block);
+    let element = ctx.held(drawn(ctx, block), None);
     let links = link_nodes(ctx, inlines);
     if links.is_empty() {
         return element;
@@ -1676,10 +1729,11 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
         }),
     )
     .into_any_element();
-    match tells {
+    let line = match tells {
         true => say(ctx, Said::item(item), &[], line),
         false => line,
-    }
+    };
+    ctx.held(line, None)
 }
 
 /// A list's line: its marker in a column of its own, its text beside it. The list's editor
@@ -2254,7 +2308,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                 .flex_col()
                 .children(text.lines().enumerate().map(|(ix, line)| {
                     let spans = lines.as_ref().and_then(|lines| lines.get(ix));
-                    code_line(ctx, line, spans.map(Vec::as_slice))
+                    code_line(ctx, ix, line, spans.map(Vec::as_slice))
                 })),
         )
         .child(
@@ -2279,8 +2333,10 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
         )
 }
 
+/// The line `ix` of a code block.
 fn code_line<H: Host>(
     ctx: &Ctx<H>,
+    ix: usize,
     line: &str,
     spans: Option<&[crate::highlight::Span]>,
 ) -> AnyElement {
@@ -2311,7 +2367,7 @@ fn code_line<H: Host>(
     div()
         .whitespace_nowrap()
         .when(hit, |d| d.bg(ctx.theme.wait.opacity(0.2)))
-        .child(styled)
+        .child(styled.nth(ix))
         .into_any_element()
 }
 

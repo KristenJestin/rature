@@ -105,6 +105,7 @@ use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::spoken::{NODES, Said};
 use crate::tree::TreeFile;
+use crate::zoom_place::{Origin, Places, Placing};
 use crate::zoom_text::words;
 use crate::{formats, icons, timing, watch, wikilink};
 
@@ -1151,6 +1152,8 @@ pub struct CanvasView {
     line: Hsla,
     /// The shapes of what is drawn by hand, kept while what they are made from stays.
     sketches: Sketches,
+    /// Where the texts of the cards' bodies are at zoom 1, kept through a gesture.
+    stands: Stands,
     /// Where each label was last drawn, in the window.
     labels: Labels,
     /// Where the caption or the group's title typed in was last drawn, in the window.
@@ -1735,6 +1738,7 @@ impl CanvasView {
             detail: None,
             line: card_line(&palette(cx)),
             sketches: Rc::default(),
+            stands: Stands::default(),
             labels: Rc::default(),
             caption_drawn: Rc::default(),
             captions_drawn: Rc::default(),
@@ -2373,17 +2377,23 @@ impl CanvasView {
                 sketch.as_ref().map(|sketch| (sketch, &self.sketches)),
             )
         };
+        // Drawn by hand, the card has no border around its body.
+        let inset = if sketch.is_some() { 0. } else { width(zoom) };
+        let stand = || match self.is_typed(card) {
+            true => self.stands.typed((area.x + inset, area.y + inset), zoom),
+            false => {
+                (self.stands).stand((false, true, card.index), (area.x + inset, area.y + inset))
+            }
+        };
         match &card.kind {
             CardKind::Group => self.group_words(ctx, card, camera, p, label),
             CardKind::Text(_) => {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .child(card_body(
-                        ctx,
-                        card.area,
-                        self.body_of(ctx, card, true, false),
-                    ))
+                    .child(card_body(ctx, card.area, stand(), |ctx| {
+                        self.body_of(ctx, card, true, false)
+                    }))
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
                     .into_any_element()
@@ -2419,11 +2429,9 @@ impl CanvasView {
                         .into_any_element();
                 }
                 frame
-                    .child(card_body(
-                        ctx,
-                        card.area,
-                        self.body_of(ctx, card, true, broken),
-                    ))
+                    .child(card_body(ctx, card.area, stand(), |ctx| {
+                        self.body_of(ctx, card, true, broken)
+                    }))
                     // The press opened the file, unless it fell on a link with Ctrl held.
                     .on_click(ctx.cx.listener(Self::click_markdown))
                     .children(outline)
@@ -2433,11 +2441,9 @@ impl CanvasView {
                 let fill = background(color.map_or(p.card, |c| mix(p.card, c, 0.1)));
                 let (frame, outline) = dress(frame.overflow_hidden(), border, fill);
                 frame
-                    .child(card_body(
-                        ctx,
-                        card.area,
-                        self.body_of(ctx, card, true, false),
-                    ))
+                    .child(card_body(ctx, card.area, stand(), |ctx| {
+                        self.body_of(ctx, card, true, false)
+                    }))
                     .children(outline)
                     .into_any_element()
             }
@@ -2628,11 +2634,18 @@ impl CanvasView {
         let frame = placed(div().id(("card", card.index)), area)
             .opacity(shown)
             .overflow_hidden();
+        let inset = if sketch.is_some() { 0. } else { look.width };
         let (frame, outline) = dressed(frame, look, sketch);
-        let text = (!image).then(|| self.body_of(ctx, card, false, broken));
+        let text = (!image).then(|| {
+            let at = (area.x + inset, area.y + inset);
+            let stand = self.stands.stand((false, false, card.index), at);
+            card_body(ctx, card.area, stand, |ctx| {
+                self.body_of(ctx, card, false, broken)
+            })
+        });
         frame
             .text_color(if broken { p.fail } else { p.text })
-            .children(text.map(|text| card_body(ctx, card.area, text)))
+            .children(text)
             .children(outline)
             .into_any_element()
     }
@@ -2725,14 +2738,16 @@ impl CanvasView {
                 .bottom_0()
                 .text_color(p.fail)
                 .child(words(format!("Background image. {why}")).across(Some(card.area.width)));
-            render::scaled(ctx.zoom, said)
+            let foot = area.y + area.height - f32::from(line);
+            render::scaled(ctx.zoom, said).placing(self.stands.at(area.x, foot))
         });
         let title = row.filter(|_| legible).map(|top| {
             let title = line_of_words()
                 .top(px(top * camera.zoom))
                 .text_color(self.group_color(card, p).unwrap_or(p.mute))
                 .child(words(card.title.clone()).across(Some(card.area.width)));
-            render::scaled(ctx.zoom, title)
+            let top = area.y + top * camera.zoom;
+            render::scaled(ctx.zoom, title).placing(self.stands.at(area.x, top))
         });
         placed(div().id(("card", card.index)), area)
             .children(refused)
@@ -4748,7 +4763,8 @@ impl CanvasView {
                 .left_0()
                 .size_full(),
             );
-        Some(render::scaled(size / font, field).into_any_element())
+        let field = render::scaled(size / font, field).placing(self.stands.at(area.x, top));
+        Some(field.into_any_element())
     }
 
     /// How large a caption's text is on screen, and how high its line, at the board's text
@@ -4802,6 +4818,15 @@ impl CanvasView {
                 .text_color(ink)
                 .text_center();
             let (drawn, id) = (self.captions_drawn.clone(), card.id.clone());
+            let placing = match field {
+                Some(_) => self.stands.at(at.x, at.y),
+                None => {
+                    let middle = at.x + at.width / 2.;
+                    Placing::of(self.stands.board.clone(), move |text| {
+                        point(px(middle) - text.width / 2., px(at.y))
+                    })
+                }
+            };
             let element = match field {
                 Some(typing) => {
                     let typed_at = self.caption_drawn.clone();
@@ -4865,7 +4890,8 @@ impl CanvasView {
                     )
                     .into_any_element(),
             };
-            out.push(render::scaled(camera.zoom, element).into_any_element());
+            let element = render::scaled(camera.zoom, element).placing(placing);
+            out.push(element.into_any_element());
         }
         out
     }
@@ -5435,6 +5461,61 @@ fn corner(card: &Card, zoom: f32) -> f32 {
 
 /// The space either side of a card's text, at zoom 1.
 const BODY_PAD: f32 = 20.;
+/// The space above it, `py_4`.
+const BODY_TOP: f32 = 16.;
+
+/// Where the texts of the board's cards are, exactly ([`crate::zoom_place`]).
+#[derive(Default)]
+pub(crate) struct Stands {
+    board: Origin,
+    /// The places at zoom 1 of each body drawn: a ghost's or a card's, whole or not, by its rank.
+    kept: RefCell<HashMap<(bool, bool, usize), Places>>,
+}
+
+/// Where a card's body stands.
+pub(crate) enum Stand {
+    /// At that corner of the board, its texts where `Places` has them.
+    Read(Origin, Point<Pixels>, Places),
+    /// The field its text is typed in, one text whose place is known.
+    Typed(Placing),
+}
+
+impl Stands {
+    fn forget(&self) {
+        self.kept.borrow_mut().clear();
+    }
+
+    /// The body `which`, its corner `at` on the board.
+    pub(crate) fn stand(&self, which: (bool, bool, usize), at: (f32, f32)) -> Stand {
+        let places = self.kept.borrow_mut().entry(which).or_default().clone();
+        Stand::Read(self.board.clone(), point(px(at.0), px(at.1)), places)
+    }
+
+    fn typed(&self, at: (f32, f32), zoom: f32) -> Stand {
+        Stand::Typed(self.at(at.0 + BODY_PAD * zoom, at.1 + BODY_TOP * zoom))
+    }
+
+    /// One text alone, its corner at (`x`, `y`) on the board.
+    fn at(&self, x: f32, y: f32) -> Placing {
+        Placing::of(self.board.clone(), move |_| point(px(x), px(y)))
+    }
+
+    /// The text of an edge's label, in the middle of the box [`label`] draws, which is `least` of
+    /// the canvas's pixels wide inside.
+    fn label(&self, place: &EdgeLabel, camera: Camera, least: f32) -> Placing {
+        let (x, y) = camera.to_screen(place.at.x, place.at.y);
+        let pad = 2. * canvas_text::LABEL_PAD_Y * camera.zoom;
+        let most = match place.cut {
+            true => canvas_text::LABEL_HEIGHT * camera.zoom - pad,
+            false => f32::INFINITY,
+        };
+        let least = least * camera.zoom;
+        Placing::of(self.board.clone(), move |text| {
+            let (wide, high) = (f32::from(text.width), f32::from(text.height));
+            point(px(x - wide.max(least) / 2.), px(y - high.min(most) / 2.))
+        })
+    }
+}
 
 /// How wide the text of a card at `area` may be, in the canvas's pixels: its lines break for it
 /// ([`Ctx::across`]), not for what GPUI rounds it to on screen.
@@ -5446,23 +5527,39 @@ pub(crate) fn body_room(area: Area) -> Option<f32> {
 /// board's zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
 /// the board's text size times the zoom, never a size of its own on screen. Every card's text
 /// goes through it, at every detail: a text card's Markdown or summary, a file card's, a link
-/// card's, a deleted card's ghost; on the board as on a canvas embedded in a page. `inner` is
-/// what it holds.
-pub(crate) fn card_body<H: Host>(ctx: &Ctx<H>, area: Area, inner: Div) -> render::Scaled {
-    let laid = canvas_text::body(area.width, area.height, ctx.zoom);
-    render::scaled(
-        ctx.zoom,
-        inner
-            .w(px(laid.width))
-            .h(px(laid.height))
-            .px(ctx.px(BODY_PAD))
-            .py_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .text_size(ctx.size(1.))
-            .line_height(ctx.line_height(render::LINE)),
-    )
+/// card's, a deleted card's ghost; on the board as on a canvas embedded in a page. `draw` draws
+/// what it holds at the zoom of the `Ctx` it is given: the board's, and zoom 1, never seen, to read
+/// where its texts are when `stand` does not know yet.
+pub(crate) fn card_body<H: Host>(
+    ctx: &Ctx<H>,
+    area: Area,
+    stand: Stand,
+    draw: impl Fn(&Ctx<H>) -> Div,
+) -> render::Scaled {
+    let body = |ctx: &Ctx<H>| {
+        let laid = canvas_text::body(area.width, area.height, ctx.zoom);
+        render::scaled(
+            ctx.zoom,
+            draw(ctx)
+                .w(px(laid.width))
+                .h(px(laid.height))
+                .px(ctx.px(BODY_PAD))
+                .py_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_size(ctx.size(1.))
+                .line_height(ctx.line_height(render::LINE)),
+        )
+    };
+    let drawn = body(ctx);
+    drawn.placing(match stand {
+        Stand::Typed(placing) => placing,
+        Stand::Read(board, at, places) => {
+            let first = places.are_new().then(|| body(&ctx.at_zoom_1()));
+            Placing::body(board, at, places, first.map(IntoElement::into_any_element))
+        }
+    })
 }
 
 /// A card's summary `text` ([`canvas_text::summary`]), at its heading's `level` when it is one,
@@ -6101,7 +6198,9 @@ impl CanvasView {
                     .text_left()
                     .child(typing.field.clone());
                 let field = field.into_any_element();
-                raised.push(label(i, &place, field, camera, size, p, drawn));
+                let placing = self.stands.label(&place, camera, LABEL_MIN);
+                let element = label(i, &place, field, camera, size, p, drawn);
+                raised.push(element.placing(placing).into_any_element());
                 continue;
             }
             let Some(text) = edge.label.as_deref().filter(|_| legible) else {
@@ -6110,7 +6209,9 @@ impl CanvasView {
             let place = placed_label(edge, text, font_size, window);
             let text = div().whitespace_nowrap().child(words(place.text.clone()));
             let text = text.into_any_element();
-            let element = label(i, &place, text, camera, size, p, drawn);
+            let element = label(i, &place, text, camera, size, p, drawn)
+                .placing(self.stands.label(&place, camera, 0.))
+                .into_any_element();
             if place.raised {
                 raised.push(element);
             } else {
@@ -6412,7 +6513,7 @@ fn label(
     size: Pixels,
     p: &Palette,
     drawn: Labels,
-) -> AnyElement {
+) -> render::Scaled {
     let (x, y) = camera.to_screen(place.at.x, place.at.y);
     let zoom = camera.zoom;
     let (width, height) = (
@@ -6467,7 +6568,7 @@ fn label(
                     .size_full(),
                 ),
         );
-    render::scaled(zoom, label).into_any_element()
+    render::scaled(zoom, label)
 }
 
 /// A card's area as the edges' geometry has it.
@@ -8561,12 +8662,18 @@ impl Render for CanvasView {
         self.line = card_line(&p);
         // What the last two frames did not draw by hand is let go.
         self.sketches.borrow_mut().next_frame();
+        // At rest, what a card shows may have changed since: it is laid out again.
+        if !self.gesturing && self.flight.is_none() {
+            self.stands.forget();
+        }
         let this = cx.entity().downgrade();
         let (watch, moved, released) = (this.clone(), this.clone(), this);
         let embedded = self.embedded;
         // Where the board is: what the camera frames, and the cards it shows.
+        let corner = self.stands.board.clone();
         let tracker = canvas(
             move |bounds, window, cx| {
+                corner.set(bounds.origin);
                 let moved = watch
                     .update(cx, |this, cx| {
                         let now = cx.background_executor().now();
@@ -8735,7 +8842,8 @@ impl Render for CanvasView {
                 let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
-                        m.ghosts(Some(&ctx), true, camera, &seen, &p, style, &self.sketches)
+                        let shapes = (&self.sketches, &self.stands);
+                        m.ghosts(Some(&ctx), true, camera, &seen, &p, style, shapes)
                     }))
                     .children(shown.iter().map(|card| {
                         // What the card shows of an animation is its own view, met once.
@@ -8751,7 +8859,8 @@ impl Render for CanvasView {
                 let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
-                        m.ghosts(Some(&ctx), false, camera, &seen, &p, style, &self.sketches)
+                        let shapes = (&self.sketches, &self.stands);
+                        m.ghosts(Some(&ctx), false, camera, &seen, &p, style, shapes)
                     }))
                     .children(
                         shown
@@ -8770,7 +8879,8 @@ impl Render for CanvasView {
                 let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
-                        m.ghosts::<Self>(None, false, camera, &seen, &p, style, &self.sketches)
+                        let shapes = (&self.sketches, &self.stands);
+                        m.ghosts::<Self>(None, false, camera, &seen, &p, style, shapes)
                     }))
                     .child(self.rects(&shown, camera, &p))
             }
