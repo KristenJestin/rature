@@ -140,14 +140,7 @@ jobs:
     env:
       # An incremental cache is only written here, never reused by the next run.
       CARGO_INCREMENTAL: 0
-      # Servo's debug symbols alone would fill the runner's disk.
-      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      # Servo's build takes tens of gigabytes: the runner's own SDKs, unused here, go.
-      - name: Room on the disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -219,11 +212,6 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      # As in `verify`: Servo's build takes tens of gigabytes.
-      - name: Room on the disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}

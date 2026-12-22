@@ -751,7 +751,7 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 Building from source needs a Rust toolchain, 1.95 or later, the window's system libraries with
 their headers, and what Servo's build takes: clang with libclang, cmake, python3 and the libraries
 `.github/workflows/ci.yml` installs. Servo makes a first build long (about 20 minutes more) and
-needs tens of gigabytes:
+needs several gigabytes of disk:
 
 ```sh
 cargo test
