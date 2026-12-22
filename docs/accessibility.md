@@ -228,7 +228,7 @@ dialogs) has none yet.
 | #173 | The tree's rows |
 | #174 | The note's text and links |
 | #175 | The canvas's cards |
-| #176 | A tool that prints the tree on a private bus, to check the others |
+| #176 | A tool that prints the tree on a private bus, to check the others: `tools/a11y-tree.py` ("Testing it again") |
 
 Nothing is to change in the adapter. Holding the listener is the agent's side, not Rature's.
 
@@ -249,8 +249,26 @@ Its three questions, then:
 
 ## Testing it again
 
-Never on the user's session. `tools/capture.sh`'s private bus offers no service, so the
-accessibility bus cannot start there. What made it work:
+Never on the user's session. One command prints the tree of the window on a file, a folder, or the
+start page when none is given, and closes all it started (#176):
+
+```
+$ RATURE_BIN=path/to/rature tools/a11y-tree.py garden.canvas
+application "rature"
+  frame "garden.canvas — Rature" states=active,enabled,focusable,focused,sensitive,showing,visible
+    canvas "garden.canvas" states=enabled,sensitive,showing,visible
+      article "Plan" description="# Plan\n\nSow the **beans** in May." actions=click states=enabled,selectable,sensitive,showing,visible
+```
+
+- Each line has the role and the name, then what the element has of a value, a description, an
+  accessible id, actions and states. The roles are named as AT-SPI names them.
+- `KEYS` types keys first, as for `tools/capture.sh`: `KEYS="ctrl+comma"` reads the settings page.
+- `W` and `H` set the window's size: only what is in sight of a note or a canvas is told.
+- The tree is printed once it has stayed the same for 1.5 seconds.
+- It reads only: it does not call an element's action.
+
+`tools/capture.sh` cannot do it: its private bus offers no service, so the accessibility bus cannot
+start there. What makes it work, for a check that needs more than this command:
 
 - The nested Weston of `tools/capture.sh`, and a private `HOME`, XDG folders and
   `XDG_RUNTIME_DIR`.
@@ -268,7 +286,9 @@ accessibility bus cannot start there. What made it work:
 - `GSETTINGS_BACKEND=memory`: the launcher writes the desktop's `toolkit-accessibility` setting
   when accessibility is turned on.
 - The listener above, held for the whole run.
-- `AGENT_DESKTOP_HOME` on a folder in mode `0700`.
+- None of the user's `DISPLAY`, `WAYLAND_DISPLAY`, `AT_SPI_BUS_ADDRESS` or bus addresses in the
+  environment of any of these programs, the launcher and the listener included.
+- For `agent-desktop`, `AGENT_DESKTOP_HOME` on a folder in mode `0700`.
 
 ## Not verified
 

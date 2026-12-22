@@ -97,7 +97,9 @@ Besides `src/`:
 - `tools/`:
   - `capture.sh`: the window captured into a PNG, in a nested headless Weston;
   - `screenshots.sh`: the README's images made again from the example, through `capture.sh`;
-  - `xkeys.py`: keys typed, clicks, the wheel and drags into `capture.sh`'s nested display;
+  - `a11y-tree.py`: the window's accessibility tree printed, from a nested headless Weston and a
+    private bus (`docs/accessibility.md`, "Testing it again");
+  - `xkeys.py`: keys typed, clicks, the wheel and drags into the nested display of these;
   - `canvas-gen.sh`: canvases of any number of cards, for measuring the board;
   - `brand.sh`: the brand's PNGs from its SVGs;
   - `version.sh`, `changelog.sh`, `package.sh`: the version, the notes and the archive of a
@@ -128,7 +130,8 @@ Besides `src/`:
   folders.
 - **Never open a window on the user's screen.** No test opens one (GPUI's tests use its own test
   platform). A screenshot, or a look at the running window, goes through `tools/capture.sh`: a
-  nested headless Weston with its own bus, `HOME` and XDG folders, never the user's session.
+  nested headless Weston with its own bus, `HOME` and XDG folders, never the user's session. What
+  assistive technology is told is read with `tools/a11y-tree.py`, isolated the same way.
 
 ## Branches and releases (non-negotiable)
 
