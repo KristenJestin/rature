@@ -15,7 +15,6 @@ mod canvas_grid;
 mod canvas_minimap;
 mod canvas_ops;
 mod canvas_pen;
-mod canvas_prepare;
 mod canvas_selection;
 mod canvas_sketch;
 mod canvas_text;
