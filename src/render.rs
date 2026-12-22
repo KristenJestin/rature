@@ -3663,7 +3663,7 @@ mod tests {
 /// What a table's formulas are checked against, in a note as on a slide.
 #[cfg(test)]
 pub(crate) mod cell_tests {
-    use crate::document::Picture;
+    use crate::document::{Block, Inline, Picture, parse};
     use gpui_kit::Scene;
 
     /// A formula that fits its cell, and one of three lines, higher than a line of text.
@@ -3724,7 +3724,7 @@ pub(crate) mod cell_tests {
     }
 
     /// Formulas higher than a line of text: a matrix, two fractions, a sum.
-    pub(crate) const HIGH: [&str; 4] = [
+    const HIGH: [&str; 4] = [
         TALL,
         r"$\dfrac{a}{\dfrac{b}{c}}$",
         r"$\dfrac{\dfrac{a}{b}}{c}$",
@@ -3734,42 +3734,90 @@ pub(crate) mod cell_tests {
     /// they sit lower on their line than a real font's.
     pub(crate) const LOW: f32 = 0.262;
 
-    /// A paragraph whose words, `count` letters long, leave `formula` alone on its line.
-    pub(crate) fn wrapped(formula: &str, count: usize) -> String {
-        format!("{} {formula} {}", "q".repeat(count), "z".repeat(count))
+    /// The line between two others of [`wrapped`]: its formulas, from left to right, and whether
+    /// the letter `j` is beside them.
+    pub(crate) struct Middle {
+        pub(crate) text: String,
+        pub(crate) pictures: Vec<Picture>,
+        pub(crate) beside: bool,
     }
 
-    /// What is wrong with `picture`, painted from `top` to `foot` alone on its line, between a line
-    /// whose letters' foot is at `before` and one whose is at `after`, in a text `size` px high on
-    /// lines `line` px high: it is to stay out of both, in no more room than it takes.
+    /// Each of [`HIGH`] alone, between words and before a point; two on one line, one deep and one
+    /// high.
+    pub(crate) fn middles() -> Vec<Middle> {
+        let mut middles = Vec::new();
+        let mut add = |text: String, sources: &[&str]| {
+            middles.push(Middle {
+                beside: text.contains('j'),
+                text,
+                pictures: sources.iter().map(|source| picture(source)).collect(),
+            });
+        };
+        for source in HIGH {
+            add(source.to_string(), &[source]);
+            add(format!("jj {source} jj"), &[source]);
+            add(format!("jj {source}. jj"), &[source]);
+        }
+        let [_, deep, high, _] = HIGH;
+        add(format!("{deep} {high}"), &[deep, high]);
+        add(format!("jj {high} jj {deep}. jj"), &[high, deep]);
+        middles
+    }
+
+    /// The formula `source`, as a text holds it.
+    fn picture(source: &str) -> Picture {
+        let doc = parse(source, "#000000", None);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let Some(Inline::Math(picture)) = inlines.first() else {
+            panic!("not a formula")
+        };
+        picture.clone()
+    }
+
+    /// A paragraph whose words, `count` letters long, leave `middle` on a line of its own.
+    pub(crate) fn wrapped(middle: &str, count: usize) -> String {
+        format!("{} {middle} {}", "q".repeat(count), "z".repeat(count))
+    }
+
+    /// What is wrong with `pictures`, each painted from its top to its foot (`ends`) on one line, in
+    /// a text `size` px high on lines `line` px high. `before`, `beside` and `after` are where the
+    /// feet of the letters are on the line above, on theirs, and on the line below: they are to stay
+    /// out of both others, on the baseline of theirs, which takes no more room than they do.
     pub(crate) fn touching(
-        picture: &Picture,
-        (top, foot): (f32, f32),
-        (before, after): (f32, f32),
+        pictures: &[Picture],
+        ends: &[(f32, f32)],
+        (before, beside, after): (f32, Option<f32>, f32),
         (size, line): (f32, f32),
     ) -> Option<String> {
         let below = super::formula_drop(size, line);
         let start = before - LOW * size + below;
         let end = after - LOW * size + below - line;
-        let depth = picture.depth * (foot - top) / picture.height;
-        let room = (foot - top - depth).max(line - below) + depth.max(below);
-        let (over, under) = (top - start, end - foot);
-        let right = over >= -1. && under >= -1. && (end - start - room).abs() <= 2.;
-        // From the foot of a `p` above it, and to the top of an `l` under it.
-        let ink = (
-            over + below - 0.22 * size,
-            under + line - below - 0.73 * size,
-        );
-        (!right).then(|| {
-            format!(
-                "{:.1} px high: {over:.1} px under the line above ({:.1} from its ink), {under:.1} px \
-                 over the line below ({:.1} from its ink), in {:.1} px for {room:.1}",
+        let (mut high, mut low) = (line - below, below);
+        let (mut right, mut said) = (pictures.len() == ends.len(), String::new());
+        for (picture, (top, foot)) in pictures.iter().zip(ends) {
+            let depth = picture.depth * (foot - top) / picture.height;
+            (high, low) = (high.max(foot - top - depth), low.max(depth));
+            let (over, under) = (top - start, end - foot);
+            let off = beside.map_or(0., |letter| foot - depth - (letter - LOW * size));
+            right &= over >= -1. && under >= -1. && off.abs() <= 1.5;
+            // From the foot of a `p` above it, and to the top of an `l` under it.
+            let ink = (
+                over + below - 0.22 * size,
+                under + line - below - 0.73 * size,
+            );
+            said += &format!(
+                "{:.1} px high, {over:.1} px under the line above ({:.1} from its ink), {under:.1} px \
+                 over the line below ({:.1} from its ink), {off:.1} px off its baseline; ",
                 foot - top,
                 ink.0,
                 ink.1,
-                end - start
-            )
-        })
+            );
+        }
+        let (took, room) = (end - start, high + low);
+        right &= (took - room).abs() <= 2.;
+        (!right).then(|| format!("{said}in {took:.1} px for {room:.1}"))
     }
 
     /// A table's row under its head, in the window's pixels, its rule left out.
