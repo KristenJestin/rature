@@ -176,12 +176,15 @@ a canvas. In a note, each block in sight is a node in it:
 | image | `Image` | its alt text, else its address | its address, when it is not shown |
 | diagram, formula | `Image`, `Math` | what it is: a formula's source is not kept | a diagram's source |
 | front matter, footnote | `Section`, `DocFootnote` | its text | |
+| `<details>` section | `Details`, expanded or not | its summary | `Folded` or `Unfolded`, AT-SPI not being told the state |
 | link, inside its block | `Link` | its text | where it leads, and whether that is not there |
 | the block being edited | `MultilineTextInput`, or `TextInput` for a cell or a list's line | `Text being edited`; its Markdown as its text | |
 
 - **A block's text is its name**, not its value: AT-SPI does not read the value of these roles.
 - **`Click` on a link follows it**, without `Ctrl`. A link's bounds are those of the text it is in: a
   click of the pointer there edits the block, as anywhere on the page.
+- **`Click` on a `<details>` section opens or closes it** (#74). What it holds is told, each block
+  by itself, only while it is open.
 - **What changed** comes first in a block's description: `Added`, `Changed`, or `Deleted` for a
   block shown struck.
 - **Only the blocks in sight are told**, as only they are built: an agent scrolls to read on. A text

@@ -82,6 +82,7 @@ actions!(
         SaveAs,
         FoldAll,
         UnfoldAll,
+        ToggleSection,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -128,6 +129,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", SaveAs, at),
         KeyBinding::new("z shift-m", FoldAll, at),
         KeyBinding::new("z shift-r", UnfoldAll, at),
+        KeyBinding::new("z a", ToggleSection, at),
         KeyBinding::new("ctrl-=", ZoomIn, at),
         KeyBinding::new("ctrl-+", ZoomIn, at),
         KeyBinding::new("ctrl--", ZoomOut, at),
@@ -630,6 +632,7 @@ impl Reader {
             false => cx.global::<State>().view(&path),
         };
         self.folded.clear();
+        self.drawn.toggled.clear();
         // Nothing of the file before is shown while this one is read.
         self.loading = true;
         self.editable = false;
@@ -1237,6 +1240,7 @@ impl Reader {
         if matches!(self.content, Content::Raw { .. }) {
             return;
         }
+        let looked_for = matches!(jump, Jump::Anchor(_) | Jump::Line(_));
         let target = match jump {
             Jump::Top => Some((0, 0.)),
             Jump::Block(block, within) => Some((block, within)),
@@ -1260,6 +1264,9 @@ impl Reader {
         let Some((block, within)) = target else {
             return;
         };
+        if looked_for {
+            self.reveal(block);
+        }
         if self.in_rows() {
             // One item, scrolled by its offset once it is laid out.
             let rows = self.rows.0.borrow().base_handle.clone();
@@ -1287,6 +1294,15 @@ impl Reader {
             self.after_layout(block, shift, 3, window, cx);
         }
         cx.notify();
+    }
+
+    /// Unfolds the sections of the block `block`: what is looked for in it may be in one.
+    pub fn reveal(&mut self, block: usize) {
+        if let Content::Markdown(doc) = &self.content
+            && let Some(block) = doc.blocks.get(block)
+        {
+            self.drawn.unfold(std::slice::from_ref(block), true);
+        }
     }
 
     /// Scrolls by `shift` from the block `block`, once it and the one above it are laid out.
@@ -1492,11 +1508,55 @@ impl Reader {
             self.folded = folded;
             self.refold(cx);
         }
+        if let Content::Markdown(doc) = &self.content {
+            self.drawn.unfold(&doc.blocks, false);
+            self.section_folded(cx);
+        }
     }
 
     fn unfold_all(&mut self, _: &UnfoldAll, _: &mut Window, cx: &mut Context<Self>) {
         self.folded.clear();
+        if let Content::Markdown(doc) = &self.content {
+            self.drawn.unfold(&doc.blocks, true);
+        }
         self.refold(cx);
+    }
+
+    /// Folds or unfolds the first section in sight, from the top of the page.
+    fn toggle_section(&mut self, _: &ToggleSection, _: &mut Window, cx: &mut Context<Self>) {
+        let Content::Markdown(doc) = &self.content else {
+            return;
+        };
+        let (top, _) = self.position();
+        let bottom = self.list.viewport_bounds().bottom();
+        let in_sight = |ix: &usize| {
+            let bounds = self.list.bounds_for_item(*ix);
+            bounds.is_some_and(|bounds| bounds.top() < bottom)
+        };
+        let key = (top..doc.blocks.len())
+            .take_while(in_sight)
+            .find_map(|ix| match &doc.blocks[ix] {
+                Block::Details { key, .. } => Some(key),
+                _ => None,
+            });
+        let Some(key) = key else {
+            return self.say("No section in sight", cx);
+        };
+        self.drawn.toggle(key);
+        self.section_folded(cx);
+    }
+
+    /// A section may have folded: when the page was read from inside it, it is from its summary.
+    fn section_folded(&mut self, cx: &mut Context<Self>) {
+        let (top, _) = self.position();
+        let block = self.document().and_then(|doc| doc.blocks.get(top));
+        if matches!(block, Some(Block::Details { .. })) {
+            self.list.scroll_to(ListOffset {
+                item_ix: top,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
     }
 
     /// Scrolls a raw view's editor to `y` (0 its top, below it negative), or by `-y` from where
@@ -1676,6 +1736,7 @@ impl Reader {
             stops.iter().rev().find(|&&s| s < top).or(stops.last())
         };
         if let Some(&block) = next {
+            self.reveal(block);
             self.jump(Jump::Block(block, -16.), window, cx);
         }
     }
@@ -3236,6 +3297,12 @@ impl Host for Reader {
         self.follow_link(link, window, cx)
     }
 
+    fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.clicked_link = None;
+        self.drawn.toggle(key);
+        cx.notify();
+    }
+
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.say(what.to_string(), cx);
@@ -3413,6 +3480,7 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::save_as_action))
                     .on_action(cx.listener(Self::fold_all))
                     .on_action(cx.listener(Self::unfold_all))
+                    .on_action(cx.listener(Self::toggle_section))
                     .on_action(cx.listener(Self::zoom_in))
                     .on_action(cx.listener(Self::zoom_out))
                     .on_action(cx.listener(Self::zoom_reset))
