@@ -34,6 +34,7 @@ use crate::embed::{Embed, Embedded};
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
+use crate::math;
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -2085,11 +2086,26 @@ fn one_line(text: &str) -> String {
 
 /// A formula or a diagram, drawn for zoom 1, at the page's zoom.
 pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
-    img(picture.image.clone())
-        .w(ctx.px(picture.width))
-        .h(ctx.px(picture.height))
-        .max_w_full()
-        .into_any_element()
+    let (width, height) = (ctx.px(picture.width), ctx.px(picture.height));
+    if picture.sharp.is_none() {
+        return img(picture.image.clone())
+            .w(width)
+            .h(height)
+            .max_w_full()
+            .into_any_element();
+    }
+    let (picture, zoom) = (picture.clone(), ctx.zoom);
+    let ratio = picture.width / picture.height;
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| math::paint(&picture, zoom, bounds, window, cx),
+    )
+    .w(width)
+    .h(height)
+    .max_w_full()
+    // As an image has: a formula wider than the page is shrunk whole.
+    .when(ratio.is_normal(), |formula| formula.aspect_ratio(ratio))
+    .into_any_element()
 }
 
 /// A block as it was, struck: what "what changed" shows of a removed block.
@@ -2860,7 +2876,7 @@ mod depth_tests {
     use super::{Ctx, Drawn, Host, block};
     use crate::canvas_view::{CanvasFile, CardKind};
     use crate::config::Config;
-    use crate::document::{Document, parse, parse_page};
+    use crate::document::{Block, Document, Inline, parse, parse_page};
     use crate::formats::{self, Content};
     use crate::nesting::{MOST, MOST_EMBEDDED, samples};
     use gpui_design_system::Palette;
@@ -2919,6 +2935,42 @@ mod depth_tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    /// A formula of a page is drawn at the very size it is seen at, once it was.
+    #[test]
+    fn a_formula_is_drawn_at_the_size_it_is_seen_at() {
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+        });
+        let doc = Arc::new(parse("Inline $x-y=z$.\n\n$$\na+b\n$$\n", INK, None));
+        let page = Page(doc.clone(), Rc::new(Cell::new(false)));
+        let (_, window) = cx.add_window_view(move |_, _| page);
+        window.run_until_parked();
+        let scale = window.update(|window, _| window.scale_factor());
+        let mut formulas = Vec::new();
+        for block in &doc.blocks {
+            match block {
+                Block::Picture(picture) => formulas.push(picture),
+                Block::Paragraph(inlines) => {
+                    formulas.extend(inlines.iter().filter_map(|inline| match inline {
+                        Inline::Math(picture) => Some(picture),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(formulas.len(), 2);
+        for picture in formulas {
+            let side = |side: f32| (side * scale).round() as u32;
+            assert_eq!(
+                picture.sharp.as_ref().unwrap().last_size(),
+                Some((side(picture.width), side(picture.height)))
+            );
+        }
+        cx.quit();
     }
 
     #[test]
