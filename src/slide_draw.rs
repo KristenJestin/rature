@@ -1068,9 +1068,10 @@ mod tests {
 /// platform painted.
 #[cfg(test)]
 mod size_tests {
-    use super::{Art, DeckFile, Drawn, Host, Plain, slide};
-    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, words};
+    use super::{Art, BETWEEN, DeckFile, Drawn, Host, PAD, Plain, slide, themes};
+    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, sum, words};
     use crate::config::Config;
+    use crate::document::{Block, Document, Inline, Picture};
     use crate::icons::Assets;
     use crate::slide_canvas::{Boards, Spot};
     use gpui_kit::test::TestWindowExt as _;
@@ -1185,6 +1186,174 @@ mod size_tests {
                 places
             });
             places.expect("the slide")
+        }
+
+        /// Where each formula of the slide drawn last is painted, in the window's pixels.
+        fn formulas(&mut self) -> Vec<Painted> {
+            let formulas = self.handle.update(&mut self.cx, |_, window, _| {
+                let pixel = window.scale_factor();
+                let scenes = scenes(window.painted_scene());
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                // What a box clips is painted as an image too, of no size of its own.
+                let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                let painted = images.map(|image| Painted {
+                    left: image.bounds.origin.x.0 / pixel,
+                    top: image.bounds.origin.y.0 / pixel,
+                    width: image.bounds.size.width.0 / pixel,
+                    height: image.bounds.size.height.0 / pixel,
+                });
+                painted.collect()
+            });
+            formulas.expect("the slide")
+        }
+    }
+
+    /// A formula as it is painted.
+    #[derive(Debug)]
+    struct Painted {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    }
+
+    /// How far above the foot of the letters beside it the baseline of a formula is, at scale 1:
+    /// [`Letters`] sit lower on their line than a real font's.
+    const ABOVE: f32 = 7.6;
+
+    impl Painted {
+        /// How far its baseline is from where the letters beside it, whose foot is at `foot`, put
+        /// it, when `picture` is drawn at `scale`.
+        fn off_its_line(&self, picture: &Picture, foot: f32, scale: f32) -> f32 {
+            let depth = picture.depth * self.width / picture.width;
+            (foot - ABOVE * scale - (self.top + self.height - depth)).abs()
+        }
+    }
+
+    /// The formula in a paragraph of `page`.
+    fn formula(page: &Document) -> Option<&Picture> {
+        page.blocks.iter().find_map(|block| match block {
+            Block::Paragraph(inlines) => inlines.iter().find_map(|inline| match inline {
+                Inline::Math(picture) => Some(picture),
+                _ => None,
+            }),
+            _ => None,
+        })
+    }
+
+    /// How many times larger a formula is in a slide's text than in a page's.
+    const LARGER: f32 = themes::TEXT / 16.;
+    /// How wide a slide's text is, and each of its two columns.
+    const ACROSS: f32 = themes::WIDE - 2. * PAD;
+    const COLUMN: f32 = (ACROSS - BETWEEN) / 2.;
+
+    #[test]
+    fn a_formula_wider_than_its_slide_or_its_column_is_drawn_whole_within_it_at_every_size() {
+        let (long, medium) = (sum(30), sum(12));
+        let columns = "<!-- _class: two-columns -->\n\n";
+        let cases = [
+            (long.clone(), PAD, ACROSS),
+            (format!("qq {long}. qq"), PAD, ACROSS),
+            (
+                format!("{columns}qq {medium}. qq\n\n<!-- rature: column -->\n\njj"),
+                PAD,
+                COLUMN,
+            ),
+            (
+                format!("{columns}jj\n\n<!-- rature: column -->\n\nqq {medium}. qq"),
+                PAD + COLUMN + BETWEEN,
+                COLUMN,
+            ),
+        ];
+        let slides = cases.each_ref().map(|(slide, ..)| slide.as_str());
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let file = DeckFile::read(text, None, None, None);
+        assert_eq!(file.docs.len(), cases.len());
+        let docs = file.docs.clone();
+        let mut screen = Slides::new(file);
+        let mut wrong = Vec::new();
+        for (ix, (_, left, room)) in cases.iter().enumerate() {
+            let picture = formula(&docs[ix].body).or_else(|| formula(&docs[ix].right));
+            let picture = picture.expect("a formula");
+            assert!(picture.width * LARGER > room * 1.2, "slide {ix}: it fits");
+            if *room == COLUMN {
+                assert!(picture.width * LARGER < ACROSS, "slide {ix}: too wide");
+            }
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                let places = screen.at(ix, (spot, scale), 3);
+                let drawn = screen.formulas();
+                let [formula] = &drawn[..] else {
+                    panic!("slide {ix} at {scale}: {drawn:?}");
+                };
+                let (start, end) = (left * scale - 1., (left + room) * scale + 1.);
+                let mut check = |right: bool, what: &str| {
+                    if !right {
+                        wrong.push(format!(
+                            "slide {ix} at {scale}: {what}: {formula:?} in {start}..{end}"
+                        ));
+                    }
+                };
+                check(
+                    formula.left >= start && formula.left + formula.width <= end,
+                    "out of its room",
+                );
+                // As large as its room lets it, but for the point after it.
+                let most = (room - themes::TEXT) * scale - 1.;
+                check(formula.width >= most, "smaller than its room");
+                let high = formula.width * picture.height / picture.width;
+                check((formula.height - high).abs() <= 1., "out of proportion");
+                if let Some(&(x, foot)) = places.get(&'.').and_then(|points| points.first()) {
+                    check(
+                        x + themes::TEXT / 2. * scale <= end,
+                        "its point out of its room",
+                    );
+                    check(
+                        formula.off_its_line(picture, foot, scale) <= 2.,
+                        "off its line",
+                    );
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_that_fits_its_slide_or_its_column_keeps_its_size_and_its_place() {
+        let slides = [
+            "qqq $x+y$ qqq".to_string(),
+            format!("qqq {} qqq", sum(10)),
+            format!(
+                "<!-- _class: two-columns -->\n\nqqq {} qqq\n\n<!-- rature: column -->\n\njj",
+                sum(4)
+            ),
+        ];
+        let text = format!("---\nmarp: true\n---\n\n{}\n", slides.join("\n\n---\n\n"));
+        let file = DeckFile::read(text, None, None, None);
+        assert_eq!(file.docs.len(), slides.len());
+        let docs = file.docs.clone();
+        let mut screen = Slides::new(file);
+        for (ix, doc) in docs.iter().enumerate() {
+            let picture = formula(&doc.body).expect("a formula");
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                let places = screen.at(ix, (spot, scale), 3);
+                let drawn = screen.formulas();
+                let [formula] = &drawn[..] else {
+                    panic!("slide {ix} at {scale}: {drawn:?}");
+                };
+                let said = format!("slide {ix} at {scale}: {formula:?}");
+                let seen = LARGER * scale;
+                assert!((formula.width - picture.width * seen).abs() <= 1., "{said}");
+                assert!(
+                    (formula.height - picture.height * seen).abs() <= 1.,
+                    "{said}"
+                );
+                // After three letters and a space, each half as wide as the text is high.
+                let left = (PAD + 2. * themes::TEXT) * scale;
+                assert!((formula.left - left).abs() <= 1., "{said}, not at {left}");
+                let foot = places[&'q'][0].1;
+                let off = formula.off_its_line(picture, foot, scale);
+                assert!(off <= 2., "{said}: {off} px off its line");
+            }
         }
     }
 
