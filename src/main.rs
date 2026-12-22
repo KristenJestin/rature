@@ -17,6 +17,7 @@ mod format;
 mod formats;
 mod fsio;
 mod highlight;
+mod html;
 mod icons;
 mod instance;
 mod kit;
