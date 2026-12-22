@@ -5556,7 +5556,8 @@ pub(crate) fn card_body<H: Host>(
     drawn.placing(match stand {
         Stand::Typed(placing) => placing,
         Stand::Read(board, at, places) => {
-            let first = places.are_new().then(|| body(&ctx.at_zoom_1()));
+            let first = places.are_new();
+            let first = first.then(|| body(&ctx.at_zoom_1()).named("at zoom 1"));
             Placing::body(board, at, places, first.map(IntoElement::into_any_element))
         }
     })
