@@ -3591,25 +3591,33 @@ mod depth_tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    /// The deepest a page goes: each note down to its bound, in sections then in lists, the next
-    /// embedded at its bottom.
+    /// The deepest a page goes: each note down to its bound, in lists, in sections or in both, the
+    /// next embedded at its bottom.
     #[test]
     fn notes_embedded_at_the_bottom_of_each_other_are_drawn() {
         let folder = folder("embeds");
-        let holding = |levels: usize, note: &str| {
-            let above = samples::list(levels - 1);
-            let list = format!("{above}{}- ![[{note}]]\n", "  ".repeat(levels - 1));
-            samples::sections(levels, &list)
-        };
-        std::fs::write(folder.join("a.md"), holding(MOST_EMBEDDED, "b")).unwrap();
-        std::fs::write(folder.join("b.md"), holding(MOST_EMBEDDED, "c")).unwrap();
-        let last = samples::sections(60, &samples::list(60));
-        std::fs::write(folder.join("c.md"), last).unwrap();
-        let page = holding(MOST, "a");
-        let doc = parse_page(&page, INK, &folder.join("page.md"), None);
-        // The last note is there, down to what it shows as it is written.
-        assert_eq!(doc.embedded.len(), 3);
-        is_drawn(Arc::new(doc));
+        for halves in 0..=2 {
+            let holding = |levels: usize, note: &str| {
+                let sections = levels * halves / 2;
+                let inside = match levels - sections {
+                    0 => format!("![[{note}]]\n"),
+                    lists => {
+                        let above = samples::list(lists - 1);
+                        format!("{above}{}- ![[{note}]]\n", "  ".repeat(lists - 1))
+                    }
+                };
+                samples::sections(sections, &inside)
+            };
+            std::fs::write(folder.join("a.md"), holding(MOST_EMBEDDED, "b")).unwrap();
+            std::fs::write(folder.join("b.md"), holding(MOST_EMBEDDED, "c")).unwrap();
+            let last = samples::sections(30 * halves, &samples::list(60));
+            std::fs::write(folder.join("c.md"), last).unwrap();
+            let page = holding(MOST, "a");
+            let doc = parse_page(&page, INK, &folder.join("page.md"), None);
+            // The last note is there, down to what it shows as it is written.
+            assert_eq!(doc.embedded.len(), 3);
+            is_drawn(Arc::new(doc));
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -321,6 +321,7 @@ fn read(
     collect_definitions(&root, &mut definitions);
     let alone = RefCell::default();
     let reader = Reader {
+        source,
         ink,
         definitions,
         deep,
@@ -387,6 +388,7 @@ fn find_anchors(block: &Block, index: usize, slugs: &mut Slugs, doc: &mut Docume
 }
 
 struct Reader<'a> {
+    source: &'a str,
     ink: &'a str,
     /// Where each reference's definition leads, by its identifier.
     definitions: HashMap<String, String>,
@@ -396,8 +398,8 @@ struct Reader<'a> {
     /// The keys of the sections read so far: a page's and those of the notes it embeds, which are
     /// folded on the same view.
     sections: &'a RefCell<Slugs>,
-    /// How many sections hold what is being read: at most `most`, whatever lists and quotes stand
-    /// between them.
+    /// How many lists, quotes, footnotes and sections hold what is being read: at most `most`, the
+    /// tree being cut by its lists, quotes and footnotes only.
     inside: Cell<usize>,
 }
 
@@ -429,8 +431,24 @@ impl Reader<'_> {
         start.is_some_and(|start| self.deep.contains(&start))
     }
 
+    /// What a list's item, a quote or a footnote holds.
     fn blocks(&self, nodes: &[Node]) -> Vec<Block> {
-        self.groups(&html::pieces(nodes, None, self.most - self.inside.get()))
+        self.inside.set(self.inside.get() + 1);
+        let left = self.most - self.inside.get();
+        let blocks = self.groups(&html::pieces(nodes, None, left));
+        self.inside.set(self.inside.get() - 1);
+        blocks
+    }
+
+    /// `source` as it is written, for a block nested too deep.
+    fn as_written(&self, source: &str) -> Block {
+        Block::Broken {
+            source: source.to_string(),
+            error: format!(
+                "Shown as it is written: nested more than {} deep.",
+                self.most
+            ),
+        }
     }
 
     fn groups(&self, pieces: &[html::Piece]) -> Vec<Block> {
@@ -531,13 +549,15 @@ impl Reader<'_> {
                     }
                 }
             },
-            Node::Code(c) if self.too_deep(node) => Block::Broken {
-                source: c.value.clone(),
-                error: format!(
-                    "Shown as it is written: nested more than {} deep.",
-                    self.most
-                ),
-            },
+            Node::Code(c) if self.too_deep(node) => self.as_written(&c.value),
+            // Within the bound of the tree, but in sections too.
+            Node::List(_) | Node::Blockquote(_) | Node::FootnoteDefinition(_)
+                if self.inside.get() >= self.most =>
+            {
+                let range = node.position().map(|p| p.start.offset..p.end.offset);
+                let written = range.and_then(|range| self.source.get(range));
+                self.as_written(written.unwrap_or_default())
+            }
             Node::Code(c) if c.lang.as_deref() == Some("mermaid") => {
                 Block::Diagram(c.value.clone())
             }
@@ -2820,6 +2840,7 @@ mod tests {
             Block::Quote(blocks) | Block::Alert(_, blocks) | Block::Footnote { blocks, .. } => {
                 blocks.iter().find_map(written)
             }
+            Block::Details { blocks, .. } => blocks.iter().find_map(written),
             Block::Embed(_) => embedded(block).iter().find_map(written),
             _ => None,
         }
@@ -3010,7 +3031,7 @@ mod tests {
         let (opens, closes) = ("<details>\n\n", "</details>\n\n");
         let deep = format!("{}x\n\n{}", opens.repeat(500), closes.repeat(500));
         assert_eq!(keys(&deep).len(), nesting::MOST);
-        // Those in the lists of others count too.
+        // Lists and sections count together: one list and two sections a round.
         let mut listed = String::from("x\n");
         for _ in 0..20 {
             let inside: String = samples::sections(2, &listed)
@@ -3019,7 +3040,12 @@ mod tests {
                 .collect();
             listed = format!("- {}", inside.trim_start());
         }
-        assert_eq!(keys(&listed).len(), nesting::MOST);
+        assert_eq!(keys(&listed).len(), nesting::MOST / 3 * 2);
+        // A list past the bound for the sections around it is its source.
+        let doc = parse(&samples::sections(nesting::MOST, "- a\n- b\n"), INK, None);
+        let (text, why) = written(&doc.blocks[0]).expect("drawn");
+        assert_eq!(text.trim_end(), "- a\n- b");
+        assert!(why.contains("nested more than 24 deep"), "{why}");
     }
 
     #[test]
