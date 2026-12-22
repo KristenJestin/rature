@@ -1915,7 +1915,10 @@ mod tests {
                 assert_eq!(menu.role(), Some(Role::Menu));
                 let entries = window.find_all_by_role(Role::MenuItem);
                 let labels = entries.iter().map(|e| e.label().unwrap().to_string());
-                (menu.label().unwrap().to_string(), labels.collect::<Vec<_>>())
+                (
+                    menu.label().unwrap().to_string(),
+                    labels.collect::<Vec<_>>(),
+                )
             })
         };
         let entry = |name: &str, dir| Entry {
