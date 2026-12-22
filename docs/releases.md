@@ -350,8 +350,9 @@ The workflows cannot set these; the maintainer does, once, in the repository's s
 
 `tools/package.sh <version> <binary> <out folder>` makes `rature-<version>-x86_64-linux.tar.gz`:
 one folder `rature-<version>/` with `rature`, `LICENSE`, `LICENSE-fonts.txt` and `share/` (the
-desktop entry and the icons of `packaging/linux`), the same bytes from the same files. Its
-`.sha256` beside it is read by `sha256sum --check`. Linux x86_64 only.
+desktop entry and the icons of `packaging/linux`, the launcher's and the symbolic one), the same
+bytes from the same files. Its `.sha256` beside it is read by `sha256sum --check`. Linux x86_64
+only. `tests/packaging.rs` checks the archive's list of files.
 
 ## Installing
 
@@ -394,7 +395,7 @@ last line, so a download cut short runs nothing. It follows Flottille's `install
   `rature`, so a window already open keeps its own file, and the former version until it is
   closed. `rt` is a relative link to it, never replacing an `rt` that is not Rature's: that is
   checked before the download, and the install stops (`--no-rt` installs without the link). The
-  desktop entry and the icon go from the archive's `share/` to `$XDG_DATA_HOME`
+  desktop entry and the icons go from the archive's `share/` to `$XDG_DATA_HOME`
   (`~/.local/share` by default), the entry's `Exec=` naming the binary's real path, quoted and
   escaped as the Desktop Entry spec says when it holds another character than letters, digits
   and `/._+-`. The launcher's files failing is said, not undone.
@@ -402,8 +403,8 @@ last line, so a download cut short runs nothing. It follows Flottille's `install
   system library missing) stays installed, and that is said. It also says when `~/.local/bin` is
   not in `PATH`.
 - **`--uninstall`** needs no clone, no archive and no network: it removes `rature`, `rt` when it
-  is Rature's link, `applications/rature.desktop` and `icons/hicolor/scalable/apps/rature.svg`,
-  and keeps the config and the state.
+  is Rature's link, `applications/rature.desktop`, `icons/hicolor/scalable/apps/rature.svg` and
+  `icons/hicolor/symbolic/apps/rature-symbolic.svg`, and keeps the config and the state.
 
 `RATURE_RELEASES` names another root of the API than
 `https://api.github.com/repos/KristenJestin/rature`, for tests: `tools/test-install.sh` serves

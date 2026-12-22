@@ -7,6 +7,10 @@
 //!
 //! It is written by a thread of its own, in the order the writes were asked for: each write waits
 //! for the disk to keep it (tens of milliseconds on some disks), which the window does not.
+//!
+//! It is the process's, one for all its windows (a GPUI global): each window changes it in place
+//! and every save writes it whole, so no window writes over what another kept. Positions and
+//! cameras are per file; a file read in two windows keeps where the last one left it.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -77,15 +81,22 @@ impl gpui_kit::Global for State {}
 impl State {
     /// The state kept, and what was kept too long let go.
     pub fn load() -> Self {
+        Self::load_from(&folder())
+    }
+
+    /// The state kept in `folder`, as [`State::load`] reads it: a test's own folder, never the
+    /// user's.
+    fn load_from(folder: &Path) -> Self {
         crate::timing::time("  state: read copies pruned", || {
-            prune_read(&folder().join("read"), READ_FILES, KEPT, SystemTime::now())
+            prune_read(&folder.join("read"), READ_FILES, KEPT, SystemTime::now())
         });
         let mut state: Self = crate::timing::time("  state: state.json read", || {
-            std::fs::read_to_string(folder().join("state.json"))
+            std::fs::read_to_string(folder.join("state.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default()
         });
+        state.prune_recent();
         state.prune_positions(now());
         state.prune_cameras(now());
         state.prune_raw(now());
@@ -236,6 +247,14 @@ impl State {
                 self.raw.remove(path);
             }
         }
+    }
+
+    /// No more than `RECENT` recent ones, the latest kept as [`State::opened`] keeps them: a
+    /// `state.json` written by hand, or by another program, may hold any number.
+    fn prune_recent(&mut self) {
+        self.recent.truncate(RECENT);
+        let recent = &self.recent;
+        self.opened_at.retain(|p, _| recent.contains(p));
     }
 
     /// As many files left raw as positions at most, none shown raw longer ago than `KEPT`, the
@@ -599,6 +618,39 @@ mod tests {
             ]
         );
         assert_eq!(old.recent.len(), 3);
+    }
+
+    #[test]
+    fn the_recent_ones_read_from_the_state_are_bounded_the_latest_kept() {
+        let paths: Vec<String> = (0..RECENT + 10).map(|ix| format!("/{ix}.md")).collect();
+        let text = serde_json::json!({ "positions": {}, "recent": paths }).to_string();
+        let mut state: State = serde_json::from_str(&text).unwrap();
+        state.prune_recent();
+        assert_eq!(state.recent.len(), RECENT);
+        assert_eq!(state.recent[0], PathBuf::from("/0.md"));
+        assert_eq!(
+            state.recent[RECENT - 1],
+            PathBuf::from(format!("/{}.md", RECENT - 1))
+        );
+    }
+
+    #[test]
+    fn a_state_json_with_too_many_recent_ones_loads_with_the_latest_only() {
+        let folder =
+            std::env::temp_dir().join(format!("rature-state-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<String> = (0..RECENT + 10).map(|ix| format!("/{ix}.md")).collect();
+        let text = serde_json::json!({ "positions": {}, "recent": paths }).to_string();
+        std::fs::write(folder.join("state.json"), text).unwrap();
+        let state = State::load_from(&folder);
+        assert_eq!(state.recent.len(), RECENT);
+        assert_eq!(state.recent[0], PathBuf::from("/0.md"));
+        assert_eq!(
+            state.recent[RECENT - 1],
+            PathBuf::from(format!("/{}.md", RECENT - 1))
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

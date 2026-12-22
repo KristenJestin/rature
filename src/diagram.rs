@@ -176,6 +176,7 @@ pub fn picture(svg: String, width: f32, height: f32) -> Picture {
         width,
         height,
         depth: 0.,
+        sharp: None,
     }
 }
 
@@ -199,9 +200,8 @@ mod tests {
         assert!(first_panic("formula", "once-a"));
     }
 
-    #[test]
-    fn a_huge_diagram_is_refused_before_drawing() {
-        let colors = Colors {
+    fn colors() -> Colors {
+        Colors {
             dark: false,
             font: "Geist".into(),
             background: "#ffffff".into(),
@@ -209,9 +209,30 @@ mod tests {
             border: "#888888".into(),
             text: "#000000".into(),
             line: "#444444".into(),
+        }
+    }
+
+    /// merman bounds what it nests (256), which a worker's stack holds.
+    #[test]
+    fn a_diagram_nested_deep_is_drawn_or_refused() {
+        let nested = |levels: usize| {
+            let open: Vec<String> = (0..levels).map(|n| format!("subgraph s{n}")).collect();
+            let source = format!(
+                "graph TD\n{}\nA-->B\n{}",
+                open.join("\n"),
+                "end\n".repeat(levels)
+            );
+            render(&source, &colors())
         };
+        // Drawn, or given up on a slow machine: the process is still there.
+        let _ = nested(200);
+        assert!(nested(2000).is_err());
+    }
+
+    #[test]
+    fn a_huge_diagram_is_refused_before_drawing() {
         let huge = format!("graph TD\n{}", "A-->B\n".repeat(LONGEST / 6 + 1));
-        let error = render(&huge, &colors).err().expect("too long");
+        let error = render(&huge, &colors()).err().expect("too long");
         assert!(error.contains("too long"), "{error}");
     }
 }

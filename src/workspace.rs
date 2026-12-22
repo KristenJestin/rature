@@ -1,5 +1,4 @@
-//! The window: the reader, a folder's tree beside it, and the picker over them; the settings page
-//! in their place while it is open.
+//! The window: the reader, a folder's tree beside it, and the picker and the settings over them.
 
 use std::path::{Path, PathBuf};
 
@@ -18,8 +17,9 @@ use crate::start::{Listed, Start, StartEvent};
 use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
+use crate::windows::{self, Shown};
 use crate::{drafts, render, state, trash};
-use gpui_design_system::motion::PANEL;
+use gpui_design_system::motion::{MODAL, PANEL};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
 use gpui_design_system::{fade, palette, toast};
@@ -35,6 +35,7 @@ actions!(
         FocusTree,
         FocusReader,
         NewNote,
+        NewWindow,
         DiscardDraft,
         OpenSettings
     ]
@@ -42,20 +43,30 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     crate::open_menu::bind_keys(cx);
-    cx.bind_keys([
+    cx.bind_keys(keys());
+}
+
+/// The window's own keys, as [`bind_keys`] binds them after the open menu's.
+pub fn keys() -> Vec<KeyBinding> {
+    let mut keys = vec![
         KeyBinding::new("f", FindFile, Some("Start")),
         KeyBinding::new("shift-o", OpenPath, Some("Start")),
-    ]);
+        // On a canvas `f` follows its changes (`canvas_view`); `Ctrl-k` and `Ctrl-p` still find a
+        // file. Left to the order of the bindings, this one, bound later, would win at the same
+        // depth.
+        KeyBinding::new("f", FindFile, Some("Reader && !Canvas")),
+        KeyBinding::new("f", FindFile, Some("Tree")),
+    ];
     for at in ["Reader", "Tree"] {
-        cx.bind_keys([
-            KeyBinding::new("f", FindFile, Some(at)),
+        keys.extend([
             KeyBinding::new("s", SearchFolder, Some(at)),
             KeyBinding::new("t", ToggleTree, Some(at)),
             KeyBinding::new("shift-o", OpenPath, Some(at)),
         ]);
     }
-    cx.bind_keys([
-        KeyBinding::new("o", Outline, Some("Reader")),
+    keys.extend([
+        // A canvas has no headings: there `o` shows or hides its minimap (`canvas_view`).
+        KeyBinding::new("o", Outline, Some("Reader && !Canvas")),
         // A picker keeps its own `Ctrl-k` and `Ctrl-p` (previous), being deeper.
         KeyBinding::new("ctrl-k", FindFile, Some("Workspace")),
         KeyBinding::new("ctrl-p", FindFile, Some("Workspace")),
@@ -65,14 +76,16 @@ pub fn bind_keys(cx: &mut App) {
         // From anywhere in the window, a field being typed in too; a picker and the open menu
         // keep their own `Ctrl-n` (next), being deeper.
         KeyBinding::new("ctrl-n", NewNote, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-n", NewWindow, Some("Workspace")),
         settings_key(),
         // Not while a block is edited: the page's "Reader" is then left out.
         KeyBinding::new("shift-delete", DiscardDraft, Some("Reader")),
         KeyBinding::new("shift-delete", DiscardDraft, Some("Start")),
     ]);
+    keys
 }
 
-/// `Ctrl-,`, from anywhere too; again, it leaves the page. The ⚙ button, in the tree's header or
+/// `Ctrl-,`, from anywhere too; again, it leaves the settings. The ⚙ button, in the tree's header or
 /// the content's bar, sends the same action (`reader::settings_button`).
 fn settings_key() -> KeyBinding {
     KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace"))
@@ -91,8 +104,10 @@ pub struct Workspace {
     picker_back: Option<WeakFocusHandle>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
-    /// The settings page, shown in place of the rest while it is open.
+    /// The settings, over the rest while they are open; then those left, drawn the time they fade
+    /// out.
     settings: Option<(Entity<Settings>, Subscription)>,
+    settings_left: Option<Entity<Settings>>,
     /// The draft asked to be thrown away, while the dialog that confirms it is open; the last one
     /// asked, so that the dialog fades out with its name.
     discarding: Option<PathBuf>,
@@ -160,7 +175,7 @@ impl Workspace {
         let shown = cx.observe_in(&cx.entity(), window, |this, _, window, cx| {
             this.retitle(window, cx);
         });
-        // The tree's side, from the settings page or the file edited by hand.
+        // The tree's side, from the settings or the file edited by hand.
         let configured = cx.observe_global::<Config>(|this, cx| {
             this.tree_changed(cx);
             cx.notify();
@@ -174,6 +189,7 @@ impl Workspace {
             picker_back: None,
             start: None,
             settings: None,
+            settings_left: None,
             discarding: None,
             asked: None,
             delete_asked: None,
@@ -187,7 +203,7 @@ impl Workspace {
     }
 
     /// The window's title: the file shown, else the folder, then the application; the application
-    /// alone on the start page and with nothing open. The settings page keeps what it covers.
+    /// alone on the start page and with nothing open. The settings, over the rest, do not change it.
     fn title(&self, cx: &App) -> String {
         let reader = self.reader.read(cx);
         let name = match (&self.start, reader.path(), &self.tree) {
@@ -213,12 +229,18 @@ impl Workspace {
     }
 
     /// What the window shows first: what the command line asked for; with nothing asked, the
-    /// draft written last if there is one, else the start page, once the drafts are read.
-    pub fn launch(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+    /// start page, or in the `first` window of the process the draft written last if there is
+    /// one (no other window shows it yet), else the start page, once the drafts are read.
+    pub fn launch(&mut self, ask: Ask, first: bool, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::New => self.new_note(window, cx),
             Ask::Open(path) => self.open(Some(path), window, cx),
-            Ask::Window => {
+            Ask::Show { path, ids } => {
+                self.open(Some(path), window, cx);
+                self.reader
+                    .update(cx, |reader, cx| reader.show_cards(ids, cx));
+            }
+            Ask::Window if first => {
                 // The drafts' folder can be on a slow disk: the window never waits for it.
                 let latest = cx.background_executor().spawn(async { drafts::latest() });
                 let handle = window.window_handle();
@@ -235,14 +257,45 @@ impl Workspace {
                             if latest.is_none() {
                                 timing::end();
                             }
-                            this.open(latest, window, cx)
+                            // The settings opened meanwhile stay: what the launch lands on goes
+                            // behind them.
+                            let kept = this.settings.take();
+                            this.open(latest, window, cx);
+                            if let Some((settings, subscription)) = kept {
+                                let focus = settings.read(cx).focus_handle().clone();
+                                this.settings = Some((settings, subscription));
+                                window.focus(&focus, cx);
+                                cx.notify();
+                            }
                         })
                     })
                     .ok();
                 }));
                 cx.notify();
             }
+            Ask::Window => self.open(None, window, cx),
         }
+    }
+
+    /// What the window shows, for the process to route a file to it: nothing while the start
+    /// page is up.
+    pub fn shown(&self, cx: &App) -> Shown {
+        Shown {
+            file: self
+                .start
+                .is_none()
+                .then(|| self.reader.read(cx).path().map(Path::to_path_buf))
+                .flatten(),
+            folder: self.tree.as_ref().map(|t| t.read(cx).root().to_path_buf()),
+        }
+    }
+
+    /// A new window, on the start page.
+    fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        // Once this window's update is over: the new one is made from the app alone.
+        cx.defer(|cx| {
+            windows::open(Ask::Window, false, cx, |_| {});
+        });
     }
 
     /// Whether the drafts are being read at launch, before anything is shown.
@@ -276,19 +329,29 @@ impl Workspace {
     /// What the start page, or the "Open" menu that offers the same, asks.
     fn start_event(&mut self, event: &StartEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            StartEvent::Open(path) => self.open(Some(path.clone()), window, cx),
+            StartEvent::Open(path) => {
+                // A draft typed in another window is not typed in two.
+                let here = window.window_handle().window_id();
+                if drafts::is_draft(path)
+                    && let Some(there) = windows::showing_elsewhere(path, here, cx)
+                {
+                    windows::activate(there, cx);
+                } else {
+                    self.open(Some(path.clone()), window, cx)
+                }
+            }
             StartEvent::New => self.new_note(window, cx),
             StartEvent::Discard(path) => self.ask_discard(path.clone(), cx),
             StartEvent::Settings => self.open_settings(window, cx),
         }
     }
 
-    /// `Ctrl-,`: the settings page, or back from it.
+    /// `Ctrl-,`: the settings, or back from them.
     fn settings_action(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.as_ref().map(|(settings, _)| settings.clone()) {
             // Left once what was typed is written, as `Esc` leaves it.
             Some(settings) => {
-                if settings.update(cx, |settings, cx| settings.commit_all(cx)) {
+                if settings.update(cx, |settings, cx| settings.can_leave(window, cx)) {
                     self.leave_settings(window, cx);
                 }
             }
@@ -297,7 +360,11 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A block being edited takes the page's focus back as it ends: it ends first.
+        self.reader
+            .update(cx, |reader, cx| reader.finish_editing(window, cx));
         if self.settings.is_none() {
+            self.settings_left = None;
             let settings = cx.new(|cx| Settings::new(window, cx));
             let subscription = cx.subscribe_in(
                 &settings,
@@ -315,20 +382,45 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The settings page goes, if it is open, what was typed in it and not refused written; the
-    /// keys go back to the page it covered.
+    /// The settings go, if they are open, what was typed in them and not refused written; the keys
+    /// go back to the page behind, and the modal is drawn the time it fades out.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((settings, _)) = self.settings.take() else {
             return;
         };
-        settings.update(cx, |settings, cx| settings.commit_all(cx));
+        settings.update(cx, |settings, cx| settings.leave(cx));
         let focus = self.page_focus(cx);
         window.focus(&focus, cx);
         cx.notify();
+        if cx.reduce_motion() {
+            return;
+        }
+        let left = settings.entity_id();
+        self.settings_left = Some(settings);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MODAL).await;
+            this.update(cx, |this, cx| {
+                // Not those left since, after a new opening.
+                if this.settings_left.as_ref().map(Entity::entity_id) == Some(left) {
+                    this.settings_left = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    /// What holds the keys when nothing over the window does: the settings page, the start page,
-    /// or the reader.
+    /// What the window holds, as far as the page in front goes.
+    fn pages(&self) -> Pages {
+        Pages {
+            launching: self.launching.is_some(),
+            start: self.start.is_some(),
+        }
+    }
+
+    /// What holds the keys when no picker nor dialog does: the settings, the start page, or the
+    /// reader.
     fn page_focus(&self, cx: &App) -> FocusHandle {
         match (&self.settings, &self.start) {
             (Some((settings, _)), _) => settings.read(cx).focus_handle().clone(),
@@ -376,6 +468,9 @@ impl Workspace {
                 cx,
             ),
         }
+        each_other(window, cx, |other, window, cx| {
+            other.gone(&path, window, cx)
+        });
         if shown || self.start.is_some() {
             self.open(None, window, cx);
         }
@@ -457,8 +552,13 @@ impl Workspace {
             .then(|| (cx.global::<Config>().tree, self.tree_shown));
         let in_tree = open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree;
         if let Some(panel) = &self.tree {
-            let menu = in_tree.then(|| self.open_menu.clone().into());
+            let menu = in_tree.then(|| self.open_menu.clone());
             panel.update(cx, |panel, cx| panel.set_open_menu(menu, cx));
+        }
+        // The tree's header may have made it an icon alone: the bar has the room for its label.
+        if !in_tree {
+            self.open_menu
+                .update(cx, |menu, cx| menu.set_compact(false, cx));
         }
         self.reader
             .update(cx, |reader, cx| reader.set_tree(tree, cx));
@@ -473,7 +573,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.leave_settings(window, cx);
+        // Before it is read: its wikilinks' names are looked for in the folder shown.
+        let shown = self.tree.as_ref().map(|t| t.read(cx).root().to_path_buf());
         self.reader.update(cx, |reader, cx| {
+            reader.set_folder(shown, cx);
             reader.open(path, jump, opening, window, cx)
         });
         let focus = self.reader.read(cx).focus_handle().clone();
@@ -488,7 +591,14 @@ impl Workspace {
         {
             return;
         }
-        let tree = cx.new(|cx| Tree::new(root, cx));
+        let page = self.reader.read(cx).focus_handle().clone();
+        let edited = self.reader.downgrade();
+        let settle = move |window: &mut Window, cx: &mut App| {
+            if let Some(reader) = edited.upgrade() {
+                reader.update(cx, |reader, cx| reader.finish_editing(window, cx));
+            }
+        };
+        let tree = cx.new(|cx| Tree::new(root, page, settle, window, cx));
         let subscription =
             cx.subscribe_in(&tree, window, |this, _, event: &TreeEvent, window, cx| {
                 this.tree_event(event, window, cx)
@@ -524,6 +634,9 @@ impl Workspace {
         if !over.is_some_and(Picker::is_open) {
             let menu = self.open_menu.clone();
             menu.update(cx, |menu, cx| menu.close(window, cx));
+            if let Some(tree) = &self.tree {
+                tree.update(cx, |tree, cx| tree.close_menus(window, cx));
+            }
             // A block being edited takes the page's focus back as it ends, which would take the
             // keys from the picker the moment it opened: it ends first.
             self.reader
@@ -709,9 +822,8 @@ impl Workspace {
             return;
         };
         let root = tree.read(cx).root().to_path_buf();
-        if self.reads_inside(&from, cx) {
-            self.reader.update(cx, |reader, cx| reader.put_down(cx));
-        }
+        self.put_down_inside(&from, cx);
+        each_other(window, cx, |other, _, cx| other.put_down_inside(&from, cx));
         match files::rename(&root, &from, name) {
             Ok(to) => {
                 let moved = cx.global_mut::<State>().moved(&from, &to);
@@ -720,6 +832,12 @@ impl Workspace {
                 self.reader
                     .update(cx, |reader, cx| reader.moved(&from, &to, window, cx));
                 tree.update(cx, |tree, cx| tree.renamed(&from, &to, window, cx));
+                // Another window follows as its reader does; its tree sees the folder change.
+                each_other(window, cx, |other, window, cx| {
+                    other
+                        .reader
+                        .update(cx, |reader, cx| reader.moved(&from, &to, window, cx))
+                });
             }
             Err(error) => {
                 let why = match error.kind() {
@@ -757,10 +875,11 @@ impl Workspace {
         let root = tree.read(cx).root().to_path_buf();
         let name = shown_name(&asked.path);
         if !asked.for_good {
-            // The trash gets the file as it was last typed.
-            if self.reads_inside(&asked.path, cx) {
-                self.reader.update(cx, |reader, cx| reader.put_down(cx));
-            }
+            // The trash gets the file as it was last typed, in any window.
+            self.put_down_inside(&asked.path, cx);
+            each_other(window, cx, |other, _, cx| {
+                other.put_down_inside(&asked.path, cx)
+            });
             match files::trash(&root, &asked.path, &trash::home_trash()) {
                 Ok(_) => {
                     self.deleted(&asked.path, window, cx);
@@ -816,7 +935,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// `gone` is deleted: the reader, the tree and the files read last let go of it.
+    /// `gone` is deleted: the reader, the tree and the files read last let go of it, here and in
+    /// the other windows.
     fn deleted(&mut self, gone: &Path, window: &mut Window, cx: &mut Context<Self>) {
         cx.global_mut::<State>().forget(gone);
         cx.global::<State>().save();
@@ -827,13 +947,39 @@ impl Workspace {
             let focus = tree.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
         }
+        each_other(window, cx, |other, window, cx| other.gone(gone, window, cx));
+        cx.notify();
+    }
+
+    /// What is being written in the file shown is written, when it is `path` or inside it: it is
+    /// about to be renamed or trashed.
+    fn put_down_inside(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.reads_inside(path, cx) {
+            self.reader.update(cx, |reader, cx| reader.put_down(cx));
+        }
+    }
+
+    /// `gone` was deleted from another window: the reader and the tree let go of it. A window
+    /// left with nothing to show, and no tree, shows the start page.
+    fn gone(&mut self, gone: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.start.is_none() && self.reads_inside(gone, cx);
+        self.reader
+            .update(cx, |reader, cx| reader.removed(gone, cx));
+        if let Some(tree) = &self.tree
+            && gone.starts_with(tree.read(cx).root())
+        {
+            tree.update(cx, |tree, cx| tree.removed(gone, cx));
+        }
+        if shown && self.tree.is_none() {
+            self.open(None, window, cx);
+        }
         cx.notify();
     }
 
     /// The mouse's back and forward buttons, heard in the capture phase, before what is under
     /// the pointer (the page, the tree, a canvas's cards) could take them: a step through the
-    /// reader's history, as its keys take. Not while the reader is hidden (the settings page,
-    /// the start page), nor under a picker or a dialog.
+    /// reader's history, as its keys take. Not while the reader is hidden (the start page),
+    /// nor under the settings, a picker or a dialog.
     fn mouse_navigate(
         &mut self,
         event: &MouseDownEvent,
@@ -843,8 +989,9 @@ impl Workspace {
         let Some(direction) = reader::navigation(event.button) else {
             return;
         };
-        let hidden = self.settings.is_some() || self.start.is_some() || self.launching();
-        let covered = self.picker.is_some() || self.discarding.is_some() || self.deleting;
+        let hidden = self.start.is_some() || self.launching();
+        let asking = self.discarding.is_some() || self.deleting;
+        let covered = self.settings.is_some() || self.picker.is_some() || asking;
         if hidden || covered {
             return;
         }
@@ -896,6 +1043,21 @@ impl Workspace {
                         .ok();
                 }),
         )
+    }
+}
+
+/// Runs `each` on the workspace of every window but `this` one, in its own window.
+fn each_other(
+    this: &Window,
+    cx: &mut App,
+    mut each: impl FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
+    for (handle, workspace) in windows::others(this.window_handle().window_id(), cx) {
+        handle
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| each(workspace, window, cx))
+            })
+            .ok();
     }
 }
 
@@ -978,6 +1140,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_tree))
             .on_action(cx.listener(Self::focus_reader))
             .on_action(cx.listener(Self::new_note_action))
+            .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::discard_draft))
             .on_action(cx.listener(Self::settings_action))
             .size_full()
@@ -986,15 +1149,20 @@ impl Render for Workspace {
             .bg(t.bg)
             .text_color(t.text)
             .font_family(config.font.clone())
-            .map(|d| match (&self.settings, &self.start, config.tree) {
-                (Some((settings, _)), _, _) => d.child(settings.clone()),
-                // Neither the reader nor the start page before the launch knows which: either
-                // then shows at once, as it did when the drafts were read on the main thread.
-                _ if self.launching.is_some() => d,
-                (None, Some((start, _)), _) => d.child(start.clone()),
-                (None, None, Side::Left) => d.children(panel).child(reader),
-                (None, None, Side::Right) => d.child(reader).children(panel),
+            .map(|d| match (self.pages().front(), config.tree) {
+                (Front::Nothing, _) => d,
+                (Front::Start, _) => {
+                    d.children(self.start.as_ref().map(|(start, _)| start.clone()))
+                }
+                (Front::Reader, Side::Left) => d.children(panel).child(reader),
+                (Front::Reader, Side::Right) => d.child(reader).children(panel),
             })
+            .children(
+                self.settings
+                    .as_ref()
+                    .map(|(settings, _)| settings.clone())
+                    .or_else(|| self.settings_left.clone()),
+            )
             .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.asked.as_ref().map(|path| {
                 let (confirmed, cancelled) = (cx.entity().downgrade(), cx.entity().downgrade());
@@ -1032,16 +1200,57 @@ impl Render for Workspace {
     }
 }
 
+/// Which of the window's pages it holds: the drafts being read at launch, the start page; else the
+/// reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pages {
+    launching: bool,
+    start: bool,
+}
+
+/// The page drawn in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    /// Neither the reader nor the start page before the launch knows which: either then shows at
+    /// once, as it did when the drafts were read on the main thread.
+    Nothing,
+    Start,
+    Reader,
+}
+
+impl Pages {
+    fn front(self) -> Front {
+        match self {
+            Pages {
+                launching: true, ..
+            } => Front::Nothing,
+            Pages { start: true, .. } => Front::Start,
+            _ => Front::Reader,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    /// The settings, while they are open.
+    pub fn settings(&self) -> Option<&Entity<Settings>> {
+        self.settings.as_ref().map(|(settings, _)| settings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{FindFile, OpenSettings, Workspace, settings_key};
-    use crate::config::Config;
+    use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
+    use crate::canvas_view::CanvasView;
+    use crate::config::{Config, Side};
     use crate::reader::{Jump, settings_button};
     use crate::state::{Opening, State};
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{App, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
+    use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton};
+    use gpui_kit::{Pixels, Point, point, px};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -1080,6 +1289,8 @@ mod tests {
             cx.set_reduce_motion(true);
             cx.set_global(Config::default());
             cx.set_global(State::default());
+            // A rename or a deletion is told to the other windows.
+            crate::windows::init(cx);
             bind_keys(cx);
         });
         let (workspace, cx) = cx.add_window_view(Workspace::new);
@@ -1339,6 +1550,305 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The same window, active: GPUI tells no focus lost in one that is not.
+    fn active_window<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (workspace, cx) = window(path, cx);
+        // Wide enough for every button of the tree's header, however long the folder's name.
+        set_tree(400., Side::Left, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        (workspace, cx)
+    }
+
+    /// What holds the keys.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Holder {
+        Page,
+        Tree,
+        Other,
+    }
+
+    fn holder(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Holder {
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let tree = workspace.tree.as_ref().unwrap().read(cx).focus_handle();
+            if workspace.reader.read(cx).focus_handle().is_focused(window) {
+                Holder::Page
+            } else if tree.is_focused(window) {
+                Holder::Tree
+            } else {
+                Holder::Other
+            }
+        })
+    }
+
+    /// Whether a menu of the tree is open.
+    fn menu_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).menu_open(cx)
+        })
+    }
+
+    fn tree_shown(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, _| workspace.tree_shown)
+    }
+
+    /// A press and its release at `at`, a frame drawn before and after.
+    fn press_at(at: Point<Pixels>, button: MouseButton, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_mouse_move(at, None, none);
+        cx.simulate_mouse_down(at, button, none);
+        cx.simulate_mouse_up(at, button, none);
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn click(id: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.click(id, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    /// The README's row in the tree, under the header and `docs`.
+    fn row() -> Point<Pixels> {
+        point(px(80.), px(94.))
+    }
+
+    /// In the page, out of every menu.
+    fn outside() -> Point<Pixels> {
+        point(px(700.), px(500.))
+    }
+
+    /// The ways to open a menu of the tree.
+    #[derive(Clone, Copy, Debug)]
+    enum Opened {
+        Add,
+        Actions,
+        /// The folder's name in the header, by either button.
+        Name(MouseButton),
+        /// A right click on a row, and under the rows.
+        Row,
+        Under,
+    }
+
+    const OPENED: [Opened; 6] = [
+        Opened::Add,
+        Opened::Actions,
+        Opened::Name(MouseButton::Left),
+        Opened::Name(MouseButton::Right),
+        Opened::Row,
+        Opened::Under,
+    ];
+
+    fn open_menu(opened: Opened, workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        match opened {
+            Opened::Add => click("tree-add", cx),
+            Opened::Actions => click("tree-folder-actions", cx),
+            Opened::Name(button) => press_at(point(px(24.), px(22.)), button, cx),
+            Opened::Row => press_at(row(), MouseButton::Right, cx),
+            Opened::Under => press_at(point(px(80.), px(400.)), MouseButton::Right, cx),
+        }
+        assert!(menu_open(workspace, cx), "{opened:?} opens");
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_a_menu_of_the_tree_and_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-escape");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+                cx.simulate_keystrokes(focus);
+                assert_eq!(holder(&workspace, cx), held);
+                open_menu(opened, &workspace, cx);
+                cx.simulate_keystrokes("escape");
+                assert!(!menu_open(&workspace, cx), "{opened:?} closed");
+                assert_eq!(holder(&workspace, cx), held, "{opened:?}: given back");
+                // The key typed right after is heard; again, the tree is back.
+                cx.simulate_keystrokes("t");
+                assert!(!tree_shown(&workspace, cx), "{opened:?}, {held:?}: t");
+                cx.simulate_keystrokes("t");
+                assert!(tree_shown(&workspace, cx));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_outside_a_menu_of_the_tree_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-outside");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+                cx.simulate_keystrokes(focus);
+                open_menu(opened, &workspace, cx);
+                press_at(outside(), MouseButton::Left, cx);
+                assert!(!menu_open(&workspace, cx), "{opened:?} closed");
+                assert_eq!(holder(&workspace, cx), held, "{opened:?}: given back");
+                cx.simulate_keystrokes("t t");
+                assert!(tree_shown(&workspace, cx));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_entry_that_takes_the_keys_nowhere_gives_them_back(cx: &mut TestAppContext) {
+        let root = notes("menu-entry");
+        let (workspace, cx) = active_window(&root, cx);
+        for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+            cx.simulate_keystrokes(focus);
+            open_menu(Opened::Actions, &workspace, cx);
+            click("copy-path-label", cx);
+            assert!(!menu_open(&workspace, cx));
+            assert_eq!(holder(&workspace, cx), held);
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_entry_that_asks_for_a_name_leaves_the_keys_to_its_field(cx: &mut TestAppContext) {
+        let root = notes("menu-name");
+        let (workspace, cx) = active_window(&root, cx);
+        for (opened, entry) in [
+            (Opened::Add, "new-note-label"),
+            (Opened::Under, "new-note-label"),
+            (Opened::Row, "rename-label"),
+        ] {
+            cx.simulate_keystrokes("ctrl-l");
+            open_menu(opened, &workspace, cx);
+            click(entry, cx);
+            assert!(!menu_open(&workspace, cx));
+            // `t` is a letter of the name.
+            assert_eq!(holder(&workspace, cx), Holder::Other, "{opened:?}");
+            cx.simulate_keystrokes("t");
+            assert!(tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("escape");
+            assert_eq!(holder(&workspace, cx), Holder::Tree, "{opened:?}");
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        assert!(root.join("README.md").is_file(), "nothing renamed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_of_the_tree_opened_over_a_block_being_edited_has_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-editing");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            cx.simulate_keystrokes("ctrl-l");
+            cx.simulate_keystrokes("i");
+            assert_eq!(holder(&workspace, cx), Holder::Other, "the block has them");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("escape");
+            assert!(!menu_open(&workspace, cx), "{opened:?} heard Escape");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+        }
+        let text = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(text, "# Title\n\nText.\n", "nothing typed in the note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_let_go_off_a_menus_button_leaves_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-press");
+        let (workspace, cx) = active_window(&root, cx);
+        for id in ["tree-add", "tree-folder-actions"] {
+            cx.simulate_keystrokes("ctrl-l");
+            let button = cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.find(id).bounds().center()
+            });
+            let none = Modifiers::default();
+            cx.simulate_mouse_move(button, None, none);
+            cx.simulate_mouse_down(button, MouseButton::Left, none);
+            cx.simulate_mouse_up(outside(), MouseButton::Left, none);
+            assert!(!menu_open(&workspace, cx));
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{id}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_shortcut_closes_the_menu_of_the_tree_it_leaves(cx: &mut TestAppContext) {
+        let root = notes("menu-shortcut");
+        let (workspace, cx) = active_window(&root, cx);
+        for opened in OPENED {
+            // The finder, closed, gives back what the menu held them for.
+            cx.simulate_keystrokes("ctrl-l");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("ctrl-k");
+            assert!(finder(&workspace, cx).is_some());
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            cx.simulate_keystrokes("escape");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+            // Taken to the page, they stay there.
+            cx.simulate_keystrokes("ctrl-h");
+            open_menu(opened, &workspace, cx);
+            cx.simulate_keystrokes("ctrl-l");
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_open_menu_in_the_trees_header_gives_the_keys_back(cx: &mut TestAppContext) {
+        let root = notes("menu-open");
+        let (workspace, cx) = active_window(&root, cx);
+        for (focus, held) in [("ctrl-l", Holder::Page), ("ctrl-h", Holder::Tree)] {
+            for escape in [true, false] {
+                cx.simulate_keystrokes(focus);
+                // The button has no name to be found by: it is just before the settings'.
+                let settings = cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find("tree-settings").bounds()
+                });
+                let button = point(settings.left() - px(24.), settings.center().y);
+                press_at(button, MouseButton::Left, cx);
+                assert_eq!(holder(&workspace, cx), Holder::Other, "the menu has them");
+                if escape {
+                    cx.simulate_keystrokes("escape");
+                } else {
+                    press_at(outside(), MouseButton::Left, cx);
+                }
+                assert_eq!(holder(&workspace, cx), held);
+                cx.simulate_keystrokes("t");
+                assert!(!tree_shown(&workspace, cx));
+                cx.simulate_keystrokes("t");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_opened_from_the_trees_header_give_the_keys_to_the_page(
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes("menu-settings");
+        let (workspace, cx) = active_window(&root, cx);
+        for focus in ["ctrl-l", "ctrl-h"] {
+            cx.simulate_keystrokes(focus);
+            click("tree-settings", cx);
+            assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_some()));
+            cx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_none()));
+            assert_eq!(holder(&workspace, cx), Holder::Page);
+            cx.simulate_keystrokes("t");
+            assert!(!tree_shown(&workspace, cx));
+            cx.simulate_keystrokes("t");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui_kit::test]
     fn the_finder_keeps_the_keys_when_opened_over_a_block_being_edited(cx: &mut TestAppContext) {
         let root = notes("find-editing");
@@ -1354,6 +1864,308 @@ mod tests {
         });
         let text = std::fs::read_to_string(root.join("README.md")).unwrap();
         assert_eq!(text, "# Title\n\nText.\n", "nothing typed in the note");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two text cards, the first filled by its text, an edge between them.
+    const BOARD: &str = r#"{"nodes":[
+        {"id":"a","type":"text","text":"A\n\nA\n\nA","x":0,"y":0,"width":200,"height":100},
+        {"id":"b","type":"text","text":"B","x":500,"y":0,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left"}
+    ]}"#;
+
+    /// The folder `root` of [`notes`] with a canvas and an image in it, its tree shown beside the
+    /// canvas opened.
+    fn canvas<'a>(
+        root: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let picture = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#;
+        std::fs::write(root.join("picture.svg"), picture).unwrap();
+        std::fs::write(root.join("board.canvas"), BOARD).unwrap();
+        let (workspace, cx) = window(root, cx);
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            let open = TreeEvent::Open(root.join("board.canvas"));
+            tree.update(cx, |_, cx| cx.emit(open));
+        });
+        draw(cx);
+        assert_eq!(cards(&workspace, cx), ["a", "b"]);
+        (workspace, cx)
+    }
+
+    /// What was asked is done, and drawn: a board is laid out in one frame, drawn in the next.
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+            });
+        }
+        cx.run_until_parked();
+    }
+
+    fn board(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<CanvasView> {
+        let board = workspace.read_with(cx, |workspace, cx| workspace.reader.read(cx).board());
+        board.expect("a board")
+    }
+
+    /// The canvas's nodes, by id, as it is edited.
+    fn cards(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        board(workspace, cx).read_with(cx, |board, _| {
+            let nodes = board.edited().nodes().iter();
+            nodes.map(|node| node.id().unwrap().to_string()).collect()
+        })
+    }
+
+    fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        board(workspace, cx).read_with(cx, |board, _| board.selected().to_vec())
+    }
+
+    /// Where the canvas's point (`x`, `y`) is drawn, in the window.
+    fn at(
+        workspace: &Entity<Workspace>,
+        (x, y): (f32, f32),
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        board(workspace, cx).read_with(cx, |board, _| board.in_window(x, y))
+    }
+
+    /// Whether the page has the keys, and whether the tree has them.
+    fn holds(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (bool, bool) {
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let tree = workspace.tree.as_ref().unwrap().read(cx).focus_handle();
+            let page = workspace.reader.read(cx).focus_handle();
+            (page.is_focused(window), tree.is_focused(window))
+        })
+    }
+
+    const PAGE: (bool, bool) = (true, false);
+    const TREE: (bool, bool) = (false, true);
+
+    /// Drags the row of `file` from the tree to the window's point `to`, and lets it go there.
+    fn drag(
+        workspace: &Entity<Workspace>,
+        file: &Path,
+        to: Point<Pixels>,
+        cx: &mut VisualTestContext,
+    ) {
+        let row = workspace.read_with(cx, |workspace, cx| {
+            let tree = workspace.tree.as_ref().unwrap().read(cx);
+            tree.row_bounds(file).expect("its row")
+        });
+        let (from, still) = (row.center(), Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, still);
+        cx.simulate_mouse_move(from + point(px(20.), px(0.)), MouseButton::Left, still);
+        assert_eq!(holds(workspace, cx), TREE, "the row was pressed");
+        cx.simulate_mouse_move(to, MouseButton::Left, still);
+        cx.simulate_mouse_up(to, MouseButton::Left, still);
+        draw(cx);
+    }
+
+    /// No file is asked to be deleted, and the canvas is still there.
+    fn nothing_asked(workspace: &Entity<Workspace>, root: &Path, cx: &mut VisualTestContext) {
+        let asked = workspace.read_with(cx, |workspace, _| {
+            workspace.deleting || workspace.delete_asked.is_some()
+        });
+        assert!(!asked, "a file asked to be deleted");
+        assert!(root.join("board.canvas").is_file());
+    }
+
+    /// Whether the tree marks `file` as changed since it was last read.
+    fn dotted(workspace: &Entity<Workspace>, file: &Path, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).is_changed(file)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_only_opened_has_no_dot_and_is_not_written(cx: &mut TestAppContext) {
+        let root = notes("dot-opened");
+        // `BOARD` is not laid out as Rature writes a canvas.
+        let (workspace, cx) = canvas(&root, cx);
+        let file = root.join("board.canvas");
+        assert!(!dotted(&workspace, &file, cx), "opened");
+        assert_eq!(holds(&workspace, cx), PAGE);
+        cx.simulate_keystrokes("m");
+        draw(cx);
+        assert!(!dotted(&workspace, &file, cx), "marked read");
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            let open = TreeEvent::Open(root.join("README.md"));
+            tree.update(cx, |_, cx| cx.emit(open));
+        });
+        draw(cx);
+        assert_eq!(shown(&workspace, cx), Some(root.join("README.md")));
+        assert!(!dotted(&workspace, &file, cx), "left");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BOARD);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_with_a_card_changed_has_the_dot_until_it_is_marked_read(cx: &mut TestAppContext) {
+        let root = notes("dot-changed");
+        let (workspace, cx) = canvas(&root, cx);
+        let file = root.join("board.canvas");
+        // Change marks on: without them, what is shown is read at once.
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                changes: true,
+                ..Config::default()
+            });
+        });
+        draw(cx);
+        let edited = BOARD.replace(r#""text":"B""#, r#""text":"C""#);
+        assert_ne!(edited, BOARD);
+        std::fs::write(&file, &edited).unwrap();
+        cx.update(|_, cx| {
+            let reader = workspace.read(cx).reader.clone();
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            reader.update(cx, |reader, cx| reader.reload(cx));
+            tree.update(cx, |tree, cx| tree.recheck(file.clone(), cx));
+        });
+        draw(cx);
+        assert!(dotted(&workspace, &file, cx), "a card changed");
+        cx.simulate_keystrokes("m");
+        draw(cx);
+        assert!(!dotted(&workspace, &file, cx), "marked read");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_dropped_from_the_tree_leaves_the_keys_to_the_board(cx: &mut TestAppContext) {
+        let root = notes("drop-tree");
+        let (workspace, cx) = canvas(&root, cx);
+        for file in ["README.md", "picture.svg"] {
+            let to = at(&workspace, (300., 250.), cx);
+            // Dropped, then undone.
+            drag(&workspace, &root.join(file), to, cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{file}");
+            let all = cards(&workspace, cx);
+            assert_eq!(all.len(), 3, "{file}");
+            assert_eq!(selected(&workspace, cx), all[2..], "{file}");
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(cards(&workspace, cx), ["a", "b"], "{file}");
+
+            // Dropped, nudged, then deleted.
+            drag(&workspace, &root.join(file), to, cx);
+            let dropped = selected(&workspace, cx);
+            let left = |cx: &mut VisualTestContext| {
+                board(&workspace, cx).read_with(cx, |board, _| {
+                    let card = board.edited().node(&dropped[0]).unwrap();
+                    card.rect().unwrap().x
+                })
+            };
+            let before = left(cx);
+            cx.simulate_keystrokes("right");
+            assert!(left(cx) > before, "{file}");
+            cx.simulate_keystrokes("delete");
+            assert_eq!(cards(&workspace, cx), ["a", "b"], "{file}");
+            nothing_asked(&workspace, &root, cx);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_image_dropped_from_outside_takes_the_keys_from_the_tree(cx: &mut TestAppContext) {
+        let root = notes("drop-outside");
+        let (workspace, cx) = canvas(&root, cx);
+        cx.simulate_keystrokes("ctrl-h");
+        assert_eq!(holds(&workspace, cx), TREE);
+        let position = at(&workspace, (300., 250.), cx);
+        // GPUI finds nothing under the pointer from a key typed until the mouse next moves.
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        let paths = ExternalPaths([root.join("picture.svg")].into_iter().collect());
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        draw(cx);
+        assert_eq!(holds(&workspace, cx), PAGE);
+        assert_eq!(cards(&workspace, cx).len(), 3);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(cards(&workspace, cx), ["a", "b"]);
+        nothing_asked(&workspace, &root, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_on_any_bar_of_the_board_takes_the_keys_from_the_tree(cx: &mut TestAppContext) {
+        let root = notes("bars");
+        let (workspace, cx) = canvas(&root, cx);
+        // The keys given to the tree, then the bar `name` pressed on its edge, beside its buttons.
+        let press = |name: &'static str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-h");
+            draw(cx);
+            assert_eq!(holds(&workspace, cx), TREE, "{name}");
+            let bar = cx.debug_bounds(name).expect(name);
+            let at = point(bar.left() + px(2.), bar.center().y);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            draw(cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{name}");
+        };
+        press("canvas-toolbar", cx);
+        cx.simulate_keystrokes("p");
+        press("pen-tools", cx);
+        cx.simulate_keystrokes("escape");
+
+        let middle = at(&workspace, (350., 50.), cx);
+        cx.simulate_click(middle, Modifiers::default());
+        let edge = board(&workspace, cx)
+            .read_with(cx, |board, _| board.selected_edge().map(str::to_string));
+        assert_eq!(edge.as_deref(), Some("ab"));
+        press("edge-tools", cx);
+
+        let card = at(&workspace, (100., 50.), cx);
+        cx.simulate_click(card, Modifiers::default());
+        assert_eq!(selected(&workspace, cx), ["a"]);
+        press("selection-tools", cx);
+        cx.simulate_keystrokes("o");
+        press("minimap", cx);
+        assert_eq!(selected(&workspace, cx), ["a"]);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(cards(&workspace, cx), ["b"]);
+        nothing_asked(&workspace, &root, cx);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_on_the_board_closes_a_menu_first_then_takes_the_keys(cx: &mut TestAppContext) {
+        let root = notes("menu-board");
+        let (workspace, cx) = canvas(&root, cx);
+        cx.update(|window, _| window.activate_window());
+        for opened in OPENED {
+            cx.simulate_keystrokes("ctrl-h");
+            draw(cx);
+            open_menu(opened, &workspace, cx);
+            let empty = at(&workspace, (300., 250.), cx);
+            press_at(empty, MouseButton::Left, cx);
+            assert!(!menu_open(&workspace, cx), "{opened:?}");
+            assert_eq!(holds(&workspace, cx), TREE, "{opened:?}: given back");
+            press_at(empty, MouseButton::Left, cx);
+            assert_eq!(holds(&workspace, cx), PAGE, "{opened:?}: the board pressed");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_press_in_a_card_typed_in_leaves_it_the_keys(cx: &mut TestAppContext) {
+        let root = notes("typed-in");
+        let (workspace, cx) = canvas(&root, cx);
+        let card = at(&workspace, (100., 50.), cx);
+        cx.simulate_click(card, Modifiers::default());
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(holds(&workspace, cx), (false, false), "typed in");
+        cx.simulate_click(card, Modifiers::default());
+        draw(cx);
+        let typing = board(&workspace, cx).read_with(cx, |board, _| board.typing());
+        assert!(typing);
+        assert_eq!(holds(&workspace, cx), (false, false), "the field has them");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1414,6 +2226,35 @@ mod tests {
         // Matched there too, a letter typed.
         cx.simulate_keystrokes("p l a n");
         assert_eq!(finder(&workspace, cx).unwrap().0, ["docs/plan.md"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_finder_opens_over_a_canvas_and_over_the_settings(cx: &mut TestAppContext) {
+        let root = notes("find-over");
+        let board = root.join("board.canvas");
+        std::fs::write(&board, r#"{"nodes":[],"edges":[]}"#).unwrap();
+        let (workspace, cx) = window(&board, cx);
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(finder(&workspace, cx).is_some(), "over the canvas");
+        cx.simulate_keystrokes("escape");
+        assert!(finder(&workspace, cx).is_none());
+
+        cx.simulate_keystrokes("ctrl-,");
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(finder(&workspace, cx).is_some(), "over the settings");
+        cx.simulate_keystrokes("escape");
+        assert!(finder(&workspace, cx).is_none());
+        cx.update(|window, cx| {
+            let settings = workspace.read(cx).settings().expect("still open");
+            assert!(settings.read(cx).focus_handle().is_focused(window));
+        });
+        // A file chosen from over them leaves them.
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("p l a n");
+        cx.simulate_keystrokes("enter");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_none()));
+        assert_eq!(shown(&workspace, cx), Some(root.join("docs/plan.md")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1482,7 +2323,7 @@ mod tests {
             lines("drafts::latest("),
             ["let latest = cx.background_executor().spawn(async { drafts::latest() });"]
         );
-        let waiting = between("Ask::Window =>", "let latest = latest.await;");
+        let waiting = between("Ask::Window if first =>", "let latest = latest.await;");
         for shown in ["self.open(", "self.new_note(", "self.start = ", ".read(cx)"] {
             assert!(
                 !waiting.contains(shown),
@@ -1506,9 +2347,46 @@ mod tests {
             lines("self.launching.is_some()"),
             [
                 "self.launching.is_some()",
-                "_ if self.launching.is_some() => d,"
+                "launching: self.launching.is_some(),"
             ]
         );
+    }
+
+    #[test]
+    fn the_settings_opened_during_the_launch_stay_open_when_it_lands() {
+        // The page behind them, as `render` decides it, through the states the window goes by, and
+        // a guard on the source for the launch's landing.
+        let launching = Pages {
+            launching: true,
+            ..Pages::default()
+        };
+        assert_eq!(launching.front(), Front::Nothing);
+        // The draft written last; with no draft, the start page.
+        let landed = Pages {
+            launching: false,
+            ..launching
+        };
+        assert_eq!(landed.front(), Front::Reader);
+        let no_draft = Pages {
+            start: true,
+            ..landed
+        };
+        assert_eq!(no_draft.front(), Front::Start);
+
+        // `open` leaves the settings: the launch takes them out first and puts them back after,
+        // with the keys.
+        let landing = between("let latest = latest.await;", "pub fn launching(");
+        let taken = landing
+            .find("let kept = this.settings.take();")
+            .expect("the settings taken out");
+        let opened = landing
+            .find("this.open(latest, window, cx);")
+            .expect("the launch lands");
+        let put_back = landing
+            .find("this.settings = Some((settings, subscription));")
+            .expect("the settings put back");
+        assert!(taken < opened && opened < put_back);
+        assert!(landing[put_back..].contains("window.focus(&focus, cx);"));
     }
 
     #[test]
@@ -1536,6 +2414,179 @@ mod tests {
             .collect()
     }
 
+    /// A folder of that very name, holding a README, in a folder of the test's own.
+    fn vault(test: &str, name: &str) -> PathBuf {
+        let root = notes(&format!("header-{test}")).join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "# Title\n\nText.\n").unwrap();
+        root
+    }
+
+    /// Gives the tree that width and that side, and draws the window.
+    fn set_tree(width: f32, side: Side, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let mut config = Config::default();
+            (config.tree_width, config.tree) = (width, side);
+            cx.set_global(config);
+        });
+        draw(cx);
+    }
+
+    /// The folder's name as the tree's header draws it.
+    fn name_drawn(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.tree.as_ref().unwrap().read(cx).name_drawn()
+        })
+    }
+
+    /// The header's buttons that are drawn, from left to right, each inside the tree and none
+    /// over another.
+    fn header_buttons(width: f32, side: Side, cx: &mut VisualTestContext) -> Vec<&'static str> {
+        cx.update(|window, _| {
+            let left = match side {
+                Side::Left => 0.,
+                Side::Right => f32::from(window.viewport_size().width) - width,
+            };
+            let mut end = left;
+            let mut drawn = Vec::new();
+            for id in [
+                "open-menu-tip",
+                "open-menu-button",
+                "tree-settings",
+                "tree-add",
+                "tree-folder-actions",
+            ] {
+                let Some(button) = window.try_find(id) else {
+                    continue;
+                };
+                let bounds = button.bounds();
+                let start = f32::from(bounds.left());
+                assert!(start >= end, "{id} at {width}: {bounds:?}");
+                end = f32::from(bounds.right());
+                assert!(end <= left + width, "{id} at {width}: {bounds:?}");
+                drawn.push(id);
+            }
+            drawn
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_ordinary_folder_name_is_whole_at_the_default_width(cx: &mut TestAppContext) {
+        let root = vault("short", "vault");
+        let (workspace, cx) = window(&root, cx);
+        let width = Config::default().tree_width;
+        for side in [Side::Left, Side::Right] {
+            set_tree(width, side, cx);
+            assert_eq!(name_drawn(&workspace, cx), "vault");
+            // "Open" gave its label up, and nothing else gave way.
+            assert_eq!(
+                header_buttons(width, side, cx),
+                [
+                    "open-menu-button",
+                    "tree-settings",
+                    "tree-add",
+                    "tree-folder-actions"
+                ]
+            );
+        }
+        // Given the room, the label is back.
+        set_tree(400., Side::Left, cx);
+        assert_eq!(name_drawn(&workspace, cx), "vault");
+        assert_eq!(
+            header_buttons(400., Side::Left, cx),
+            [
+                "open-menu-tip",
+                "tree-settings",
+                "tree-add",
+                "tree-folder-actions"
+            ]
+        );
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_name_that_can_fit_is_never_cut(cx: &mut TestAppContext) {
+        let root = vault("fits", "weather-station");
+        let (workspace, cx) = window(&root, cx);
+        for width in (240..=480).step_by(8) {
+            let width = width as f32;
+            set_tree(width, Side::Left, cx);
+            assert_eq!(name_drawn(&workspace, cx), "weather-station", "{width}");
+            header_buttons(width, Side::Left, cx);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_long_folder_name_keeps_its_start_before_an_ellipsis(cx: &mut TestAppContext) {
+        let name = "observations of the weather station over the last ten years";
+        let root = vault("long", name);
+        let (workspace, cx) = window(&root, cx);
+        let width = Config::default().tree_width;
+        for side in [Side::Left, Side::Right] {
+            set_tree(width, side, cx);
+            let drawn = name_drawn(&workspace, cx);
+            let start = drawn.strip_suffix('…').expect("an ellipsis");
+            assert!(name.starts_with(start), "{drawn}");
+            assert!(start.chars().count() >= 10, "{drawn}");
+            // It can be known: the buttons stay.
+            assert_eq!(header_buttons(width, side, cx).len(), 4);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn at_its_narrowest_the_header_shows_letters_and_everything_is_in_reach(
+        cx: &mut TestAppContext,
+    ) {
+        let root = vault("narrow", "observations of the weather station");
+        let (workspace, cx) = active_window(&root, cx);
+        for side in [Side::Left, Side::Right] {
+            set_tree(120., side, cx);
+            let drawn = name_drawn(&workspace, cx);
+            let start = drawn.strip_suffix('…').expect("an ellipsis");
+            assert!(start.chars().count() >= 3, "{drawn}");
+            assert!("observations".starts_with(start), "{drawn}");
+            assert_eq!(
+                header_buttons(120., side, cx),
+                ["open-menu-button", "tree-folder-actions"]
+            );
+        }
+        let there = |id: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.try_find(id).is_some())
+        };
+
+        // "Open" opens its list from its icon, and closes it.
+        click("open-menu-button", cx);
+        assert!(there("open-menu-menu", cx));
+        cx.update(|window, _| {
+            let list = window.find("open-menu-menu").bounds();
+            assert!(list.size.width >= px(300.) && list.size.height >= px(100.));
+        });
+        let menu = workspace.read_with(cx, |workspace, _| workspace.open_menu.clone());
+        cx.update(|window, cx| menu.update(cx, |menu, cx| menu.close(window, cx)));
+        draw(cx);
+        assert!(!there("open-menu-menu", cx));
+
+        // What `+` makes is in `⋯`...
+        click("tree-folder-actions", cx);
+        for entry in ["new-note-label", "new-canvas-label", "copy-path-label"] {
+            assert!(there(entry, cx), "{entry}");
+        }
+        click("new-folder-label", cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.tree.as_ref().unwrap().read(cx).is_naming());
+        });
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+
+        // ...and so are the settings.
+        click("tree-folder-actions", cx);
+        click("settings-label", cx);
+        assert!(workspace.read_with(cx, |workspace, _| workspace.settings().is_some()));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn one_open_menu_is_handed_to_the_trees_header_or_the_bar_never_both() {
         // Without a window, a guard on the source (#118). One menu for the window: opened from
@@ -1552,7 +2603,7 @@ mod tests {
             .find("open_menu::place(tree.map(|(_, shown)| shown)) == Place::Tree")
             .expect("decided from the reader's tree");
         let handed = told
-            .find("in_tree.then(|| self.open_menu.clone().into())")
+            .find("in_tree.then(|| self.open_menu.clone())")
             .expect("handed to the tree only in its place");
         assert!(decided < handed);
         assert!(told.contains("panel.set_open_menu(menu, cx)"));
@@ -1596,11 +2647,11 @@ mod tests {
             .find(".children(self.open_menu.clone())")
             .expect("the menu in the header");
         let gear = header
-            .find(".when(self.open_menu.is_some(), |d| {")
-            .expect("⚙ beside it, under the same condition");
-        let add = header.find(".child(self.add.clone())").unwrap();
-        assert!(menu < gear && gear < add);
-        assert!(header[gear..add].contains("window.dispatch_action(settings_button().1, cx)"));
+            .find(".when(self.open_menu.is_some() && header.gear, |d| {")
+            .expect("⚙ beside it, while the header has the room");
+        let menus = header.find(".child(menus)").expect("`+` and `⋯`");
+        assert!(menu < gear && gear < menus);
+        assert!(header[gear..menus].contains("window.dispatch_action(settings_button().1, cx)"));
         assert_eq!(
             lines_of(tree, "self.open_menu = "),
             ["self.open_menu = menu;"]

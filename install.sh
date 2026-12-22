@@ -9,7 +9,7 @@
 #   … | sh -s -- --version 0.2.1-rc.1     a release candidate of a stable line, stable/X.Y: likewise
 #   ./install.sh [options]            the same from a clone
 # The archive's SHA-256 sum is checked before anything is installed; `rt` is a link to `rature`.
-# The launcher's entry and icon go to $XDG_DATA_HOME. `RATURE_RELEASES` names another place of
+# The launcher's entry and icons go to $XDG_DATA_HOME. `RATURE_RELEASES` names another place of
 # the releases' API (for tests). Everything is in `main`, called on the last line: a download cut
 # short runs nothing.
 set -eu
@@ -179,12 +179,13 @@ uninstall() {
   elif [ -e "$1/rt" ] || [ -L "$1/rt" ]; then
     say "install.sh: $1/rt is not Rature's: left alone." >&2
   fi
-  rm -f "$2/applications/rature.desktop" "$2/icons/hicolor/scalable/apps/rature.svg"
+  rm -f "$2/applications/rature.desktop" "$2/icons/hicolor/scalable/apps/rature.svg" \
+    "$2/icons/hicolor/symbolic/apps/rature-symbolic.svg"
   if [ -d "$2/icons/hicolor" ]; then touch "$2/icons/hicolor"; fi
   if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$2/applications" ]; then
     update-desktop-database "$2/applications" 2>/dev/null || true
   fi
-  say "Removed $removed, and Rature's launcher entry and icon. Kept its config and state."
+  say "Removed $removed, and Rature's launcher entry and icons. Kept its config and state."
 }
 
 main() {

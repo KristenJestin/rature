@@ -148,7 +148,7 @@ Since #172, and #173 for the tree, read on a private bus from an alpha of each p
 |---|---|---|
 | a setting typed in a field | `entry`: its name, its text, its hint, and why a value is refused | focus; set, for the three numbers, and written at once |
 | any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
-| the finder's field, the search in the file, a name typed in the tree | `entry`: its name and its text | focus |
+| the finder's field, the search in the file, a name typed in the tree, the search in a list of fonts | `entry`: its name and its text | focus |
 | the finder's rows | `list item`: the file, its folder, the one selected | click |
 | the folder's tree | `tree`: the folder's name | focus, not tried |
 | its rows, those out of sight too | `tree item`: the name; its path from the folder as its accessible id; `selected`, the file being read; `focused`, the row the keys are on; described when it changed since it was last read | click: opens the file, or opens or closes the folder |

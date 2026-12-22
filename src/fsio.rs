@@ -75,6 +75,39 @@ pub fn regular(path: &Path) -> io::Result<Metadata> {
     }
 }
 
+/// The file at `path`, opened to be read when it is a regular file. It is opened without waiting
+/// and looked at again once open: a pipe put in its place after the look at the path would
+/// otherwise hold the open, then the read, waiting.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    regular(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    match not_a_file(&file.metadata()?) {
+        None => Ok(file),
+        Some(what) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is {what}", path.display()),
+        )),
+    }
+}
+
+/// The file at `path`, read whole when it is a regular file ([`open_regular`]) of at most `most`
+/// bytes.
+pub fn read_regular(path: &Path, most: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Reads the text file at `path`, gives it to `edit`, and writes what `edit` returns in its
 /// place. The file is read again just before it is replaced: when another program wrote it
 /// meanwhile, it is read again and `edit` asked again, so its change is kept; `edit` sees the
@@ -454,6 +487,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_a_regular_file_is_read_and_only_up_to_its_bound() {
+        let folder = Folder::new("read-regular");
+        let pipe = folder.0.join("pipe.svg");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Read, the one would wait for a writer forever, the other never end: both return at once.
+        let why = read_regular(&pipe, 10).unwrap_err().to_string();
+        assert!(why.contains("named pipe"), "{why}");
+        let why = read_regular(Path::new("/dev/zero"), 10)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("device"), "{why}");
+        let file = folder.0.join("a.svg");
+        fs::write(&file, "0123456789").unwrap();
+        assert_eq!(read_regular(&file, 10).unwrap(), b"0123456789");
+        let why = read_regular(&file, 9).unwrap_err().to_string();
+        assert!(why.contains("too large"), "{why}");
     }
 
     #[test]

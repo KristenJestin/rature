@@ -98,6 +98,12 @@ impl Folders {
         ))
     }
 
+    /// The folders asked to be watched.
+    #[cfg(test)]
+    pub fn watched(&self) -> &HashSet<PathBuf> {
+        &self.watched
+    }
+
     /// Watches `wanted` and nothing else: what changed is sent to the worker.
     pub fn set(&mut self, wanted: HashSet<PathBuf>) -> Plan {
         let plan = Plan::between(&self.watched, &wanted);

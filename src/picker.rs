@@ -722,19 +722,31 @@ fn file_choice(root: &Path, path: &Path) -> Choice {
     }
 }
 
-/// The files under `root` that its tree shows, folders closed or not, a link to a file among them,
-/// by path; at most [`FILES`]. It reads the whole folder: never on the main thread.
-fn list_files(root: &Path) -> Vec<Choice> {
-    let mut files: Vec<PathBuf> = tree::walker(root)
+/// What `root` holds that its tree shows, folders closed or not, and that `kept` keeps; at most
+/// [`FILES`]. It reads the whole folder: never on the main thread.
+fn walk(root: &Path, kept: impl Fn(&ignore::DirEntry) -> bool) -> Vec<PathBuf> {
+    tree::walker(root)
         .build()
         .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_type()
-                .is_some_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
-        })
+        .filter(kept)
         .map(|e| e.into_path())
         .take(FILES)
-        .collect();
+        .collect()
+}
+
+/// The regular files under `root` that its tree shows, links left out: where a wikilink's name is
+/// looked for. Never on the main thread.
+pub fn regular_files(root: &Path) -> Vec<PathBuf> {
+    walk(root, |e| e.file_type().is_some_and(|t| t.is_file()))
+}
+
+/// The files under `root` that its tree shows, a link to a file among them, by path. Never on the
+/// main thread.
+fn list_files(root: &Path) -> Vec<Choice> {
+    let mut files = walk(root, |e| {
+        e.file_type()
+            .is_some_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
+    });
     files.sort();
     files.iter().map(|path| file_choice(root, path)).collect()
 }
