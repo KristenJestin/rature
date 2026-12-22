@@ -13733,7 +13733,8 @@ pub(crate) mod zoom_tests {
                         }
                         high[i][frame] = [drawn[2], large[2] / LARGE * exact];
                     }
-                    for way in 0..3 {
+                    // The first frame draws them all, whatever the way.
+                    for way in (0..3).filter(|_| frame > 0) {
                         most[way] = most[way].max(drawings[way].len() - before[way]);
                     }
                 }
