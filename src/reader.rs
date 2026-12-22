@@ -538,11 +538,6 @@ impl Reader {
         self.path.as_deref()
     }
 
-    #[cfg(test)]
-    pub fn board(&self) -> Option<Entity<CanvasView>> {
-        self.board.clone()
-    }
-
     /// The name of the file at `path`, as the bar shows it.
     fn name(&self, path: &Path) -> String {
         match self.draft {
@@ -3465,6 +3460,13 @@ impl Render for Reader {
                     })
                     .test_support(),
             )
+    }
+}
+
+#[cfg(test)]
+impl Reader {
+    pub fn board(&self) -> Option<Entity<CanvasView>> {
+        self.board.clone()
     }
 }
 
