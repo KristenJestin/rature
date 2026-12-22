@@ -1268,7 +1268,9 @@ mod tests {
         assert_eq!(shown(&workspace, cx), Some(plan.clone()));
 
         cx.update(|window, cx| {
-            reader.update(cx, |reader, cx| reader.edit_block(0, Caret::End, window, cx));
+            reader.update(cx, |reader, cx| {
+                reader.edit_block(0, Caret::End, window, cx)
+            });
         });
         cx.run_until_parked();
         assert_eq!(named(Role::MultilineTextInput, cx), ["Text being edited"]);

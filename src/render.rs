@@ -484,7 +484,9 @@ fn link_node(
         .aria_label(link.text)
         .aria_description(leads)
         .a11y_synthetic_children(move |node| node.parent_node().set_url(url))
-        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| follow(window, cx))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            follow(window, cx)
+        })
         .absolute()
         .top_0()
         .left_0()

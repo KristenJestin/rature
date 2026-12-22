@@ -1068,12 +1068,14 @@ impl Render for LiveBlock {
         let written = cx.entity().downgrade();
         crate::kit::live_input(div().id("live-block"), self.single_line, said)
             .when(!closing, |d| {
-                d.key_context("LiveBlock")
-                    .on_a11y_action(AccessibleAction::SetValue, move |data, window, cx| {
+                d.key_context("LiveBlock").on_a11y_action(
+                    AccessibleAction::SetValue,
+                    move |data, window, cx| {
                         written
                             .update(cx, |this, cx| this.write(data, window, cx))
                             .ok();
-                    })
+                    },
+                )
             })
             .track_focus(&self.focus)
             .cursor(crate::render::EDITABLE)
