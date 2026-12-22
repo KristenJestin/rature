@@ -23,16 +23,18 @@ use std::f32::consts::FRAC_PI_2;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
-use crate::open_menu::Settle;
+use crate::kit::text_width;
+use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
-use crate::{state, watch};
+use crate::{config::Config, state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing, Placement};
 use gpui_design_system::motion::PANEL;
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
+use gpui_design_system::typography::BODY;
 use gpui_design_system::{
     Button, Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space,
 };
@@ -54,6 +56,81 @@ const NEW: [(&str, &str, Icon, Kind); 3] = [
 
 /// A row's height, which the highlight of the file being read is placed by.
 const ROW: f32 = 28.;
+
+/// What the header draws beside the folder's name and its `⋯` button. What is left out makes room
+/// for the name; ⚙ and `+` are in the menu of `⋯` too, so that nothing is ever out of reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Header {
+    /// "Open" in words, not its icon alone.
+    label: bool,
+    /// The folder's icon, before its name.
+    folder: bool,
+    gear: bool,
+    add: bool,
+}
+
+impl Header {
+    /// From all of it to the least, in the order things give way to the name.
+    const FITS: [Self; 5] = [
+        Self::of(true, true, true, true),
+        Self::of(false, true, true, true),
+        Self::of(false, false, true, true),
+        Self::of(false, false, false, true),
+        Self::of(false, false, false, false),
+    ];
+    /// An icon button's side, and the space between two.
+    const BUTTON: f32 = 28.;
+    const GAP: f32 = 2.;
+    /// The room that lets a name be known, about a dozen letters: one too long to be whole
+    /// whatever gives way takes no more buttons away once it has it.
+    const KNOWN: f32 = 96.;
+
+    const fn of(label: bool, folder: bool, gear: bool, add: bool) -> Self {
+        Self {
+            label,
+            folder,
+            gear,
+            add,
+        }
+    }
+
+    /// What a header `width` wide draws beside a name `name` wide: the most that leaves the name
+    /// whole, else the most that lets it be known. `open` is how wide "Open" is in words, none
+    /// while it and ⚙ stand elsewhere.
+    fn fit(width: f32, name: f32, open: Option<f32>) -> Self {
+        let leaves = |room: f32| {
+            Self::FITS
+                .into_iter()
+                .find(|header| header.room(width, open) >= room)
+        };
+        leaves(name)
+            .or_else(|| leaves(Self::KNOWN))
+            .unwrap_or(Self::FITS[4])
+    }
+
+    /// The space before the name: less of it once even `+` gave way.
+    fn before(self) -> Pixels {
+        if self.add { space::LG } else { space::SM }
+    }
+
+    /// The room left to the name.
+    fn room(self, width: f32, open: Option<f32>) -> f32 {
+        let sm = f32::from(space::SM);
+        let folder = if self.folder { 14. + sm } else { 0. };
+        // `⋯`, always there, then each of the others with the gap beside it.
+        let mut buttons = Self::BUTTON;
+        if self.add {
+            buttons += Self::GAP + Self::BUTTON;
+        }
+        if let Some(words) = open {
+            buttons += Self::GAP + if self.label { words } else { Self::BUTTON };
+            if self.gear {
+                buttons += Self::GAP + Self::BUTTON;
+            }
+        }
+        width - f32::from(self.before()) - folder - sm - buttons - sm
+    }
+}
 
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Tree");
@@ -221,13 +298,16 @@ pub struct Tree {
     /// removes the watches off the main thread.
     watch: Option<(watch::Folders, Task<()>, Task<()>)>,
     /// What can be done with the folder itself, from the header: its "⋯" button, or a click on
-    /// its name.
+    /// its name; and what `+` and ⚙ do, which leave the header when the name needs their room.
     actions: Entity<Menu>,
     /// The header's "+": a note, a canvas or a folder made in the folder selected.
     add: Entity<Menu>,
     /// The window's "Open" menu, with ⚙ beside it, while the header is where they stand
     /// (`open_menu::place`): the window hands it over, and takes it back for the content's bar.
-    open_menu: Option<AnyView>,
+    open_menu: Option<Entity<OpenMenu>>,
+    /// The folder's name as the header last drew it, whole or cut: what the tests read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    name_drawn: Option<TextLayout>,
     /// The menu a right click opened: where, and on which row (none: the folder shown).
     context: Option<(Point<Pixels>, Option<Entry>)>,
     /// What held the keys before the menu open, or about to be: one of the three at a time.
@@ -273,8 +353,8 @@ impl Tree {
                 None
             }
         };
-        let actions = cx.new(|cx| folder_actions(&root, cx));
         let tree = cx.entity().downgrade();
+        let actions = cx.new(|cx| folder_actions(&root, tree.clone(), cx));
         let add = cx.new(|cx| add_menu(tree, cx));
         let focus = cx.focus_handle();
         // The keys gone elsewhere (a shortcut, another window), a menu goes: `Esc` would no
@@ -308,6 +388,7 @@ impl Tree {
             actions,
             add,
             open_menu: None,
+            name_drawn: None,
             context: None,
             before: None,
             page,
@@ -335,9 +416,21 @@ impl Tree {
     }
 
     /// The window's "Open" menu and ⚙ in the header, or out of it.
-    pub fn set_open_menu(&mut self, menu: Option<AnyView>, cx: &mut Context<Self>) {
+    pub fn set_open_menu(&mut self, menu: Option<Entity<OpenMenu>>, cx: &mut Context<Self>) {
         self.open_menu = menu;
         cx.notify();
+    }
+
+    /// What the header draws beside `name`, at the width the tree is given.
+    fn header(&self, name: &str, window: &Window, cx: &App) -> Header {
+        let width = match cx.try_global::<Config>() {
+            Some(config) => config.tree_width,
+            None => Config::default().tree_width,
+        };
+        // A pixel more: the layout is rounded to whole ones.
+        let name = text_width(name, BODY, FontWeight::MEDIUM, window).ceil() + 1.;
+        let open = self.open_menu.is_some();
+        Header::fit(width, name, open.then(|| OpenMenu::labelled_width(window)))
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -921,7 +1014,12 @@ fn failure(name: &str, error: &std::io::Error) -> String {
 
 /// The header's "+": a note, a canvas or a folder made where the tree says.
 fn add_menu(tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
-    let mut menu = Menu::new("tree-add", "New note, canvas or folder", cx).glyph(Icon::Plus);
+    let menu = Menu::new("tree-add", "New note, canvas or folder", cx).glyph(Icon::Plus);
+    with_new(menu, tree)
+}
+
+/// `menu` with what "+" makes, made where the tree says.
+fn with_new(mut menu: Menu, tree: WeakEntity<Tree>) -> Menu {
     for (id, label, glyph, kind) in NEW {
         let tree = tree.clone();
         menu = menu.entry(id, label, Some(glyph), move |window, cx| {
@@ -935,10 +1033,13 @@ fn add_menu(tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
     menu
 }
 
-/// The menu of the folder a tree shows: entries are added here, each its own icon.
-fn folder_actions(root: &Path, cx: &mut Context<Menu>) -> Menu {
+/// The menu of the folder a tree shows: entries are added here, each its own icon. What `+` makes
+/// and the settings are in it whether their buttons are in the header or not: the same menu
+/// whatever the width.
+fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
     let (copied, opened) = (root.to_path_buf(), root.to_path_buf());
-    Menu::new("tree-folder-actions", "Folder actions", cx)
+    let menu = Menu::new("tree-folder-actions", "Folder actions", cx);
+    with_new(menu, tree)
         .entry("copy-path", "Copy path", Some(Icon::Copy), move |_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(path_text(&copied)));
             toast(Toast::success("Path copied"), cx);
@@ -953,6 +1054,12 @@ fn folder_actions(root: &Path, cx: &mut Context<Menu>) -> Menu {
                 None => cx.open_with_system(&opened),
                 Some(why) => toast(Toast::failure(why), cx),
             },
+        )
+        .entry(
+            "settings",
+            "Settings",
+            Some(Icon::Settings),
+            |window, cx| window.dispatch_action(settings_button().1, cx),
         )
 }
 
@@ -1481,6 +1588,29 @@ impl Render for Tree {
         }
         let context = self.context_menu(window, cx);
         let naming = self.naming.is_some();
+        let header = self.header(&name, window, cx);
+        if let Some(menu) = &self.open_menu {
+            menu.update(cx, |menu, cx| menu.set_compact(!header.label, cx));
+        }
+        let menus = div()
+            .flex_none()
+            .flex()
+            .gap(px(Header::GAP))
+            // A press gives the focus to the menu it is on, before the click that opens it: what
+            // held the keys would be forgotten, and a press let go elsewhere would leave them on
+            // a closed menu. Opening takes them.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                this.put_down(window, cx);
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                this.remember(window, cx);
+            }))
+            .when(header.add, |d| d.child(self.add.clone()))
+            .child(self.actions.clone());
+        let glyph = icon(Icon::Folder).text_color(p.mute);
+        let name = StyledText::new(name);
+        self.name_drawn = Some(name.layout().clone());
         div()
             .size_full()
             .flex()
@@ -1491,7 +1621,8 @@ impl Render for Tree {
                 div()
                     .flex_none()
                     .h(px(44.))
-                    .px(space::LG)
+                    .pl(header.before())
+                    .pr(space::SM)
                     .flex()
                     .items_center()
                     .gap(space::SM)
@@ -1507,7 +1638,7 @@ impl Render for Tree {
                             .items_center()
                             .gap(space::SM)
                             .cursor_pointer()
-                            .child(icon(Icon::Folder).text_color(p.mute))
+                            .children(header.folder.then_some(glyph))
                             .child(
                                 div()
                                     .flex_1()
@@ -1533,34 +1664,24 @@ impl Render for Tree {
                                 }),
                             ),
                     )
-                    .children(self.open_menu.clone())
-                    .when(self.open_menu.is_some(), |d| {
-                        d.child(
-                            Button::icon("tree-settings", Icon::Settings, settings_button().0)
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(settings_button().1, cx)
-                                }),
-                        )
-                    })
                     .child(
                         div()
                             .flex_none()
                             .flex()
-                            .gap(space::SM)
-                            // A press gives the focus to the menu it is on, before the click that
-                            // opens it: what held the keys would be forgotten, and a press let go
-                            // elsewhere would leave them on a closed menu. Opening takes them.
-                            .capture_any_mouse_down(cx.listener(
-                                |this, _: &MouseDownEvent, window, cx| {
-                                    window.prevent_default();
-                                    this.put_down(window, cx);
-                                },
-                            ))
-                            .capture_any_mouse_up(cx.listener(
-                                |this, _: &MouseUpEvent, window, cx| this.remember(window, cx),
-                            ))
-                            .child(self.add.clone())
-                            .child(self.actions.clone()),
+                            .items_center()
+                            .gap(px(Header::GAP))
+                            .children(self.open_menu.clone())
+                            .when(self.open_menu.is_some() && header.gear, |d| {
+                                let (tip, _) = settings_button();
+                                d.child(
+                                    Button::icon("tree-settings", Icon::Settings, tip).on_click(
+                                        |_, window, cx| {
+                                            window.dispatch_action(settings_button().1, cx)
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(menus),
                     ),
             )
             .child(
@@ -1604,6 +1725,16 @@ impl Render for Tree {
 
 #[cfg(test)]
 impl Tree {
+    /// The folder's name as the header drew it: whole, or cut with an ellipsis.
+    pub fn name_drawn(&self) -> String {
+        self.name_drawn.as_ref().expect("a header drawn").text()
+    }
+
+    /// Whether a name is being typed in place.
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some()
+    }
+
     /// Whether one of its menus is open: `+`, `⋯` or a right click's.
     pub fn menu_open(&self, cx: &App) -> bool {
         self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
@@ -1623,8 +1754,8 @@ impl Tree {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        CLICK_SLOP, Entry, ROW, Tree, TreeEvent, TreeFile, list, not_openable, opens_as_click,
-        path_text, shown_folders,
+        CLICK_SLOP, Entry, Header, ROW, Tree, TreeEvent, TreeFile, list, not_openable,
+        opens_as_click, path_text, shown_folders,
     };
     use gpui_design_system::motion::PANEL;
     use gpui_kit::test::TestWindowExt as _;
@@ -1902,6 +2033,28 @@ mod tests {
         });
         assert_eq!(told.get(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_header_gives_way_to_the_name_one_thing_at_a_time() {
+        let open = Some(84.);
+        let [all, icons, no_folder, no_gear, least] = Header::FITS;
+        let rooms = Header::FITS.map(|header| header.room(260., open));
+        assert!(rooms.is_sorted_by(|a, b| a < b), "{rooms:?}");
+        // At the default width: a name as wide as the room each leaves, then a little wider.
+        for (header, room) in Header::FITS.into_iter().zip(rooms) {
+            assert_eq!(Header::fit(260., room, open), header);
+        }
+        assert_eq!(Header::fit(260., rooms[0] + 1., open), icons);
+        assert_eq!(Header::fit(260., rooms[2] + 1., open), no_gear);
+        // Too long whatever gives way: the buttons stay once the name can be known.
+        assert_eq!(Header::fit(260., 2000., open), no_folder);
+        // Wide, nothing gives way; at its narrowest, all that can does.
+        assert_eq!(Header::fit(800., 120., open), all);
+        assert_eq!(Header::fit(120., 2000., open), least);
+        assert!(least.room(120., open) >= 36., "a few letters");
+        // "Open" and ⚙ elsewhere, in the bar: their room is the name's.
+        assert_eq!(Header::fit(260., 100., None), all);
     }
 
     #[test]
