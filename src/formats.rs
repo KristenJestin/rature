@@ -20,6 +20,8 @@ pub enum Content {
     Code {
         lang: String,
         text: String,
+        /// Why its text is shown, when a bound keeps it from being drawn as its kind is.
+        why: Option<String>,
     },
     Data(Vec<Node>),
     /// A CSV or TSV file.
@@ -286,13 +288,20 @@ fn read(path: &Path, ext: &str, text: String, ink: &str, shown: Option<&Path>) -
             Ok(value) => Content::Data(vec![from_json(None, value)]),
             Err(_) => code("json", text),
         },
-        // Its reader calls itself a level down, as serde_json does, but without a bound.
-        "yaml" | "yml" if nesting::yaml_too_deep(&text) => code("yaml", text),
-        "yaml" | "yml" => match yaml_rust2::YamlLoader::load_from_str(&text) {
-            Ok(docs) if !docs.is_empty() => {
-                Content::Data(docs.into_iter().map(|d| from_yaml(None, d)).collect())
-            }
-            _ => code("yaml", text),
+        // Its reader calls itself a level down, as serde_json does, but without a bound; and it
+        // copies what an alias names.
+        "yaml" | "yml" => match nesting::yaml_refused(&text) {
+            Some(why) => Content::Code {
+                lang: "yaml".into(),
+                text,
+                why: Some(why),
+            },
+            None => match yaml_rust2::YamlLoader::load_from_str(&text) {
+                Ok(docs) if !docs.is_empty() => {
+                    Content::Data(docs.into_iter().map(|d| from_yaml(None, d)).collect())
+                }
+                _ => code("yaml", text),
+            },
         },
         "csv" | "tsv" => Content::Table(delimited::read(&text, ext == "tsv")),
         _ => {
@@ -312,6 +321,7 @@ fn code(lang: &str, text: String) -> Content {
     Content::Code {
         lang: lang.to_string(),
         text,
+        why: None,
     }
 }
 
@@ -379,6 +389,45 @@ mod tests {
                 assert!(matches!(shown, Content::Code { text: kept, .. } if kept == text));
             }
         }
+    }
+
+    #[test]
+    fn yaml_whose_aliases_copy_too_much_is_shown_as_its_text_with_why() {
+        let start = std::time::Instant::now();
+        let laughs = nesting::samples::laughs(12);
+        let Content::Code { text, why, .. } = kind("a.yaml", &laughs) else {
+            panic!("not its text")
+        };
+        assert_eq!(text, laughs);
+        assert!(why.unwrap().contains("aliases copy more than 250000"));
+        assert!(start.elapsed().as_secs() < 10);
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let Content::Code { why, .. } = kind("a.yml", &deep) else {
+            panic!("not its text")
+        };
+        assert!(why.unwrap().contains("nested more than 128 deep"));
+    }
+
+    #[test]
+    fn ordinary_yaml_with_aliases_is_a_tree() {
+        let services: String = (0..500)
+            .map(|n| format!("  bed{n}:\n    <<: *defaults\n    row: {n}\n"))
+            .collect();
+        let text = format!("defaults: &defaults\n  water: 2\n  sun: [am, pm]\nbeds:\n{services}");
+        let Content::Data(nodes) = kind("a.yaml", &text) else {
+            panic!("not a tree")
+        };
+        let Value::Map(top) = &nodes[0].value else {
+            panic!("not a map")
+        };
+        let Value::Map(beds) = &top[1].value else {
+            panic!("not a map")
+        };
+        assert_eq!(beds.len(), 500);
+        let Value::Map(bed) = &beds[499].value else {
+            panic!("not a map")
+        };
+        assert!(matches!(&bed[0].value, Value::Map(copied) if copied.len() == 2));
     }
 
     #[test]
