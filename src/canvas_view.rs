@@ -13078,7 +13078,7 @@ mod zoom_tests {
         }
 
         /// The letters `c` from the first of them, in pixels of the screen.
-        fn from_first(&self, c: char) -> Vec<(f32, f32)> {
+        fn spread(&self, c: char) -> Vec<(f32, f32)> {
             let letters = &self.letters[&c];
             let (x, y) = letters[0];
             let from = |at: &(f32, f32)| ((at.0 - x) / self.scale, (at.1 - y) / self.scale);
@@ -13235,7 +13235,7 @@ mod zoom_tests {
             for zoom in [0.6, 1., 1.013, 1.029] {
                 let (one, other) = (displayed.seen_at(zoom), typed.seen_at(zoom));
                 assert_eq!(one.lines(c), other.lines(c), "{c} at {zoom}");
-                let (one, other) = (one.from_first(c), other.from_first(c));
+                let (one, other) = (one.spread(c), other.spread(c));
                 for (a, b) in one.iter().zip(&other) {
                     let far = (a.0 - b.0).abs().max((a.1 - b.1).abs());
                     assert!(far <= 1., "{c} at {zoom}: {a:?}, typed {b:?}");
