@@ -130,8 +130,8 @@ impl ZoomText {
     }
 }
 
-/// A text to shape at zoom 1.
-struct Shaper {
+/// A text to shape at zoom 1. Public as what [`ZoomText`] keeps between its layout and its paint.
+pub struct Shaper {
     text: SharedString,
     runs: Vec<TextRun>,
     style: TextStyle,
