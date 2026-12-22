@@ -818,7 +818,11 @@ mod tests {
 
     #[test]
     fn yaml_is_bounded_in_what_its_aliases_copy() {
-        let long = format!("a: &a {}\nb: [{}]\n", "x".repeat(100_000), "*a, ".repeat(1000));
+        let long = format!(
+            "a: &a {}\nb: [{}]\n",
+            "x".repeat(100_000),
+            "*a, ".repeat(1000)
+        );
         // No alias: each list is copied for its anchor, with all it holds.
         let anchors: String = (0..100).map(|n| format!("&a{n} [")).collect();
         let anchors = format!("{anchors}{}{}", "x, ".repeat(10_000), "]".repeat(100));
