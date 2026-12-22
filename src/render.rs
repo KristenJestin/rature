@@ -3717,6 +3717,8 @@ pub(crate) mod cell_tests {
         });
         let mut rows: Vec<_> = rows.collect();
         rows.sort_by(|a, b| a.top.total_cmp(&b.top));
+        // A box's border is painted a side at a time, each time with the box's bounds.
+        rows.dedup_by_key(|row| row.top);
         rows
     }
 }
