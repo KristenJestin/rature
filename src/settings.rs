@@ -19,7 +19,7 @@ use gpui_kit::*;
 use crate::config::{self, Config, Key, Problem, Theme, Value};
 use crate::fonts::{self, Row};
 use crate::icons;
-use crate::kit::{focus_frame, focus_ring, settings_modal};
+use crate::kit::{focus_frame, focus_ring, placeholder, settings_modal, text_input};
 use gpui_design_system::appearance;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::{
@@ -538,6 +538,26 @@ impl Settings {
         self.shown = config;
     }
 
+    /// `commit`, once what the field says of its change was heard: it takes a complaint away.
+    fn commit_later(this: WeakEntity<Self>, key: Key, cx: &mut App) {
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| {
+                this.commit(key, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// What is read under the control of `key`, for assistive technology: why a value was refused
+    /// first, then a warning, then what it does and its default.
+    fn description(&self, key: Key, warning: Option<&SharedString>) -> String {
+        let hint = hint(key);
+        let refused = self.refused.get(&key);
+        let mut said: Vec<&str> = refused.into_iter().chain(warning).map(|w| &**w).collect();
+        said.push(&hint);
+        said.join(" ")
+    }
+
     fn list_open(&self, key: Key) -> bool {
         self.list
             .as_ref()
@@ -712,7 +732,7 @@ impl Settings {
 
     /// The font in use for `key`, in its own face, and the list it opens: a search, then the
     /// fonts it keeps.
-    fn font_control(&self, key: Key, cx: &mut Context<Self>) -> AnyElement {
+    fn font_control(&self, key: Key, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let used = cx.global::<Config>().shown(key);
         let this = cx.entity().downgrade();
@@ -729,8 +749,9 @@ impl Settings {
                 .ok();
             });
         if let Some(list) = self.list.as_ref().filter(|list| list.key == key) {
-            let search = div()
-                .id("settings-font-search")
+            let search = div().id("settings-font-search");
+            let name = placeholder(&self.search, cx);
+            let search = text_input(search, &self.search, name, window, cx)
                 .h(px(32.))
                 .px(space::SM)
                 .flex()
@@ -797,6 +818,13 @@ impl Settings {
             return div().into_any_element();
         };
         let focused = field.read(cx).focus_handle(cx).is_focused(window);
+        let number = field
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite());
         let frame = div()
             .id(id(key, "field"))
             .h(px(28.))
@@ -804,6 +832,19 @@ impl Settings {
             .px(space::SM)
             .rounded(px(7.))
             .bg(p.field);
+        let this = cx.entity().downgrade();
+        let frame = text_input(frame, field, words(key).0, window, cx)
+            .aria_description(self.description(key, None))
+            // A value given is the change asked for: nobody is there to press Enter.
+            .on_a11y_action(AccessibleAction::SetValue, move |_, _, cx| {
+                Self::commit_later(this.clone(), key, cx);
+            })
+            // As a number too: AT-SPI can set a number, and no text.
+            .when_some(key.bounds().zip(number), |d, ((low, high), number)| {
+                d.aria_numeric_value(number)
+                    .aria_min_numeric_value(low)
+                    .aria_max_numeric_value(high)
+            });
         let frame = focus_frame(id(key, "frame"), frame, focused, window, cx)
             .flex()
             .items_center()
@@ -825,7 +866,7 @@ impl Settings {
         let this = cx.entity().downgrade();
         let element = match control(key) {
             Control::Number => return self.number_control(key, window, cx),
-            Control::Font => self.font_control(key, cx),
+            Control::Font => self.font_control(key, window, cx),
             Control::Choice(choices) => Segmented::new(
                 id(key, "choices"),
                 words(key).0,
@@ -869,7 +910,8 @@ impl Settings {
     }
 
     /// The card of `key`: its label, what it does and its default always in sight, then its
-    /// control and the way back to the default; why a value was refused under the words.
+    /// control and the way back to the default; why a value was refused under the words. A key that
+    /// is not typed is a group, which says what the kit's control cannot.
     fn card(
         &self,
         key: Key,
@@ -878,7 +920,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let (label, line) = words(key);
+        let label = words(key).0;
         let note = |part: &str, color: Hsla| {
             let line_id = id(key, part);
             move |text: SharedString| {
@@ -896,7 +938,8 @@ impl Settings {
         let warning = (key == Key::Theme)
             .then(|| self.theme_warning(cx))
             .flatten();
-        let said = SharedString::from(format!("{line} Default: {}.", default_shown(key)));
+        let described = self.description(key, warning.as_ref());
+        let said = SharedString::from(hint(key));
         let text = div()
             .flex_1()
             .min_w_0()
@@ -950,6 +993,11 @@ impl Settings {
         }
         div()
             .id(id(key, ""))
+            .when(self.field(key).is_none(), |d| {
+                d.role(Role::Group)
+                    .aria_label(label)
+                    .aria_description(described)
+            })
             .min_h(px(42.))
             .py(px(7.))
             .pl(space::MD)
@@ -1105,6 +1153,11 @@ fn words(key: Key) -> (&'static str, String) {
             "How cards, groups and edges are drawn; each may choose for itself.".into(),
         ),
     }
+}
+
+/// The line under a key's label: what it does, and its default.
+fn hint(key: Key) -> String {
+    format!("{} Default: {}.", words(key).1, default_shown(key))
 }
 
 /// The element `settings-<key>-<part>`, the card itself without a part.
@@ -1287,21 +1340,77 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use gpui_kit::accesskit::ActionData;
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
-    use gpui_kit::{AnyWindowHandle, TestAppContext, VisualTestContext};
+    use gpui_kit::{AnyWindowHandle, Role, TestAppContext, VisualTestContext};
 
     use super::{
         Arc, Config, Context, Control, ElementId, Entity, Group, Key, Path, Row, Settings,
-        SharedString, Stop, TYPED, Value, Window, config, control, cut, default_shown, id,
+        SharedString, Stop, TYPED, Value, Window, config, control, cut, default_shown, hint, id,
         shown_path, words,
     };
     use crate::canvas_sketch::Style;
     use crate::config::{Grid, Side, Theme};
     use crate::instance::Ask;
+    use crate::kit::set_value;
     use crate::state::State;
     use crate::windows;
     use crate::workspace::Workspace;
+
+    #[gpui_kit::test]
+    fn each_setting_says_its_name_its_value_and_why_one_is_refused(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config::default());
+        });
+        let (settings, cx) = cx.add_window_view(Settings::new);
+        cx.run_until_parked();
+        for group in Group::ALL {
+            update(cx, &settings, |settings, window, cx| {
+                settings.show(group, window, cx)
+            });
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                for key in group.keys().iter().copied() {
+                    let typed = TYPED.contains(&key);
+                    let (part, role) = match typed {
+                        true => ("field", Role::TextInput),
+                        false => ("", Role::Group),
+                    };
+                    let shown = window.find(id(key, part));
+                    assert_eq!(shown.role(), Some(role), "{key:?}");
+                    assert_eq!(shown.label(), Some(words(key).0), "{key:?}");
+                    if typed {
+                        let value = Config::default().shown(key);
+                        assert_eq!(shown.value(), Some(value.as_str()), "{key:?}");
+                    }
+                    assert_eq!(settings.read(cx).description(key, None), hint(key));
+                }
+            });
+        }
+
+        // Out of its bounds: refused, so nothing is written.
+        let key = Key::TreeWidth;
+        update(cx, &settings, |settings, window, cx| {
+            settings.show(Group::of(key), window, cx)
+        });
+        cx.update(|window, cx| {
+            let field = settings.read(cx).field(key).unwrap().clone();
+            set_value(&field, Some(&ActionData::NumericValue(9999.)), window, cx);
+            Settings::commit_later(settings.downgrade(), key, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(id(key, "field")).value(), Some("9999"));
+            let settings = settings.read(cx);
+            let why = settings.refused.get(&key).expect("refused");
+            let said = format!("{why} {}", hint(key));
+            assert_eq!(settings.description(key, None), said);
+        });
+    }
 
     #[test]
     fn every_key_of_the_config_is_in_one_section_with_its_words() {
@@ -1735,6 +1844,11 @@ mod tests {
         };
         assert_eq!(fonts(cx).1.len(), 5);
         assert!(there(cx, "settings-font-row-Cantarell"));
+        cx.update(|window, _| {
+            let search = window.find("settings-font-search");
+            assert_eq!(search.role(), Some(Role::TextInput));
+            assert_eq!(search.label(), Some("Search the fonts installed"));
+        });
         // A space is typed, not the control's.
         cx.update(|window, cx| window.input("noto s", cx));
         cx.run_until_parked();

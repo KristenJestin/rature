@@ -23,7 +23,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
-use crate::kit::text_width;
+use crate::kit::{placeholder, text_input, text_width};
 use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
@@ -1170,7 +1170,7 @@ impl Tree {
             |naming| matches!(&naming.named, Named::Rename(renamed) if *renamed == entry.path),
         );
         let label = match renaming {
-            Some(naming) => self.name_field(naming, cx),
+            Some(naming) => self.name_field(naming, window, cx),
             None => div()
                 .flex_1()
                 .min_w_0()
@@ -1265,20 +1265,29 @@ impl Tree {
 
 impl Tree {
     /// The field a name is typed in, in a row's place for its name.
-    fn name_field(&self, naming: &Naming, cx: &mut Context<Self>) -> AnyElement {
+    fn name_field(&self, naming: &Naming, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        div()
+        let label = placeholder(&naming.field, cx);
+        text_input(div().id("tree-name"), &naming.field, label, window, cx)
+            .when_some(naming.error.clone(), |d, why| d.aria_description(why))
             .key_context("TreeName")
             .on_action(cx.listener(Self::cancel_name))
             .flex_1()
             .min_w_0()
             .text_color(p.text)
             .child(Input::new(&naming.field))
+            .test_support()
             .into_any_element()
     }
 
     /// The row of a new item's name, at the top of the folder it goes in.
-    fn new_row(&self, kind: Kind, depth: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn new_row(
+        &self,
+        kind: Kind,
+        depth: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let naming = self.naming.as_ref()?;
         let p = palette(cx);
         let glyph = match kind {
@@ -1301,7 +1310,7 @@ impl Tree {
                         .pr(space::SM)
                         .child(div().w(px(12.)).flex_none())
                         .child(icon(glyph).text_color(p.faint))
-                        .child(self.name_field(naming, cx)),
+                        .child(self.name_field(naming, window, cx)),
                 )
                 .children(naming.error.clone().map(|e| refusal(e, depth, &p)))
                 .into_any_element(),
@@ -1566,7 +1575,7 @@ impl Render for Tree {
         if let Some((kind, folder)) = &adding
             && *folder == self.root
         {
-            items.extend(self.new_row(*kind, 0, cx));
+            items.extend(self.new_row(*kind, 0, window, cx));
         }
         for (key, entry, depth, placement) in shown {
             if aim && !placement.is_gone() && self.selected.as_ref() == Some(&entry.path) {
@@ -1583,7 +1592,7 @@ impl Render for Tree {
             if let Some((kind, folder)) = &adding
                 && *folder == entry.path
             {
-                items.extend(self.new_row(*kind, depth + 1, cx));
+                items.extend(self.new_row(*kind, depth + 1, window, cx));
             }
         }
         let context = self.context_menu(window, cx);
