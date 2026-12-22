@@ -11,13 +11,18 @@ use std::rc::Rc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kit::text_width;
 use crate::start::{self, Row, StartEvent};
 use crate::{formats, icons};
 use gpui_design_system::{
-    Align, Dropdown, Icon, MenuItem, Type, palette, selectable, space, tipped,
+    Align, Button, Dropdown, Icon, MenuItem, Type, palette, selectable, space, tipped,
 };
 
 actions!(open_menu, [Next, Previous, Choose, Dismiss]);
+
+/// Its button's label, and what its tooltip says.
+const LABEL: &str = "Open";
+const TIP: &str = "Open a draft, a recent file, a new note, a file or a folder";
 
 /// The keys of the open menu, the pickers' own: deeper than the window's, its `Ctrl-n` moves the
 /// selection while the menu is open and makes a blank note everywhere else.
@@ -225,6 +230,8 @@ pub struct OpenMenu {
     keys: Keys<WeakFocusHandle>,
     focus: FocusHandle,
     page: FocusHandle,
+    /// Its button is its icon alone: the tree's header is short of room.
+    compact: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -261,8 +268,24 @@ impl OpenMenu {
             keys: Keys::default(),
             focus,
             page,
+            compact: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Whether its button is its icon alone, or says "Open" too.
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact != compact {
+            self.compact = compact;
+            cx.notify();
+        }
+    }
+
+    /// How wide its button is when it says "Open": the kit's `Dropdown`, its icon, its label and
+    /// its chevron, 6 px apart, with 9 px on each side.
+    pub fn labelled_width(window: &Window) -> f32 {
+        let label = text_width(LABEL, 12.5, FontWeight::NORMAL, window);
+        9. + 14. + 6. + label + 6. + 10. + 9.
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,7 +423,7 @@ impl OpenMenu {
 impl Render for OpenMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let dropdown = Dropdown::new("open-menu", "Open")
+        let dropdown = Dropdown::new("open-menu", LABEL)
             .leading(icons::FOLDER_OPEN)
             .align(Align::Start)
             .width(px(380.))
@@ -410,7 +433,32 @@ impl Render for OpenMenu {
             .on_toggle(move |window, cx| {
                 this.update(cx, |this, cx| this.toggle(window, cx)).ok();
             });
-        let trigger = div().id("open-menu-tip").child(dropdown);
+        let trigger = match self.compact {
+            false => {
+                let labelled = div().id("open-menu-tip").child(dropdown);
+                tipped(labelled, TIP, 28., window, cx).into_any_element()
+            }
+            // The kit's dropdown always draws its label and its chevron: here an icon button
+            // stands for its button, which is clipped to nothing. Its list, drawn after
+            // everything else, is not, and opens under the icon.
+            true => div()
+                .relative()
+                .child(
+                    Button::icon("open-menu-button", icons::FOLDER_OPEN, TIP)
+                        .tooltip_hidden(self.keys.is_open())
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_0()
+                        .overflow_hidden()
+                        .child(dropdown),
+                )
+                .into_any_element(),
+        };
         div()
             .flex_none()
             .when(self.keys.is_open(), |d| d.key_context("OpenMenu"))
@@ -419,13 +467,7 @@ impl Render for OpenMenu {
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::choose))
             .on_action(cx.listener(Self::dismiss))
-            .child(tipped(
-                trigger,
-                "Open a draft, a recent file, a new note, a file or a folder",
-                28.,
-                window,
-                cx,
-            ))
+            .child(trigger)
     }
 }
 

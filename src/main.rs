@@ -217,6 +217,9 @@ fn main() {
                 cx,
             )
         });
+        if let Err(error) = fonts::register_italics(cx.text_system()) {
+            eprintln!("rature: the bundled italics could not be loaded: {error}");
+        }
         let (loaded, state) = timing::time("config and state loaded", || match state {
             Ok(loading) => loading
                 .join()

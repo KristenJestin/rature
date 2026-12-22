@@ -88,13 +88,13 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `trash.rs` | The freedesktop home trash (`$XDG_DATA_HOME/Trash`): `files/` and `info/*.trashinfo`; on another file system, refused so that the window asks before deleting for good |
 | `state.rs` | What Rature keeps between runs, in `$XDG_STATE_HOME/rature`, written by a thread of its own |
 | `watch.rs` | Watchers (notify): a file through its folder, so a rename over it is seen; the open folders of a tree |
-| `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files (a canvas compared by what it holds, never by its layout); its `+` button and right-click menu, a name typed in place, `F2` and `Delete`; a file row dragged onto a canvas; the window's "Open" menu and ⚙ in its header while it is shown |
+| `tree.rs` | A folder's tree beside the reader, without what `.gitignore` hides, a dot on changed Markdown files (a canvas compared by what it holds, never by its layout); its `+` button and right-click menu, a name typed in place, `F2` and `Delete`; a file row dragged onto a canvas; the window's "Open" menu and ⚙ in its header while it is shown; what the header leaves out, in turn, so that the folder's name is whole or can be known, ⚙ and `+` being in `⋯` too |
 | `picker.rs` | The pickers: a file by a few letters of its path (`Ctrl-k`), the folder's files listed as the tree shows them, and again as it changes, and matched, both off the main thread; a line of the folder (ripgrep), a heading, a file or folder to open, its recent ones checked off the main thread and shown meanwhile as last checked |
 | `start.rs` | The start page, with nothing open: the files and folders read last, and the desktop's file chooser; its lists and the open menu's read off the main thread, the last ones read shown meanwhile |
-| `open_menu.rs` | The "Open" menu, with a file open: the start page's drafts, recent files and chooser, a new note, and the settings; where its button and ⚙ stand, the tree's header while it is shown, else the content's bar |
+| `open_menu.rs` | The "Open" menu, with a file open: the start page's drafts, recent files and chooser, a new note, and the settings; where its button and ⚙ stand, the tree's header while it is shown, else the content's bar; its button as an icon alone when that header is short of room |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional: read off the main thread at start and again whenever it changes (a file that does not read keeps the config in use); a key set by an edit of the file that keeps its comments, key order and unknown keys (`toml_edit`), written through `fsio` by one thread, one write after the other; a number typed checked against its bounds; the theme handed to the kit |
 | `settings.rs` | The settings (`Ctrl-,`, ⚙, the "Open" menu), a modal over the window: a bar of sections, and the section's keys as compact cards, each with what it does, its default and a reset; the keys through them (`Tab`, the arrows); a font's list with its search, only the rows in sight built; a change written, then in use; a value refused said in its card and not written; tested in a window of GPUI's test platform |
-| `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code |
+| `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code; the italics of Geist and Geist Mono, which the design system does not bundle, and the font an italic is drawn in when its own has none |
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread; each line coloured up to a bound, the rest drawn plain |
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
 | `math.rs` | Formulas drawn to SVG by RaTeX, then, off the main thread, in the very device pixels they are seen in, so that no thin bar (a `-`, a `+`) is lost by shrinking a larger drawing; what is partly covered shown stronger where the bars are thinner than a pixel; a few sizes kept per formula |
@@ -102,14 +102,15 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `timing.rs` | The start-up timings asked for with `RATURE_TIMING` |
 | `transition.rs` | The move to another file: the page fading in as it rises, the breadcrumb's fade, the tree's highlight sliding; free of GPUI |
 | `icons.rs` | The icons Rature adds to the kit's (Lucide) |
-| `kit.rs` | What Rature adds to the design system until the kit has it: the link colour, a control's focus ring, the settings' modal; the three points on which the settings widen the kit's rules (a segmented selector in a form, a search in a dropdown, a modal wider than 640 px with no Cancel) |
+| `kit.rs` | What Rature adds to the design system until the kit has it: the link colour, a control's focus ring, how wide a text is, the settings' modal; the three points on which the settings widen the kit's rules (a segmented selector in a form, a search in a dropdown, a modal wider than 640 px with no Cancel) |
 | `writing.rs` | The writing guide, `docs/writing.md`, built into the binary for `rature --help-writing`; its tests read each example of it (a fenced `markdown example`, `json canvas` or `json ops`, then the line `Shows:`), parse it as Rature does, and find each block, link, embed or card the guide says it shows; and check the bounds, languages and fields it names against the code |
 
 Besides `src/`:
 
 - `build.rs`: the version `rature --version` prints (`docs/releases.md`, "The version").
-- `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the fonts' licence,
-  the Mermaid syntax for highlighting.
+- `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the italics
+  of Geist and Geist Mono and the fonts' licence (`assets/fonts/`), the Mermaid syntax for
+  highlighting.
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with

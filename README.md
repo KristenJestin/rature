@@ -231,7 +231,8 @@ A large board:
 
 - A folder opens with its tree beside the page (left or right), without what `.gitignore`
   ignores, and shows its README. A click on the folder's name at the top of the tree, or its
-  `⋯` button, copies its path or opens it in the file manager.
+  `⋯` button, copies its path or opens it in the file manager, and has what `+` makes and the
+  settings too.
 - New notes, canvases and folders from the tree: its `+` button, or a right click on a folder
   or under the rows. The name is typed in place (`.md` and `.canvas` are added); a note opens
   to be written, a canvas as an empty board. A right click on a file or a folder renames it
@@ -380,7 +381,10 @@ desktop's file chooser. With a file open, the "Open" menu of each window offers 
 drafts, the recent files and folders (the one shown left out), a new note, and a file or a folder
 through the chooser. Its button, with the settings' ⚙ beside it, stands in the tree's header,
 beside `+` and `⋯`; with no tree (a file opened alone) or the tree hidden, both are in the bar
-over the page, beside the path. A draft another window shows is not opened twice: that window is
+over the page, beside the path. In a narrow tree, the header makes room for the folder's name:
+"Open" becomes its icon, then the folder's icon, ⚙ and `+` leave in turn, the last two still in
+`⋯`. A name too long to be whole even so is cut, and takes no more of them away once about a
+dozen letters show. A draft another window shows is not opened twice: that window is
 asked to come to the front. The recent ones are what you opened this way, or from
 the command line, `O` or a save under a new name: a file you go to from the folder or the file
 shown (its tree, `f`, `s`, a link, back and forward) stays out of them, and leaves the folder
@@ -691,6 +695,8 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- Italic text in a font that has no italic is drawn in Geist's (Geist Mono's for inline code). In
+  a script Geist does not have (Chinese, Arabic...), it may stay upright.
 - Code is coloured up to 4 KB of each line, in a raw view, a code file or a code block: the rest
   of a longer line is drawn plain.
 
@@ -760,5 +766,6 @@ Rature is free software under the GNU Affero General Public License, version 3 o
 
 The default fonts, Geist and Geist Mono, are by
 [The Geist Project Authors](https://github.com/vercel/geist-font), under the SIL Open Font
-License 1.1. They are embedded through gpui-design-system; the licence text is kept in
+License 1.1. They are embedded through gpui-design-system, their italics by Rature itself
+([assets/fonts/](assets/fonts/)); the licence text is kept in
 [assets/fonts/OFL.txt](assets/fonts/OFL.txt).

@@ -1023,16 +1023,7 @@ impl Render for LiveBlock {
         let runs: Vec<TextRun> = looks
             .iter()
             .map(|(range, look)| {
-                let mut font = base.font();
-                if look.mono {
-                    font.family = code_font.clone();
-                }
-                if look.bold {
-                    font.weight = FontWeight::BOLD;
-                }
-                if look.italic {
-                    font.style = FontStyle::Italic;
-                }
+                let font = face(look, base.font(), &code_font, cx.text_system());
                 text_run(look, range.len(), font, &inks)
             })
             .collect();
@@ -1202,6 +1193,22 @@ struct Inks {
 
 /// How `len` bytes of the text are drawn, in `font`. A link keeps its colour but no underline:
 /// in a block being edited a plain click places the caret; only Ctrl-click follows the link.
+/// The font a run is drawn in: `font`, the block's, as `look` asks. An italic in the family
+/// the block is read in, so that its text keeps its width once edited.
+fn face(look: &Look, mut font: Font, code_font: &SharedString, text: &TextSystem) -> Font {
+    if look.mono {
+        font.family = code_font.clone();
+    }
+    if look.bold {
+        font.weight = FontWeight::BOLD;
+    }
+    if look.italic {
+        font.style = FontStyle::Italic;
+        font.family = crate::fonts::italic_family(&font.family, look.mono, text);
+    }
+    font
+}
+
 fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
     TextRun {
         len,
@@ -1471,12 +1478,12 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Ink, Inks, Modifiers, TextRun, TextStyle, fitting, floor_char, from_shown, hsla, link_at,
-        looks, over_link, source_at, text_run, to_shown,
+        Ink, Inks, Modifiers, TextRun, TextStyle, face, fitting, floor_char, from_shown, hsla,
+        link_at, looks, over_link, source_at, text_run, to_shown,
     };
     use crate::nesting::samples;
     use crate::render::{EDITABLE, link_cursor};
-    use gpui_kit::CursorStyle;
+    use gpui_kit::{CursorStyle, FontStyle, TestAppContext, font};
     use std::ops::Range;
 
     fn marked(text: &str) -> String {
@@ -1694,6 +1701,25 @@ mod tests {
         );
         let fence = looks("```rust\nlet x;\n```", &[], &|_| false);
         assert!(fence.iter().all(|(_, l)| l.mono));
+    }
+
+    #[test]
+    fn an_italic_being_edited_is_slanted() {
+        // GPUI's test text system slants no font: the one that comes with Rature is borrowed.
+        let cx = TestAppContext::single();
+        let text = "a *b* `c` *`d`*";
+        let runs = looks(text, &[], &|_| false);
+        let font_of = |of: &str| {
+            let found = runs.iter().find(|(range, _)| &text[range.clone()] == of);
+            let look = &found.unwrap().1;
+            let font = face(look, font("Serif"), &"Fixed".into(), cx.text_system());
+            (font.family.to_string(), font.style)
+        };
+        assert_eq!(font_of("a "), ("Serif".into(), FontStyle::Normal));
+        assert_eq!(font_of("b"), ("Geist".into(), FontStyle::Italic));
+        assert_eq!(font_of("c"), ("Fixed".into(), FontStyle::Normal));
+        assert_eq!(font_of("d"), ("Geist Mono".into(), FontStyle::Italic));
+        cx.quit();
     }
 
     #[test]
