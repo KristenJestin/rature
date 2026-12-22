@@ -2667,3 +2667,409 @@ impl Render for SlidesView {
             .children(overlay)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
+    use super::{Op, SlidesView, address};
+    use crate::config::Config;
+    use crate::slides::{self, Deck, Layout, Part};
+    use crate::state::State;
+    use crate::workspace::Workspace;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, ElementId, Entity, TestAppContext, VisualTestContext};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    const DECK: &str = "---\nmarp: true\ntheme: moss\n---\n\n# Season\n\nThe plan\n\n---\n\n<!-- _transition: fade 1s -->\n\n# Beds\n\n- One\n- Two\n\n<!-- Smile -->\n\n---\n\n# End\n";
+
+    /// A folder with a deck, removed at the end.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Folder {
+        fn deck(&self) -> PathBuf {
+            self.0.join("deck.md")
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(self.deck()).unwrap()
+        }
+    }
+
+    fn folder(name: &str, text: &str) -> Folder {
+        let folder =
+            std::env::temp_dir().join(format!("rature-deck-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder(folder.canonicalize().unwrap());
+        std::fs::write(folder.deck(), text).unwrap();
+        folder
+    }
+
+    /// A window of Rature on GPUI's test platform, the file at `path` opened in it and read.
+    fn window<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config::default());
+            cx.set_global(State::default());
+            crate::windows::init(cx);
+            crate::reader::bind_keys(cx);
+            super::bind_keys(cx);
+            crate::slide_show::bind_keys(cx);
+            crate::live::bind_keys(cx);
+            crate::tree::bind_keys(cx);
+            crate::workspace::bind_keys(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open(Some(path.to_path_buf()), window, cx)
+            });
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            let page = workspace.read(cx).reader().read(cx).focus_handle().clone();
+            window.focus(&page, cx);
+        });
+        settle(cx);
+        (workspace, cx)
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+    }
+
+    /// Lets what was typed rest until it is written.
+    fn rest(cx: &mut VisualTestContext) {
+        settle(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle(cx);
+    }
+
+    fn view(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Entity<SlidesView>> {
+        workspace.read_with(cx, |workspace, cx| workspace.reader().read(cx).deck())
+    }
+
+    fn slides(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<SlidesView> {
+        view(workspace, cx).expect("the slides")
+    }
+
+    fn at(slides: &Entity<SlidesView>, cx: &mut VisualTestContext) -> usize {
+        slides.read_with(cx, |slides, _| slides.at())
+    }
+
+    fn act(slides: &Entity<SlidesView>, op: Op, cx: &mut VisualTestContext) {
+        slides.update(cx, |slides, cx| slides.act(op, cx));
+        settle(cx);
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|window, cx| window.press(key, cx));
+        settle(cx);
+    }
+
+    fn input(cx: &mut VisualTestContext, text: &str) {
+        cx.update(|window, cx| window.input(text, cx));
+        settle(cx);
+    }
+
+    fn click(cx: &mut VisualTestContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update(|window, cx| window.click(id, cx));
+        settle(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_opens_as_slides_and_its_text_stays_a_key_away(cx: &mut TestAppContext) {
+        let folder = folder("opens", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        assert!(view(&workspace, cx).is_some());
+        // The file as it is stored, and back to the slides.
+        press(cx, "r");
+        assert!(view(&workspace, cx).is_none());
+        press(cx, "r");
+        assert!(view(&workspace, cx).is_some());
+        // Opening it, and going through it, writes nothing.
+        press(cx, "down");
+        rest(cx);
+        assert_eq!(folder.text(), DECK);
+    }
+
+    #[gpui_kit::test]
+    fn a_note_with_rulers_stays_a_note(cx: &mut TestAppContext) {
+        let folder = folder("note", "# One\n\n---\n\n# Two\n");
+        let (workspace, cx) = window(&folder.deck(), cx);
+        assert!(view(&workspace, cx).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_keys_go_through_the_slides(cx: &mut TestAppContext) {
+        let folder = folder("keys", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        for (key, slide) in [
+            ("down", 1),
+            ("j", 2),
+            ("down", 2),
+            ("k", 1),
+            ("home", 0),
+            ("end", 2),
+        ] {
+            press(cx, key);
+            assert_eq!(at(&slides, cx), slide, "{key}");
+        }
+        click(cx, ("thumb", 1usize));
+        assert_eq!(at(&slides, cx), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_is_built_from_an_empty_note_without_typing_any_syntax(cx: &mut TestAppContext) {
+        let folder = folder("built", "");
+        let (workspace, cx) = window(&folder.deck(), cx);
+        click(cx, "make-deck");
+        rest(cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "enter");
+        input(cx, "Open day");
+        // Enter goes on to the line under the title.
+        press(cx, "enter");
+        input(cx, "At the garden");
+        press(cx, "escape");
+        press(cx, "ctrl-m");
+        click(cx, "layout-Title and text");
+        // The new slide's title has the keys.
+        input(cx, "What to bring");
+        press(cx, "enter");
+        input(cx, "Boots");
+        press(cx, "enter");
+        input(cx, "Gloves");
+        click(cx, "slide-notes");
+        input(cx, "Say it twice");
+        press(cx, "escape");
+        rest(cx);
+        assert_eq!(at(&slides, cx), 1);
+        let deck = Deck::read(folder.text());
+        assert_eq!(deck.slides.len(), 2);
+        assert_eq!(deck.slides[0].layout(), Layout::Title);
+        assert_eq!(deck.field(0, Part::Title), "Open day");
+        assert_eq!(deck.field(0, Part::Body), "At the garden");
+        assert_eq!(deck.field(1, Part::Title), "What to bring");
+        assert_eq!(deck.field(1, Part::Body), "Boots\n\nGloves");
+        assert_eq!(deck.field(1, Part::Notes), "Say it twice");
+    }
+
+    #[gpui_kit::test]
+    fn each_change_is_written_and_undone(cx: &mut TestAppContext) {
+        let folder = folder("undo", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        for op in [
+            Op::Add(0, Layout::Columns),
+            Op::Duplicate(1),
+            Op::Delete(1),
+            Op::Move(0, 2),
+            Op::Layout(1, Layout::Title),
+            Op::Set("theme", Some("paper".into())),
+            Op::Set(slides::FONT, Some("serif".into())),
+            Op::SetOwn(1, "transition", Some("none".into())),
+            Op::SetOwn(1, "paginate", Some("true".into())),
+            Op::Image(1, Some("shelf.png".into())),
+        ] {
+            act(&slides, op, cx);
+            rest(cx);
+            let changed = folder.text();
+            assert_ne!(changed, DECK);
+            press(cx, "ctrl-z");
+            rest(cx);
+            assert_eq!(folder.text(), DECK);
+            press(cx, "ctrl-shift-z");
+            rest(cx);
+            assert_eq!(folder.text(), changed);
+            press(cx, "ctrl-z");
+            rest(cx);
+            assert_eq!(folder.text(), DECK);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn what_is_typed_in_a_field_is_undone_at_once(cx: &mut TestAppContext) {
+        let folder = folder("typed", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        press(cx, "enter");
+        input(cx, " one");
+        rest(cx);
+        input(cx, " two");
+        press(cx, "escape");
+        rest(cx);
+        assert_eq!(folder.text(), DECK.replace("# Season", "# Season one two"));
+        press(cx, "ctrl-z");
+        rest(cx);
+        assert_eq!(folder.text(), DECK);
+    }
+
+    #[gpui_kit::test]
+    fn the_formatting_bar_writes_what_marp_shows_and_nothing_else(cx: &mut TestAppContext) {
+        let folder = folder("format", DECK);
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        // A title is bold already.
+        press(cx, "enter");
+        press(cx, "ctrl-b");
+        rest(cx);
+        assert_eq!(folder.text(), DECK);
+        // On to the text under it, its last word.
+        press(cx, "enter");
+        press(cx, "ctrl-b");
+        rest(cx);
+        assert_eq!(folder.text(), DECK.replace("The plan", "The **plan**"));
+        press(cx, "ctrl-b");
+        rest(cx);
+        assert_eq!(folder.text(), DECK);
+    }
+
+    #[gpui_kit::test]
+    fn what_another_program_writes_is_merged_with_what_is_typed(cx: &mut TestAppContext) {
+        let folder = folder("merged", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        press(cx, "enter");
+        input(cx, " here");
+        // Not written yet, while the last slide changes on disk.
+        let theirs = DECK.replace("# End", "# Thanks");
+        std::fs::write(folder.deck(), &theirs).unwrap();
+        rest(cx);
+        assert_eq!(
+            folder.text(),
+            theirs.replace("# Season", "# Season here"),
+            "both are kept"
+        );
+        let slides = slides(&workspace, cx);
+        slides.update(cx, |slides, cx| slides.put_down(cx));
+        assert_eq!(folder.text(), theirs.replace("# Season", "# Season here"));
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_left_writes_what_was_typed_in_it(cx: &mut TestAppContext) {
+        let folder = folder("left", DECK);
+        let other = folder.0.join("other.md");
+        std::fs::write(&other, "# Other\n").unwrap();
+        let (workspace, cx) = window(&folder.deck(), cx);
+        press(cx, "enter");
+        input(cx, " now");
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(Some(other), window, cx));
+        });
+        settle(cx);
+        assert_eq!(folder.text(), DECK.replace("# Season", "# Season now"));
+        assert!(view(&workspace, cx).is_none());
+    }
+
+    /// The windows open but the first.
+    fn shows(cx: &mut VisualTestContext) -> Vec<AnyWindowHandle> {
+        cx.update(|window, cx| {
+            let own = window.window_handle();
+            let all = cx.windows().into_iter();
+            all.filter(|other| other.window_id() != own.window_id())
+                .collect()
+        })
+    }
+
+    fn press_in(window: AnyWindowHandle, key: &str, cx: &mut VisualTestContext) {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Presented with a second screen: the slide's window, then the presenter's.
+    fn on_two_screens(cx: &mut VisualTestContext) -> [AnyWindowHandle; 2] {
+        press(cx, "shift-f5");
+        shows(cx).try_into().expect("two windows")
+    }
+
+    #[gpui_kit::test]
+    fn escape_leaves_both_windows_from_either_and_both_move_the_slide(cx: &mut TestAppContext) {
+        let folder = folder("two", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        cx.simulate_display_added(DisplayId::from(7), None);
+        for (ix, slide) in [(0, 1), (1, 2)] {
+            let windows = on_two_screens(cx);
+            press_in(windows[ix], "right", cx);
+            press_in(windows[ix], "escape", cx);
+            settle(cx);
+            assert!(shows(cx).is_empty());
+            assert_eq!(at(&slides, cx), slide);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_slide_never_outlives_the_presenter_s_view_nor_its_screen(cx: &mut TestAppContext) {
+        let folder = folder("unplugged", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        cx.simulate_display_added(DisplayId::from(7), None);
+        // Closed without a word, as a compositor may.
+        let [_, presenter] = on_two_screens(cx);
+        presenter
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        settle(cx);
+        assert!(shows(cx).is_empty());
+        // The screen unplugged: the presenter's view goes on, and shows the slide too.
+        let [_, presenter] = on_two_screens(cx);
+        cx.simulate_display_removed(DisplayId::from(7));
+        settle(cx);
+        assert_eq!(shows(cx), vec![presenter]);
+        press_in(presenter, "right", cx);
+        press_in(presenter, "p", cx);
+        press_in(presenter, "escape", cx);
+        settle(cx);
+        assert!(shows(cx).is_empty());
+        assert_eq!(at(&slides, cx), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_is_presented_from_its_slide_and_left_where_it_ended(cx: &mut TestAppContext) {
+        let folder = folder("show", DECK);
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "down");
+        press(cx, "f5");
+        let windows = shows(cx);
+        assert_eq!(windows.len(), 1);
+        let show = |cx: &mut VisualTestContext, key: &str| press_in(windows[0], key, cx);
+        show(cx, "right");
+        // The presenter's view, in the same window on one screen, and the slide again.
+        show(cx, "p");
+        show(cx, "p");
+        show(cx, "escape");
+        settle(cx);
+        assert!(shows(cx).is_empty());
+        assert_eq!(at(&slides, cx), 2);
+        assert_eq!(folder.text(), DECK);
+    }
+
+    #[test]
+    fn an_image_s_path_is_written_as_an_address() {
+        assert_eq!(address("shelf one.png"), "shelf one.png");
+        assert_eq!(address("50%#1?.png"), "50%25%231%3F.png");
+    }
+}

@@ -166,7 +166,11 @@ pub struct Show {
     stage: Stage,
     started: Instant,
     windows: Vec<AnyWindowHandle>,
+    /// One window for both views, which `p` changes.
+    alone: bool,
     left: bool,
+    /// The screen the slide was put on, watched: unplugged, the slide's window goes.
+    _screen: Option<Subscription>,
 }
 
 pub enum ShowEvent {
@@ -204,6 +208,21 @@ impl Show {
         if self.stage.at > last {
             self.stage = Stage::at(last);
         }
+        cx.notify();
+    }
+
+    /// A window of the show is gone, whatever closed it. The slide's own, its screen unplugged,
+    /// leaves the presenter's view going on alone; any other ends the show, so that the slide never
+    /// stays over a screen with nothing to leave it by.
+    fn closed(&mut self, window: WindowId, presenter: bool, cx: &mut Context<Self>) {
+        if self.left {
+            return;
+        }
+        self.windows.retain(|other| other.window_id() != window);
+        if presenter || self.windows.is_empty() {
+            return self.leave(cx);
+        }
+        self.alone = true;
         cx.notify();
     }
 
@@ -256,16 +275,19 @@ pub fn start(
         stage: Stage::at(at),
         started: Instant::now(),
         windows: Vec::new(),
+        alone: other.is_none(),
         left: false,
+        _screen: None,
     });
     let opened = match other {
         Some((id, bounds)) => {
-            let audience = open(&show, false, false, Placed::Screen(id, bounds), cx)
+            let audience = open(&show, false, Placed::Screen(id, bounds), cx)
+                .map(|()| watch(&show, id, cx))
                 // No layer shell here: the compositor chooses, and the window can be moved.
-                .or_else(|_| open(&show, false, false, Placed::Full, cx));
-            audience.and_then(|_| open(&show, true, false, Placed::Window, cx))
+                .or_else(|_| open(&show, false, Placed::Full, cx));
+            audience.and_then(|_| open(&show, true, Placed::Window, cx))
         }
-        None => open(&show, presenter, true, Placed::Full, cx),
+        None => open(&show, presenter, Placed::Full, cx),
     };
     match opened {
         Ok(()) => Some(show),
@@ -277,13 +299,20 @@ pub fn start(
     }
 }
 
-fn open(
-    show: &Entity<Show>,
-    presenter: bool,
-    alone: bool,
-    placed: Placed,
-    cx: &mut App,
-) -> Result<()> {
+/// Closes the slide's window once its screen is unplugged, were the compositor to keep it.
+fn watch(show: &Entity<Show>, screen: DisplayId, cx: &mut App) {
+    let Some(slide) = show.read(cx).windows.first().copied() else {
+        return;
+    };
+    let watched = cx.observe_displays(move |event, cx| {
+        if event == DisplayEvent::Removed(screen) {
+            slide.update(cx, |_, window, _| window.remove_window()).ok();
+        }
+    });
+    show.update(cx, |show, _| show._screen = Some(watched));
+}
+
+fn open(show: &Entity<Show>, presenter: bool, placed: Placed, cx: &mut App) -> Result<()> {
     let title = match presenter {
         true => "Presenter — Rature",
         false => "Slides — Rature",
@@ -325,7 +354,7 @@ fn open(
         ..options
     };
     let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-        let screen = cx.new(|cx| Screen::new(show.clone(), presenter, alone, window, cx));
+        let screen = cx.new(|cx| Screen::new(show.clone(), presenter, window, cx));
         let show = show.downgrade();
         // Closed by the desktop: the other one goes with it.
         window.on_window_should_close(cx, move |_, cx| {
@@ -342,22 +371,19 @@ fn open(
 struct Screen {
     show: Entity<Show>,
     presenter: bool,
-    /// The show's only window: `p` changes what it shows.
-    alone: bool,
     drawn: Drawn,
     /// The pointer moved a moment ago: it shows, with the line of keys.
     awake: bool,
     clock: Entity<Clock>,
     focus: FocusHandle,
     _rest: Option<Task<()>>,
-    _shown: Subscription,
+    _follows: [Subscription; 2],
 }
 
 impl Screen {
     fn new(
         show: Entity<Show>,
         presenter: bool,
-        alone: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -365,16 +391,22 @@ impl Screen {
         window.focus(&focus, cx);
         let started = show.read(cx).started;
         let shown = cx.observe(&show, |this, _, cx| this.follow_deck(cx));
+        // The compositor closes a layer surface without asking, its screen unplugged for one.
+        let own = window.window_handle().window_id();
+        let gone = cx.on_release(move |this, cx| {
+            let presenter = this.presenter;
+            this.show
+                .update(cx, |show, cx| show.closed(own, presenter, cx));
+        });
         let mut screen = Self {
             show,
             presenter,
-            alone,
             drawn: Drawn::default(),
             awake: true,
             clock: cx.new(|cx| Clock::new(started, cx)),
             focus,
             _rest: None,
-            _shown: shown,
+            _follows: [shown, gone],
         };
         screen.follow_deck(cx);
         screen.wake(window, cx);
@@ -421,7 +453,7 @@ impl Screen {
     }
 
     fn toggle(&mut self, _: &Presenter, _: &mut Window, cx: &mut Context<Self>) {
-        if self.alone {
+        if self.show.read(cx).alone {
             self.presenter = !self.presenter;
             cx.notify();
         }
@@ -433,7 +465,7 @@ impl Screen {
             "{} / {}  ·  ← → to move  ·  {}Esc to leave",
             show.stage.at + 1,
             show.file.deck.slides.len(),
-            if self.alone {
+            if show.alone {
                 "p presenter view  ·  "
             } else {
                 ""
@@ -527,7 +559,7 @@ impl Screen {
             true => ("No notes for this slide.".to_string(), rgb(0x8a8a8a)),
             false => (notes, rgb(0xe2e2e2)),
         };
-        let hint = match self.alone {
+        let hint = match show.alone {
             true => "p shows the slide alone  ·  Esc to leave",
             false => "The slide alone is on the other screen  ·  Esc to leave",
         };

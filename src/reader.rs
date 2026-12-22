@@ -1610,7 +1610,7 @@ impl Reader {
         self.path.clone().map(|p| (p, block, within))
     }
 
-    fn remember(&mut self, _: &mut Context<Self>) {
+    fn remember(&mut self, cx: &mut Context<Self>) {
         if let Some(here) = self.here(cx) {
             self.back.push(here);
         }
@@ -3904,6 +3904,11 @@ impl Render for Reader {
 
 #[cfg(test)]
 impl Reader {
+    /// The slides of the deck shown.
+    pub fn deck(&self) -> Option<Entity<SlidesView>> {
+        self.deck.clone()
+    }
+
     /// The board of the canvas shown.
     pub fn board(&self) -> Option<Entity<CanvasView>> {
         self.board.clone()
