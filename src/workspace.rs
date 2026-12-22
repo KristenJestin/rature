@@ -1243,7 +1243,7 @@ impl Workspace {
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
     use super::{FindFile, Front, OpenSettings, Pages, Workspace, settings_key};
-    use crate::canvas_view::CanvasView;
+    use crate::canvas_view::{CanvasView, MAX_ZOOM};
     use crate::config::{Config, Side};
     use crate::live::Caret;
     use crate::reader::{Jump, settings_button};
@@ -1512,6 +1512,160 @@ mod tests {
         title_of(Some(tasks), &workspace, cx);
         assert_eq!(named(Role::ListItem, cx).len(), NODES);
         assert_eq!(named(Role::List, cx).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A group holding a text, a file that is not there and an address; a text in the middle of
+    /// everything; and one far off, which the first leads to.
+    const BOARD: &str = r##"{"nodes":[
+        {"id":"g","type":"group","label":"Season","x":-40,"y":-40,"width":500,"height":520},
+        {"id":"a","type":"text","text":"# Plan\n\nSow in **May**.","x":0,"y":0,"width":200,"height":100},
+        {"id":"f","type":"file","file":"gone.md","x":0,"y":150,"width":200,"height":50},
+        {"id":"l","type":"link","url":"https://example.org","x":0,"y":400,"width":200,"height":50},
+        {"id":"m","type":"text","text":"Middle","x":2480,"y":230,"width":200,"height":100},
+        {"id":"b","type":"text","text":"Water","x":5000,"y":500,"width":200,"height":100}
+    ],"edges":[
+        {"id":"ab","fromNode":"a","toNode":"b","label":"then"}
+    ]}"##;
+
+    /// The texts of the cards the window tells, from the top.
+    fn texts(cx: &mut VisualTestContext) -> Vec<Option<String>> {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let cards = window.find_all_by_role(Role::Article);
+            let text = |card: &ElementSnapshot| card.value().map(str::to_string);
+            cards.iter().map(text).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_board_tells_the_cards_in_sight_whatever_the_zoom(cx: &mut TestAppContext) {
+        let root = notes("told-board");
+        let path = root.join("docs/plan.canvas");
+        std::fs::write(&path, BOARD).unwrap();
+        let (workspace, cx) = window(&path, cx);
+        let board = workspace.read_with(cx, |workspace, cx| workspace.reader.read(cx).board());
+        let board = board.expect("the board");
+        let zoom = |factor: f32, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                board.update(cx, |board, cx| board.zoom_key(Some(factor), window, cx));
+            });
+            cx.run_until_parked();
+            board.read_with(cx, |board, _| board.camera().unwrap().zoom)
+        };
+        // Everything framed, then from as far as the board goes, where no text is drawn.
+        for factor in [1., 0.01] {
+            let at = zoom(factor, cx);
+            assert!(at < 0.5, "{at}");
+            for (role, names) in [
+                (Role::Canvas, vec!["plan.canvas"]),
+                (Role::Group, vec!["Season"]),
+                (Role::Label, vec!["Plan, leads to, Water"]),
+                (Role::Document, vec![]),
+                (
+                    Role::Article,
+                    vec!["Plan", "gone.md", "Middle", "https://example.org", "Water"],
+                ),
+            ] {
+                assert_eq!(named(role, cx), names, "{role:?} at {at}");
+            }
+            let said = |text: &str| Some(text.to_string());
+            assert_eq!(
+                texts(cx),
+                [
+                    said("# Plan\n\nSow in **May**."),
+                    None,
+                    said("Middle"),
+                    None,
+                    said("Water")
+                ]
+            );
+        }
+        // Close up, only what is in sight.
+        assert_eq!(zoom(1_000., cx), MAX_ZOOM);
+        assert_eq!(named(Role::Article, cx), ["Middle"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_canvas_embedded_in_a_note_tells_its_cards_too(cx: &mut TestAppContext) {
+        let root = notes("told-embedded");
+        std::fs::write(root.join("docs/plan.canvas"), BOARD).unwrap();
+        let note = root.join("docs/plan.md");
+        std::fs::write(&note, "![[plan.canvas]]\n").unwrap();
+        let (_workspace, cx) = window(&note, cx);
+        for (role, names) in [
+            (Role::Document, vec!["plan.md"]),
+            (Role::Canvas, vec!["plan.canvas"]),
+            (Role::Group, vec!["Season"]),
+            (Role::Label, vec!["Plan, leads to, Water"]),
+            (
+                Role::Article,
+                vec!["Plan", "gone.md", "Middle", "https://example.org", "Water"],
+            ),
+        ] {
+            assert_eq!(named(role, cx), names, "{role:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_card_asked_for_is_selected_alone_and_the_keys_go_to_it(cx: &mut TestAppContext) {
+        let root = notes("told-select");
+        let path = root.join("docs/plan.canvas");
+        std::fs::write(&path, BOARD).unwrap();
+        let (workspace, cx) = window(&path, cx);
+        let reader = workspace.read_with(cx, |workspace, _| workspace.reader.clone());
+        let board = reader.read_with(cx, |reader, _| reader.board()).unwrap();
+        // What the `Click` action calls, and the cards selected then.
+        let select = |id: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                board.update(cx, |board, cx| board.select(id, window, cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let mut cards = window.find_all_by_role(Role::Article);
+                cards.extend(window.find_all_by_role(Role::Group));
+                cards.retain(|card| card.selected() == Some(true));
+                let name = |card: &ElementSnapshot| card.label().unwrap_or_default().to_string();
+                cards.iter().map(name).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(select("a", cx), ["Plan"]);
+        assert_eq!(select("g", cx), ["Season"], "a group too");
+        assert_eq!(select("b", cx), ["Water"]);
+        assert_eq!(select("gone", cx), ["Water"], "no such card");
+
+        // Enter types in the card selected; asked for again, it is typed on.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(named(Role::MultilineTextInput, cx), ["Text being edited"]);
+        assert_eq!(select("b", cx), ["Water"]);
+        assert_eq!(named(Role::MultilineTextInput, cx), ["Text being edited"]);
+        // Another asked for: the typing ends, and the page has the keys.
+        assert_eq!(select("a", cx), ["Plan"]);
+        assert!(named(Role::MultilineTextInput, cx).is_empty());
+        cx.update(|window, cx| {
+            assert!(reader.read(cx).focus_handle().is_focused(window));
+        });
+        // With the pen, nothing is selected: it is left.
+        board.update(cx, |board, cx| board.toggle_pen(cx));
+        assert_eq!(select("b", cx), ["Water"]);
+        assert!(!board.read_with(cx, |board, _| board.tool_on()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_crowded_board_tells_a_bounded_number_of_cards(cx: &mut TestAppContext) {
+        let root = notes("told-crowd");
+        let path = root.join("docs/plan.canvas");
+        let card = r#"{"type":"text","text":"x","x":0,"y":0,"width":200,"height":100}"#;
+        let cards = vec![card; NODES + 100].join(",");
+        let text = format!(r#"{{"nodes":[{cards}],"edges":[]}}"#);
+        std::fs::write(&path, text).unwrap();
+        let (_workspace, cx) = window(&path, cx);
+        assert_eq!(named(Role::Article, cx).len(), NODES);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,5 +1,6 @@
 //! What assistive technology is told of a note's blocks (`docs/accessibility.md`): the role, the
-//! text and the links of each, worked out from the document. `render` puts it in the page.
+//! text and the links of each, worked out from the document. `render` puts it in the page. What it
+//! is told of a canvas's cards and edges too, which `canvas_view` puts on the board.
 
 use std::sync::Arc;
 
@@ -11,10 +12,15 @@ use crate::embed::{Embed, Embedded};
 /// The most characters said of one node: a longer text is cut.
 pub const TEXT: usize = 10_000;
 /// The most nodes told of one of the page's blocks, with those removed above it: the page builds
-/// only the blocks in sight, but one of them may be a list or a table of any length.
+/// only the blocks in sight, but one of them may be a list or a table of any length. The most
+/// cards and edges told of a canvas, too: zoomed out, all of them may be in sight.
 pub const NODES: usize = 2_000;
+/// The most characters of a card's name said in each of its edges.
+const END: usize = 200;
 /// What is said of a block with as many nodes as that.
 const CUT: &str = "Too long: its end may not be listed";
+/// What is said of a canvas with more in sight than that.
+const CROWDED: &str = "Too many cards: some in sight are not listed";
 /// What stands for a formula in a text: its source is not kept.
 const FORMULA: &str = "[formula]";
 
@@ -25,6 +31,9 @@ pub struct Said {
     /// Its name, all AT-SPI reads of it: its text.
     pub label: String,
     pub description: Option<String>,
+    /// A card's text, which AT-SPI does not read: the description says it too. An edge's name,
+    /// which AT-SPI reads here alone for its role.
+    pub value: Option<String>,
     /// A heading's.
     pub level: Option<usize>,
     /// Whether a task is done.
@@ -37,6 +46,7 @@ impl Said {
             role,
             label: cut(label),
             description: None,
+            value: None,
             level: None,
             checked: None,
         }
@@ -143,6 +153,44 @@ impl Said {
         Self::new(role, &text(inlines))
     }
 
+    /// A canvas's board, named after its file; `full` when more is in sight than is told.
+    pub fn board(name: &str, full: bool) -> Self {
+        Self::new(Role::Canvas, name).described(if full { CROWDED } else { "" })
+    }
+
+    /// A text card of a canvas, its `text` the Markdown the canvas holds.
+    pub fn card(name: &str, text: &str) -> Self {
+        Self {
+            value: (!text.is_empty()).then(|| cut(text)),
+            ..Self::other_card(name, text)
+        }
+    }
+
+    /// A card that has no text of its own: `what` it is.
+    pub fn other_card(name: &str, what: &str) -> Self {
+        Self::new(Role::Article, name).described(what)
+    }
+
+    pub fn group(name: &str) -> Self {
+        Self::new(Role::Group, name)
+    }
+
+    /// An edge between the cards named `from` and `to`, and which of its two ends, in that
+    /// order, have an arrow; its label as its description.
+    pub fn edge(from: &str, to: &str, arrows: (bool, bool), label: Option<&str>) -> Self {
+        let (from, to) = (cut_to(from, END), cut_to(to, END));
+        let said = match arrows {
+            (false, true) => format!("{from}, leads to, {to}"),
+            (true, false) => format!("{to}, leads to, {from}"),
+            (true, true) => format!("{from}, leads to and from, {to}"),
+            (false, false) => format!("{from}, linked to, {to}"),
+        };
+        Self {
+            value: Some(said.clone()),
+            ..Self::new(Role::Label, &said).described(label.unwrap_or_default())
+        }
+    }
+
     /// Said with what happened to it since the version it is compared to, and, when `full`, that
     /// no more nodes are told of it.
     pub fn noted(mut self, change: Option<&str>, full: bool) -> Self {
@@ -227,7 +275,11 @@ fn paragraphs(blocks: &[Block]) -> String {
 }
 
 fn cut(text: &str) -> String {
-    match text.char_indices().nth(TEXT) {
+    cut_to(text, TEXT)
+}
+
+fn cut_to(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_string(),
     }
@@ -235,7 +287,7 @@ fn cut(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CUT, Link, Said, TEXT, links};
+    use super::{CROWDED, CUT, END, Link, Said, TEXT, links};
     use crate::document::{Block, Document, Draw, ImageFile, parse};
     use gpui_kit::{Image, ImageFormat, Role};
     use std::sync::Arc;
@@ -356,5 +408,61 @@ mod tests {
         assert_eq!(code.description, Some(format!("Changed. rust. {CUT}")));
         let plain = Said::code("", "a").noted(None, false);
         assert_eq!(plain.description, None);
+    }
+
+    #[test]
+    fn a_card_says_its_name_then_its_text_and_what_changed_first() {
+        let card = Said::card("Plan", "# Plan\n\nSow.");
+        assert_eq!((card.role, card.label.as_str()), (Role::Article, "Plan"));
+        assert_eq!(card.value.as_deref(), Some("# Plan\n\nSow."));
+        assert_eq!(card.description, card.value, "all AT-SPI reads of it");
+        let changed = card.noted(Some("Changed"), false);
+        assert_eq!(
+            changed.description.as_deref(),
+            Some("Changed. # Plan\n\nSow.")
+        );
+
+        let long = Said::card("Long", &"é".repeat(TEXT + 1));
+        assert_eq!(long.value.unwrap().chars().count(), TEXT + 1);
+        assert!(long.description.unwrap().ends_with("é…"));
+        let empty = Said::card("Empty card", "");
+        assert_eq!((empty.value, empty.description), (None, None));
+
+        let file = Said::other_card("plan.md", "File");
+        assert_eq!(file.role, Role::Article);
+        assert_eq!((file.value, file.description), (None, Some("File".into())));
+        let group = Said::group("Season");
+        assert_eq!((group.role, group.label.as_str()), (Role::Group, "Season"));
+    }
+
+    #[test]
+    fn an_edge_says_the_cards_it_joins_which_way_and_its_label() {
+        for (arrows, label) in [
+            ((false, true), "First, leads to, Second"),
+            ((true, false), "Second, leads to, First"),
+            ((true, true), "First, leads to and from, Second"),
+            ((false, false), "First, linked to, Second"),
+        ] {
+            let edge = Said::edge("First", "Second", arrows, None);
+            assert_eq!((edge.role, edge.label.as_str()), (Role::Label, label));
+            assert_eq!(edge.value.as_deref(), Some(label), "the name AT-SPI reads");
+            assert_eq!(edge.description, None);
+        }
+        let named = Said::edge("First", "Second", (false, true), Some("then"));
+        assert_eq!(named.description.as_deref(), Some("then"));
+        let long = Said::edge(&"a".repeat(TEXT), "b", (false, true), None);
+        assert_eq!(long.label, format!("{}…, leads to, b", "a".repeat(END)));
+    }
+
+    #[test]
+    fn a_board_says_its_file_and_when_it_does_not_list_every_card() {
+        let board = Said::board("plan.canvas", false);
+        assert_eq!(
+            (board.role, board.label.as_str()),
+            (Role::Canvas, "plan.canvas")
+        );
+        assert_eq!(board.description, None);
+        let crowded = Said::board("plan.canvas", true);
+        assert_eq!(crowded.description.as_deref(), Some(CROWDED));
     }
 }

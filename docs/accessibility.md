@@ -13,8 +13,8 @@ GPUI stack (see "What this says of Flottille").
    events leaves. Each `agent-desktop` command is such a program, so the window goes when the
    command ends.
 3. **The window was empty**: a frame with no name and no child, in every view tried. No element
-   Rature drew had a role, and GPUI leaves out an element without one. Since then #172, #173 and
-   #174 gave some of them one ("What has a role"), and #171 gave the frame its name.
+   Rature drew had a role, and GPUI leaves out an element without one. Since then #172, #173,
+   #174 and #175 gave some of them one ("What has a role"), and #171 gave the frame its name.
 
 ## What was tested
 
@@ -130,6 +130,8 @@ Traps:
   `.aria_numeric_value()`. A text is given by focusing the field, then typing.
 - **A field's `.aria_value()` is not read either**: its `Text` interface is made from `TextRun`
   nodes inside it, given by `.a11y_synthetic_children()`.
+- **A `Label`'s name is read from its value**, never from its `.aria_label()`: without
+  `.aria_value()`, it has none on the bus.
 - **AT-SPI is not told a row's level, nor whether it is expanded**, and an element's only action
   there is `click`: `accesskit_atspi_common` 0.19.1 passes on none of `.aria_level()`,
   `.aria_expanded()`, `Expand` and `Collapse`. What it does pass on is `.accessibility_id()`.
@@ -172,7 +174,7 @@ a canvas. In a note, each block in sight is a node in it:
 | code | `Code` | its text | its language |
 | table | `Table`, `Row`, `ColumnHeader`, `Cell` | a cell's text | |
 | image | `Image` | its alt text, else its address | its address, when it is not shown, and why when its file was refused |
-| embedded note or canvas | `Section`, a note's blocks in it | its name | which of the two it is, or why it is not shown |
+| embedded note or canvas | `Section`, a note's blocks or the canvas's board ("The canvas") in it | its name | which of the two it is, or why it is not shown |
 | diagram, formula | `Image`, `Math` | what it is: a formula's source is not kept | a diagram's source |
 | front matter, footnote | `Section`, `DocFootnote` | its text | |
 | link, inside its block | `Link` | its text | where it leads, and whether that is not there |
@@ -188,6 +190,34 @@ a canvas. In a note, each block in sight is a node in it:
 - Nothing is worked out while no program reads the tree.
 
 JSON, YAML and CSV files, and the editors of code and of the raw view, tell only the `Document`.
+
+### The canvas
+
+Since #175, the board is a `Canvas` named after the file. Each card and edge in sight is a node
+in it:
+
+| On the board | Role | Name | Description |
+|---|---|---|---|
+| text card | `Article` | the text of its first block that has one | its Markdown, as the canvas holds it; its value too |
+| file card | `Article` | its path, and its heading | `File`, `Image`, `File not found`, or why the board does not show it |
+| link card | `Article` | its address | `Link` |
+| group | `Group` | its label | why its background is not drawn, when it is not |
+| edge | `Label` | `First card, leads to, Second card`; `leads to and from` with two arrows, `linked to` with none | its label |
+
+- **The text is the canvas's, not what is drawn**: it is the same at every zoom, those that draw
+  only titles or rectangles too, and it includes what is typed and not yet written. It is the
+  description because AT-SPI does not read a value.
+- **Only what is in sight is told**, 2,000 cards and edges at most, then the board says so. A text
+  is cut at 10,000 characters. To read a whole canvas, `rature canvas read` stays the better way.
+- **`Click` on a card or a group selects it alone** and gives the page the keys: `Enter` then types
+  in a text card. The pen is left then. A selected one is `selected`. A card without an id cannot be
+  selected.
+- **A canvas a note embeds tells its cards and edges too**, within bounds of its own, but is read
+  only: they have no `Click`.
+- **What changed** comes first in the description: `Added`, `Changed`, or `Moved or resized`.
+- Not told: the Markdown a file card shows (its file, opened, tells it), an image card's caption, the
+  pen's strokes, what was deleted, and the board's tools, which wait for the kit's roles.
+- Nothing is worked out while no program reads the tree.
 
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
@@ -249,5 +279,5 @@ accessibility bus cannot start there. What made it work:
 - That GPUI's own answer to a `Click`, a press on the element's centre, works in Rature: the
   finder's rows, clicked from AT-SPI in #172, answer it themselves.
 - `Shift-Tab` with a focus handle tracked twice: read in GPUI's code, not tried.
-- The cost of the tree on a large canvas, and of a note's in milliseconds: what is told of a note is
-  bounded instead ("The open note").
+- The cost of the tree on a large canvas, and of a note's in milliseconds: what is told is bounded
+  instead ("The open note", "The canvas").

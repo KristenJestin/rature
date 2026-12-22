@@ -3567,7 +3567,7 @@ impl Render for Reader {
             window.request_animation_frame();
         }
         let bar = self.bar(window, cx);
-        // A canvas is no document: its board has nothing to tell yet.
+        // A canvas is no document: its board tells its own cards.
         let named = self.path.as_deref().filter(|_| board.is_none());
         let named = named.map(|path| self.name(path));
         div()
