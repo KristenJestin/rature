@@ -162,9 +162,10 @@ impl Page {
 }
 
 /// What the note or the canvas at `path` shows embedded in the page `page` is read within, its
-/// formulas in `ink`, cut to the heading `subpath` names. Reads and parses: call it off the main
-/// thread, as the page is read.
-pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embedded {
+/// formulas in `ink`, cut to the heading `subpath` names. Why it is not shown names it as
+/// `written` in the page, never by its path: a page is shown to others, who are not told of the
+/// folders it is in. Reads and parses: call it off the main thread, as the page is read.
+pub fn read(path: &Path, written: &str, subpath: Option<&str>, ink: &str, page: &Page) -> Embedded {
     let shared = &page.shared;
     if shared.files.get() >= MOST_FILES {
         return Embedded::Broken(format!(
@@ -198,7 +199,7 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
     let bytes = match fsio::read_regular(path, left) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Embedded::Broken(format!("{} is not there.", path.display()));
+            return Embedded::Broken(format!("{written} is not there."));
         }
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return Embedded::Broken(format!(
@@ -206,11 +207,16 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
                 MOST_BYTES / (1024 * 1024)
             ));
         }
-        Err(error) => return Embedded::Broken(format!("It cannot be read: {error}.")),
+        Err(error) => {
+            // What is not a file is said by its path ("/home/ada/plan.canvas is a folder").
+            let why = error.to_string();
+            let why = why.replace(&path.display().to_string(), "it");
+            return Embedded::Broken(format!("{written} cannot be read: {why}."));
+        }
     };
     shared.bytes.set(shared.bytes.get() + bytes.len() as u64);
     if bytes[..bytes.len().min(8192)].contains(&0) {
-        return Embedded::Broken("Not shown: it is not text.".into());
+        return Embedded::Broken(format!("Not shown: {written} is not text."));
     }
     // Shown, never written back: a bad byte is shown replaced.
     let text = String::from_utf8_lossy(&bytes);
@@ -225,7 +231,9 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
                     board,
                 }
             }
-            None => Embedded::Broken("Not shown: it is not a canvas, its text not JSON.".into()),
+            None => Embedded::Broken(format!(
+                "Not shown: {written} is not a canvas, its text not JSON."
+            )),
         };
     }
     let mut inner = page.clone();
@@ -427,6 +435,29 @@ mod tests {
         assert!(why[2].contains("not text"), "{}", why[2]);
         assert!(why[3].contains("named pipe"), "{}", why[3]);
         assert!(why[4].contains("not found"), "{}", why[4]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_missing_or_invalid_in_a_note_is_named_as_its_link_writes_it() {
+        let folder = scratch("named");
+        std::fs::create_dir_all(folder.join("boards/dir.canvas")).unwrap();
+        std::fs::write(folder.join("boards/torn.canvas"), "{\"nodes\": [").unwrap();
+        std::fs::write(folder.join("boards/bytes.canvas"), [0, 159, 146, 150]).unwrap();
+        for name in ["gone", "torn", "bytes", "dir"] {
+            let written = format!("boards/{name}.canvas");
+            let page = format!("![]({written})\n\n![[{written}]]\n");
+            std::fs::write(folder.join("page.md"), page).unwrap();
+            let shown = embeds(&folder, "page.md");
+            assert_eq!(shown.len(), 2);
+            for embed in shown {
+                let Embedded::Broken(why) = embed.shown else {
+                    panic!("{written} is shown")
+                };
+                assert!(why.contains(&written), "{why}");
+                assert!(!why.contains(&*folder.to_string_lossy()), "{why}");
+            }
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 
