@@ -479,6 +479,14 @@ fn next_bullet(bullet: &str) -> String {
     }
 }
 
+/// `marker` as assistive technology sees it: the box of the task `text`, checked once done.
+fn task_box(marker: Stateful<Div>, text: &str, done: bool) -> Stateful<Div> {
+    marker
+        .role(Role::CheckBox)
+        .aria_label(text.to_string())
+        .aria_toggled(done.into())
+}
+
 impl Render for ListEdit {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.current(window, cx);
@@ -535,8 +543,9 @@ impl Render for ListEdit {
                     );
                     div()
                         .id(("list-marker", ix))
-                        .when(line.task.is_some(), |d| {
-                            d.cursor_pointer()
+                        .when_some(line.task, |d, done| {
+                            task_box(d, line.cell.read(cx).value(), done)
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                         })
                         .child(marker)
@@ -569,7 +578,19 @@ impl Render for ListEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::{line_caret, next_bullet, split, text_start};
+    use super::{line_caret, next_bullet, split, task_box, text_start};
+    use crate::kit::told;
+    use gpui_kit::{InteractiveElement as _, Role, Toggled, div};
+
+    #[test]
+    fn a_task_says_its_text_and_whether_it_is_done() {
+        for (done, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+            let node = told(&task_box(div().id("box"), "milk", done));
+            assert_eq!(node.role(), Role::CheckBox);
+            assert_eq!(node.label(), Some("milk"));
+            assert_eq!(node.toggled(), Some(toggled));
+        }
+    }
 
     #[test]
     fn a_line_is_cut_into_its_indent_bullet_box_and_text() {

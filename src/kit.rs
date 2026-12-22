@@ -1,11 +1,17 @@
-//! What Rature adds to the design system and the kit does not have yet: the colour of links and
-//! the focus ring of a text field. To fold back into the kit.
+//! What Rature adds to the design system and the kit does not have yet: the colour of links, the
+//! focus ring of a text field, and what assistive technology is told of a field and of a list's
+//! row (`docs/accessibility.md`). To fold back into the kit.
 
 use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::motion::HOVER;
 use gpui_design_system::{Palette, fade, palette};
+use gpui_kit::accesskit::{ActionData, Node};
+use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{App, BoxShadow, ElementId, Hsla, Styled, Window, point, px};
+use gpui_kit::{
+    AccessibleAction, App, BoxShadow, Div, ElementId, Entity, Hsla, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, point, px,
+};
 
 /// The colour of links: the theme's primary, or its blue when the primary is grey or near the
 /// text (it would not read as a link), made to read on the page, the cards and inline code.
@@ -51,13 +57,153 @@ pub fn focus_frame<E: Styled + FluentBuilder>(
         })
 }
 
+/// What `field` says while it is empty: the name of a field without a label beside it.
+pub fn placeholder(field: &Entity<InputState>, cx: &App) -> SharedString {
+    field.read(cx).presentation().placeholder().clone()
+}
+
+/// `frame`, drawn around `field`, as assistive technology sees it: a text field named `label`, its
+/// text, and the actions that focus it and write in it. The kit's bare `Input` says nothing of
+/// itself. The frame does not track the field's focus, which the field does: twice in the tab
+/// order, `Shift-Tab` would not leave it.
+pub fn text_input(
+    frame: Stateful<Div>,
+    field: &Entity<InputState>,
+    label: impl Into<SharedString>,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let placeholder = placeholder(field, cx);
+    // Copied only for a client that reads it: this runs at every frame.
+    let value = (window.is_a11y_active() || cfg!(test)).then(|| field.read(cx).value());
+    let (focused, written) = (field.clone(), field.clone());
+    frame
+        .role(Role::TextInput)
+        .aria_label(label)
+        .when(!placeholder.is_empty(), |d| d.aria_placeholder(placeholder))
+        .when_some(value, |d, value| {
+            let run = text_run(&value);
+            d.aria_value(value).a11y_synthetic_children(move |node| {
+                let id = node.synthetic_node_id("text");
+                node.push_child(id, run);
+            })
+        })
+        .on_a11y_action(AccessibleAction::Focus, move |_, window, cx| {
+            focused.update(cx, |field, cx| field.focus(window, cx));
+        })
+        .on_a11y_action(AccessibleAction::SetValue, move |data, window, cx| {
+            set_value(&written, data, window, cx);
+        })
+}
+
+/// A field's text as AT-SPI reads it: from the runs inside the field, never from its value.
+fn text_run(text: &str) -> Node {
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(text);
+    run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+    run
+}
+
+/// Writes in `field` the value an assistive technology gives, as if it were typed: undone by
+/// `Ctrl-z`, and told to who listens to the field.
+pub fn set_value(
+    field: &Entity<InputState>,
+    data: Option<&ActionData>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = match data {
+        Some(ActionData::Value(text)) => text.to_string(),
+        // All AT-SPI can give: it has no way to a text here.
+        Some(ActionData::NumericValue(number)) => number.to_string(),
+        _ => return,
+    };
+    field.update(cx, |field, cx| field.replace_all(text, window, cx));
+}
+
+/// `row` as assistive technology sees it: a choice of a list, with what its second line says, and
+/// whether it is the one the keys are on.
+pub fn list_option(
+    row: Stateful<Div>,
+    label: impl Into<SharedString>,
+    line: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let line = line.into();
+    row.role(Role::ListBoxOption)
+        .aria_label(label)
+        .aria_selected(selected)
+        .when(!line.is_empty(), |d| d.aria_description(line))
+}
+
+/// What `element` tells assistive technology.
+#[cfg(test)]
+pub fn told(element: &Stateful<Div>) -> Node {
+    use gpui_kit::Element as _;
+    let mut node = Node::new(element.a11y_role().expect("a role"));
+    element.write_a11y_info(&mut node);
+    node
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_design_system::color::{contrast, hex};
     use gpui_design_system::omarchy::palette_from_toml;
     use gpui_design_system::theme::Shade;
+    use gpui_kit::{AppContext as _, InteractiveElement as _, TestAppContext, div};
 
     use super::*;
+
+    #[gpui_kit::test]
+    fn a_text_field_says_its_name_its_text_and_what_can_be_done(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+        });
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder("A name"));
+            field.update(cx, |field, cx| field.set_value("été", window, cx));
+            let node = told(&text_input(div().id("field"), &field, "Name", window, cx));
+            assert_eq!(node.role(), Role::TextInput);
+            assert_eq!(node.label(), Some("Name"));
+            assert_eq!(node.value(), Some("été"));
+            assert_eq!(node.placeholder(), Some("A name"));
+            assert!(node.supports_action(AccessibleAction::Focus));
+            assert!(node.supports_action(AccessibleAction::SetValue));
+
+            let given = ActionData::Value("plan.md".into());
+            set_value(&field, Some(&given), window, cx);
+            assert_eq!(&*field.read(cx).value(), "plan.md");
+            for (number, text) in [(320., "320"), (17.5, "17.5")] {
+                let given = ActionData::NumericValue(number);
+                set_value(&field, Some(&given), window, cx);
+                assert_eq!(&*field.read(cx).value(), text);
+            }
+            set_value(&field, None, window, cx);
+            assert_eq!(&*field.read(cx).value(), "17.5", "nothing given");
+        });
+    }
+
+    #[test]
+    fn a_fields_text_is_cut_into_its_characters() {
+        let run = text_run("été");
+        assert_eq!(run.role(), Role::TextRun);
+        assert_eq!(run.value(), Some("été"));
+        assert_eq!(run.character_lengths(), [2, 1, 2]);
+        assert!(text_run("").character_lengths().is_empty());
+    }
+
+    #[test]
+    fn a_row_says_its_name_its_line_and_whether_it_is_the_one() {
+        let node = told(&list_option(div().id("row"), "plan.md", "docs", true));
+        assert_eq!(node.role(), Role::ListBoxOption);
+        assert_eq!(node.label(), Some("plan.md"));
+        assert_eq!(node.description(), Some("docs"));
+        assert_eq!(node.is_selected(), Some(true));
+        let node = told(&list_option(div().id("row"), "plan.md", "", false));
+        assert_eq!(node.description(), None);
+        assert_eq!(node.is_selected(), Some(false));
+    }
 
     fn theme(background: &str, accent: &str, selection: &str) -> Palette {
         palette_from_toml(&format!(

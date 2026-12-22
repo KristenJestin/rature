@@ -24,7 +24,7 @@ use crate::formats::{self, Content, Loaded, View};
 use crate::fsio::{self, Update};
 use crate::highlight::Highlighter;
 use crate::icons;
-use crate::kit::focus_frame;
+use crate::kit::{focus_frame, placeholder, text_input};
 use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
@@ -2639,11 +2639,14 @@ impl Reader {
                 .focus_handle(cx)
                 .is_focused(window);
             let frame = div()
+                .id("search-field")
                 .h(px(28.))
                 .w(px(300.))
                 .px(space::SM)
                 .rounded(px(7.))
                 .bg(p.field);
+            let label = placeholder(&self.search_field, cx);
+            let frame = text_input(frame, &self.search_field, label, window, cx);
             focus_frame("search-field", frame, focused, window, cx)
                 .flex()
                 .items_center()
@@ -2665,6 +2668,7 @@ impl Reader {
                         .text_color(if n == 0 { p.fail } else { p.mute })
                         .child(format!("{n} block{}", if n == 1 { "" } else { "s" }))
                 }))
+                .test_support()
                 .into_any_element()
         } else if changes > 0 {
             let since = match self.baseline {
