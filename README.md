@@ -234,6 +234,8 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   bold, italic, a headline, a list, code and a link, each unavailable, with why, where Markdown has
   no form for it or where Marp would show no difference. A click on the picture's place, or an
   image dropped on the slide, sets it.
+- A text pasted from a web page keeps its bold, italics, code, links, lists and headings, as
+  Markdown, where the field takes them; colours, fonts and sizes go, their text stays.
 - "Image or canvas" puts an image or a canvas of the folder on the slide. A canvas is drawn as its
   board draws it, whole, and follows its file; it is stored as an image's link
   (`![bg right:42%](plan.canvas)`), so elsewhere, Marp included, it is a broken image.

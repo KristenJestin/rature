@@ -77,7 +77,11 @@ fn range(node: &Node) -> Range<usize> {
 }
 
 /// The deepest node of `text` holding `at` whole for which `is` holds.
-fn around(text: &str, at: &Range<usize>, is: fn(&Node) -> bool) -> Option<(Node, Range<usize>)> {
+pub fn around(
+    text: &str,
+    at: &Range<usize>,
+    is: fn(&Node) -> bool,
+) -> Option<(Node, Range<usize>)> {
     let tree = document::tree(text);
     let mut found = None;
     let mut left = vec![&tree.root];
@@ -94,7 +98,7 @@ fn around(text: &str, at: &Range<usize>, is: fn(&Node) -> bool) -> Option<(Node,
     found
 }
 
-fn is_of(format: Format) -> fn(&Node) -> bool {
+pub fn is_of(format: Format) -> fn(&Node) -> bool {
     match format {
         Format::Bold => |node| matches!(node, Node::Strong(_)),
         Format::Italic => |node| matches!(node, Node::Emphasis(_)),
@@ -123,7 +127,7 @@ fn target(text: &str, selected: &Range<usize>) -> Option<Range<usize>> {
 /// What a line starts with that is Markdown's: its indent, and its headline's, list's or quote's
 /// marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Marker {
+pub enum Marker {
     None,
     Heading,
     /// A bullet, or a number.
@@ -132,7 +136,7 @@ enum Marker {
 }
 
 /// The marker of `line`, and where its text starts.
-fn marker(line: &str) -> (Marker, usize) {
+pub fn marker(line: &str) -> (Marker, usize) {
     let bare = line.trim_start_matches([' ', '\t']);
     let indent = line.len() - bare.len();
     let spaces = |rest: &str| rest.len() - rest.trim_start_matches(' ').len();
@@ -166,7 +170,7 @@ fn marker(line: &str) -> (Marker, usize) {
 }
 
 /// The lines `selected` touches: from the start of its first to the end of its last.
-fn lines_of(text: &str, selected: &Range<usize>) -> Range<usize> {
+pub fn lines_of(text: &str, selected: &Range<usize>) -> Range<usize> {
     let start = text[..selected.start].rfind('\n').map_or(0, |i| i + 1);
     let end = text[selected.end..]
         .find('\n')
@@ -175,7 +179,7 @@ fn lines_of(text: &str, selected: &Range<usize>) -> Range<usize> {
 }
 
 /// Whether `at` is in code of several lines, where everything is as typed.
-fn in_fence(text: &str, at: &Range<usize>) -> bool {
+pub fn in_fence(text: &str, at: &Range<usize>) -> bool {
     around(text, at, |node| {
         matches!(node, Node::Code(_) | Node::Math(_))
     })
@@ -278,7 +282,7 @@ pub fn apply(format: Format, text: &str, selected: &Range<usize>) -> Option<Type
 }
 
 /// `text` as it reads, without its marks.
-fn read(text: &str) -> String {
+pub fn read(text: &str) -> String {
     document::tree(text).root.to_string()
 }
 

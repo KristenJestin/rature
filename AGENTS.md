@@ -57,7 +57,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `wikilink.rs` | Obsidian's wikilinks and embeds, free of GPUI: `[[note]]`, `[[note\|text]]`, `[[note#Heading]]`, `[[#Heading]]`, `![[file]]` found in a text; the file found as Obsidian finds it, from the note's folder, then the vault's root, `.md` optional, else the nearest of that name in the folder shown; one whose real file, symbolic links followed, is out of the vault (else of the folder shown, else of the note's) refused, by bounds a canvas's file cards and groups' backgrounds are held to as well; the link the reader follows |
 | `embed.rs` | What a page embeds (`![[note]]`, `![[board.canvas]]`, a lone `![](board.canvas)`), read with the page off the main thread: a regular file within `formats::LARGEST`, a note cut to its heading, a canvas read as a board; bounded all together (files, bytes, canvases), three deep, never one that holds itself; why one is not shown; the files watched |
 | `html.rs` | The HTML of a Markdown file, free of GPUI: the few elements drawn as what they mean, their tags paired, an HTML block cut at its `<details>` sections, as many one inside the other as `nesting.rs` bounds; any other stays its source, and nothing is run |
-| `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys; a field's bytes bounded when asked, a long paste cut to fit |
+| `live.rs` | A block's Markdown edited where it is read: its marks faint in the text, the caret, the selection, the keys; a field's bytes bounded when asked, a long paste cut to fit; a paste through its owner when it takes HTML (a slide's), the clipboard then waited for off the main thread |
 | `table.rs` | A Markdown table edited in place, cell by cell, rows and columns added and deleted |
 | `list.rs` | A Markdown list edited in place, line by line beside its markers |
 | `whole.rs` | The whole note selected by `Ctrl-a` in a block being edited, free of GPUI: what it holds, what the keys that follow do with it, the one undo of its replacement |
@@ -84,6 +84,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `canvas_changes.rs` | What changed in a canvas since it was last read, as the board shows it: cards added (green), changed (yellow, the reader's marks inside a text), moved (a dashed outline where they were), deleted (their red ghost), edges and the pen's strokes likewise; the stops of `]c` `[c`; a card arriving live rises into place; Rature's own writes marked read at once; the cards an outside write added or changed, fresh whatever the change marks, and stops of `]c` when nothing is marked |
 | `slides.rs` | A Markdown file read as a deck, by Marp's conventions (`docs/slides.md`), free of GPUI: `marp: true` in the front matter, the rulers (and `headingDivider`) that start slides, each slide's title, texts, background images, notes and directives as places in the text, its layout from its `class`; each change (a field typed, a directive, a layout, a slide added, moved, duplicated, deleted) a new text where nothing else moved, what is typed never reaching past its slide; two changes of a deck merged slide by slide |
 | `slide_format.rs` | The slide editor's formatting bar on a field's Markdown, free of GPUI: bold, italic, headline, list, code, link, put or taken off, unavailable with why where Markdown has no form or Marp shows no difference; Enter, a new paragraph or the next item |
+| `slide_paste.rs` | What is pasted in a slide's field, free of GPUI: the clipboard's HTML, bounded, never run, nothing it names fetched, turned into Markdown (bold, italics, code, links, lists, headings), what the field takes or Marp shows no difference for left out, and parsed again to check that it reads as copied; else the plain text |
 | `slide_themes.rs` | A deck's themes and fonts, Rature's own, and its sizes in Marp's pixels; the colours CSS names |
 | `slide_draw.rs` | A slide drawn from its Markdown at any scale, by the editor, its list and the show alike; a deck read off the main thread (`DeckFile`), the slides that did not change kept; the canvases they show read as a page's embeds are, and again once their files changed |
 | `slide_canvas.rs` | The boards of the canvases a deck's slides show, a `CanvasView` for each place a slide is drawn at (the list, the editor, the show, its next slide), made as it is drawn, let go once it is not |
@@ -128,7 +129,8 @@ Besides `src/`:
   (`view.rs`), its keys (`keys.rs`), the script put first in each page (`page.js`), and
   `examples/headless.rs`, which checks the engine without a window, in CI.
 - `patches/`: `gpui-fast-web` and `zed-font-kit`, in place of the published ones, which Servo cannot
-  be built beside; each `Cargo.toml` says why.
+  be built beside, and `gpui-fast-linux`, which reads the clipboard's HTML too; each `Cargo.toml`
+  says why.
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
