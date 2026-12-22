@@ -105,6 +105,7 @@ use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
 use crate::spoken::{NODES, Said};
 use crate::tree::TreeFile;
+use crate::zoom_text::words;
 use crate::{formats, icons, timing, watch, wikilink};
 
 /// The closest and the furthest the camera goes.
@@ -542,13 +543,6 @@ impl Camera {
             width: (width + 2. * margin) / self.zoom,
             height: (height + 2. * margin) / self.zoom,
         }
-    }
-
-    /// The zoom a card's text is drawn at: its size, `font_size` at zoom 1, to half a pixel below
-    /// ([`canvas_text::size`]), so that a gesture does not lay its glyphs out again at each of its
-    /// sizes, and text laid out at this zoom never takes more room than its card.
-    pub fn text_zoom(&self, font_size: f32) -> f32 {
-        canvas_text::size(font_size, self.zoom) / font_size
     }
 
     /// As the state keeps it; `None` for a camera no board could have, never kept: JSON has no
@@ -2339,7 +2333,7 @@ impl CanvasView {
     fn body_of(&self, ctx: &Ctx<Self>, card: &Card, whole: bool, broken: bool) -> Div {
         let (body, p) = (div(), ctx.theme);
         let ink = if broken { p.fail } else { p.text };
-        let legible = whole || f32::from(ctx.size(1.)) >= canvas_text::LEGIBLE;
+        let legible = whole || canvas_text::legible(ctx.config.font_size, ctx.zoom);
         match &card.kind {
             CardKind::Text(doc) if whole => self.card_text(ctx, card, doc, body),
             CardKind::Text(_) => body.child(summary(ctx, card.area, &card.title, card.level, ink)),
@@ -2357,10 +2351,12 @@ impl CanvasView {
                         .text_size(ctx.size(0.85))
                         .text_color(p.mute)
                         .child(icon(icons::LINK).size(ctx.size(0.9)).text_color(p.mute))
-                        .child(link_host(&card.title)),
+                        .child(words(link_host(&card.title))),
                 )
-                .child(div().text_color(ctx.link).child(card.title.clone())),
-            CardKind::Group | CardKind::Other => body.text_color(p.mute).child(card.title.clone()),
+                .child(div().text_color(ctx.link).child(words(card.title.clone()))),
+            CardKind::Group | CardKind::Other => {
+                body.text_color(p.mute).child(words(card.title.clone()))
+            }
         }
     }
 
@@ -2391,7 +2387,12 @@ impl CanvasView {
             _ => None,
         };
         let mut out = vec![self.file_name(ctx, card, file, broken, p)];
-        let said = |text: String| div().text_color(p.mute).child(text).into_any_element();
+        let said = |text: String| {
+            div()
+                .text_color(p.mute)
+                .child(words(text))
+                .into_any_element()
+        };
         match (preview, section) {
             (_, Some((doc, section))) => out.extend(
                 doc.blocks[section.blocks]
@@ -2447,7 +2448,7 @@ impl CanvasView {
                     .size(ctx.size(0.9))
                     .text_color(ink),
             )
-            .child(name)
+            .child(words(name))
             .into_any_element()
     }
 
@@ -2576,8 +2577,8 @@ impl CanvasView {
         let (area, _) = self.changes.risen(&card.id, camera.on_screen(card.area));
         let label = ctx.size(1.);
         let line = label * canvas_text::LABEL_LINE;
-        let legible = f32::from(label) >= canvas_text::LEGIBLE;
-        let words = || {
+        let legible = canvas_text::legible(ctx.config.font_size, ctx.zoom);
+        let line_of_words = || {
             div()
                 .absolute()
                 .left_0()
@@ -2591,16 +2592,18 @@ impl CanvasView {
         };
         let refused = self.files.background_refused(card);
         let refused = refused.filter(|_| legible).map(|why| {
-            words()
+            let said = line_of_words()
                 .bottom_0()
                 .text_color(p.fail)
-                .child(format!("Background image. {why}"))
+                .child(words(format!("Background image. {why}")));
+            render::scaled(ctx.zoom, said)
         });
         let title = row.filter(|_| legible).map(|top| {
-            words()
+            let title = line_of_words()
                 .top(px(top * camera.zoom))
                 .text_color(self.group_color(card, p).unwrap_or(p.mute))
-                .child(card.title.clone())
+                .child(words(card.title.clone()));
+            render::scaled(ctx.zoom, title)
         });
         placed(div().id(("card", card.index)), area)
             .children(refused)
@@ -2781,7 +2784,7 @@ impl CanvasView {
         match Detail::at(camera.zoom) {
             Detail::Rects => 0.,
             _ if !canvas_text::legible(font, camera.zoom) => 0.,
-            _ => canvas_text::LABEL_LINE * font * camera.text_zoom(font),
+            _ => canvas_text::LABEL_LINE * canvas_text::size(font, camera.zoom),
         }
     }
 
@@ -4563,8 +4566,7 @@ impl CanvasView {
             return None;
         }
         let card = self.file.cards.iter().find(|card| card.id == typing.id)?;
-        let zoom = camera.text_zoom(config.font_size);
-        let ctx = Ctx::new(p, config, zoom, &self.drawn, None, cx);
+        let ctx = Ctx::new(p, config, camera.zoom, &self.drawn, None, cx);
         Some(self.full_card(&ctx, card, camera, p, None))
     }
 
@@ -4580,7 +4582,7 @@ impl CanvasView {
         let typing = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Title)?;
         let card = self.file.cards.iter().find(|card| card.id == typing.id)?;
         let font = cx.global::<Config>().font_size;
-        let size = (font * camera.text_zoom(font)).max(canvas_text::LEGIBLE);
+        let size = canvas_text::size(font, camera.zoom).max(canvas_text::LEGIBLE);
         let line = size * canvas_text::LABEL_LINE;
         let area = camera.on_screen(card.area);
         let row = rows.get(&card.index).copied().flatten();
@@ -4613,13 +4615,13 @@ impl CanvasView {
                 .left_0()
                 .size_full(),
             );
-        Some(field.into_any_element())
+        Some(render::scaled(size / font, field).into_any_element())
     }
 
     /// How large a caption's text is on screen, and how high its line, at the board's text
     /// size `font`.
     fn caption_size(camera: Camera, font: f32) -> (f32, f32) {
-        let size = font * camera.text_zoom(font) * canvas_caption::SIZE;
+        let size = canvas_text::size(font, camera.zoom) * canvas_caption::SIZE;
         (size, size * 1.4)
     }
 
@@ -4713,7 +4715,7 @@ impl CanvasView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(card.caption.clone().unwrap_or_default())
+                            .child(words(card.caption.clone().unwrap_or_default()))
                             .child(
                                 canvas(
                                     move |bounds, _, _| drawn.borrow_mut().push((id, spot(bounds))),
@@ -4727,7 +4729,7 @@ impl CanvasView {
                     )
                     .into_any_element(),
             };
-            out.push(element);
+            out.push(render::scaled(camera.zoom, element).into_any_element());
         }
         out
     }
@@ -5295,8 +5297,8 @@ fn corner(card: &Card, zoom: f32) -> f32 {
     }
 }
 
-/// A card's body: its text laid out in `area`, the card's in the canvas's pixels, at the text's
-/// zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
+/// A card's body: its text laid out in `area`, the card's in the canvas's pixels, at the
+/// board's zoom ([`canvas_text::body`]), with the room around it and the text's size and line, all from
 /// the board's text size times the zoom, never a size of its own on screen. Every card's text
 /// goes through it, at every detail: a text card's Markdown or summary, a file card's, a link
 /// card's, a deleted card's ghost; on the board as on a canvas embedded in a page. `inner` is
@@ -5328,13 +5330,13 @@ pub(crate) fn summary<H: Host>(
     level: Option<u8>,
     ink: Hsla,
 ) -> AnyElement {
-    if f32::from(ctx.size(1.)) < canvas_text::LEGIBLE {
+    if !canvas_text::legible(ctx.config.font_size, ctx.zoom) {
         return soft(ctx, area, text, level, ink);
     }
-    let words = div().child(text.to_string());
+    let line = div().child(words(text.to_string()));
     match level {
-        Some(level) => render::heading(ctx, level, words).into_any_element(),
-        None => words.into_any_element(),
+        Some(level) => render::heading(ctx, level, line).into_any_element(),
+        None => line.into_any_element(),
     }
 }
 
@@ -5933,7 +5935,7 @@ impl CanvasView {
         // The label typed is drawn at every detail, the others at the board's scale while they
         // are legible.
         let typed = (self.edits.typing.as_ref()).filter(|typing| typing.what == Typed::Label);
-        let size = px(camera.text_zoom(font_size) * font_size);
+        let size = px(canvas_text::size(font_size, camera.zoom));
         let legible = detail != Detail::Rects && canvas_text::legible(font_size, camera.zoom);
         let (mut labels, mut raised) = (Vec::new(), Vec::new());
         for &(i, _, _) in &shown {
@@ -5959,7 +5961,7 @@ impl CanvasView {
                 continue;
             };
             let place = placed_label(edge, text, font_size, window);
-            let text = div().whitespace_nowrap().child(place.text.clone());
+            let text = div().whitespace_nowrap().child(words(place.text.clone()));
             let text = text.into_any_element();
             let element = label(i, &place, text, camera, size, p, drawn);
             if place.raised {
@@ -6273,7 +6275,7 @@ fn label(
     let raised = place.raised;
     #[cfg(test)]
     let text = place.text.clone();
-    div()
+    let label = div()
         .absolute()
         .left(px(x - width / 2.))
         .top(px(y - height / 2.))
@@ -6317,8 +6319,8 @@ fn label(
                     .left_0()
                     .size_full(),
                 ),
-        )
-        .into_any_element()
+        );
+    render::scaled(zoom, label).into_any_element()
 }
 
 /// A card's area as the edges' geometry has it.
@@ -8553,7 +8555,7 @@ impl Render for CanvasView {
         let paths = self.pen.paths();
         board = board.children(marks.and_then(|m| m.stroke_ghosts(camera, &seen, &p, &paths)));
         // Every text at the board's scale, at the full detail as at the light one.
-        let text_zoom = camera.text_zoom(config.font_size);
+        let zoom = camera.zoom;
         let labels = match detail {
             Detail::Rects => HashMap::new(),
             Detail::Full | Detail::Light => label_rows(&shown, config.font_size),
@@ -8564,7 +8566,7 @@ impl Render for CanvasView {
                 let query = self.find.query();
                 let players = &self.players;
                 let play = |frames: &Arc<RenderImage>| players.met(frames);
-                let mut ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, query, cx);
+                let mut ctx = Ctx::new(&p, &config, zoom, &self.drawn, query, cx);
                 ctx.animations = Some(&play);
                 let style = self.style;
                 board
@@ -8581,7 +8583,7 @@ impl Render for CanvasView {
             }
             // The card typed in is drawn whole, after them.
             Detail::Light => {
-                let ctx = Ctx::new(&p, &config, text_zoom, &self.drawn, None, cx);
+                let ctx = Ctx::new(&p, &config, zoom, &self.drawn, None, cx);
                 let style = self.style;
                 board
                     .children(marks.into_iter().flat_map(|m| {
@@ -8947,16 +8949,6 @@ mod tests {
     }
 
     #[test]
-    fn text_is_sized_to_half_a_pixel_never_above_the_zoom() {
-        let camera = |zoom| Camera { x: 0., y: 0., zoom };
-        assert_eq!(camera(1.).text_zoom(16.), 1.);
-        // 16 × 0.78 = 12.48: drawn at 12, never more than its card holds.
-        assert!(close(camera(0.78).text_zoom(16.) * 16., 12.));
-        assert!(close(camera(0.79).text_zoom(16.) * 16., 12.5));
-        assert!(close(camera(0.6).text_zoom(15.) * 15., 9.));
-    }
-
-    #[test]
     fn an_embedded_canvas_draws_a_card_as_the_board_does_at_its_zoom() {
         // Wider than a page's column: framed whole, it is seen from afar.
         let text = r##"{"nodes":[
@@ -8979,9 +8971,8 @@ mod tests {
         };
         // Its text at the board's scale, in the same box, the same lines: a picture of the board.
         let font = 16.;
-        assert_eq!(embedded.text_zoom(font), board.text_zoom(font));
         let (width, height) = (card.area.width, card.area.height);
-        let laid = |camera: Camera| canvas_text::body(width, height, camera.text_zoom(font));
+        let laid = |camera: Camera| canvas_text::body(width, height, camera.zoom);
         assert_eq!(laid(embedded), laid(board));
         assert!(laid(embedded).width <= width * embedded.zoom + 1e-3);
         // Too small to read there: soft lines, none wider than the card, as on the board.
@@ -13579,8 +13570,7 @@ mod label_tests {
             let mut board = Drawn::new(&joined(x, 0., TEXT), false);
             let one = board.at(1.);
             assert_eq!(one.lines(), lines);
-            // At 0.9, the text is drawn half a pixel below its size.
-            for zoom in [0.5, 0.9, 2.] {
+            for zoom in [0.5, 0.9, 0.913, 1.013, 1.029, 2.] {
                 let frame = board.at(zoom);
                 assert_eq!(frame.text, one.text, "{zoom}");
                 assert_eq!(frame.lines(), lines, "{zoom}");

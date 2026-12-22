@@ -1,7 +1,7 @@
 //! A block's Markdown, edited where it is read: its marks (`##`, `**`, the backticks) stay in the
 //! text, faint, and what they mark is drawn as it reads, the heading at its size, the strong text
-//! bold, the code in the code font. The text is laid out by GPUI's `StyledText`; this module adds
-//! the caret, the selection, the keys and the input of text.
+//! bold, the code in the code font. The text is laid out by a `ZoomText`, as it is where it is
+//! read, on a page as on a canvas at any zoom; this module adds the caret, the selection, the keys and the input of text.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -17,6 +17,7 @@ use crate::document::Links;
 use crate::highlight;
 use crate::nesting::{self, Tree};
 use crate::whole::Key;
+use crate::zoom_text::{ZoomLayout, ZoomText};
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
 use gpui_design_system::palette;
 
@@ -155,7 +156,7 @@ pub struct LiveBlock {
     /// caret went.
     goal: Option<Point<Pixels>>,
     focus: FocusHandle,
-    layout: Option<TextLayout>,
+    layout: Option<ZoomLayout>,
     /// The marks left out of the layout: those away from the caret, so the block reads as it
     /// does when it is not edited.
     hidden: Vec<Range<usize>>,
@@ -940,7 +941,7 @@ fn from_shown(hidden: &[Range<usize>], at: usize) -> usize {
 }
 
 /// The rectangles a selection covers, line by line of the layout.
-fn selection(layout: &TextLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+fn selection(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let (Some(start), Some(end)) = (
         layout.position_for_index(range.start),
         layout.position_for_index(range.end),
@@ -1063,7 +1064,7 @@ impl Render for LiveBlock {
                     )
                     .width
             });
-        let text = StyledText::new(shown_text).with_runs(runs);
+        let text = ZoomText::new(shown_text).with_runs(runs);
         let layout = text.layout().clone();
         self.layout = Some(layout.clone());
         let entity = cx.entity();

@@ -17,7 +17,8 @@ const CELL_PAD: f32 = 12.;
 pub const TABLE_CELL: f32 = 90.;
 /// How strong the ground of a highlighted text is: fainter than a search's hit.
 const HIGHLIGHT: f32 = 0.2;
-/// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom.
+/// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom, and is told by
+/// it ([`zoom_of`]).
 const REM: f32 = 16.;
 /// The page's line, against the text size: 1.6 rem at zoom 1 with the default 16 px text.
 pub const LINE: f32 = 1.6;
@@ -39,6 +40,7 @@ use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
+use crate::zoom_text::{ZoomLayout, ZoomText, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -316,10 +318,22 @@ pub struct Scaled {
 }
 
 pub fn scaled(zoom: f32, child: impl IntoElement) -> Scaled {
+    // Never GPUI's own rem: at zoom 1, a hair over, and the texts inside are drawn as at the
+    // zooms around it.
+    let mut rem = REM * zoom;
+    if rem == REM {
+        rem = REM.next_up();
+    }
     Scaled {
-        rem: px(REM * zoom),
+        rem: px(rem),
         child: child.into_any_element(),
     }
+}
+
+/// The zoom of the `Scaled` being laid out in `window`, `None` out of any.
+pub fn zoom_of(window: &Window) -> Option<f32> {
+    let rem = window.rem_size();
+    (rem != px(REM)).then(|| rem / px(REM))
 }
 
 impl IntoElement for Scaled {
@@ -604,7 +618,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .text_color(t.mute)
-                .child("Drawing the diagram…")
+                .child(words("Drawing the diagram…"))
                 .into_any_element(),
         },
         Block::Broken { source, error } => broken(ctx, "", source, error).into_any_element(),
@@ -655,7 +669,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     div()
                         .text_color(color)
                         .font_weight(FontWeight::BOLD)
-                        .child(label),
+                        .child(words(label)),
                 )
                 .children(blocks.iter().map(|b| within(ctx, b)))
                 .into_any_element()
@@ -695,15 +709,20 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().w(ctx.px(110.)).flex_none().child(key.clone()))
-                    .child(div().flex_1().text_color(color).child(value.to_string()))
+                    .child(div().w(ctx.px(110.)).flex_none().child(words(key.clone())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(color)
+                            .child(words(value.to_string())),
+                    )
             }))
             .into_any_element(),
         Block::Footnote { label, blocks } => div()
             .text_size(ctx.size(0.88))
             .flex()
             .gap_2()
-            .child(div().text_color(ctx.link).child(format!("{label}.")))
+            .child(div().text_color(ctx.link).child(words(format!("{label}."))))
             .child(
                 div()
                     .flex_1()
@@ -735,7 +754,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                         .w(ctx.px(12.))
                         .flex_none()
                         .text_color(t.mute)
-                        .child(sign),
+                        .child(words(sign)),
                 )
                 .child(div().flex_1().min_w_0().child(flow(ctx, summary)))
                 .on_click(move |event, _, cx| {
@@ -789,7 +808,7 @@ fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
         // Read where nothing but an image is embedded: its name says what it is.
         Embedded::Unread => div()
             .text_color(t.mute)
-            .child(format!("![[{}]]", embed.name()))
+            .child(words(format!("![[{}]]", embed.name())))
             .into_any_element(),
         Embedded::Note {
             doc,
@@ -839,7 +858,7 @@ fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
                     .justify_center()
                     .bg(t.card)
                     .text_color(t.mute)
-                    .child(embed.name()),
+                    .child(words(embed.name())),
             };
             let host = ctx.cx.entity().downgrade();
             let drawn = drawn.when_some(link, |drawn, link| {
@@ -888,7 +907,7 @@ fn embed_frame<H: Host>(
                 .text_size(ctx.size(0.85))
                 .text_color(ink)
                 .child(icon(glyph).size(ctx.size(0.9)).text_color(ink))
-                .child(name),
+                .child(words(name)),
         )
         .child(body)
 }
@@ -1165,7 +1184,7 @@ fn icon_box(first: Point<Pixels>, last: Point<Pixels>, line: Pixels) -> Option<B
 
 /// A layer the size of a laid out text, `layout`, that draws in `color` the icons after its links
 /// that leave Rature, each across its room, once the text is placed.
-fn icons_layer(layout: TextLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
+fn icons_layer(layout: ZoomLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |_, _, window, cx| {
@@ -1397,7 +1416,7 @@ fn image<H: Host>(
         None => (
             div()
                 .text_color(ctx.theme.mute)
-                .child(address())
+                .child(words(address()))
                 .into_any_element(),
             false,
         ),
@@ -1454,12 +1473,12 @@ fn broken_image<H: Host>(ctx: &Ctx<H>, label: String, why: &str) -> Div {
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_color(ctx.theme.fail).child(label))
+        .child(div().text_color(ctx.theme.fail).child(words(label)))
         .child(
             div()
                 .text_color(ctx.theme.mute)
                 .text_size(ctx.size(0.8))
-                .child(why.to_string()),
+                .child(words(why.to_string())),
         )
 }
 
@@ -1481,7 +1500,7 @@ fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> Div {
             div()
                 .text_color(ctx.theme.fail)
                 .text_size(ctx.size(0.8))
-                .child(error.to_string()),
+                .child(words(error.to_string())),
         )
         .child(code(ctx, lang, source))
 }
@@ -1568,7 +1587,7 @@ pub fn marker(
             .text_color(t.faint)
             .font_family(SharedString::from(code_font.to_string()))
             .text_size(size * 0.85)
-            .child(format!("{number}."))
+            .child(words(format!("{number}.")))
             .into_any_element(),
         (None, false) => div()
             .mt(size * 0.68)
@@ -1671,7 +1690,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             _ => highlights.push((ix..ix + 1, style)),
         }
     }
-    let styled = StyledText::new(text)
+    let styled = ZoomText::new(text)
         .with_highlights(highlights)
         .with_font_family_overrides(families);
     if links.is_empty() {
@@ -1982,7 +2001,7 @@ fn word<H: Host>(
             d.bg(t.fail.opacity(0.2)).line_through().text_color(t.mute)
         })
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
-        .child(text.to_string());
+        .child(words(text.to_string()));
     let shown = match &marks.link {
         Some(link) => {
             let link = link.clone();
@@ -2085,7 +2104,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                 .cursor_pointer()
                 .opacity(0.)
                 .group_hover(group, |s| s.opacity(1.))
-                .child("Copy")
+                .child(words("Copy"))
                 .on_click(ctx.cx.listener(move |this: &mut H, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.copy(copied.clone(), "Code copied", cx)
@@ -2107,7 +2126,7 @@ fn code_line<H: Host>(
         line.to_string().into()
     };
     let styled = match spans {
-        Some(spans) => StyledText::new(text).with_highlights(
+        Some(spans) => ZoomText::new(text).with_highlights(
             spans.iter().filter(|s| s.range.end <= line.len()).map(|s| {
                 (
                     s.range.clone(),
@@ -2120,7 +2139,7 @@ fn code_line<H: Host>(
                 )
             }),
         ),
-        None => StyledText::new(text),
+        None => ZoomText::new(text),
     };
     div()
         .whitespace_nowrap()
