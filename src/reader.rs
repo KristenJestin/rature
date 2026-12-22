@@ -4685,7 +4685,7 @@ mod formula_tests {
     fn a_formula_higher_than_a_line_touches_no_other_line_as_the_window_is_resized() {
         let count = 50;
         let formulas = [picture(TALL)];
-        let text = format!("{} {}", "a".repeat(count), cell_tests::wrapped(TALL, count));
+        let text = format!("{} {}", "j".repeat(count), cell_tests::wrapped(TALL, count));
         let mut note = Note::new("narrowed", &text, "");
         let word = (count + 1) as f32 * LETTER * TEXT;
         let edge = (word + formulas[0].width + 2. * SIDE).round();
@@ -4695,7 +4695,7 @@ mod formula_tests {
             note.resize(width);
             let (painted, letters) = note.painted();
             let ends = [(painted[0].top, painted[0].top + painted[0].height)];
-            let [above, words, after] = ['a', 'q', 'z'].map(|c| feet(&letters, c)[0]);
+            let [above, words, after] = ['j', 'q', 'z'].map(|c| feet(&letters, c)[0]);
             let around = match painted[0].left > text_of(width, 0.).0 + 2. {
                 true => (above, Some(words), after),
                 false => {
