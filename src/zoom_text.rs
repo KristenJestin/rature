@@ -658,7 +658,7 @@ impl Element for ZoomWords {
     }
 }
 
-/// Where each glyph is asked to be drawn, for the measure of what a zoom does to it.
+/// Where each glyph is asked to be drawn, for the tests: GPUI's scene has it on its pixels.
 #[cfg(test)]
 pub(crate) mod probe {
     use super::{FontId, GlyphId, Pixels, Point, WrappedLine};
@@ -676,7 +676,8 @@ pub(crate) mod probe {
         pub(crate) static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// The glyphs of `line`, one that does not wrap, painted at `origin`.
+    /// The glyphs of `line` painted at `origin`, as if it did not wrap: all are then as far from
+    /// their places as they are on their own lines.
     pub(super) fn note(line: &WrappedLine, origin: Point<Pixels>, high: Pixels) {
         let shaped = &line.unwrapped_layout;
         let foot = origin.y + (high - shaped.ascent - shaped.descent) / 2. + shaped.ascent;

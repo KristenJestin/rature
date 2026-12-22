@@ -12623,6 +12623,7 @@ pub(crate) mod zoom_tests {
     use super::{Area, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
     use crate::config::Config;
     use crate::icons::Assets;
+    use crate::zoom_text::probe::{ASKED, Asked};
     use gpui_design_system::Palette;
     use gpui_design_system::theme::{Shade, set_palette};
     use gpui_kit::test::TestWindowExt as _;
@@ -13545,105 +13546,102 @@ pub(crate) mod zoom_tests {
         }
     }
 
-    /// What moves a letter from its place, in the order it adds up.
-    const CAUSES: [&str; 9] = [
-        "text's box on a whole pixel",
-        "glyph on its grid (1/4, 1)",
-        "glyph drawn off its quarter",
-        "glyph's size by eighths",
-        "hinting",
-        "all together",
-        "left: text's place exact",
-        "left: and quarters down",
-        "left: and no hinting",
-    ];
+    /// The middle of a glyph's ink from its origin, in device pixels; none without ink.
+    type Middle = Option<[f32; 2]>;
 
-    /// The middle of a glyph's ink from its origin, and how high the ink is, in device pixels.
-    type Ink = [f32; 3];
-
-    /// Glyphs drawn by the text system the window has.
+    /// Glyphs drawn by the text system the window has, hinted as it draws them.
     struct Inks {
         fonts: Arc<dyn PlatformTextSystem>,
-        known: std::collections::HashMap<RenderGlyphParams, Ink>,
+        known: std::collections::HashMap<RenderGlyphParams, Middle>,
     }
 
     impl Inks {
-        fn of(
-            &mut self,
-            glyph: &crate::zoom_text::probe::Asked,
-            size: f32,
-            drawn: (u8, f32),
-        ) -> Ink {
+        /// Of `glyph`, `size` large on a screen of `scale`, `quarters` of a pixel right.
+        fn middle(&mut self, glyph: &Asked, size: f32, scale: f32, quarters: u8) -> Middle {
             let params = RenderGlyphParams {
                 font_id: glyph.font,
                 glyph_id: glyph.glyph,
                 font_size: px(size),
-                subpixel_variant: point(drawn.0, 0),
-                scale_factor: drawn.1,
+                subpixel_variant: point(quarters, 0),
+                scale_factor: scale,
                 is_emoji: false,
                 subpixel_rendering: false,
                 dilation: 0,
             };
-            if let Some(ink) = self.known.get(&params) {
-                return *ink;
+            if let Some(middle) = self.known.get(&params) {
+                return *middle;
             }
             let bounds = self.fonts.glyph_raster_bounds(&params).unwrap();
-            let mut ink = [0.; 3];
-            if bounds.size.width.0 > 0 && bounds.size.height.0 > 0 {
+            let drawn = bounds.size.width.0 > 0 && bounds.size.height.0 > 0;
+            let middle = drawn.then(|| {
                 let (size, bytes) = self.fonts.rasterize_glyph(&params, bounds).unwrap();
-                let (mut all, mut sums) = (0_f64, [0_f64; 3]);
-                for (i, byte) in bytes.iter().enumerate() {
-                    let wide = size.width.0 as usize;
-                    let x = f64::from(bounds.origin.x.0) + (i % wide) as f64 + 0.5;
-                    let y = f64::from(bounds.origin.y.0) + (i / wide) as f64 + 0.5;
-                    let ink = f64::from(*byte);
+                let (mut all, mut across, mut down) = (0., 0., 0.);
+                for (i, ink) in bytes.iter().enumerate() {
+                    let (ink, wide) = (f32::from(*ink) / 255., size.width.0 as usize);
                     all += ink;
-                    sums = [sums[0] + ink * x, sums[1] + ink * y, sums[2] + ink * y * y];
+                    across += ink * (bounds.origin.x.0 as f32 + (i % wide) as f32 + 0.5);
+                    down += ink * (bounds.origin.y.0 as f32 + (i / wide) as f32 + 0.5);
                 }
-                let (x, y) = (sums[0] / all, sums[1] / all);
-                let high = (12. * (sums[2] / all - y * y).max(0.)).sqrt();
-                ink = [x as f32, y as f32, high as f32];
-            }
-            self.known.insert(params, ink);
-            ink
+                [across / all, down / all]
+            });
+            self.known.insert(params, middle);
+            middle
+        }
+
+        /// Where the middle of `glyph`'s ink is drawn, in device pixels: GPUI puts it on a
+        /// quarter of a pixel across, and on a whole one down.
+        fn drawn(&mut self, glyph: &Asked, scale: f32) -> Middle {
+            let (x, y) = (glyph.at.0 * scale, glyph.at.1 * scale);
+            let quarters = (x * 4.).round();
+            let quarter = quarters.rem_euclid(4.);
+            let ink = self.middle(glyph, glyph.size, scale, quarter as u8)?;
+            Some([(quarters - quarter) / 4. + ink[0], y.round() + ink[1]])
         }
     }
 
-    /// Where each letter of a slow zoom is drawn, by the text system of the window, against where
-    /// its card has it. Fails always: what it says is the measure.
+    /// Each kind of text of the board, in the fonts it has.
+    const HARBOUR: &str = r##"{"nodes":[
+        {"id":"a","type":"text","x":0,"y":0,"width":290,"height":250,
+         "text":"Harbour lamps, fixed\n\nquay number 7\n\n- pilot boat\n- white buoys"},
+        {"id":"b","type":"text","x":310,"y":0,"width":290,"height":250,
+         "text":"# Tides\n\nHigh at **noon**, low at six.\n\n> The lamps\n>\n> are lit"},
+        {"id":"c","type":"text","x":620,"y":0,"width":290,"height":250,
+         "text":"See `quay north`.\n\n```\nlamp 1\nlamp 2\nlamp 3\n```"},
+        {"id":"d","type":"text","x":0,"y":330,"width":200,"height":110,
+         "text":"The north quay is closed until the lamps are mended."},
+        {"id":"e","type":"link","url":"https://harbour.example/tides","x":500,"y":330,"width":330,"height":110},
+        {"id":"g","type":"group","label":"The north quay","x":0,"y":480,"width":400,"height":120}
+    ],"edges":[{"id":"n","fromNode":"d","toNode":"e","label":"lights the way"}]}"##;
+
+    /// A letter is where its card has it through a slow zoom, but for what GPUI draws it on: a
+    /// quarter of a pixel across, half a pixel down, and hinting, which moves its ink by as much
+    /// again. Measured before the fix: up to 2.7 px off across and 5 px down, and a whole line
+    /// jumps by as much from a frame to the next.
     #[test]
-    #[allow(clippy::needless_range_loop)]
-    fn how_far_each_letter_is_from_its_place_through_a_slow_zoom() {
+    fn every_letter_stays_at_its_place_through_a_slow_zoom() {
+        // On a screen of that scale, how far across and down, in its pixels: what the grid and
+        // hinting were measured to leave (0.47 and 1.16, then 0.74 and 1.19), and a tenth more.
+        const BOUNDS: [(f32, [f32; 2]); 2] = [(1., [0.55, 1.3]), (2., [0.85, 1.35])];
+        /// As large as hinting is lost in it.
         const LARGE: f32 = 512.;
-        const FRAMES: usize = 48;
         let fonts = gpui_kit::platform::current_platform(true).text_system();
-        let card = |i: usize| {
-            let text = "Harbour lamps, fixed\\n\\nquay number 7\\n\\n- pilot boat\\n- white buoys";
-            let (x, y) = (i % 3 * 310, i / 3 * 270);
-            format!(
-                r#"{{"id":"{i}","type":"text","text":"{text}","x":{x},"y":{y},"width":290,"height":250}}"#
-            )
-        };
-        let cards: Vec<_> = (0..6).map(card).collect();
-        let text = format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
         let mut inks = Inks {
             fonts: fonts.clone(),
             known: Default::default(),
         };
-        let mut report = String::new();
-        for scale in [1., 2.] {
-            let mut board = Board::with(fonts.clone(), &text, None, false, (1600., 1400.));
+        let mut far = Vec::new();
+        for (scale, bounds) in BOUNDS {
+            let mut board = Board::with(fonts.clone(), HARBOUR, None, false, (1600., 1400.));
             let handle = board.handle.into();
-            let scaled =
-                (board.cx).update_window(handle, |_, window, _| window.set_scale_factor(scale));
-            scaled.expect("the window");
+            (board.cx)
+                .update_window(handle, |_, window, _| window.set_scale_factor(scale))
+                .expect("the window");
             let mut asked = |camera: Camera| {
                 board.look(camera);
                 board.frame();
-                crate::zoom_text::probe::ASKED.with(|asked| asked.take());
-                board.look(camera);
+                ASKED.take();
                 board.frame();
-                crate::zoom_text::probe::ASKED.with(|asked| asked.take())
+                ASKED.take()
             };
             let rest = Camera {
                 x: -40.,
@@ -13653,15 +13651,8 @@ pub(crate) mod zoom_tests {
             let first = asked(rest);
             assert!(first.len() > 200, "{}", first.len());
             for from in [0.6, 1., 1.5] {
-                // By glyph, then frame, then cause: how far, across and down.
-                let mut far = vec![vec![[[0_f32; 2]; 9]; FRAMES]; first.len()];
-                let mut inky = std::collections::HashSet::new();
-                // The glyphs to draw, as now, with exact places, with quarters down as well: all
-                // of the zoom's, and the most a frame brings.
-                let mut drawings = [(); 3].map(|()| std::collections::HashSet::new());
-                let mut most = [0; 3];
-                let mut high = vec![vec![[0_f32; 2]; FRAMES]; first.len()];
-                for frame in 0..FRAMES {
+                let mut worst = [0_f32; 2];
+                for frame in 0..32 {
                     let zoom = from * (1. + frame as f32 * 0.0025);
                     let camera = Camera {
                         x: 200. - 333. / zoom,
@@ -13670,121 +13661,33 @@ pub(crate) mod zoom_tests {
                     };
                     let seen = asked(camera);
                     assert_eq!(seen.len(), first.len(), "at {zoom}");
-                    let before = [0, 1, 2].map(|way| drawings[way].len());
-                    for (i, (glyph, at_first)) in seen.iter().zip(&first).enumerate() {
-                        assert_eq!(glyph.glyph, at_first.glyph, "at {zoom}");
-                        let place = (at_first.at.0 + rest.x, at_first.at.1 + rest.y);
-                        let wanted = [
-                            (place.0 - camera.x) * zoom * scale,
-                            (place.1 - camera.y) * zoom * scale,
-                        ];
-                        let at = [glyph.at.0 * scale, glyph.at.1 * scale];
-                        let quarters = (at[0] * 4.).round();
-                        let (nominal, whole) = (quarters / 4., at[1].round());
-                        let variant = quarters.rem_euclid(4.) as u8;
-                        let large = inks.of(glyph, LARGE, (0, 1.));
-                        if large[2] == 0. {
+                    for (glyph, there) in seen.iter().zip(&first) {
+                        assert_eq!(glyph.glyph, there.glyph, "at {zoom}");
+                        let Some(drawn) = inks.drawn(glyph, scale) else {
                             continue;
-                        }
-                        inky.insert(i);
-                        let exact = at_first.size * zoom * scale;
-                        let still = inks.of(glyph, glyph.size, (0, scale));
-                        let drawn = inks.of(glyph, glyph.size, (variant, scale));
-                        let part = f32::from(variant) / 4.;
-                        let sharp = wanted.map(|at| (at * 4.).round());
-                        let turned = sharp.map(|quarters| quarters.rem_euclid(4.) as u8);
-                        let moved_right = inks.of(glyph, glyph.size, (turned[0], scale));
-                        let key = (glyph.font.0, glyph.glyph.0, glyph.size.to_bits());
-                        drawings[0].insert((key, variant, 0));
-                        drawings[1].insert((key, turned[0], 0));
-                        drawings[2].insert((key, turned[0], turned[1]));
-                        let each = |axis: usize| {
-                            let (grid, moved) = match axis {
-                                0 => (nominal - at[0], drawn[0] - still[0] - part),
-                                _ => (whole - at[1], drawn[1] - still[1]),
-                            };
-                            let ideal = large[axis] / LARGE;
-                            let sized = ideal * (glyph.size * scale - exact);
-                            let hinted = still[axis] - ideal * glyph.size * scale;
-                            let boxed = at[axis] - wanted[axis];
-                            let quarter = sharp[axis] / 4. - wanted[axis];
-                            let exact = match axis {
-                                0 => {
-                                    let part = f32::from(turned[0]) / 4.;
-                                    quarter + moved_right[0] - still[0] - part
-                                }
-                                _ => wanted[1].round() - wanted[1],
-                            };
-                            [
-                                boxed,
-                                grid,
-                                moved,
-                                sized,
-                                hinted,
-                                boxed + grid + moved + sized + hinted,
-                                exact + sized + hinted,
-                                quarter + sized + hinted,
-                                quarter + sized,
-                            ]
                         };
-                        let (across, down) = (each(0), each(1));
-                        for cause in 0..9 {
-                            far[i][frame][cause] = [across[cause], down[cause]];
-                        }
-                        high[i][frame] = [drawn[2], large[2] / LARGE * exact];
-                    }
-                    // The first frame draws them all, whatever the way.
-                    for way in (0..3).filter(|_| frame > 0) {
-                        most[way] = most[way].max(drawings[way].len() - before[way]);
-                    }
-                }
-                report += &format!(
-                    "\n{} glyphs with ink, scale {scale}, from {from}; drawings {:?}, a frame {most:?}\n",
-                    inky.len(),
-                    [0, 1, 2].map(|way| drawings[way].len()),
-                );
-                report += "cause | X rms, worst, step rms, step worst | Y the same\n";
-                for (cause, name) in CAUSES.iter().enumerate() {
-                    report += &format!("{name:<28}");
-                    for axis in 0..2 {
-                        let (mut sum, mut worst, mut steps, mut leap) = (0., 0_f32, 0., 0_f32);
-                        for glyph in &far {
-                            for frame in 0..FRAMES {
-                                let here = glyph[frame][cause][axis];
-                                sum += here * here;
-                                worst = worst.max(here.abs());
-                                if frame > 0 {
-                                    let step = here - glyph[frame - 1][cause][axis];
-                                    steps += step * step;
-                                    leap = leap.max(step.abs());
-                                }
-                            }
-                        }
-                        let all = (inky.len() * FRAMES) as f32;
-                        let (rms, step) = ((sum / all).sqrt(), (steps / all).sqrt());
-                        report += &format!(" | {rms:.3} {worst:.3} {step:.3} {leap:.3}");
-                    }
-                    report += "\n";
-                }
-                let (mut sum, mut worst, mut leap) = (0., 0_f32, 0_f32);
-                for glyph in &high {
-                    for frame in 0..FRAMES {
-                        let off = glyph[frame][0] - glyph[frame][1];
-                        sum += off * off;
-                        worst = worst.max(off.abs());
-                        if frame > 0 {
-                            leap =
-                                leap.max((off - glyph[frame - 1][0] + glyph[frame - 1][1]).abs());
+                        let middle = inks.middle(glyph, LARGE, 1., 0).expect("its ink");
+                        let place = [
+                            there.at.0 + rest.x - camera.x,
+                            there.at.1 + rest.y - camera.y,
+                        ];
+                        for axis in 0..2 {
+                            let ink = middle[axis] / LARGE * there.size;
+                            let exact = (place[axis] + ink) * zoom * scale;
+                            worst[axis] = worst[axis].max((drawn[axis] - exact).abs());
                         }
                     }
                 }
-                let rms = (sum / (inky.len() * FRAMES) as f32).sqrt();
-                report += &format!(
-                    "ink's height: rms {rms:.3}, worst {worst:.3}, step worst {leap:.3}\n"
-                );
+                let [across, down] = worst;
+                eprintln!("scale {scale}, from {from}: {across:.2} across, {down:.2} down");
+                if across > bounds[0] || down > bounds[1] {
+                    far.push(format!(
+                        "scale {scale}, from {from}: {across:.2} px across, {down:.2} down"
+                    ));
+                }
             }
         }
-        panic!("{report}");
+        assert!(far.is_empty(), "{far:#?}");
     }
 }
 
