@@ -235,8 +235,10 @@ fn load_in(
     };
     // A binary image is never read as text, whatever the view asked for.
     if raw.is_none() && IMAGES.contains(&ext.as_str()) {
+        let name = path.file_name().unwrap_or(path.as_os_str());
         return Ok(Loaded::shown(Content::Image(ImageFile::check(
             path.to_path_buf(),
+            &name.to_string_lossy(),
         ))));
     }
     let file = std::fs::File::open(path)?;

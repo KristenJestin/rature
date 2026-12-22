@@ -674,6 +674,24 @@ impl Card {
             _ => self.background.as_ref(),
         }
     }
+
+    /// A file card's file as the canvas writes it, without its heading.
+    fn written(&self) -> &str {
+        let subpath = match &self.kind {
+            CardKind::File(file) => file.subpath.as_deref(),
+            _ => None,
+        };
+        let title = self.title.as_str();
+        title
+            .strip_suffix(subpath.unwrap_or_default())
+            .unwrap_or(title)
+    }
+
+    /// What a file card says of its file when it is not there: named as the canvas writes it, never
+    /// by its full path, since a board is shown to others.
+    pub(crate) fn not_there(&self) -> String {
+        format!("{} is not there.", self.written())
+    }
 }
 
 /// A canvas file, read off the main thread and ready to draw.
@@ -2501,10 +2519,7 @@ impl CanvasView {
                     .iter()
                     .map(|block| render::block(ctx, block)),
             ),
-            (Some(Preview::Missing), _) => out.push(said(match &file.path {
-                Some(path) => format!("{} is not there.", path.display()),
-                None => "This card names no file.".into(),
-            })),
+            (Some(Preview::Missing), _) => out.push(said(card.not_there())),
             (None, _) if file.path.is_none() => out.push(said("This card names no file.".into())),
             (Some(Preview::Folder), _) => out.push(said("A folder, not a file.".into())),
             (Some(Preview::Refused(why) | Preview::Unread(why)), _) => out.push(said(why.clone())),
@@ -7608,11 +7623,13 @@ impl CanvasView {
                     _ => None,
                 };
                 let jump = anchor.map_or(Jump::Top, Jump::Anchor);
-                let reader = self.reader.clone();
+                let (reader, name) = (self.reader.clone(), card.written().to_string());
                 // The reader lets this board go as it opens the file: not while it is updated.
                 window.defer(cx, move |window, cx| {
                     reader
-                        .update(cx, |reader, cx| reader.open_linked(path, jump, window, cx))
+                        .update(cx, |reader, cx| {
+                            reader.open_linked(path, &name, jump, window, cx)
+                        })
                         .ok();
                 });
                 true
@@ -9239,6 +9256,8 @@ mod tests {
             }
         );
         assert_eq!(file.cards[0].title, "../notes/plan.md#Beds");
+        // Not there, it is named as the canvas writes it, not by where it was looked for.
+        assert_eq!(file.cards[0].not_there(), "../notes/plan.md is not there.");
         // A card that names no file has no path: it is drawn broken.
         assert!(matches!(
             &file.cards[1].kind,

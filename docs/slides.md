@@ -123,7 +123,8 @@ on the slide does too. It is stored as an image's link, nothing of Rature's own:
 - One out of the folder shown, or of the deck's vault, is refused, even through a symbolic link, as
   an image is; for a deck opened alone, with neither, one beside its folder is drawn, as an image
   is. One that is missing, or is no canvas, says so in its place, by the name in its link, never by
-  its full path. A slide draws 8 at most.
+  its full path; so does a card whose file is missing, by the name in the canvas. A slide draws 8 at
+  most.
 
 ## Themes and fonts
 

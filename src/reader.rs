@@ -185,6 +185,16 @@ pub fn navigation(button: MouseButton) -> Option<NavigationDirection> {
     }
 }
 
+/// What names the file `target`, which a page of `folder` links to, when it is not opened: its path
+/// from there, as the page's own links are written; elsewhere, its name alone.
+fn name_from(folder: &Path, target: &Path) -> String {
+    let named = match target.strip_prefix(folder) {
+        Ok(path) => path.as_os_str(),
+        Err(_) => target.file_name().unwrap_or_default(),
+    };
+    named.to_string_lossy().into_owned()
+}
+
 pub enum ReaderEvent {
     Opened(PathBuf),
     MarkedRead(PathBuf),
@@ -1588,33 +1598,38 @@ impl Reader {
         let target = if file.is_empty() {
             self.path.clone()
         } else {
-            let folder = self
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .unwrap_or(Path::new("."));
-            Some(folder.join(document::decode(file)))
+            Some(self.folder().join(document::decode(file)))
         };
         let Some(target) = target else {
             return self.jump(jump, window, cx);
         };
-        self.open_linked(target, jump, window, cx);
+        let name = name_from(self.folder(), &target);
+        self.open_linked(target, &name, jump, window, cx);
+    }
+
+    /// The folder the links of the file shown lead from.
+    fn folder(&self) -> &Path {
+        let folder = self.path.as_deref().and_then(Path::parent);
+        folder.unwrap_or(Path::new("."))
     }
 
     /// Opens the file at `target`, a link's or a canvas's file card's, where `jump` says; the
-    /// back key returns to where the reading stands now (a canvas, its camera kept).
+    /// back key returns to where the reading stands now (a canvas, its camera kept). One that is
+    /// not opened is said by its `name`, as the page or the canvas names it, never by its full
+    /// path: what is read is shown to others too.
     pub(crate) fn open_linked(
         &mut self,
         target: PathBuf,
+        name: &str,
         jump: Jump,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Ok(target) = std::fs::canonicalize(&target) else {
-            return self.fail(format!("{} is not there", target.display()), cx);
+            return self.fail(format!("{name} is not there"), cx);
         };
         if target.is_dir() {
-            return self.fail(format!("{} is a folder", target.display()), cx);
+            return self.fail(format!("{name} is a folder"), cx);
         }
         self.remember(cx);
         self.forward.clear();
@@ -2729,7 +2744,8 @@ impl Reader {
         match to {
             Leads::File(file, anchor) => {
                 let jump = anchor.map_or(Jump::Top, Jump::Anchor);
-                self.open_linked(file, jump, window, cx);
+                let name = name_from(self.folder(), &file);
+                self.open_linked(file, &name, jump, window, cx);
             }
             Leads::Browser => cx.open_url(url),
             Leads::Hint(why) => self.say(why, cx),
@@ -4032,9 +4048,9 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{Visit, navigation, step};
+    use super::{Visit, name_from, navigation, step};
     use gpui_kit::{MouseButton, NavigationDirection};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const BACK: MouseButton = MouseButton::Navigate(NavigationDirection::Back);
     const FORWARD: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
@@ -4057,6 +4073,21 @@ mod tests {
         here: Visit,
     ) -> Option<Visit> {
         step(navigation(button)?, back, forward, Some(here))
+    }
+
+    #[test]
+    fn a_file_linked_to_is_never_named_by_its_full_path() {
+        for (target, name) in [
+            ("/home/ada/garden/gone.md", "gone.md"),
+            ("/home/ada/garden/beds/gone.md", "beds/gone.md"),
+            ("/home/ada/garden/../seeds/gone.md", "../seeds/gone.md"),
+            ("/home/ada/seeds/gone.md", "gone.md"),
+        ] {
+            assert_eq!(
+                name_from(Path::new("/home/ada/garden"), Path::new(target)),
+                name
+            );
+        }
     }
 
     #[test]

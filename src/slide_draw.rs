@@ -989,6 +989,39 @@ mod tests {
     }
 
     #[test]
+    fn an_image_of_a_slide_that_is_a_folder_is_named_as_its_link_writes_it() {
+        let folder = folder("image-folder");
+        std::fs::create_dir_all(folder.join("art/shelf.png")).unwrap();
+        let text = deck(&["![bg](art/shelf.png)", "![](art/shelf.png)"]);
+        let file = DeckFile::read(text, Some(&folder), None, None);
+        let Behind::Image(behind) = &file.docs[0].behind[0] else {
+            panic!("a canvas")
+        };
+        let Block::Image { file: inside, .. } = &file.docs[1].body.blocks[0] else {
+            panic!("no image")
+        };
+        for image in [behind, inside] {
+            let why = why_not(image.as_ref());
+            assert_eq!(why, "It cannot be drawn: art/shelf.png is a folder.");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_card_of_a_slide_s_canvas_names_its_missing_file_as_the_canvas_does() {
+        let folder = folder("card-missing");
+        let board = r##"{"nodes":[{"id":"a","type":"file","file":"notes/gone.md","subpath":"#Beds","x":0,"y":0,"width":200,"height":100}],"edges":[]}"##;
+        std::fs::write(folder.join("plan.canvas"), board).unwrap();
+        let text = deck(&["![bg](plan.canvas)", "![](plan.canvas)"]);
+        let file = DeckFile::read(text, Some(&folder), None, None);
+        for ix in 0..2 {
+            let (.., canvas) = &file.docs[ix].canvases[0];
+            assert_eq!(canvas.cards[0].not_there(), "notes/gone.md is not there.");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn only_the_slide_that_changed_is_read_again() {
         let text = "---\nmarp: true\n---\n\n# A\n\n---\n\n# B\n";
         let before = DeckFile::read(text.into(), None, None, None);
