@@ -705,8 +705,9 @@ fn alert(children: &[Node]) -> Option<(Alert, Vec<Node>)> {
     Some((kind, rest))
 }
 
-/// `---` front matter as its keys and values: a list of plain values joined, a deeper value `…`,
-/// one that holds nothing (null, `""`, `[]`, `{}`) empty, and the whole text when it is no mapping.
+/// `---` front matter as its keys and values: a list of plain values joined, its empty items left
+/// out, a deeper value `…`, one that holds nothing (null, `""`, `[]`, `{}`) empty, and the whole
+/// text when it is no mapping.
 fn front_matter(yaml: &str) -> Vec<(String, String)> {
     use yaml_rust2::{Yaml, YamlLoader};
     fn scalar(value: &Yaml) -> Option<String> {
@@ -722,6 +723,7 @@ fn front_matter(yaml: &str) -> Vec<(String, String)> {
                     Yaml::Array(_) | Yaml::Hash(_) => None,
                     item => scalar(item),
                 })
+                .filter(|item| item.as_deref() != Some(""))
                 .collect::<Option<Vec<_>>>()
                 .map(|parts| parts.join(", ")),
             _ => None,
@@ -764,6 +766,7 @@ fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
                     Value::Array(_) | Value::InlineTable(_) => None,
                     item => scalar(item),
                 })
+                .filter(|item| item.as_deref() != Some(""))
                 .collect::<Option<Vec<_>>>()
                 .map(|parts| parts.join(", ")),
             Value::InlineTable(table) if table.is_empty() => Some(String::new()),
@@ -1821,6 +1824,19 @@ mod tests {
         }
         let tables = "+++\ninline = { a = 1 }\n[none]\n[deep]\na = 1\n+++\n";
         assert_eq!(front_values(tables), ["…", "", "…"]);
+    }
+
+    #[test]
+    fn an_empty_item_of_a_front_matter_list_is_left_out_with_its_comma() {
+        for list in ["[a, ~]", "[~, a]", "[a, \"\"]", "\n  - a\n  -"] {
+            let text = format!("---\nkey: {list}\n---\n");
+            assert_eq!(front_values(&text), ["a"], "key: {list}");
+        }
+        assert_eq!(front_values("---\nkey: [a, ~, b]\n---\n"), ["a, b"]);
+        assert_eq!(front_values("---\nkey: [~, ~]\n---\n"), [""]);
+        assert_eq!(front_values("---\nkey: [~, [a]]\n---\n"), ["…"]);
+        let toml = "+++\nkey = [\"a\", \"\", \"b\", \"\"]\n+++\n";
+        assert_eq!(front_values(toml), ["a, b"]);
     }
 
     #[test]
