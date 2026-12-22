@@ -2181,34 +2181,64 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         None => (f32::from(ctx.size(1.)), f32::from(ctx.line_height(LINE))),
     };
     let below = formula_drop(size, line);
-    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
-    // its baseline meets the text's, where the line box ends `below` under it. With it, how wide it
-    // is drawn, in the canvas's pixels: no wider than its room, less what is `beside` it.
-    let placed = |picture: &Picture, beside: f32| {
+    // The zoom a formula is drawn at, and how wide, in the canvas's pixels: no wider than its room,
+    // less what is `beside` it.
+    let fitted = |picture: &Picture, beside: f32| {
         let wide = picture.width * formula_zoom(1., ctx.set.get());
         let fit = formula_fit(wide, ctx.room.get(), beside);
-        let zoom = ctx.formula_zoom() * fit;
+        (ctx.formula_zoom() * fit, wide * fit)
+    };
+    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
+    // its baseline meets the text's, where the line box ends `below` under it.
+    let placed = |picture: &Picture, beside: f32| {
+        let (zoom, wide) = fitted(picture, beside);
         let drawn = div().flex().items_baseline().child(
             div()
                 .relative()
                 .top(px(picture.depth * zoom - below))
                 .child(formula_element(picture, zoom)),
         );
-        (drawn, wide * fit)
+        (drawn, wide)
     };
-    let alone = |picture: &Picture| {
-        let (drawn, wide) = placed(picture, 0.);
+    let ends = |inline: Option<&Inline>| match inline {
+        Some(Inline::Text(text, _)) => text == "\n",
+        other => other.is_none(),
+    };
+    // A formula with nothing drawn against it, `lone` when its line is written with nothing else. It
+    // has the height of a line of text, which nothing else gives a line it is alone on, as written or
+    // once broken. Higher than that, it makes room for itself only when `lone`: text beside it would
+    // move.
+    let alone = |(picture, lone): (&Picture, bool)| {
+        let (zoom, wide) = fitted(picture, 0.);
+        let up = (picture.height - picture.depth) * zoom;
+        let down = picture.depth * zoom;
+        let (high, low) = (up.max(line - below), down.max(below));
+        let within = up <= line - below && down <= below;
+        let drawn = match within || lone {
+            // Not a flex box, whose baseline would be its formula's foot: the row takes its own.
+            true => div().h(px(high + low)).child(
+                div()
+                    .relative()
+                    .top(px(high - up))
+                    .child(formula_element(picture, zoom)),
+            ),
+            false => placed(picture, 0.).0,
+        };
         Piece::new(drawn.into_any_element(), None, wide)
     };
     // A formula waits for what follows: punctuation right after it stays on its line.
-    let mut formula: Option<&Picture> = None;
+    let mut formula: Option<(&Picture, bool)> = None;
     for (ix, inline) in inlines.iter().enumerate() {
         let next = match inlines.get(ix + 1) {
             Some(Inline::Text(_, marks)) => Some(marks),
             _ => None,
         };
         match inline {
-            Inline::Math(picture) => row.extend(formula.replace(picture).map(alone)),
+            Inline::Math(picture) => {
+                let before = ix.checked_sub(1).and_then(|before| inlines.get(before));
+                let lone = ends(before) && ends(inlines.get(ix + 1));
+                row.extend(formula.replace((picture, lone)).map(alone));
+            }
             // Laid out by `with_images`, never here.
             Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
@@ -2228,7 +2258,7 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                     let icon = ends && pieces.peek().is_none();
                     let piece = word(ctx, &written.replace('\n', " "), marks, Change::Same, icon);
                     match formula.take() {
-                        Some(picture) if !text.starts_with(char::is_whitespace) => {
+                        Some((picture, _)) if !text.starts_with(char::is_whitespace) => {
                             let family = family_of(marks, ctx.config, ctx.cx.text_system());
                             let family = family.as_deref().unwrap_or(&ctx.config.font);
                             let set = ctx.set.get().map(|(size, _)| size / ctx.config.font_size);
@@ -3735,6 +3765,99 @@ mod tests {
         assert!(matches!(&y.value, Value::Scalar(text, _) if text == "y"));
         assert!(node_at(&tree, &[0, 1, 0]).is_none());
         assert_eq!(one_line("a\nb"), "a↵b");
+    }
+}
+
+/// What a table's formulas are checked against, in a note as on a slide.
+#[cfg(test)]
+pub(crate) mod cell_tests {
+    use gpui_kit::Scene;
+
+    /// A formula that fits its cell, and one of three lines, higher than a line of text.
+    pub(crate) const SHORT: &str = "$x+y$";
+    pub(crate) const TALL: &str = r"$\begin{pmatrix}a\\b\\c\end{pmatrix}$";
+    /// The letter beside the formula of each row of [`table`], its head first.
+    pub(crate) const BESIDE: [char; 5] = ['h', 'a', 'b', 'c', 'd'];
+
+    /// A table with a formula in each row: alone in the head, after a letter, alone, `long` and
+    /// alone, high and alone.
+    pub(crate) fn table(long: &str) -> String {
+        format!(
+            "| h | {SHORT} |\n|---|---|\n| a | q {SHORT} |\n| b | {SHORT} |\n| c | {long} |\n| d | {TALL} |\n"
+        )
+    }
+
+    /// A formula of [`table`] as it is painted: its top, its foot and its baseline, and the foot of
+    /// the letter of its row.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Set {
+        pub(crate) top: f32,
+        pub(crate) foot: f32,
+        pub(crate) baseline: f32,
+        pub(crate) letter: f32,
+    }
+
+    /// What is wrong with the formulas of [`table`], in a text `size` px high on lines `line` px
+    /// high, `pad` px under the rules, to `slack` px: each is to be on the line of its row's letter,
+    /// and in its row.
+    pub(crate) fn misplaced(
+        rows: &[Row],
+        formulas: &[Set],
+        (size, line, pad): (f32, f32, f32),
+        slack: f32,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        // The one after a letter, where a line of text puts it.
+        let kept = &formulas[1];
+        let off = kept.baseline - (rows[0].top + pad + line - super::formula_drop(size, line));
+        if off.abs() > slack {
+            wrong.push(format!("beside text: moved by {off}: {kept:?}"));
+        }
+        let names = ["in the head", "beside text", "alone", "wide", "high"];
+        for (ix, (formula, name)) in formulas.iter().zip(names).enumerate() {
+            let above = (kept.letter - kept.baseline) - (formula.letter - formula.baseline);
+            // What is higher than a line has a lower one.
+            if name != "high" && above.abs() > slack {
+                wrong.push(format!("{name}: {above} px under its line: {formula:?}"));
+            }
+            let Some(row) = ix.checked_sub(1).map(|ix| rows[ix]) else {
+                continue;
+            };
+            if formula.top < row.top - 0.1 || formula.foot > row.bottom + 0.1 {
+                wrong.push(format!("{name}: out of its row: {formula:?} in {row:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// A table's row under its head, in the window's pixels, its rule left out.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Row {
+        pub(crate) left: f32,
+        pub(crate) top: f32,
+        pub(crate) bottom: f32,
+    }
+
+    /// The rows of a table under its head, from the top down: what has a rule above it alone.
+    pub(crate) fn rows(scenes: &[&Scene], pixel: f32) -> Vec<Row> {
+        let quads = scenes.iter().flat_map(|scene| &scene.quads);
+        let ruled = quads.filter(|quad| {
+            let rules = &quad.border_widths;
+            rules.top.0 > 0. && rules.left.0 == 0. && rules.bottom.0 == 0.
+        });
+        let rows = ruled.map(|quad| {
+            let (origin, high) = (quad.bounds.origin, quad.bounds.size.height.0);
+            Row {
+                left: origin.x.0 / pixel,
+                top: (origin.y.0 + quad.border_widths.top.0) / pixel,
+                bottom: (origin.y.0 + high) / pixel,
+            }
+        });
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_by(|a, b| a.top.total_cmp(&b.top));
+        // A box's border is painted a side at a time, each time with the box's bounds.
+        rows.dedup_by_key(|row| row.top);
+        rows
     }
 }
 

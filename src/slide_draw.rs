@@ -1071,8 +1071,9 @@ mod size_tests {
     use super::{Art, BETWEEN, DeckFile, Drawn, Host, PAD, Plain, slide, themes};
     use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, sum, words};
     use crate::config::Config;
-    use crate::document::{Block, Document, Inline, Picture};
+    use crate::document::{Block, Document, Inline, Picture, parse};
     use crate::icons::Assets;
+    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
     use crate::slide_canvas::{Boards, Spot};
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
@@ -1206,6 +1207,14 @@ mod size_tests {
             });
             formulas.expect("the slide")
         }
+    }
+
+    /// The rows of the table `screen` shows, under its head.
+    fn rows(screen: &mut Slides) -> Vec<Row> {
+        let rows = screen.handle.update(&mut screen.cx, |_, window, _| {
+            cell_tests::rows(&scenes(window.painted_scene()), window.scale_factor())
+        });
+        rows.expect("the slide")
     }
 
     /// A formula as it is painted.
@@ -1397,6 +1406,72 @@ mod size_tests {
                     ));
                 }
             }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_alone_on_a_slide_s_line_is_where_it_is_after_text() {
+        let text = format!("---\nmarp: true\n---\n\nq {SHORT}\n\nz\n\n---\n\n{SHORT}\n\nz\n");
+        let mut screen = Slides::new(DeckFile::read(text, None, None, None));
+        let mut wrong = Vec::new();
+        for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+            let [beside, alone] = [0, 1].map(|ix| {
+                let after = screen.at(ix, (spot, scale), 3)[&'z'][0].1;
+                (screen.formulas()[0].top, after)
+            });
+            // It, and what is under it.
+            let (off, under) = (alone.0 - beside.0, alone.1 - beside.1);
+            if off.abs() > 0.5 || under.abs() > 0.5 {
+                wrong.push(format!("at {scale}: {off} px off, {under} px under it"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_formula_alone_in_a_slide_s_cell_is_on_the_line_of_the_text_beside_it() {
+        let long = sum(30);
+        let pictures = [SHORT, SHORT, SHORT, &long, TALL].map(|source| {
+            let doc = parse(source, "#000000", None);
+            formula(&doc).expect("a formula").clone()
+        });
+        let text = format!("---\nmarp: true\n---\n\n{}", cell_tests::table(&long));
+        let mut screen = Slides::new(DeckFile::read(text, None, None, None));
+        let mut wrong = Vec::new();
+        for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+            let places = screen.at(0, (spot, scale), 3);
+            let rows = rows(&mut screen);
+            let mut formulas = screen.formulas();
+            formulas.sort_by(|a, b| a.top.total_cmp(&b.top));
+            assert_eq!(
+                (rows.len(), formulas.len()),
+                (4, 5),
+                "{rows:?} {formulas:?}"
+            );
+            assert!(
+                formulas[3].width < pictures[3].width * LARGER * scale * 0.9,
+                "it fits"
+            );
+            let set = |ix: usize| {
+                let (formula, picture) = (&formulas[ix], &pictures[ix]);
+                let depth = picture.depth * formula.width / picture.width;
+                let foot = formula.top + formula.height;
+                Set {
+                    top: formula.top,
+                    foot,
+                    baseline: foot - depth,
+                    letter: places[&BESIDE[ix]][0].1,
+                }
+            };
+            let sets: Vec<_> = (0..5).map(set).collect();
+            let size = themes::TEXT * scale;
+            let wrongs = misplaced(&rows, &sets, (size, 1.42 * size, 4. * scale), 1.);
+            wrong.extend(
+                wrongs
+                    .into_iter()
+                    .map(|wrong| format!("at {scale}: {wrong}")),
+            );
         }
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }

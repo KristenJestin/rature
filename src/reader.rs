@@ -4171,6 +4171,7 @@ mod formula_tests {
     use crate::config::Config;
     use crate::document::{Block, Inline, Picture, parse};
     use crate::icons::Assets;
+    use crate::render::cell_tests::{self, BESIDE, Row, SHORT, Set, TALL, misplaced};
     use crate::render::heading_scale;
     use crate::state::State;
     use crate::workspace::{ToggleTree, Workspace};
@@ -4304,6 +4305,14 @@ mod formula_tests {
                 })
                 .expect("the note");
             self.frames();
+        }
+
+        /// The rows of its table, under the head.
+        fn rows(&mut self) -> Vec<Row> {
+            let rows = self.handle.update(&mut self.cx, |_, window, _| {
+                cell_tests::rows(&scenes(window.painted_scene()), window.scale_factor())
+            });
+            rows.expect("the note")
         }
 
         /// Its formulas from the top down, and where each letter is: its left and its foot.
@@ -4504,6 +4513,120 @@ mod formula_tests {
                 assert!((formula.width - picture.width).abs() <= 0.5, "{said}");
                 assert!((formula.height - picture.height).abs() <= 0.5, "{said}");
                 assert!((formula.left - left - inside).abs() <= 1., "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_formula_alone_in_a_note_s_cell_is_on_the_line_of_the_text_beside_it() {
+        let long = sum(30);
+        let mut note = Note::new("cell", &cell_tests::table(&long), "");
+        let pictures = [SHORT, SHORT, SHORT, &long, TALL].map(picture);
+        let left = text_of(1000., 0.).0;
+        let mut wrong = Vec::new();
+        for zoom in [1., 0.6, 1.5] {
+            note.zoom(zoom);
+            let mut rows = note.rows();
+            rows.retain(|row| (row.left - left).abs() < 3.);
+            let (formulas, letters) = note.painted();
+            assert_eq!(
+                (rows.len(), formulas.len()),
+                (4, 5),
+                "{rows:?} {formulas:?}"
+            );
+            assert!(
+                formulas[3].width < pictures[3].width * zoom * 0.9,
+                "it fits"
+            );
+            let line = 1.6 * TEXT * zoom;
+            let set = |ix: usize| {
+                let (formula, picture) = (formulas[ix], &pictures[ix]);
+                // The head is above the first rule.
+                let (from, to) = match ix.checked_sub(1) {
+                    Some(ix) => (rows[ix].top, rows[ix].bottom),
+                    None => (rows[0].top - 2. * line, rows[0].top),
+                };
+                let here = |&&(c, _, foot): &&(char, f32, f32)| {
+                    c == BESIDE[ix] && (from..to).contains(&foot)
+                };
+                let letter = letters.iter().find(here).expect("the letter").2;
+                Set {
+                    top: formula.top,
+                    foot: formula.top + formula.height,
+                    baseline: letter - formula.above(picture, letter),
+                    letter,
+                }
+            };
+            let sets: Vec<_> = (0..5).map(set).collect();
+            let wrongs = misplaced(&rows, &sets, (TEXT * zoom, line, 4.), 1.);
+            wrong.extend(
+                wrongs
+                    .into_iter()
+                    .map(|wrong| format!("at {zoom}: {wrong}")),
+            );
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_alone_on_its_line_is_where_it_is_after_text() {
+        // As many letters as a line holds: what follows them is on the next one.
+        let full = "q".repeat((text_of(1000., 0.).1 / (LETTER * TEXT)) as usize - 1);
+        let places = [
+            ("paragraph", String::new(), ""),
+            ("list", "- ".to_string(), ""),
+            ("heading", "# ".to_string(), ""),
+            ("quote", "> ".to_string(), ""),
+            ("cell", "| a | b |\n|---|---|\n| ".to_string(), " | c |"),
+            ("written-line", "q\\\n".to_string(), "\\\nq"),
+            ("broken-line", format!("{full} "), ""),
+        ];
+        let mut wrong = Vec::new();
+        for (name, before, after) in places {
+            let [beside, alone] = ["q ", ""].map(|text| {
+                let formula = format!("{before}{text}{SHORT}{after}");
+                place(&format!("alone-{name}"), &formula)
+            });
+            // It, and what is under it.
+            let (off, under) = (alone.0.top - beside.0.top, alone.1 - beside.1);
+            if off.abs() > 0.5 || under.abs() > 0.5 {
+                wrong.push(format!("{name}: {off} px off, {under} px under it"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the only formula of `block` is, between two paragraphs, and the foot of the one after.
+    fn place(name: &str, block: &str) -> (Painted, f32) {
+        let mut note = Note::new(name, &format!("a\n\n{block}\n\nz\n"), "");
+        let (formulas, letters) = note.painted();
+        assert_eq!(formulas.len(), 1, "{block}: {formulas:?}");
+        let after = letters.iter().find(|(c, ..)| *c == 'z');
+        (formulas[0], after.expect("the paragraph after").2)
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_and_alone_on_it_touches_no_other_line() {
+        let line = 1.6 * TEXT;
+        for (before, after) in [("", ""), ("q\\\n", "\\\nq")] {
+            // Where the line of the formula starts, and how far under it the foot of the text is.
+            let (short, foot) = place("line", &format!("{before}q {SHORT}{after}"));
+            let (small, below) = (picture(SHORT), (line - 1.362 * TEXT) / 2. + 0.293 * TEXT);
+            let start = short.top - (line - below - (small.height - small.depth));
+            let under = foot - start - line;
+            for source in [
+                TALL,
+                r"$\dfrac{a}{\dfrac{b}{c}}$",
+                r"$\dfrac{\dfrac{a}{b}}{c}$",
+                r"$\displaystyle\sum_{i=1}^{n} a_i$",
+            ] {
+                let picture = picture(source);
+                assert!(picture.height > line, "{source} is no higher than a line");
+                let (formula, foot) = place("high", &format!("{before}{source}{after}"));
+                let said = format!("{source}: {formula:?} from {start}, {foot} after");
+                assert!((formula.height - picture.height).abs() <= 1., "{said}");
+                assert!(formula.top >= start - 1., "{said}");
+                assert!(formula.top + formula.height <= foot - under + 1., "{said}");
             }
         }
     }
