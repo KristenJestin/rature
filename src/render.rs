@@ -433,11 +433,16 @@ fn say<H: Host>(ctx: &Ctx<H>, said: Said, inlines: &[Inline], element: AnyElemen
 }
 
 fn node(id: ElementId, said: Said) -> Stateful<Div> {
-    div()
-        .id(id)
+    saying(div().id(id), said)
+}
+
+/// `element` as assistive technology sees it: what is `said` of it.
+pub fn saying(element: Stateful<Div>, said: Said) -> Stateful<Div> {
+    element
         .role(said.role)
         .when(!said.label.is_empty(), |d| d.aria_label(said.label))
         .when_some(said.description, |d, text| d.aria_description(text))
+        .when_some(said.value, |d, text| d.aria_value(text))
         .when_some(said.level, |d, level| d.aria_level(level))
         .when_some(said.checked, |d, done| d.aria_toggled(done.into()))
 }
