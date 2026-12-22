@@ -343,7 +343,10 @@ mod tests {
         let em = picture.sharp.as_ref().unwrap().em * seen;
         let image = rasterize(&renderer(), picture.image.bytes(), width, height, em).unwrap();
         let shown = Shown::of(&image);
-        assert_eq!((shown.width, shown.height), (width as usize, height as usize));
+        assert_eq!(
+            (shown.width, shown.height),
+            (width as usize, height as usize)
+        );
         shown
     }
 
