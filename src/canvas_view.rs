@@ -13713,6 +13713,32 @@ pub(crate) mod zoom_tests {
     }
 
     #[test]
+    fn a_card_kept_from_afar_is_drawn_again_when_its_change_marks_come_and_go() {
+        let text = one_card(KEPT, 400, "");
+        let mut board = opened(&text);
+        let mut fresh = opened(&text);
+        let (unmarked, pictures) = from_afar(&mut board);
+        assert_eq!(pictures, 1);
+        let was = super::Canvas::read(&one_card(&KEPT.replace("closed", "open"), 400, ""));
+        let file = CanvasFile::read(&text, "#000000", None).expect("a canvas");
+        let changes = Arc::new(super::BoardChanges::new(&was, &file, "#000000", None));
+        let mark = |board: &mut Board, changes: Option<Arc<super::BoardChanges>>| {
+            (board.handle)
+                .update(&mut board.cx, |view, _, cx| view.set_changes(changes, cx))
+                .expect("the board");
+        };
+        mark(&mut board, Some(changes.clone()));
+        mark(&mut fresh, Some(changes));
+        // Its words marked, it is laid out at every frame.
+        let marked = from_afar(&mut board);
+        assert_eq!(marked, from_afar(&mut fresh));
+        assert_eq!(marked.1, 0);
+        assert_ne!(marked.0, unmarked);
+        mark(&mut board, None);
+        assert_eq!(from_afar(&mut board), (unmarked, 1));
+    }
+
+    #[test]
     fn a_card_kept_from_afar_shows_what_is_searched_selected_and_typed() {
         let text = one_card(KEPT, 400, "");
         // Only a canvas that is a file is typed in.
