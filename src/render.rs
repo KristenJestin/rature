@@ -106,7 +106,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
-    /// How wide the texts being drawn may be, in the canvas's pixels, on a canvas ([`Ctx::across`]).
+    /// How wide the texts being drawn may be, in the canvas's pixels, on a canvas, or in Marp's, on
+    /// a slide ([`Ctx::across`]).
     room: Cell<Option<f32>>,
     ids: Cell<u64>,
     /// Whether what is drawn is told to assistive technology, and how many nodes were.
@@ -205,7 +206,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     }
 
     /// How wide `text` is in the canvas's pixels, in `family`, `scale` times the text's size.
-    fn wide(&self, text: &str, family: &str, scale: f32) -> f32 {
+    pub fn wide(&self, text: &str, family: &str, scale: f32) -> f32 {
         let fonts = self.cx.text_system();
         let font = fonts.resolve_font(&font(SharedString::from(family.to_string())));
         let wide = |c| {

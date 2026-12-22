@@ -36,6 +36,10 @@ const TITLE_LINE: f32 = 1.12;
 /// The room between a title and the text under it, and between two columns.
 const UNDER_TITLE: f32 = 34.;
 const BETWEEN: f32 = 56.;
+/// The widest the caption of a full-slide image is, and the room on each side of its text over a
+/// canvas.
+const CAPTION_WIDE: f32 = 760.;
+const CAPTION_PAD: f32 = 18.;
 /// The lowest a canvas in the text is drawn, and its share of the text's height when it is not
 /// alone in it.
 const CANVAS_LOWEST: f32 = 180.;
@@ -319,8 +323,8 @@ fn palette(theme: &Theme, slide: &Slide) -> Palette {
 
 /// What the slide editor puts around the pieces of the slide it edits; nothing elsewhere.
 pub trait Dress {
-    /// The field `part`, `drawn` from its Markdown, none when it is empty.
-    fn field(&self, _part: Part, drawn: Option<AnyElement>) -> Option<AnyElement> {
+    /// The field `part`, `wide` in Marp's pixels, `drawn` from its Markdown, none when it is empty.
+    fn field(&self, _part: Part, _wide: f32, drawn: Option<AnyElement>) -> Option<AnyElement> {
         drawn
     }
 
@@ -387,58 +391,6 @@ pub fn slide<H: Host>(
         ctx.set_in(size, line);
     };
 
-    let title = (!doc.title.blocks.is_empty()).then(|| {
-        set_as(Part::Title);
-        styled(Part::Title, layout, file, scale, cx)
-            .children(doc.title.blocks.iter().map(|block| match block {
-                Block::Heading(_, inlines) => {
-                    let text = render::flow(&ctx, inlines).into_any_element();
-                    render::tell(&ctx, block, None, text)
-                }
-                other => render::block(&ctx, other),
-            }))
-            .into_any_element()
-    });
-    let under = match doc.title.blocks.is_empty() {
-        true => 0.,
-        false => themes::TITLE * TITLE_LINE + UNDER_TITLE,
-    };
-    let text = |part: Part, page: &Document, wide: f32| {
-        // A canvas alone in the text has all its height.
-        let most = (height - TOP - FOOT - under)
-            * match page.blocks.len() {
-                1 => 1.,
-                _ => CANVAS_SHARED,
-            };
-        let content = (!page.blocks.is_empty()).then(|| {
-            set_as(part);
-            styled(part, layout, file, scale, cx)
-                .flex()
-                .flex_col()
-                .gap(at(16.))
-                .children(page.blocks.iter().map(|block| {
-                    let headline = match block {
-                        Block::Heading(level, inlines) => (*level, inlines),
-                        Block::Embed(embed) => {
-                            let Embedded::Canvas { file, board } = &embed.shown else {
-                                return render::block(&ctx, block);
-                            };
-                            let high = ctx.px(canvas_height(file.all, wide, most));
-                            let board = render::board(&ctx, embed, *board, high);
-                            return render::tell(&ctx, block, None, board.into_any_element());
-                        }
-                        other => return render::block(&ctx, other),
-                    };
-                    let element = self::headline(&ctx, file, headline.0, headline.1, cx);
-                    set_as(part);
-                    render::tell(&ctx, block, None, element)
-                }))
-                .into_any_element()
-        });
-        dress.field(part, content)
-    };
-    let title = dress.field(Part::Title, title);
-
     // The room the text has beside an image.
     let (mut left, mut right) = (0., 0.);
     if layout != Layout::Image {
@@ -456,6 +408,71 @@ pub fn slide<H: Host>(
     let room = width - left - right;
     let pad = PAD.min(room * 0.12);
     let wide = room - 2. * pad;
+    let over_canvas =
+        layout == Layout::Image && matches!(doc.behind.first(), Some(Behind::Canvas(_)));
+    let over_image = layout == Layout::Image && !slide.media.is_empty() && !over_canvas;
+    // Each text is told its room (`Ctx::across`): broken for its box on screen, a line that just
+    // fits it would break in a thumbnail and not full screen.
+    let title_wide = match layout {
+        Layout::Image if over_canvas => wide.min(CAPTION_WIDE) - 2. * CAPTION_PAD,
+        Layout::Image => wide.min(CAPTION_WIDE),
+        _ => wide,
+    };
+
+    let title = (!doc.title.blocks.is_empty()).then(|| {
+        set_as(Part::Title);
+        let blocks = doc.title.blocks.iter().map(|block| match block {
+            Block::Heading(_, inlines) => {
+                let text = render::flow(&ctx, inlines).into_any_element();
+                render::tell(&ctx, block, None, text)
+            }
+            other => render::block(&ctx, other),
+        });
+        let styled = styled(Part::Title, layout, file, scale, cx);
+        ctx.across(Some(title_wide), || styled.children(blocks))
+            .into_any_element()
+    });
+    let under = match doc.title.blocks.is_empty() {
+        true => 0.,
+        false => themes::TITLE * TITLE_LINE + UNDER_TITLE,
+    };
+    let text = |part: Part, page: &Document, wide: f32| {
+        // A canvas alone in the text has all its height.
+        let most = (height - TOP - FOOT - under)
+            * match page.blocks.len() {
+                1 => 1.,
+                _ => CANVAS_SHARED,
+            };
+        let content = (!page.blocks.is_empty()).then(|| {
+            set_as(part);
+            let blocks = page.blocks.iter().map(|block| {
+                let headline = match block {
+                    Block::Heading(level, inlines) => (*level, inlines),
+                    Block::Embed(embed) => {
+                        let Embedded::Canvas { file, board } = &embed.shown else {
+                            return render::block(&ctx, block);
+                        };
+                        let high = ctx.px(canvas_height(file.all, wide, most));
+                        let board = render::board(&ctx, embed, *board, high);
+                        return render::tell(&ctx, block, None, board.into_any_element());
+                    }
+                    other => return render::block(&ctx, other),
+                };
+                let element = self::headline(&ctx, file, headline.0, headline.1, cx);
+                set_as(part);
+                render::tell(&ctx, block, None, element)
+            });
+            let column = styled(part, layout, file, scale, cx)
+                .flex()
+                .flex_col()
+                .gap(at(16.));
+            ctx.across(Some(wide), || column.children(blocks))
+                .into_any_element()
+        });
+        dress.field(part, wide, content)
+    };
+    let title = dress.field(Part::Title, title_wide, title);
+
     let inner = div()
         .absolute()
         .left(at(left + pad))
@@ -463,9 +480,6 @@ pub fn slide<H: Host>(
         .flex()
         .flex_col();
 
-    let over_canvas =
-        layout == Layout::Image && matches!(doc.behind.first(), Some(Behind::Canvas(_)));
-    let over_image = layout == Layout::Image && !slide.media.is_empty() && !over_canvas;
     let content = match layout {
         Layout::Title => inner
             .top_0()
@@ -487,11 +501,11 @@ pub fn slide<H: Host>(
             ),
         Layout::Image => inner
             .bottom(at(TOP))
-            .w(at((room - 2. * pad).min(760.)))
+            .w(at(wide.min(CAPTION_WIDE)))
             .when(over_image, |d| d.text_color(white()))
             // On a canvas, it would be read among the cards.
             .when(over_canvas && title.is_some(), |d| {
-                d.px(at(18.))
+                d.px(at(CAPTION_PAD))
                     .py(at(10.))
                     .rounded(at(10.))
                     .bg(theme.bg.opacity(0.88))
@@ -540,19 +554,22 @@ pub fn slide<H: Host>(
         true => white().opacity(0.78),
         false => theme.mute,
     };
-    let margin = |page: &Document| {
+    let margin = |page: &Document, wide: f32| {
         let line = page.blocks.iter().find_map(|block| match block {
             Block::Paragraph(inlines) | Block::Heading(_, inlines) => Some(inlines),
             _ => None,
         })?;
         ctx.set_in(themes::FOOTER, themes::FOOTER * LINE);
-        Some(render::flow(&ctx, line))
+        Some(ctx.across(Some(wide), || render::flow(&ctx, line)))
     };
     let number = slide
         .look
         .paginate
         .shows()
         .then(|| format!("{} / {}", slide.page, slide.pages));
+    let beside = number.as_ref().map_or(0., |number| {
+        ctx.wide(number, &config.font, themes::FOOTER / config.font_size)
+    });
     let foot = div()
         .absolute()
         .left(at(left + pad))
@@ -563,9 +580,9 @@ pub fn slide<H: Host>(
         .text_size(at(themes::FOOTER))
         .line_height(at(themes::FOOTER * 1.4))
         .text_color(quiet)
-        .child(div().min_w_0().children(margin(&doc.footer)))
+        .child(div().min_w_0().children(margin(&doc.footer, wide - beside)))
         .child(div().flex_none().children(number));
-    let header = margin(&doc.header).map(|line| {
+    let header = margin(&doc.header, wide).map(|line| {
         div()
             .absolute()
             .left(at(left + pad))

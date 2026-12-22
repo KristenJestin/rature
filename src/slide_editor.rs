@@ -2542,7 +2542,7 @@ struct Editing<'a, 'b> {
 }
 
 impl Dress for Editing<'_, '_> {
-    fn field(&self, part: Part, drawn: Option<AnyElement>) -> Option<AnyElement> {
+    fn field(&self, part: Part, wide: f32, drawn: Option<AnyElement>) -> Option<AnyElement> {
         let (view, cx, p) = (self.view, self.cx, self.p);
         let layout = view.file.deck.slides[view.at].layout();
         let typing = view
@@ -2550,10 +2550,13 @@ impl Dress for Editing<'_, '_> {
             .as_ref()
             .filter(|typing| typing.part == part && typing.slide == view.at);
         let content = match (typing, drawn) {
-            (Some(typing), _) => slide_draw::styled(part, layout, &view.file, self.scale, cx)
-                .key_context("SlideField")
-                .child(typing.field.clone())
-                .into_any_element(),
+            (Some(typing), _) => {
+                typing.field.read(cx).across(Some(wide));
+                slide_draw::styled(part, layout, &view.file, self.scale, cx)
+                    .key_context("SlideField")
+                    .child(typing.field.clone())
+                    .into_any_element()
+            }
             (None, Some(drawn)) => drawn,
             (None, None) => slide_draw::styled(part, layout, &view.file, self.scale, cx)
                 .text_color(p.mute.opacity(0.7))
