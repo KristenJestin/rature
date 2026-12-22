@@ -8383,10 +8383,7 @@ impl Render for CanvasView {
             f32::from(bounds.size.height),
             MARGIN,
         );
-        let detail = match Detail::at(camera.zoom) {
-            Detail::Full if self.gesturing => Detail::Light,
-            detail => detail,
-        };
+        let detail = Detail::at(camera.zoom);
         #[cfg(test)]
         {
             self.detail = Some(detail);
