@@ -1570,6 +1570,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_image_not_drawn_is_labelled_by_its_address_alone_without_a_text(cx: &mut TestAppContext) {
+        let root = notes("image-label");
+        let plan = root.join("docs/plan.md");
+        std::fs::create_dir_all(root.join("docs/art/beds.png")).unwrap();
+        let text = "![](art/shelf.png)\n\n![A shelf](art/shelf.png)\n\n![](art/beds.png)\n\n\
+                    Beside ![](art/pot.png) it.\n\n![](https://example.com/sky.png)\n";
+        std::fs::write(&plan, text).unwrap();
+        let (_workspace, cx) = window(&plan, cx);
+        draw(cx);
+        for label in [
+            "image-label art/shelf.png",
+            "image-label [A shelf] art/shelf.png",
+            "image-label art/beds.png",
+            "image-label art/pot.png",
+            "image-label https://example.com/sky.png",
+        ] {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        assert!(cx.debug_bounds("image-label [] art/shelf.png").is_none());
+        // Told by the same rule.
+        let told = [
+            "art/shelf.png",
+            "A shelf",
+            "art/beds.png",
+            "art/pot.png",
+            "https://example.com/sky.png",
+        ];
+        assert_eq!(named(Role::Image, cx), told);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn a_long_note_tells_only_what_is_near_the_screen(cx: &mut TestAppContext) {
         let root = notes("told-long");
         let plan = root.join("docs/plan.md");
@@ -2473,6 +2505,33 @@ mod tests {
         draw(cx);
         assert!(!dotted(&workspace, &file, cx), "marked read");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_already_gone_asked_to_be_deleted_is_said_by_its_name(cx: &mut TestAppContext) {
+        let root = notes("delete-gone");
+        let plan = root.join("docs/plan.md");
+        let (workspace, cx) = window(&root, cx);
+        cx.update(|_, cx| {
+            let tree = workspace.read(cx).tree.clone().unwrap();
+            let open = TreeEvent::Open(plan.clone());
+            tree.update(cx, |_, cx| cx.emit(open));
+        });
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-h");
+        assert_eq!(holds(&workspace, cx), TREE);
+        // By another program, the tree not told yet: its row is still the one selected.
+        std::fs::remove_file(&plan).unwrap();
+        cx.simulate_keystrokes("delete");
+        let told = workspace.read_with(cx, |workspace, cx| workspace.told(cx));
+        assert!(
+            told.iter().any(|told| told == "plan.md is not there"),
+            "{told:?}"
+        );
+        let folder = root.to_str().unwrap();
+        assert!(!told.iter().any(|told| told.contains(folder)), "{told:?}");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.delete_asked.is_none()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

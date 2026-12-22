@@ -1448,9 +1448,8 @@ fn image<H: Host>(
             Err(why) => (broken_image(ctx, address(), why).into_any_element(), false),
         },
         None => (
-            div()
+            image_label(address())
                 .text_color(ctx.theme.mute)
-                .child(address())
                 .into_any_element(),
             false,
         ),
@@ -1501,13 +1500,20 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
     }
 }
 
+/// What stands for an image not drawn, found by its text in the tests.
+fn image_label(label: String) -> Div {
+    div()
+        .debug_selector(|| format!("image-label {label}"))
+        .child(label)
+}
+
 /// An image whose file is not drawn: its `label` in red, as a broken link is, and `why` below.
 fn broken_image<H: Host>(ctx: &Ctx<H>, label: String, why: &str) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_color(ctx.theme.fail).child(label))
+        .child(image_label(label).text_color(ctx.theme.fail))
         .child(
             div()
                 .text_color(ctx.theme.mute)
