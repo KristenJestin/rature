@@ -31,6 +31,7 @@ use crate::diagram;
 use crate::diff::{Change, Word};
 use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture};
 use crate::embed::{Embed, Embedded};
+use crate::fonts;
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
@@ -1330,35 +1331,10 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let t = ctx.theme;
     let (text, pieces, rooms) = laid_out(inlines);
     let mut each = vec![HighlightStyle::default(); text.len()];
-    let mut code = Vec::new();
     for (range, marks) in &pieces {
-        let style = HighlightStyle {
-            font_weight: marks.strong.then_some(FontWeight::BOLD),
-            font_style: marks.emphasis.then_some(FontStyle::Italic),
-            strikethrough: marks.strike.then_some(StrikethroughStyle {
-                thickness: px(1.),
-                color: None,
-            }),
-            color: marks
-                .link
-                .as_ref()
-                .map(|_| if marks.broken { t.fail } else { ctx.link }),
-            underline: marks.link.as_ref().map(|_| UnderlineStyle {
-                thickness: px(1.),
-                color: None,
-                wavy: false,
-            }),
-            background_color: marks.code.then_some(t.card2),
-            ..Default::default()
-        };
-        each[range.clone()].fill(style);
-        if marks.code {
-            code.push((
-                range.clone(),
-                SharedString::from(ctx.config.code_font.clone()),
-            ));
-        }
+        each[range.clone()].fill(highlight_of(marks, t, ctx.link));
     }
+    let families = families(&pieces, ctx.config, ctx.cx.text_system());
     let links = link_ranges(&pieces, &rooms);
     if let Some(query) = ctx.query.filter(|q| !q.is_empty()) {
         let lower = text.to_lowercase();
@@ -1382,7 +1358,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     }
     let styled = StyledText::new(text)
         .with_highlights(highlights)
-        .with_font_family_overrides(code);
+        .with_font_family_overrides(families);
     if links.is_empty() {
         return styled.into_any_element();
     }
@@ -1435,6 +1411,66 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             host.update(cx, |this, _| this.link_clicked(link)).ok();
         })
         .into_any_element()
+}
+
+/// How a piece of text is drawn for its `marks`, its family aside ([`family_of`]).
+fn highlight_of(marks: &Marks, t: &Palette, link: Hsla) -> HighlightStyle {
+    HighlightStyle {
+        font_weight: marks.strong.then_some(FontWeight::BOLD),
+        font_style: marks.emphasis.then_some(FontStyle::Italic),
+        strikethrough: marks.strike.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        color: marks
+            .link
+            .as_ref()
+            .map(|_| if marks.broken { t.fail } else { link }),
+        underline: marks.link.as_ref().map(|_| UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        }),
+        background_color: marks.code.then_some(t.card2),
+        ..Default::default()
+    }
+}
+
+/// The font of a piece of text, when it is not simply the page's: the code's, and what an italic
+/// is drawn in, a slanted face at hand whatever the font chosen ([`fonts::italic_family`]).
+fn family_of(marks: &Marks, config: &Config, text: &TextSystem) -> Option<SharedString> {
+    let own = match (marks.code, marks.emphasis) {
+        (false, false) => return None,
+        (true, _) => &config.code_font,
+        (false, true) => &config.font,
+    };
+    let own = SharedString::from(own.clone());
+    Some(match marks.emphasis {
+        true => fonts::italic_family(&own, marks.code, text),
+        false => own,
+    })
+}
+
+/// The ranges of a laid out text drawn in a font of their own. Those of one font that touch are
+/// one: a run of text takes a font only from a range that holds it whole.
+fn families(
+    pieces: &[(Range<usize>, &Marks)],
+    config: &Config,
+    text: &TextSystem,
+) -> Vec<(Range<usize>, SharedString)> {
+    let mut families: Vec<(Range<usize>, SharedString)> = Vec::new();
+    for (range, marks) in pieces {
+        let Some(family) = family_of(marks, config, text) else {
+            continue;
+        };
+        match families.last_mut() {
+            Some((last, name)) if last.end == range.start && *name == family => {
+                last.end = range.end;
+            }
+            _ => families.push((range.clone(), family)),
+        }
+    }
+    families
 }
 
 /// The pieces of a laid out text, by the range each takes in it, with their marks.
@@ -1595,6 +1631,7 @@ fn word<H: Host>(
     let hit = ctx
         .query
         .is_some_and(|q| !q.is_empty() && text.to_lowercase().contains(q));
+    let family = family_of(marks, ctx.config, ctx.cx.text_system());
     let element = div()
         .flex_none()
         .whitespace_nowrap()
@@ -1602,12 +1639,9 @@ fn word<H: Host>(
         .when(marks.emphasis, |d| d.italic())
         .when(marks.strike, |d| d.line_through())
         .when(marks.sup, |d| d.text_size(ctx.size(0.7)))
+        .when_some(family, |d, family| d.font_family(family))
         .when(marks.code, |d| {
-            d.font_family(ctx.config.code_font.clone())
-                .text_size(ctx.size(0.875))
-                .bg(t.card)
-                .rounded_sm()
-                .px_1()
+            d.text_size(ctx.size(0.875)).bg(t.card).rounded_sm().px_1()
         })
         .when(marks.link.is_some(), |d| {
             d.text_color(if marks.broken { t.fail } else { ctx.link })
@@ -2873,17 +2907,18 @@ mod tests {
 /// GPUI's test platform with the main thread's.
 #[cfg(test)]
 mod depth_tests {
-    use super::{Ctx, Drawn, Host, block};
+    use super::{Ctx, Drawn, Host, block, families, highlight_of, laid_out};
     use crate::canvas_view::{CanvasFile, CardKind};
     use crate::config::Config;
     use crate::document::{Block, Document, Inline, parse, parse_page};
+    use crate::embed::Embedded;
     use crate::formats::{self, Content};
     use crate::nesting::{MOST, MOST_EMBEDDED, samples};
     use gpui_design_system::Palette;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
     use gpui_kit::{
-        AnyElement, Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext,
-        Window, div,
+        AnyElement, Context, FontStyle, FontWeight, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, div, hsla,
     };
     use std::cell::Cell;
     use std::path::PathBuf;
@@ -2970,6 +3005,94 @@ mod depth_tests {
                 Some((side(picture.width), side(picture.height)))
             );
         }
+        cx.quit();
+    }
+
+    /// The issue's note: each emphasis asks for an italic, in a font that has one.
+    const EMPHASIS: &str = "Plain, *slanted*, **bold**, ***both***, *`code`*.";
+
+    /// `block` is [`EMPHASIS`], drawn slanted where it is emphasised and nowhere else.
+    fn is_slanted(block: &Block) {
+        let Block::Paragraph(inlines) = block else {
+            panic!("not a paragraph")
+        };
+        // GPUI's test text system slants no font: the one that comes with Rature is borrowed.
+        let cx = TestAppContext::single();
+        let (text, pieces, _) = laid_out(inlines);
+        let families = families(&pieces, &Config::default(), cx.text_system());
+        let fonts: Vec<(&str, &str)> = families
+            .iter()
+            .map(|(range, family)| (&text[range.clone()], family.as_str()))
+            .collect();
+        assert_eq!(
+            fonts,
+            [
+                ("slanted", "Geist"),
+                ("both", "Geist"),
+                ("code", "Geist Mono")
+            ]
+        );
+        let (theme, link) = (Palette::base(), hsla(0., 0., 0., 1.));
+        for (range, marks) in &pieces {
+            let piece = &text[range.clone()];
+            let style = highlight_of(marks, &theme, link);
+            let slanted = ["slanted", "both", "code"].contains(&piece);
+            let bold = ["bold", "both"].contains(&piece);
+            assert_eq!(style.font_style, slanted.then_some(FontStyle::Italic));
+            assert_eq!(style.font_weight, bold.then_some(FontWeight::BOLD));
+        }
+        cx.quit();
+    }
+
+    #[test]
+    fn an_emphasis_is_slanted_in_a_note_a_card_and_an_embed() {
+        is_slanted(&parse(EMPHASIS, INK, None).blocks[0]);
+
+        let card = serde_json::json!({
+            "id": "a", "type": "text", "text": EMPHASIS,
+            "x": 0, "y": 0, "width": 200, "height": 100,
+        });
+        let canvas = serde_json::json!({ "nodes": [card], "edges": [] }).to_string();
+        let file = CanvasFile::read_beside(&canvas, INK, None, None).unwrap();
+        let CardKind::Text(doc) = &file.cards[0].kind else {
+            panic!("not a text card")
+        };
+        is_slanted(&doc.blocks[0]);
+
+        let folder = folder("emphasis");
+        let note = folder.join("note.md");
+        std::fs::write(&note, EMPHASIS).unwrap();
+        // The note a file card shows.
+        let loaded = formats::load_card(&note, INK, None).unwrap();
+        let Content::Markdown(doc) = loaded.content else {
+            panic!("not a note")
+        };
+        is_slanted(&doc.blocks[0]);
+        // The note a page embeds.
+        let page = parse_page("![[note]]\n", INK, &folder.join("page.md"), None);
+        let Block::Embed(embed) = &page.blocks[0] else {
+            panic!("not an embed")
+        };
+        let Embedded::Note { doc, .. } = &embed.shown else {
+            panic!("not a note")
+        };
+        is_slanted(&doc.blocks[0]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Two emphases that touch are one range: their text, one run, would take no font from two.
+    #[test]
+    fn emphases_that_touch_share_their_font() {
+        let doc = parse("*one\ntwo ~~three~~*", INK, None);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let cx = TestAppContext::single();
+        let (text, pieces, _) = laid_out(inlines);
+        assert!(pieces.len() > 1);
+        let families = families(&pieces, &Config::default(), cx.text_system());
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].0, 0..text.len());
         cx.quit();
     }
 
