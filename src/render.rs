@@ -15,6 +15,8 @@ const CHAR: f32 = 0.6;
 const CELL_PAD: f32 = 12.;
 /// The narrowest a Markdown table's cell gets, at zoom 1.
 pub const TABLE_CELL: f32 = 90.;
+/// How strong the ground of a highlighted text is: fainter than a search's hit.
+const HIGHLIGHT: f32 = 0.2;
 /// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom.
 const REM: f32 = 16.;
 /// The page's line, against the text size: 1.6 rem at zoom 1 with the default 16 px text.
@@ -29,7 +31,7 @@ use crate::config::Config;
 use crate::delimited::{self, Sheet};
 use crate::diagram;
 use crate::diff::{Change, Word};
-use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture};
+use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture, Script};
 use crate::embed::{Embed, Embedded};
 use crate::fonts;
 use crate::formats::{Kind, Node, Value};
@@ -66,6 +68,9 @@ pub trait Host: Sized + 'static {
         let _ = opens;
         self.link_clicked(link)
     }
+    /// Folds or unfolds the section `key` (`Drawn::toggle`), its summary clicked: a link of the
+    /// summary under the click is not followed.
+    fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>);
     /// Puts `text` in the clipboard, and says so with `what`.
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>);
     /// Whether an animated image plays here by itself, or shows its first frame unless
@@ -173,6 +178,9 @@ pub struct Drawn {
     pub diagrams: Cache<String, Picture>,
     /// Code's colours, by its language and its text.
     pub highlights: Cache<(String, String), Option<Lines>>,
+    /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
+    /// when written `open`.
+    pub toggled: HashSet<String>,
 }
 
 /// What a view shows that is drawn off the main thread.
@@ -195,6 +203,28 @@ impl Wanted {
 }
 
 impl Drawn {
+    /// Whether the section `key` is unfolded, `open` when it is written so.
+    pub fn is_unfolded(&self, key: &str, open: bool) -> bool {
+        open != self.toggled.contains(key)
+    }
+
+    pub fn toggle(&mut self, key: &str) {
+        if !self.toggled.remove(key) {
+            self.toggled.insert(key.to_string());
+        }
+    }
+
+    /// Unfolds every section of `blocks`, or folds them.
+    pub fn unfold(&mut self, blocks: &[Block], unfolded: bool) {
+        let mut sections = Vec::new();
+        document::sections(blocks, &mut sections);
+        for (key, open) in sections {
+            if self.is_unfolded(key, open) != unfolded {
+                self.toggle(key);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.diagrams.clear();
         self.highlights.clear();
@@ -438,6 +468,17 @@ pub fn tell<H: Host>(
     let Some(said) = Said::of(block) else {
         return element;
     };
+    if let Block::Details {
+        key, open, summary, ..
+    } = block
+    {
+        let said = said.unfolded(ctx.drawn.is_unfolded(key, *open));
+        let fold = folding(ctx, key);
+        return speaking(ctx, said.noted(change, !ctx.tells()), summary, element)
+            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| fold(cx))
+            .test_support()
+            .into_any_element();
+    }
     let inlines = match block {
         Block::Heading(_, inlines) | Block::Paragraph(inlines) => inlines.as_slice(),
         _ => &[],
@@ -447,14 +488,30 @@ pub fn tell<H: Host>(
 
 /// `element` in a node that tells `said`, and in it one for each link of `inlines`.
 fn say<H: Host>(ctx: &Ctx<H>, said: Said, inlines: &[Inline], element: AnyElement) -> AnyElement {
-    let id = ctx.told_id();
-    let links = link_nodes(ctx, inlines);
-    node(id, said)
-        .relative()
-        .child(element)
-        .children(links)
+    speaking(ctx, said, inlines, element)
         .test_support()
         .into_any_element()
+}
+
+/// The node of `say`, to be given what can be done on it.
+fn speaking<H: Host>(
+    ctx: &Ctx<H>,
+    said: Said,
+    inlines: &[Inline],
+    element: AnyElement,
+) -> Stateful<Div> {
+    let id = ctx.told_id();
+    let links = link_nodes(ctx, inlines);
+    node(id, said).relative().child(element).children(links)
+}
+
+/// Folds or unfolds the section `key`: what a click on its summary does.
+fn folding<H: Host>(ctx: &Ctx<H>, key: &str) -> impl Fn(&mut App) + use<H> {
+    let (host, key) = (ctx.cx.entity().downgrade(), key.to_string());
+    move |cx| {
+        host.update(cx, |this, cx| this.summary_clicked(&key, cx))
+            .ok();
+    }
 }
 
 fn node(id: ElementId, said: Said) -> Stateful<Div> {
@@ -470,6 +527,7 @@ pub fn saying(element: Stateful<Div>, said: Said) -> Stateful<Div> {
         .when_some(said.value, |d, text| d.aria_value(text))
         .when_some(said.level, |d, level| d.aria_level(level))
         .when_some(said.checked, |d, done| d.aria_toggled(done.into()))
+        .when_some(said.expanded, |d, open| d.aria_expanded(open))
 }
 
 /// The links of a text, for assistive technology alone: drawn as part of the text, they are no
@@ -658,6 +716,54 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
         Block::Embed(embed) => embedded(ctx, embed),
+        Block::Details {
+            key,
+            open,
+            summary,
+            blocks,
+        } => {
+            let unfolded = ctx.drawn.is_unfolded(key, *open);
+            let fold = folding(ctx, key);
+            let sign = if unfolded { "▾" } else { "▸" };
+            let summary = div()
+                .id(ctx.id("summary"))
+                .flex()
+                .gap_2()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .w(ctx.px(12.))
+                        .flex_none()
+                        .text_color(t.mute)
+                        .child(sign),
+                )
+                .child(div().flex_1().min_w_0().child(flow(ctx, summary)))
+                .on_click(move |event, _, cx| {
+                    // With Ctrl, the block's own click follows the link under it.
+                    if !event.modifiers().secondary() {
+                        cx.stop_propagation();
+                        fold(cx);
+                    }
+                })
+                .test_support();
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(summary)
+                .when(unfolded, |d| {
+                    d.child(
+                        div()
+                            .pl(ctx.px(20.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            // Each told by itself: the section says only its summary.
+                            .children(blocks.iter().map(|b| self::block(ctx, b))),
+                    )
+                })
+                .into_any_element()
+        }
     }
 }
 
@@ -1473,8 +1579,8 @@ pub fn marker(
     }
 }
 
-/// Text wrapped to the column: laid out whole, or word by word when a formula sits in it; an
-/// image among it on a line of its own.
+/// Text wrapped to the column: laid out whole, or word by word when a formula, or a text below or
+/// above the line, sits in it; an image among it on a line of its own.
 pub fn flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
     if inlines
         .iter()
@@ -1484,7 +1590,7 @@ pub fn flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
     }
     if inlines
         .iter()
-        .all(|inline| matches!(inline, Inline::Text(..)))
+        .all(|inline| matches!(inline, Inline::Text(_, marks) if marks.script.is_none()))
     {
         return div().child(text_flow(ctx, inlines));
     }
@@ -1635,12 +1741,16 @@ fn highlight_of(marks: &Marks, t: &Palette, link: Hsla) -> HighlightStyle {
             .link
             .as_ref()
             .map(|_| if marks.broken { t.fail } else { link }),
-        underline: marks.link.as_ref().map(|_| UnderlineStyle {
+        underline: (marks.underline || marks.link.is_some()).then_some(UnderlineStyle {
             thickness: px(1.),
             color: None,
             wavy: false,
         }),
-        background_color: marks.code.then_some(t.card2),
+        background_color: match (marks.code, marks.highlight) {
+            (true, _) => Some(t.card2),
+            (false, true) => Some(t.wait.opacity(HIGHLIGHT)),
+            (false, false) => None,
+        },
         ..Default::default()
     }
 }
@@ -1849,8 +1959,17 @@ fn word<H: Host>(
         .when(marks.strike, |d| d.line_through())
         .when(marks.sup, |d| d.text_size(ctx.size(0.7)))
         .when_some(family, |d, family| d.font_family(family))
+        .when(marks.underline, |d| d.underline())
+        .when(marks.highlight, |d| d.bg(t.wait.opacity(HIGHLIGHT)))
         .when(marks.code, |d| {
             d.text_size(ctx.size(0.875)).bg(t.card).rounded_sm().px_1()
+        })
+        .when_some(marks.script, |d, script| {
+            let down = match script {
+                Script::Sub => 0.25,
+                Script::Sup => -0.25,
+            };
+            d.relative().top(ctx.size(down)).text_size(ctx.size(0.7))
         })
         .when(marks.link.is_some(), |d| {
             d.text_color(if marks.broken { t.fail } else { ctx.link })
@@ -2429,11 +2548,12 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        ADDRESS_SHOWN, Click, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, address_tip,
-        address_under, block_cursor, click, click_in_page, data_lines, forget_link_press,
-        formula_drop, hand_at, icon_after, icon_box, image_cursor, image_layer_cursor, laid_out,
-        line_height, lines, link_cursor, link_node, link_pressed, link_ranges, link_under,
-        next_word, node, node_at, note_press, one_line, redraws, sheet_column, shown_address,
+        ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
+        address_tip, address_under, block_cursor, click, click_in_page, data_lines,
+        forget_link_press, formula_drop, hand_at, icon_after, icon_box, image_cursor,
+        image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node, link_pressed,
+        link_ranges, link_under, next_word, node, node_at, note_press, one_line, redraws,
+        sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2470,6 +2590,44 @@ mod tests {
         };
         let item = told(&node("told".into(), Said::item(&items[0])));
         assert_eq!(item.toggled(), Some(Toggled::True));
+    }
+
+    #[test]
+    fn a_section_s_node_says_whether_it_is_unfolded() {
+        let doc = parse(
+            "<details>\n<summary>Notes</summary>\n\nText.\n\n</details>",
+            "#c0caf5",
+            None,
+        );
+        let said = |open| Said::of(&doc.blocks[0]).unwrap().unfolded(open);
+        let folded = told(&node("told".into(), said(false)));
+        assert_eq!(folded.role(), Role::Details);
+        assert_eq!(folded.label(), Some("Notes"));
+        assert_eq!(folded.is_expanded(), Some(false));
+        assert_eq!(folded.description(), Some("Folded"));
+        let unfolded = told(&node("told".into(), said(true)));
+        assert_eq!(unfolded.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn a_section_folds_by_itself_or_with_the_others_from_what_is_written() {
+        let doc = parse(
+            "<details>\n<summary>A</summary>\n\n<details open>\n<summary>B</summary>\n\n\
+             x\n\n</details>\n\n</details>\n",
+            "#c0caf5",
+            None,
+        );
+        let mut drawn = Drawn::default();
+        let unfolded = |d: &Drawn| (d.is_unfolded("a", false), d.is_unfolded("b", true));
+        assert_eq!(unfolded(&drawn), (false, true), "as written");
+        drawn.toggle("a");
+        assert_eq!(unfolded(&drawn), (true, true));
+        drawn.toggle("a");
+        assert_eq!(unfolded(&drawn), (false, true));
+        drawn.unfold(&doc.blocks, false);
+        assert_eq!(unfolded(&drawn), (false, false));
+        drawn.unfold(&doc.blocks, true);
+        assert_eq!(unfolded(&drawn), (true, true));
     }
 
     #[test]
@@ -3216,6 +3374,7 @@ mod depth_tests {
     impl Host for Page {
         fn link_clicked(&mut self, _: String) {}
         fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+        fn summary_clicked(&mut self, _: &str, _: &mut Context<Self>) {}
         fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
     }
 
@@ -3394,6 +3553,7 @@ mod depth_tests {
             samples::marks(500),
             "- > ".repeat(40) + "deep",
             "[^a]: ".repeat(40) + "deep",
+            samples::sections(500, "deep\n"),
             alerts,
         ] {
             is_drawn(Arc::new(parse(&source, INK, None)));
@@ -3431,17 +3591,20 @@ mod depth_tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    /// The deepest a page goes: each note down to its bound, the next embedded at its bottom.
+    /// The deepest a page goes: each note down to its bound, in sections then in lists, the next
+    /// embedded at its bottom.
     #[test]
     fn notes_embedded_at_the_bottom_of_each_other_are_drawn() {
         let folder = folder("embeds");
         let holding = |levels: usize, note: &str| {
             let above = samples::list(levels - 1);
-            format!("{above}{}- ![[{note}]]\n", "  ".repeat(levels - 1))
+            let list = format!("{above}{}- ![[{note}]]\n", "  ".repeat(levels - 1));
+            samples::sections(levels, &list)
         };
         std::fs::write(folder.join("a.md"), holding(MOST_EMBEDDED, "b")).unwrap();
         std::fs::write(folder.join("b.md"), holding(MOST_EMBEDDED, "c")).unwrap();
-        std::fs::write(folder.join("c.md"), samples::list(60)).unwrap();
+        let last = samples::sections(60, &samples::list(60));
+        std::fs::write(folder.join("c.md"), last).unwrap();
         let page = holding(MOST, "a");
         let doc = parse_page(&page, INK, &folder.join("page.md"), None);
         // The last note is there, down to what it shows as it is written.
