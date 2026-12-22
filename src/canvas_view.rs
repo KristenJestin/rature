@@ -1273,13 +1273,16 @@ impl Files {
         drawn(shown.preview.as_ref()).map(|(_, image)| image)
     }
 
-    /// Why a group's background image is refused, or read and not drawn, when it is.
+    /// Why a group's background image is not drawn, when it is not: refused, not there, or read
+    /// and found to be no image that can be drawn.
     fn background_refused(&self, card: &Card) -> Option<&str> {
         let path = card.background.as_deref()?;
         if let Some(why) = self.refused.get(path) {
             return Some(why);
         }
         match self.previews.get(path)?.preview.as_ref()? {
+            Preview::Missing => Some("It is not there."),
+            Preview::Folder => Some("It is a folder, not a file."),
             Preview::Unread(why) => Some(why),
             _ => None,
         }
@@ -2534,7 +2537,7 @@ impl CanvasView {
     /// A group's words, above the edges: its label in the board's text size, at the place its
     /// line has from the group's top in the canvas's pixels (`row`, [`canvas_text::label_rows`]),
     /// cut by "…" at the group's width, drawn only where it has a place and is legible; why its
-    /// background is refused, when it is, in red at its foot, where legible.
+    /// background is not drawn, when it is not, in red at its foot, where legible.
     fn group_words(
         &self,
         ctx: &Ctx<Self>,
@@ -9073,6 +9076,37 @@ mod tests {
         std::fs::write(&sky, png(2, 1)).unwrap();
         let mut files = super::Files::default();
         read_into(&mut files, std::slice::from_ref(&sky));
+        assert!(files.background(group).is_some());
+        assert_eq!(files.background_refused(group), None);
+        std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_groups_background_that_is_not_there_says_so() {
+        let (file, sky) = sky_board("gone");
+        let group = &file.cards[0];
+        let read = || {
+            let mut files = super::Files::default();
+            read_into(&mut files, std::slice::from_ref(&sky));
+            files
+        };
+        // Not read yet, it says nothing.
+        assert_eq!(super::Files::default().background_refused(group), None);
+        std::fs::remove_file(&sky).unwrap();
+        let files = read();
+        assert!(files.background(group).is_none());
+        assert_eq!(files.background_refused(group), Some("It is not there."));
+        std::fs::create_dir(&sky).unwrap();
+        let files = read();
+        assert!(files.background(group).is_none());
+        assert_eq!(
+            files.background_refused(group),
+            Some("It is a folder, not a file.")
+        );
+        // There again, it is drawn and says nothing.
+        std::fs::remove_dir(&sky).unwrap();
+        std::fs::write(&sky, png(2, 1)).unwrap();
+        let files = read();
         assert!(files.background(group).is_some());
         assert_eq!(files.background_refused(group), None);
         std::fs::remove_dir_all(sky.parent().unwrap()).unwrap();

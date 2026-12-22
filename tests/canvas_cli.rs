@@ -2867,6 +2867,45 @@ fn read_names_the_cards_whose_file_is_outside_the_vault() {
     assert!(output.get("problems").is_none(), "{output}");
 }
 
+/// Groups whose background is an image, not there, a folder, an empty file, not named as an
+/// image, and none.
+const BACKED: &str = r#"{"nodes":[{"id":"here","type":"group","background":"sky.png","x":0,"y":0,"width":100,"height":100},{"id":"gone","type":"group","background":"img/gone.png","x":200,"y":0,"width":100,"height":100},{"id":"dir","type":"group","background":"photos.png","x":400,"y":0,"width":100,"height":100},{"id":"empty","type":"group","background":"empty.png","x":600,"y":0,"width":100,"height":100},{"id":"note","type":"group","background":"notes.md","x":800,"y":0,"width":100,"height":100},{"id":"plain","type":"group","x":1000,"y":0,"width":100,"height":100}],"edges":[]}"#;
+
+#[test]
+fn read_names_the_groups_whose_background_is_missing_or_cannot_be_drawn() {
+    for vault in [true, false] {
+        let place = Place::new("background-read");
+        if vault {
+            place.write("work/.obsidian/app.json", "{}");
+        }
+        place.write("work/a.canvas", BACKED);
+        place.write("work/empty.png", "");
+        place.write("work/notes.md", "# Notes\n");
+        place.png("work/sky.png");
+        fs::create_dir(place.work().join("photos.png")).unwrap();
+        let output = place.read("a.canvas", &[]);
+        let said = problems(&output);
+        assert_eq!(said.len(), 3, "{said:?}");
+        for (said, (id, file, why)) in said.iter().zip([
+            ("gone", "img/gone.png", "it is not there."),
+            ("dir", "photos.png", "it is a folder, not a file."),
+            ("empty", "empty.png", "it cannot be drawn: it is empty."),
+        ]) {
+            assert!(said.contains(&format!("group {id} ")), "{said}");
+            assert!(said.contains(&format!("{file:?}")), "{said}");
+            assert!(said.ends_with(why), "{said}");
+        }
+        // Of the groups asked for only.
+        let output = place.read("a.canvas", &["--ids", "here,note,plain"]);
+        assert!(output.get("problems").is_none(), "{output}");
+        // That alone does not keep the canvas from being changed.
+        place.edit(
+            "a.canvas",
+            json!([{"op": "update_node", "id": "gone", "x": 210}]),
+        );
+    }
+}
+
 #[test]
 fn edit_names_the_cards_it_changes_whose_file_is_outside_the_vault_and_never_reads_it() {
     let place = linked("outside-edit", true);

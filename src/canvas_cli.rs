@@ -46,7 +46,8 @@ read FILE
   text: another one means the file changed. A canvas with flaws (a duplicate id, an edge to a
   missing node) comes with "problems", and cannot be changed until it is mended. In a vault,
   a file card or a group whose file or background image is outside it, symbolic links
-  followed, is named in "problems" too, as the window refuses to show it: that alone does not
+  followed, is named in "problems" too, as the window refuses to show it; so is, in a vault or
+  not, a group whose background image is not there or cannot be drawn. That alone does not
   keep the canvas from being changed.
   --ids ID,...  only the nodes, edges and strokes with these ids
   --summary     each card's text cut to its first line
@@ -607,7 +608,8 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
         .iter()
         .map(|p| format!("{}.", capital(&p.to_string())))
         .collect();
-    // The cards printed whose file the window refuses.
+    // The cards printed whose file the window refuses, and the groups whose background it does
+    // not draw.
     let mut root = canvas_cli_edit::cards_root(asked, asked);
     let bounds = Bounds::new(&root.folder, None);
     said.extend(
@@ -615,7 +617,10 @@ fn read(asked: &Path, ids: Option<&[String]>, summary: bool) -> Result<Value, Fa
             .nodes()
             .iter()
             .filter(|node| kept(node.id()))
-            .filter_map(|node| canvas_cli_edit::outside_file(node, &mut root, &bounds)),
+            .filter_map(|node| {
+                canvas_cli_edit::outside_file(node, &mut root, &bounds)
+                    .or_else(|| canvas_cli_edit::undrawn_background(node, &mut root))
+            }),
     );
     if !said.is_empty() {
         output.insert("problems".into(), said.into());
