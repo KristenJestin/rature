@@ -1,0 +1,677 @@
+//! A text that follows the zoom of the canvas it is drawn on, exactly. Laid out by GPUI at its
+//! zoomed size, a text would not: its lines are rounded to a whole pixel high and its box to a
+//! whole pixel wide, and every size a zoom goes through would be shaped again, and its glyphs
+//! drawn again and kept. So the text is shaped at zoom 1, whatever the zoom, and where its
+//! letters and its lines are is multiplied by the zoom, never rounded. Its glyphs alone are drawn
+//! at a size rounded finer than shows ([`glyph_size`]), so that a zoom meets few of them.
+//!
+//! Where its lines break is not asked of its box on screen either: GPUI rounds each width and each
+//! space around it to a pixel, and a line that just fits its card would break at one zoom and not
+//! at the next. What draws it says how wide its room is on the canvas ([`ZoomText::across`]). A
+//! text laid out word by word is placed by [`ZoomWords`], for the same reason: each word's width
+//! rounded up would add up along the line.
+//!
+//! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
+//! is GPUI's own text ([`StyledText`]).
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::*;
+
+use crate::render;
+
+/// The sizes a glyph is drawn at, per pixel. GPUI never lets go of a glyph it drew: a size of its
+/// own at each frame of a zoom would add up.
+const GLYPH_SIZES: f32 = 8.;
+/// How far a text broken for its room on the canvas may go past its box on screen, in pixels: what
+/// GPUI rounds around it, and the borders it does not zoom. Further, the room was not the text's.
+const SPARE: f32 = 6.;
+/// A line as wide as its room fits it, whatever the last digits of its width.
+const EVEN: f32 = 0.01;
+
+/// The size the glyphs of a text `size` large are drawn at: the nearest of [`GLYPH_SIZES`] per
+/// pixel. A letter 10 px wide is off by less than a tenth of a pixel; where it is, is not rounded.
+fn glyph_size(size: f32) -> f32 {
+    ((size * GLYPH_SIZES).round() / GLYPH_SIZES).max(1. / GLYPH_SIZES)
+}
+
+/// A text, plain.
+pub fn words(text: impl Into<SharedString>) -> ZoomText {
+    ZoomText::new(text)
+}
+
+/// A text with its styles, given as [`StyledText`] is.
+pub struct ZoomText {
+    text: SharedString,
+    runs: Option<Vec<TextRun>>,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    families: Vec<(Range<usize>, SharedString)>,
+    layout: ZoomLayout,
+    /// How wide its lines may be, in the canvas's pixels.
+    room: Option<f32>,
+    /// GPUI's own, out of any canvas.
+    plain: Option<StyledText>,
+}
+
+impl ZoomText {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            runs: None,
+            highlights: Vec::new(),
+            families: Vec::new(),
+            layout: ZoomLayout::default(),
+            room: None,
+            plain: None,
+        }
+    }
+
+    /// The ranges drawn otherwise than the text around, in order.
+    pub fn with_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        self.highlights = highlights.into_iter().collect();
+        self
+    }
+
+    /// The ranges in another font, in order, each made of whole highlights.
+    pub fn with_font_family_overrides(
+        mut self,
+        families: impl IntoIterator<Item = (Range<usize>, SharedString)>,
+    ) -> Self {
+        self.families = families.into_iter().collect();
+        self
+    }
+
+    /// How the whole text is drawn, instead of highlights.
+    pub fn with_runs(mut self, runs: Vec<TextRun>) -> Self {
+        self.runs = Some(runs);
+        self
+    }
+
+    /// Breaks its lines, on a canvas, for a room of `room` of the canvas's pixels, so that they
+    /// break alike at every zoom; `None` for the room its box has on screen.
+    pub fn across(mut self, room: Option<f32>) -> Self {
+        self.room = room;
+        self
+    }
+
+    /// Where its characters are, once it is placed.
+    pub fn layout(&self) -> &ZoomLayout {
+        &self.layout
+    }
+
+    /// Its runs, over the style `base` around it.
+    fn take_runs(&mut self, base: &TextStyle) -> Vec<TextRun> {
+        if let Some(runs) = self.runs.take() {
+            return runs;
+        }
+        let (mut runs, mut at) = (Vec::new(), 0);
+        for (range, style) in self.highlights.drain(..) {
+            if at < range.start {
+                runs.push(base.to_run(range.start - at));
+            }
+            runs.push(base.clone().highlight(style).to_run(range.len()));
+            at = range.end;
+        }
+        if at < self.text.len() {
+            runs.push(base.to_run(self.text.len() - at));
+        }
+        let mut start = 0;
+        for run in &mut runs {
+            let end = start + run.len;
+            let family = self.families.iter();
+            let mut family = family.filter(|(range, _)| range.start <= start && end <= range.end);
+            if let Some((_, family)) = family.next() {
+                run.font.family = family.clone();
+            }
+            start = end;
+        }
+        runs
+    }
+
+    /// GPUI's own text, given the same styles.
+    fn take_plain(&mut self) -> StyledText {
+        let plain = StyledText::new(self.text.clone());
+        if let Some(runs) = self.runs.take() {
+            return plain.with_runs(runs);
+        }
+        let plain = match self.highlights.is_empty() {
+            true => plain,
+            false => plain.with_highlights(self.highlights.drain(..)),
+        };
+        match self.families.is_empty() {
+            true => plain,
+            false => plain.with_font_family_overrides(self.families.drain(..)),
+        }
+    }
+}
+
+/// A text to shape at zoom 1. Public as what [`ZoomText`] keeps between its layout and its paint.
+pub struct Shaper {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    style: TextStyle,
+    /// Its size at zoom 1.
+    size: Pixels,
+    /// [`ZoomText::across`].
+    room: Option<f32>,
+    zoom: f32,
+}
+
+impl Shaper {
+    fn shape(
+        &self,
+        text: SharedString,
+        runs: &[TextRun],
+        room: Option<f32>,
+        window: &Window,
+    ) -> Vec<WrappedLine> {
+        let clamp = self.style.line_clamp;
+        let lines = window
+            .text_system()
+            .shape_text(text, self.size, runs, room.map(px), clamp);
+        lines.map_or_else(|_| Vec::new(), |lines| lines.into_iter().collect())
+    }
+
+    /// Its lines at zoom 1, broken only where it says.
+    fn whole(&self, window: &Window) -> Vec<WrappedLine> {
+        self.shape(self.text.clone(), &self.runs, None, window)
+    }
+
+    /// Its lines at zoom 1, in a box `width` wide on screen.
+    fn lines(&self, width: Option<Pixels>, window: &Window, cx: &App) -> Vec<WrappedLine> {
+        if let Some(room) = self.room {
+            let lines = self.broken(room + EVEN, window, cx);
+            let wide = widest(&lines) * self.zoom;
+            if width.is_none_or(|width| wide <= f32::from(width) + SPARE) {
+                return lines;
+            }
+        }
+        let Some(width) = width else {
+            return self.whole(window);
+        };
+        // GPUI rounds a box to a pixel of the screen: a text that fills it still fits it.
+        let hair = 1. / (self.zoom * window.scale_factor());
+        self.broken(f32::from(width) / self.zoom + hair, window, cx)
+    }
+
+    /// Its lines at zoom 1, broken or cut to `room` when they are wider.
+    fn broken(&self, room: f32, window: &Window, cx: &App) -> Vec<WrappedLine> {
+        let whole = self.whole(window);
+        if widest(&whole) <= room {
+            return whole;
+        }
+        if self.style.white_space == WhiteSpace::Normal {
+            return self.shape(self.text.clone(), &self.runs, Some(room), window);
+        }
+        let (cut, from) = match &self.style.text_overflow {
+            Some(TextOverflow::Truncate(cut)) => (cut, TruncateFrom::End),
+            Some(TextOverflow::TruncateStart(cut)) => (cut, TruncateFrom::Start),
+            Some(TextOverflow::TruncateMiddle(cut)) => (cut, TruncateFrom::Middle),
+            None => return whole,
+        };
+        let text_system = cx.text_system();
+        let mut wrapper = text_system.line_wrapper(self.style.font(), self.size);
+        let (text, runs) =
+            wrapper.truncate_line(self.text.clone(), px(room), cut, &self.runs, from);
+        self.shape(text, &runs, None, window)
+    }
+}
+
+/// How wide the widest of `lines` is.
+fn widest(lines: &[WrappedLine]) -> f32 {
+    let widths = lines.iter().map(|line| f32::from(line.width()));
+    widths.fold(0., f32::max)
+}
+
+/// `line`, shaped at zoom 1, as it is drawn at `zoom`.
+fn zoomed(mut line: WrappedLine, zoom: f32) -> WrappedLine {
+    let shaped = &line.unwrapped_layout;
+    let glyph = |glyph: &ShapedGlyph| ShapedGlyph {
+        position: point(glyph.position.x * zoom, glyph.position.y * zoom),
+        ..glyph.clone()
+    };
+    let run = |run: &ShapedRun| ShapedRun {
+        font_id: run.font_id,
+        glyphs: run.glyphs.iter().map(glyph).collect(),
+    };
+    let unwrapped = LineLayout {
+        font_size: px(glyph_size(f32::from(shaped.font_size) * zoom)),
+        width: shaped.width * zoom,
+        ascent: shaped.ascent * zoom,
+        descent: shaped.descent * zoom,
+        runs: shaped.runs.iter().map(run).collect(),
+        len: shaped.len,
+    };
+    let layout = WrappedLineLayout {
+        unwrapped_layout: Arc::new(unwrapped),
+        wrap_boundaries: line.wrap_boundaries.clone(),
+        wrap_width: line.wrap_width.map(|width| width * zoom),
+    };
+    *line = Arc::new(layout);
+    line
+}
+
+/// How many lines on screen `lines` take, those wrapped counted.
+fn rows(lines: &[WrappedLine]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.wrap_boundaries.len() + 1)
+        .sum()
+}
+
+/// A text placed on a canvas.
+#[derive(Default)]
+struct Placed {
+    lines: Vec<WrappedLine>,
+    line_height: Pixels,
+    bounds: Bounds<Pixels>,
+}
+
+#[derive(Default)]
+enum Laid {
+    #[default]
+    Nowhere,
+    /// By GPUI.
+    Plain(TextLayout),
+    Zoomed(Placed),
+}
+
+/// Where the characters of a [`ZoomText`] are, once it is placed: what [`TextLayout`] is to
+/// [`StyledText`]. And how wide a text of one line is at zoom 1, for [`ZoomWords`].
+#[derive(Clone, Default)]
+pub struct ZoomLayout(Rc<RefCell<Laid>>, Rc<Cell<f32>>);
+
+/// Why a layout is asked nothing before its text is placed, as GPUI's.
+const PLACED: &str = "the text is not placed";
+
+impl ZoomLayout {
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => layout.bounds(),
+            Laid::Zoomed(placed) => placed.bounds,
+        }
+    }
+
+    pub fn line_height(&self) -> Pixels {
+        match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => layout.line_height(),
+            Laid::Zoomed(placed) => placed.line_height,
+        }
+    }
+
+    /// The character at `position` in the window; `Err` with the nearest when it is on none.
+    pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => layout.index_for_position(position),
+            Laid::Zoomed(placed) => placed.index_for_position(position),
+        }
+    }
+
+    /// Where the character at `index` is in the window.
+    pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => layout.position_for_index(index),
+            Laid::Zoomed(placed) => placed.position_for_index(index),
+        }
+    }
+}
+
+impl Placed {
+    /// As [`TextLayout::index_for_position`].
+    fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        if position.y < self.bounds.top() {
+            return Err(0);
+        }
+        let (mut origin, mut start) = (self.bounds.origin, 0);
+        for line in &self.lines {
+            let bottom = origin.y + line.size(self.line_height).height;
+            if position.y <= bottom {
+                let found = line.index_for_position(position - origin, self.line_height);
+                return match found {
+                    Ok(index) => Ok(start + index),
+                    Err(index) => Err(start + index),
+                };
+            }
+            origin.y = bottom;
+            start += line.len() + 1;
+        }
+        Err(start.saturating_sub(1))
+    }
+
+    /// As [`TextLayout::position_for_index`].
+    fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        let (mut origin, mut start) = (self.bounds.origin, 0);
+        for line in &self.lines {
+            let end = start + line.len();
+            if index <= end {
+                let within = index.checked_sub(start)?;
+                return Some(origin + line.position_for_index(within, self.line_height)?);
+            }
+            origin.y += line.size(self.line_height).height;
+            start = end + 1;
+        }
+        None
+    }
+}
+
+impl IntoElement for ZoomText {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ZoomText {
+    /// What shapes it on a canvas.
+    type RequestLayoutState = Option<(Rc<Shaper>, Pixels)>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let Some(zoom) = render::zoom_of(window) else {
+            let mut plain = self.take_plain();
+            *self.layout.0.borrow_mut() = Laid::Plain(plain.layout().clone());
+            let (layout, ()) = plain.request_layout(id, inspector, window, cx);
+            self.plain = Some(plain);
+            return (layout, None);
+        };
+        let (style, rem) = (window.text_style(), window.rem_size());
+        let size = style.font_size.to_pixels(rem);
+        let line_height = style.line_height.to_pixels(size.into(), rem);
+        let shaper = Rc::new(Shaper {
+            text: self.text.clone(),
+            runs: self.take_runs(&style),
+            style,
+            // Zoomed then not, a size comes back a hair off: it would be shaped again.
+            size: px((f32::from(size) / zoom * 1024.).round() / 1024.),
+            room: self.room,
+            zoom,
+        });
+        if shaper.style.white_space == WhiteSpace::Nowrap {
+            self.layout.1.set(widest(&shaper.whole(window)));
+        }
+        let measured = shaper.clone();
+        let layout = window.request_measured_layout(
+            Style::default(),
+            move |known, available, window, cx| {
+                let width = known.width.or(match available.width {
+                    AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                });
+                let lines = measured.lines(width, window, cx);
+                let widest = px(widest(&lines) * zoom);
+                Size {
+                    width: width.map_or(widest, |width| widest.min(width)),
+                    // GPUI rounds it up: to the nearest pixel, a column of texts does not drift.
+                    height: window.pixel_snap(line_height * rows(&lines) as f32),
+                }
+            },
+        );
+        (layout, Some((shaper, line_height)))
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        shaped: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(plain) = &mut self.plain {
+            plain.prepaint(id, inspector, bounds, &mut (), window, cx);
+            return;
+        }
+        let Some((shaper, line_height)) = shaped else {
+            return;
+        };
+        let lines = shaper.lines(Some(bounds.size.width), window, cx);
+        let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
+        *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
+            lines: lines.collect(),
+            line_height: *line_height,
+            bounds,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(plain) = &mut self.plain {
+            plain.paint(id, inspector, bounds, &mut (), &mut (), window, cx);
+            return;
+        }
+        let layout = self.layout.0.borrow();
+        let Laid::Zoomed(placed) = &*layout else {
+            return;
+        };
+        let (mut origin, high) = (placed.bounds.origin, placed.line_height);
+        let align = window.text_style().text_align;
+        for line in &placed.lines {
+            // A glyph GPUI cannot draw is left out, as it leaves it out itself.
+            line.paint_background(origin, high, align, Some(placed.bounds), window, cx)
+                .ok();
+            line.paint(origin, high, align, Some(placed.bounds), window, cx)
+                .ok();
+            origin.y += line.size(high).height;
+        }
+    }
+}
+
+/// A word of a text laid out word by word, or a formula, with what is drawn against it.
+pub struct Piece {
+    pub element: AnyElement,
+    /// Its text, on one line.
+    pub words: Option<ZoomLayout>,
+    /// How wide what is not its text is, in the canvas's pixels.
+    pub more: f32,
+    /// Nothing but the end of a line.
+    ends: bool,
+}
+
+impl Piece {
+    pub fn new(element: AnyElement, words: Option<ZoomLayout>, more: f32) -> Self {
+        Self {
+            element,
+            words,
+            more,
+            ends: false,
+        }
+    }
+
+    /// The end of a line: an element as wide as a row that wraps.
+    pub fn end() -> Self {
+        Self {
+            ends: true,
+            ..Self::new(div().w_full().into_any_element(), None, 0.)
+        }
+    }
+
+    /// How wide it is on the canvas, once laid out.
+    fn width(&self) -> f32 {
+        self.more + self.words.as_ref().map_or(0., |words| words.1.get())
+    }
+}
+
+/// A text laid out word by word on a canvas, in lines `room` of the canvas's pixels wide at most:
+/// a row that wraps, its pieces on their line's foot, but for where they are, which is not rounded.
+pub struct ZoomWords {
+    pieces: Vec<Piece>,
+    room: f32,
+}
+
+impl ZoomWords {
+    pub fn new(pieces: Vec<Piece>, room: f32) -> Self {
+        // Each inside another element: laid out as a root, one moved from its place (a word below
+        // the line) would not be.
+        let held = |piece: Piece| Piece {
+            element: div().child(piece.element).into_any_element(),
+            ..piece
+        };
+        Self {
+            pieces: pieces.into_iter().map(held).collect(),
+            room,
+        }
+    }
+}
+
+impl IntoElement for ZoomWords {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ZoomWords {
+    /// Where each piece is, from the text's corner.
+    type RequestLayoutState = Vec<Point<Pixels>>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let zoom = render::zoom_of(window).unwrap_or(1.);
+        let (style, rem) = (window.text_style(), window.rem_size());
+        let size = style.font_size.to_pixels(rem);
+        let line = f32::from(style.line_height.to_pixels(size.into(), rem));
+        let any = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        // Each piece's left on the canvas and its height on screen, by line.
+        let mut lines: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
+        let (mut x, mut wide) = (0_f32, 0_f32);
+        for piece in &mut self.pieces {
+            let high = match piece.ends {
+                true => 0.,
+                false => f32::from(piece.element.layout_as_root(any, window, cx).height),
+            };
+            let width = piece.width();
+            if x > 0. && x + width > self.room + EVEN {
+                lines.push(Vec::new());
+                x = 0.;
+            }
+            if let Some(last) = lines.last_mut() {
+                last.push((x, high));
+            }
+            x += width;
+            wide = wide.max(x);
+            if piece.ends {
+                lines.push(Vec::new());
+                x = 0.;
+            }
+        }
+        let (mut places, mut top) = (Vec::with_capacity(self.pieces.len()), 0.);
+        for pieces in &lines {
+            let mut tall = pieces.iter().fold(0_f32, |tall, (_, high)| tall.max(*high));
+            // A word is a whole number of pixels high: its line is not, or they would drift.
+            if (tall - line).abs() <= 1. {
+                tall = line;
+            }
+            for (x, high) in pieces {
+                places.push(point(px(x * zoom), px(top + tall - high)));
+            }
+            top += tall;
+        }
+        let mut style = Style::default();
+        style.size.width = px(wide * zoom).into();
+        style.size.height = px(top).into();
+        (window.request_layout(style, None, cx), places)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        places: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (piece, at) in self.pieces.iter_mut().zip(places) {
+            if !piece.ends {
+                piece.element.prepaint_at(bounds.origin + *at, window, cx);
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for piece in self.pieces.iter_mut().filter(|piece| !piece.ends) {
+            piece.element.paint(window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glyph_size;
+
+    #[test]
+    fn glyphs_are_drawn_within_a_sixteenth_of_a_pixel_of_their_size() {
+        let mut met = Vec::new();
+        for i in 0..=1000 {
+            let size = 6. + i as f32 * 0.01;
+            let drawn = glyph_size(size);
+            assert!((drawn - size).abs() <= 1. / 16. + 1e-4, "{size}: {drawn}");
+            met.push(drawn);
+        }
+        // From 6 to 16 px, few sizes; and a whole one is itself.
+        met.dedup();
+        assert_eq!(met.len(), 81);
+        assert_eq!(glyph_size(16.), 16.);
+    }
+}

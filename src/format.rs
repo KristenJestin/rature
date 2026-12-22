@@ -2,15 +2,18 @@
 
 use std::path::Path;
 
+use crate::document;
+
 /// `text` formatted as its file's kind says: Markdown by dprint, JSON pretty-printed. Unchanged
-/// for any other kind, or when the text does not parse.
+/// for any other kind, when the text does not parse, or when it nests deeper than a page draws:
+/// dprint, as the reader, calls itself a level down.
 pub fn format(path: &Path, text: &str) -> String {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let formatted = match ext.as_str() {
-        "md" | "markdown" | "mdown" => markdown(text),
+        "md" | "markdown" | "mdown" if !document::too_deep(text) => markdown(text),
         "json" => serde_json::from_str::<serde_json::Value>(text)
             .ok()
             .and_then(|value| serde_json::to_string_pretty(&value).ok())
@@ -35,6 +38,23 @@ fn markdown(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nesting::samples;
+
+    #[test]
+    fn a_note_nested_deep_is_left_as_it_is() {
+        for text in [
+            samples::list(300),
+            samples::quote(5000),
+            samples::hidden_quote(2000),
+            samples::marks(500),
+        ] {
+            assert_eq!(format(Path::new("a.md"), &text), text);
+        }
+        // Down to the bound, a list is formatted.
+        let list = samples::list(crate::nesting::MOST);
+        let formatted = format(Path::new("a.md"), &list.replace("- ", "* "));
+        assert_eq!(formatted, list);
+    }
 
     #[test]
     fn markdown_and_json_are_formatted_and_the_rest_left_alone() {

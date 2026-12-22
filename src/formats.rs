@@ -2,13 +2,13 @@
 //! image, a canvas, or code; or, beside the one it is drawn in, its raw view: its text exactly as
 //! it is written.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
 use crate::delimited::{self, Sheet};
-use crate::document::{self, Document};
-use crate::{fsio, icons};
+use crate::document::{self, Document, ImageFile};
+use crate::{fsio, icons, nesting};
 use gpui_design_system::Icon;
 
 /// Larger than this, a file is not read: Rature is for reading, not for logs.
@@ -20,11 +20,14 @@ pub enum Content {
     Code {
         lang: String,
         text: String,
+        /// Why its text is shown, when a bound keeps it from being drawn as its kind is.
+        why: Option<String>,
     },
     Data(Vec<Node>),
     /// A CSV or TSV file.
     Table(Sheet),
-    Image(PathBuf),
+    /// An image, checked as a page's are.
+    Image(ImageFile),
     /// A JSON Canvas, shown as a board.
     Canvas(Arc<CanvasFile>),
     /// A file's text as it is written, read only, coloured as `lang`: its raw view. Shared, so
@@ -59,6 +62,11 @@ pub enum Kind {
 }
 
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"];
+
+/// Whether the file at `path` is shown as an image, by its name: a page shows it as one.
+pub fn is_image(path: &Path) -> bool {
+    IMAGES.contains(&extension(path).as_str())
+}
 
 /// How a file is shown: drawn as its kind says, or raw, its text as it is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,23 +118,15 @@ pub fn has_raw_view(path: &Path, content: &Content) -> bool {
         )
 }
 
-/// The images a canvas's file card shows, and an image dropped onto the board makes a card of.
-const CARD_IMAGES: [&str; 4] = ["png", "jpg", "jpeg", "svg"];
-
-/// Whether a canvas's file card showing `path` shows it as an image.
-pub fn is_card_image(path: &Path) -> bool {
-    CARD_IMAGES.contains(&extension(path).as_str())
-}
-
-pub fn is_svg(path: &Path) -> bool {
-    extension(path) == "svg"
-}
-
 pub fn is_markdown(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
         "md" | "markdown" | "mdx" | "mdown"
     )
+}
+
+pub fn is_canvas(path: &Path) -> bool {
+    extension(path) == "canvas"
 }
 
 /// The icon a file or a folder is listed with. It looks at the disk: drawing a file known to be
@@ -176,8 +176,41 @@ impl Loaded {
 
 /// Reads the file at `path`, as its kind says, or as its text in its raw view (`view`), within
 /// the same bounds. Formulas are drawn in `ink`. Only a regular file is read: a pipe or a device
-/// would hold the window waiting. It reads, parses and draws: call it off the main thread.
+/// would hold the window waiting. It reads, parses and draws: call it off the main thread. A
+/// Markdown file is read as a canvas's card shows it: [`load_page`] reads the page the reader
+/// shows.
+#[cfg(test)]
 pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, false, None)
+}
+
+/// The file at `path` read as it is drawn, a Markdown file as a canvas's card shows it, beside
+/// the folder `shown`: outside a vault, its images may not lead out of it. Within the bounds of
+/// [`load_page`], and off the main thread as it is.
+pub fn load_card(path: &Path, ink: &str, shown: Option<&Path>) -> std::io::Result<Loaded> {
+    load_in(path, ink, View::Drawn, false, shown)
+}
+
+/// Reads the file at `path`, as its kind says, or as its text in its raw view (`view`), within
+/// the same bounds; a Markdown file as the page the reader shows, beside the folder `shown`:
+/// what it embeds read too, its wikilinks' names looked for in `shown`
+/// ([`document::parse_page`]). Only a regular file is read, off the main thread.
+pub fn load_page(
+    path: &Path,
+    ink: &str,
+    view: View,
+    shown: Option<&Path>,
+) -> std::io::Result<Loaded> {
+    load_in(path, ink, view, true, shown)
+}
+
+fn load_in(
+    path: &Path,
+    ink: &str,
+    view: View,
+    page: bool,
+    shown: Option<&Path>,
+) -> std::io::Result<Loaded> {
     use std::io::Read as _;
     if let Some(what) = fsio::not_a_file(&std::fs::metadata(path)?) {
         return Ok(Loaded::shown(not_read(what)));
@@ -189,7 +222,9 @@ pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
     };
     // A binary image is never read as text, whatever the view asked for.
     if raw.is_none() && IMAGES.contains(&ext.as_str()) {
-        return Ok(Loaded::shown(Content::Image(path.to_path_buf())));
+        return Ok(Loaded::shown(Content::Image(ImageFile::check(
+            path.to_path_buf(),
+        ))));
     }
     let file = std::fs::File::open(path)?;
     // Looked at again through the file opened: the path may have changed meanwhile.
@@ -222,12 +257,15 @@ pub fn load(path: &Path, ink: &str, view: View) -> std::io::Result<Loaded> {
             false,
         ),
     };
-    let content = match raw {
-        Some(lang) => Content::Raw {
+    let content = match (raw, page) {
+        (Some(lang), _) => Content::Raw {
             lang,
             text: text.into(),
         },
-        None => read(path, &ext, text, ink),
+        (None, true) if is_markdown(path) => {
+            Content::Markdown(Arc::new(document::parse_page(&text, ink, path, shown)))
+        }
+        (None, _) => read(path, &ext, text, ink, shown),
     };
     Ok(Loaded { content, editable })
 }
@@ -236,12 +274,13 @@ fn not_read(what: &str) -> Content {
     Content::Message(format!("It is {what}: only regular files are read here."))
 }
 
-fn read(path: &Path, ext: &str, text: String, ink: &str) -> Content {
+fn read(path: &Path, ext: &str, text: String, ink: &str, shown: Option<&Path>) -> Content {
     match ext {
         "md" | "markdown" | "mdx" | "mdown" => {
-            Content::Markdown(Arc::new(document::parse(&text, ink, path.parent())))
+            let doc = document::parse_card(&text, ink, path.parent(), shown);
+            Content::Markdown(Arc::new(doc))
         }
-        "canvas" => match CanvasFile::read(&text, ink, path.parent()) {
+        "canvas" => match CanvasFile::read_beside(&text, ink, path.parent(), shown) {
             Some(file) => Content::Canvas(Arc::new(file)),
             None => code("json", text),
         },
@@ -249,11 +288,20 @@ fn read(path: &Path, ext: &str, text: String, ink: &str) -> Content {
             Ok(value) => Content::Data(vec![from_json(None, value)]),
             Err(_) => code("json", text),
         },
-        "yaml" | "yml" => match yaml_rust2::YamlLoader::load_from_str(&text) {
-            Ok(docs) if !docs.is_empty() => {
-                Content::Data(docs.into_iter().map(|d| from_yaml(None, d)).collect())
-            }
-            _ => code("yaml", text),
+        // Its reader calls itself a level down, as serde_json does, but without a bound; and it
+        // copies what an alias names.
+        "yaml" | "yml" => match nesting::yaml_refused(&text) {
+            Some(why) => Content::Code {
+                lang: "yaml".into(),
+                text,
+                why: Some(why),
+            },
+            None => match yaml_rust2::YamlLoader::load_from_str(&text) {
+                Ok(docs) if !docs.is_empty() => {
+                    Content::Data(docs.into_iter().map(|d| from_yaml(None, d)).collect())
+                }
+                _ => code("yaml", text),
+            },
         },
         "csv" | "tsv" => Content::Table(delimited::read(&text, ext == "tsv")),
         _ => {
@@ -273,6 +321,7 @@ fn code(lang: &str, text: String) -> Content {
     Content::Code {
         lang: lang.to_string(),
         text,
+        why: None,
     }
 }
 
@@ -323,10 +372,62 @@ fn from_yaml(key: Option<String>, value: yaml_rust2::Yaml) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn kind(name: &str, text: &str) -> Content {
         let path = Path::new(name);
-        read(path, &extension(path), text.to_string(), "#ffffff")
+        read(path, &extension(path), text.to_string(), "#ffffff", None)
+    }
+
+    #[test]
+    fn data_nested_deep_is_shown_as_its_text() {
+        for name in ["a.json", "a.yaml"] {
+            let lists = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+            assert!(matches!(kind(name, &lists(100)), Content::Data(_)));
+            for text in [lists(5000), "[".repeat(20_000)] {
+                let shown = kind(name, &text);
+                assert!(matches!(shown, Content::Code { text: kept, .. } if kept == text));
+            }
+        }
+    }
+
+    #[test]
+    fn yaml_whose_aliases_copy_too_much_is_shown_as_its_text_with_why() {
+        let start = std::time::Instant::now();
+        let laughs = nesting::samples::laughs(12);
+        let Content::Code { text, why, .. } = kind("a.yaml", &laughs) else {
+            panic!("not its text")
+        };
+        assert_eq!(text, laughs);
+        assert!(why.unwrap().contains("aliases copy more than 250000"));
+        assert!(start.elapsed().as_secs() < 10);
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let Content::Code { why, .. } = kind("a.yml", &deep) else {
+            panic!("not its text")
+        };
+        assert!(why.unwrap().contains("nested more than 128 deep"));
+    }
+
+    #[test]
+    fn ordinary_yaml_with_aliases_is_a_tree() {
+        let services: String = (0..500)
+            .map(|n| format!("  bed{n}:\n    <<: *defaults\n    row: {n}\n"))
+            .collect();
+        let text = format!("defaults: &defaults\n  water: 2\n  sun: [am, pm]\nbeds:\n{services}");
+        let Content::Data(nodes) = kind("a.yaml", &text) else {
+            panic!("not a tree")
+        };
+        let Value::Map(top) = &nodes[0].value else {
+            panic!("not a map")
+        };
+        let Value::Map(beds) = &top[1].value else {
+            panic!("not a map")
+        };
+        assert_eq!(beds.len(), 500);
+        let Value::Map(bed) = &beds[499].value else {
+            panic!("not a map")
+        };
+        assert!(matches!(&bed[0].value, Value::Map(copied) if copied.len() == 2));
     }
 
     #[test]
@@ -399,6 +500,42 @@ mod tests {
         let loaded = load(Path::new("/dev/zero"), "#ffffff", View::Drawn).unwrap();
         assert!(matches!(loaded.content, Content::Message(m) if m.contains("device")));
         assert!(!loaded.editable);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_svg_opened_that_names_a_file_is_refused_without_reading_it() {
+        use crate::document::Draw;
+        let folder = folder("svg-href");
+        let zero = folder.join("zero.svg");
+        std::fs::write(
+            &zero,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="/dev/zero" width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&zero, "#ffffff", View::Drawn).unwrap().content else {
+            panic!("not an image")
+        };
+        assert_eq!(file.path, zero);
+        assert!(
+            matches!(&file.draw, Draw::Refused(why) if why.contains("names an image outside itself")),
+            "{:?}",
+            file.draw
+        );
+        let plain = folder.join("plain.svg");
+        std::fs::write(
+            &plain,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
+        )
+        .unwrap();
+        let Content::Image(file) = load(&plain, "#ffffff", View::Drawn).unwrap().content else {
+            panic!("not an image")
+        };
+        assert!(
+            matches!(&file.draw, Draw::Image(image) if image.format == gpui_kit::ImageFormat::Svg),
+            "{:?}",
+            file.draw
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 

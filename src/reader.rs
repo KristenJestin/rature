@@ -1,7 +1,7 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, and the block being edited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, timing, watch};
+use crate::{drafts, files, format, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -91,8 +91,13 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(keys());
+}
+
+/// The reader's keys, in its `Reader` context and those inside it.
+pub fn keys() -> Vec<KeyBinding> {
     let at = Some("Reader");
-    cx.bind_keys([
+    vec![
         KeyBinding::new("j", LineDown, at),
         // On a canvas, the arrows move the cards selected (`canvas_view::bind_keys`).
         KeyBinding::new("down", LineDown, Some("Reader && !Canvas")),
@@ -141,7 +146,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
         KeyBinding::new("ctrl-shift-s", SaveAs, Some("Editing")),
         KeyBinding::new("escape", ClearSearch, Some("SearchBar")),
-    ]);
+    ]
 }
 
 /// A place the back and forward keys return to: a file, the top-level block at the top of the
@@ -331,6 +336,8 @@ pub struct Reader {
     switching: bool,
     /// Where to go once the file being read is shown.
     pending_jump: Option<Jump>,
+    /// Cards of the canvas being read to frame once its board is shown (`--show`).
+    pending_show: Option<Vec<String>>,
     /// A block to edit again once the file being read is shown, and where its caret goes: a
     /// paragraph become a list, the note typed over whole. `usize::MAX` is the last block.
     pending_edit: Option<(usize, Caret)>,
@@ -345,6 +352,9 @@ pub struct Reader {
     crumbs: Arrival,
     /// The diagrams and code's colours the file shows.
     drawn: Drawn,
+    /// The animations the page no longer shows: GPUI keeps each frame it drew of them until the
+    /// window, at its next frame, is told to let go.
+    retired: Vec<Arc<RenderImage>>,
     /// The link under the last click, followed if Ctrl was held.
     clicked_link: Option<String>,
     /// The last click fell on an image drawn: its block is not edited for it.
@@ -385,6 +395,17 @@ pub struct Reader {
     raw: Option<RawFile>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// The folder shown beside the reader, the tree's: where a page's wikilinks' names are looked
+    /// for.
+    shown: Option<PathBuf>,
+    /// The boards the canvases a page embeds are drawn on, read only, by their place among them,
+    /// with their file.
+    boards: HashMap<usize, (PathBuf, Entity<CanvasView>)>,
+    /// The files a page embeds, watched through their folders: one changed reads the page again.
+    embedded: HashSet<PathBuf>,
+    embeds_watch: Option<(watch::Folders, Task<()>, Task<()>)>,
+    /// The last click fell on a canvas embedded in the page: what it opens, Ctrl held or not.
+    clicked_open: Option<String>,
     /// A block just edited, its marks fading out before it is read again.
     closing: Option<(usize, Field, Task<()>)>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
@@ -392,7 +413,7 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
-    /// The config the page was last shown with: a change from the settings page, or the file
+    /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
     _subscriptions: Vec<Subscription>,
@@ -420,11 +441,17 @@ impl Reader {
                 |this, field, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.query = field.read(cx).value().to_lowercase();
+                        if let Some(board) = &this.board {
+                            board.update(cx, |board, cx| board.search(&this.query, cx));
+                        }
                         cx.notify();
                     }
                     InputEvent::PressEnter { shift, .. } => {
                         this.searching = false;
-                        this.next_hit(!shift, window, cx);
+                        // On a canvas, Enter frames the first card found.
+                        if !this.board_match(true, !shift, cx) {
+                            this.next_hit(!shift, window, cx);
+                        }
                         window.focus(&this.focus, cx);
                     }
                     _ => {}
@@ -457,6 +484,7 @@ impl Reader {
             compares: Generation::default(),
             switching: false,
             pending_jump: None,
+            pending_show: None,
             pending_edit: None,
             window: window.window_handle(),
             prints: Vec::new(),
@@ -464,6 +492,7 @@ impl Reader {
             page: Arrival::default(),
             crumbs: Arrival::default(),
             drawn: Drawn::default(),
+            retired: Vec::new(),
             clicked_link: None,
             clicked_image: false,
             folded: HashSet::new(),
@@ -488,6 +517,11 @@ impl Reader {
             view: View::Drawn,
             raw: None,
             board: None,
+            shown: None,
+            boards: HashMap::new(),
+            embedded: HashSet::new(),
+            embeds_watch: None,
+            clicked_open: None,
             closing: None,
             settled: HashSet::new(),
             zoom: 1.,
@@ -536,6 +570,18 @@ impl Reader {
         self.open_menu = Some(menu);
     }
 
+    /// The folder shown beside the reader is now `shown`: a page's wikilinks' names are looked for
+    /// there, the page read again to find them.
+    pub fn set_folder(&mut self, shown: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if matches!(self.content, Content::Markdown(_)) {
+            self.reload(cx);
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -577,6 +623,7 @@ impl Reader {
         self.loads.next();
         self.compares.next();
         self.pending_jump = None;
+        self.pending_show = None;
         self.set_content(Content::Empty, Vec::new(), cx);
     }
 
@@ -635,6 +682,7 @@ impl Reader {
         self.drawn.toggled.clear();
         // Nothing of the file before is shown while this one is read.
         self.loading = true;
+        self.pending_show = None;
         self.editable = false;
         self.before = None;
         self.old = None;
@@ -744,10 +792,10 @@ impl Reader {
         };
         let (load, compare) = (self.loads.next(), self.compares.next());
         let (ink, baseline, cached) = (render::ink(cx), self.baseline(cx), self.old.clone());
-        let view = self.view;
+        let (view, shown) = (self.view, self.shown.clone());
         let work = cx.background_executor().spawn(async move {
             timing::mark("  file read begins, off the main thread");
-            let done = load::load(path, ink, view, baseline, cached);
+            let done = load::load(path, ink, view, shown, baseline, cached);
             timing::mark("  file read ends, off the main thread");
             done
         });
@@ -835,6 +883,11 @@ impl Reader {
                 self.jump(jump, window, cx);
             }
         });
+        if let Some(ids) = self.pending_show.take()
+            && let Some(board) = &self.board
+        {
+            board.update(cx, |board, cx| board.show_cards(ids, cx));
+        }
         if let Some((block, caret)) = self.pending_edit.take() {
             let last = self
                 .document()
@@ -898,7 +951,8 @@ impl Reader {
         // Its colours too.
         self.raw = None;
         self.drawn.clear();
-        if let Some(board) = &self.board {
+        let embedded = self.boards.values().map(|(_, board)| board);
+        for board in self.board.iter().chain(embedded) {
             board.update(cx, |board, _| board.restyle());
         }
         // Only a file read is shown: read again, its formulas in the new ink.
@@ -909,7 +963,7 @@ impl Reader {
         // Diagrams and code's colours, drawn in the background.
         let wanted = match &content {
             Content::Markdown(doc) => Wanted::of(&doc.blocks),
-            Content::Code { lang, text } => Wanted {
+            Content::Code { lang, text, .. } => Wanted {
                 code: vec![(lang.clone(), text.clone())],
                 ..Wanted::default()
             },
@@ -940,7 +994,13 @@ impl Reader {
                     .and_then(Camera::from_kept);
                 let reader = cx.entity().downgrade();
                 let path = self.path.clone().unwrap_or_default();
-                Some(cx.new(|cx| CanvasView::new(file.clone(), camera, path, reader, cx)))
+                let query = self.query.clone();
+                Some(cx.new(|cx| {
+                    let mut board = CanvasView::new(file.clone(), camera, path, reader, cx);
+                    // The search on when the canvas was opened looks through it too.
+                    board.search(&query, cx);
+                    board
+                }))
             }
             // No more a canvas (broken by another program, say): what was not written is tried,
             // and said if it cannot be.
@@ -950,6 +1010,14 @@ impl Reader {
             }
             (_, None) => None,
         };
+        self.embeds(&content, cx);
+        // The same animation read again is the same frames ([`crate::animation`]): kept drawn.
+        let kept = animations(&content);
+        self.retired.extend(
+            animations(&self.content)
+                .into_iter()
+                .filter(|old| !kept.iter().any(|new| Arc::ptr_eq(old, new))),
+        );
         // Made again from the next raw view's text, when one comes (`sync_raw`).
         if !matches!(content, Content::Raw { .. }) {
             self.raw = None;
@@ -958,6 +1026,80 @@ impl Reader {
         self.prints = prints;
         self.relist(cx);
         cx.notify();
+    }
+
+    /// The canvases the page `content` embeds drawn on their boards, read only: a board kept for
+    /// the same canvas at the same place, its file read again; the others let go. The files it
+    /// embeds watched, the others no more.
+    fn embeds(&mut self, content: &Content, cx: &mut Context<Self>) {
+        let mut canvases = Vec::new();
+        let mut watched = HashSet::new();
+        if let Content::Markdown(doc) = content {
+            document::canvases(&doc.blocks, &mut canvases);
+            watched.extend(doc.embedded.iter().cloned());
+        }
+        let mut boards = HashMap::new();
+        for (place, path, file) in canvases {
+            let board = match self.boards.remove(&place) {
+                Some((was, board)) if was == path => {
+                    board.update(cx, |board, cx| board.set_file(file, cx));
+                    board
+                }
+                _ => {
+                    let (reader, at) = (cx.entity().downgrade(), path.clone());
+                    cx.new(|cx| CanvasView::embedded(file, at, reader, cx))
+                }
+            };
+            boards.insert(place, (path, board));
+        }
+        self.boards = boards;
+        self.watch_embeds(watched, cx);
+    }
+
+    /// Watches the files `watched` a page embeds through their folders, off the main thread: a
+    /// change to one of them reads the page again, as a change to the page does.
+    fn watch_embeds(&mut self, watched: HashSet<PathBuf>, cx: &mut Context<Self>) {
+        if watched.is_empty() && self.embeds_watch.is_none() {
+            return;
+        }
+        let folders: HashSet<PathBuf> = watched
+            .iter()
+            .filter_map(|path| path.parent())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        self.embedded = watched;
+        if self.embeds_watch.is_none() {
+            self.embeds_watch = match watch::Folders::new() {
+                Ok((folders, mut events, work)) => {
+                    let worker = cx.background_executor().spawn(work);
+                    let task = cx.spawn(async move |this, cx| {
+                        while let Some(mut paths) = events.next().await {
+                            // A burst of writes is read once.
+                            while let Ok(more) = events.try_recv() {
+                                paths.extend(more);
+                            }
+                            let read = this.update(cx, |this, cx| {
+                                if paths.iter().any(|path| this.embedded.contains(path)) {
+                                    this.reload(cx);
+                                }
+                            });
+                            if read.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Some((folders, task, worker))
+                }
+                Err(error) => {
+                    eprintln!("rature: the files this page embeds are not followed: {error}");
+                    None
+                }
+            };
+        }
+        if let Some((watching, ..)) = &mut self.embeds_watch {
+            watching.set(folders);
+        }
     }
 
     /// The page's blocks changed in number or in height: laid out again, the reading position
@@ -1350,6 +1492,11 @@ impl Reader {
         match document::target(link) {
             document::Target::Web => return cx.open_url(link.trim()),
             document::Target::Foreign => {
+                if let Some(file) = link.strip_prefix(wikilink::OUTSIDE) {
+                    let file = document::decode(file);
+                    let why = "it leads outside the vault or the folder shown";
+                    return self.fail(format!("Not opened: {file}, {why}"), cx);
+                }
                 return self.fail(
                     format!("Not opened: {link}. Only http, https and mailto links open from here"),
                     cx,
@@ -1652,12 +1799,11 @@ impl Reader {
         }
         cx.notify();
     }
+    /// Closes the window; the last one ends Rature.
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_editing(window, cx);
         self.put_down(cx);
-        cx.global::<State>().save();
-        state::flush();
-        cx.quit();
+        crate::windows::close(window, cx);
     }
 
     /// Opens the file in nvim, in the desktop's terminal.
@@ -1692,6 +1838,9 @@ impl Reader {
         self.cell = None;
         self.search_field
             .update(cx, |field, cx| field.set_value("", window, cx));
+        if let Some(board) = &self.board {
+            board.update(cx, |board, cx| board.search("", cx));
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1711,6 +1860,9 @@ impl Reader {
     }
 
     fn next_hit(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_match(false, forward, cx) {
+            return;
+        }
         let hits = self.hits();
         self.go_through(&hits, forward, "No match", window, cx);
     }
@@ -1743,7 +1895,8 @@ impl Reader {
     }
 
     fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.baseline(cx).is_none() || self.board_change(true, cx) {
+        // A canvas's fresh cards are gone through with change marks off too.
+        if self.board_change(true, cx) || self.baseline(cx).is_none() {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
@@ -1751,11 +1904,24 @@ impl Reader {
     }
 
     fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.baseline(cx).is_none() || self.board_change(false, cx) {
+        if self.board_change(false, cx) || self.baseline(cx).is_none() {
             return;
         }
         let stops = self.changes().map(Changes::stops).unwrap_or_default();
         self.go_through(&stops, false, "Nothing changed", window, cx);
+    }
+
+    /// On a canvas, the search frames the cards it finds: the first (or the last, not
+    /// `forward`), or the next (or the one before) after the one framed, round the end. False on
+    /// anything else.
+    fn board_match(&mut self, first: bool, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some(board) = self.board.clone() else {
+            return false;
+        };
+        if !board.update(cx, |board, cx| board.go_to_match(first, forward, cx)) {
+            self.say("No match", cx);
+        }
+        true
     }
 
     /// On a canvas, `]c` and `[c` frame its changes one after the other: false on anything
@@ -1770,6 +1936,17 @@ impl Reader {
         true
     }
 
+    /// Frames the cards `ids` of the canvas shown, the camera moving there; once its board is
+    /// shown when the file is still being read.
+    pub fn show_cards(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        match &self.board {
+            Some(board) if !self.loading => {
+                board.update(cx, |board, cx| board.show_cards(ids, cx));
+            }
+            _ => self.pending_show = Some(ids),
+        }
+    }
+
     fn mark_read(&mut self, _: &MarkRead, _: &mut Window, cx: &mut Context<Self>) {
         if self.draft {
             return;
@@ -1782,7 +1959,10 @@ impl Reader {
             self.compares.next();
             self.canvas_changes = Some(Arc::default());
             let changes = self.canvas_changes.clone();
-            board.update(cx, |board, cx| board.set_changes(changes, cx));
+            board.update(cx, |board, cx| {
+                board.set_changes(changes, cx);
+                board.forget_fresh(cx);
+            });
             self.say("Marked read", cx);
             cx.emit(ReaderEvent::MarkedRead(path));
             return;
@@ -2319,7 +2499,7 @@ impl Reader {
     /// The code editor of the file shown, made the first time it is drawn and given the file's
     /// text again when something else changes it on disk.
     fn sync_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Content::Code { lang, text } = &self.content else {
+        let Content::Code { lang, text, .. } = &self.content else {
             self.code = None;
             return;
         };
@@ -2698,7 +2878,17 @@ impl Reader {
                     |_, window, cx| window.dispatch_action(Box::new(DiscardDraft), cx),
                 ))
         });
-        let hits = (!self.query.is_empty()).then(|| self.hits().len());
+        // A canvas's cards, found when the query or the canvas changed: never per frame.
+        let hits = match (&self.board, self.query.is_empty()) {
+            (_, true) => None,
+            (Some(board), false) => Some(board.read(cx).found()),
+            (None, false) => Some(self.hits().len()),
+        };
+        let found = if self.board.is_some() {
+            "card"
+        } else {
+            "block"
+        };
         let status: AnyElement = if self.searching || hits.is_some() {
             let focused = self
                 .search_field
@@ -2733,7 +2923,7 @@ impl Reader {
                         .flex_none()
                         .mono(11.5)
                         .text_color(if n == 0 { p.fail } else { p.mute })
-                        .child(format!("{n} block{}", if n == 1 { "" } else { "s" }))
+                        .child(format!("{n} {found}{}", if n == 1 { "" } else { "s" }))
                 }))
                 .test_support()
                 .into_any_element()
@@ -2841,8 +3031,8 @@ impl Reader {
                     |this, window, cx| this.search(&Search, window, cx),
                 ))
             })
-            // While the page is open it covers the bar, which comes back as it closes: the
-            // button has no state of its own to show.
+            // While they are open the settings' scrim is over the bar: the button has no state of
+            // its own to show.
             .when(window_buttons, |d| {
                 d.child(act(
                     "settings",
@@ -2871,8 +3061,9 @@ impl Reader {
         // Not the list's own count: it is being laid out, its state borrowed.
         let count = self.items_count();
         let element = {
-            let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
+            let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
                 .telling(window.is_a11y_active() || cfg!(test));
+            ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
         // The page's own margins: above its first item, below its last. Its id keeps apart those
@@ -2998,12 +3189,14 @@ impl Reader {
                     wrap(item.into_any_element())
                 }
             }
-            Content::Code { lang, text } => wrap(render::code_file(ctx, lang, text)),
+            Content::Code { lang, text, why } => {
+                wrap(render::code_file(ctx, lang, text, why.as_deref()))
+            }
             // Shown as rows, by `rows_view`, on the board, or in the raw view's editor.
             Content::Data(_) | Content::Table(_) | Content::Canvas(_) | Content::Raw { .. } => {
                 div().into_any_element()
             }
-            Content::Image(path) => wrap(render::image_file(path)),
+            Content::Image(file) => wrap(render::image_file(ctx, file)),
             Content::Empty => notice(
                 "no-file",
                 Icon::Text,
@@ -3217,7 +3410,9 @@ impl Reader {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
                 let image = std::mem::take(&mut this.clicked_image);
-                match render::click(link, image, event.modifiers().secondary()) {
+                let open = this.clicked_open.take();
+                let secondary = event.modifiers().secondary();
+                match render::click_in_page(open, link, image, secondary) {
                     Click::Follow(link) => this.follow(&link, window, cx),
                     Click::Edit => this.edit_block(ix, Caret::At(event.position()), window, cx),
                     // Its link is edited where it is written; the image stays drawn under it.
@@ -3286,6 +3481,14 @@ impl Host for Reader {
     fn image_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
         self.clicked_image = true;
+    }
+
+    fn embed_clicked(&mut self, link: String, opens: bool) {
+        if opens {
+            self.clicked_open = Some(link);
+        } else if self.clicked_link.is_none() {
+            self.clicked_link = Some(link);
+        }
     }
 
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3371,13 +3574,35 @@ fn notice(
     .into_any_element()
 }
 
+/// The animations `content` plays: a page's, or an image's opened on its own.
+fn animations(content: &Content) -> Vec<Arc<RenderImage>> {
+    let mut found = Vec::new();
+    match content {
+        Content::Markdown(doc) => document::animations(&doc.blocks, &mut found),
+        Content::Image(file) => {
+            if let document::Draw::Frames(frames) = &file.draw {
+                found.push(frames.clone());
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for frames in self.retired.drain(..) {
+            window.drop_image(frames).ok();
+        }
         let t = palette(cx);
         let config = cx.global::<Config>().clone();
         self.sync_code(window, cx);
         self.sync_raw(window, cx);
         let code = self.code.as_ref().map(|code| code.field.clone());
+        let why = match &self.content {
+            Content::Code { why, .. } => why.clone(),
+            _ => None,
+        };
         // Under the bar and the room above the editor: what a page of the keys scrolls.
         let raw = self.raw.as_mut().map(|raw| {
             raw.height = (window.viewport_size().height - px(44.) - space::XL).max(px(LINE));
@@ -3395,6 +3620,9 @@ impl Render for Reader {
             self.list.remeasure();
         }
         let board = self.board.clone();
+        // `Esc` leaves a tool of the board's bar (the pen...) for the selection, rather than
+        // clearing the search, while one is chosen.
+        let tool = board.as_ref().is_some_and(|board| board.read(cx).tool_on());
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
         } else if self.in_rows() {
@@ -3427,10 +3655,10 @@ impl Render for Reader {
                     .id("page")
                     .when_some(named, |d, name| d.role(Role::Document).aria_label(name))
                     .when(!editing, |d| {
-                        d.key_context(if board.is_some() {
-                            "Reader Canvas"
-                        } else {
-                            "Reader"
+                        d.key_context(match (&board, tool) {
+                            (Some(_), true) => "Reader Canvas Tool",
+                            (Some(_), false) => "Reader Canvas",
+                            (None, _) => "Reader",
                         })
                     })
                     .when_some(board, |d, board| {
@@ -3504,17 +3732,37 @@ impl Render for Reader {
                     ))
                     .map(|d| match (code, raw) {
                         // The editor scrolls itself.
-                        (Some(field), _) => d.pt(space::XL).px_8().child(
-                            div()
-                                .key_context("Editing")
-                                .on_action(cx.listener(Self::stop_editing))
-                                .on_action(cx.listener(Self::save))
-                                .size_full()
-                                .font_family(config.code_font.clone())
-                                .text_size(px(config.font_size * 0.9 * self.zoom))
-                                .line_height(render::line_height(1.5, config.font_size, self.zoom))
-                                .child(Editor::new(&field)),
-                        ),
+                        (Some(field), _) => d
+                            .flex()
+                            .flex_col()
+                            .pt(space::XL)
+                            .px_8()
+                            // Why it is not drawn as its kind is, said above its text.
+                            .children(why.map(|why| {
+                                div()
+                                    .flex_none()
+                                    .pb_2()
+                                    .text_color(t.fail)
+                                    .text_size(px(config.font_size * 0.8 * self.zoom))
+                                    .child(why)
+                            }))
+                            .child(
+                                div()
+                                    .key_context("Editing")
+                                    .on_action(cx.listener(Self::stop_editing))
+                                    .on_action(cx.listener(Self::save))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .font_family(config.code_font.clone())
+                                    .text_size(px(config.font_size * 0.9 * self.zoom))
+                                    .line_height(render::line_height(
+                                        1.5,
+                                        config.font_size,
+                                        self.zoom,
+                                    ))
+                                    .child(Editor::new(&field)),
+                            ),
                         // Read only, the page's keys still heard while its text is selected.
                         (None, Some(field)) => d.pt(space::XL).px_8().child(
                             div()
@@ -3534,6 +3782,7 @@ impl Render for Reader {
 
 #[cfg(test)]
 impl Reader {
+    /// The board of the canvas shown.
     pub fn board(&self) -> Option<Entity<CanvasView>> {
         self.board.clone()
     }

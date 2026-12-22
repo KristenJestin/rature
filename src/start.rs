@@ -12,6 +12,7 @@ use crate::kit::list_option;
 use crate::picker::shown;
 use crate::render::hex;
 use crate::state::State;
+use crate::windows::Shown;
 use crate::workspace::DiscardDraft;
 use crate::{drafts, formats, icons};
 use gpui_design_system::color::mix;
@@ -94,14 +95,14 @@ impl Row {
 pub type Lists = (Vec<Row>, Vec<Row>);
 
 /// The drafts kept, the latest first, and the files and folders read last that are still there,
-/// as many as the start page lists; `open`, the file shown now, is left out of both. It reads the
-/// disk: never on the main thread ([`read_again`]).
+/// as many as the start page lists; `open`, the file and the folder shown now, is left out of both.
+/// It reads the disk: never on the main thread ([`read_again`]).
 pub fn listed(
     drafts: Vec<(PathBuf, SystemTime)>,
     state: &State,
-    open: Option<&Path>,
+    open: &Shown,
 ) -> (Vec<Row>, Vec<Row>) {
-    let other = |p: &Path| Some(p) != open;
+    let other = |p: &Path| !open.holds(p);
     let drafts = drafts
         .into_iter()
         .filter(|(path, _)| other(path))
@@ -172,10 +173,10 @@ impl Listed {
 
     /// The lists last read, `open` left out of them, to show while they are read again; none
     /// before any read.
-    pub fn meanwhile(&self, open: Option<&Path>) -> Option<Lists> {
+    pub fn meanwhile(&self, open: &Shown) -> Option<Lists> {
         let other = |rows: &[Row]| -> Vec<Row> {
             rows.iter()
-                .filter(|row| Some(row.path.as_path()) != open)
+                .filter(|row| !open.holds(&row.path))
                 .cloned()
                 .collect()
         };
@@ -195,17 +196,17 @@ impl Listed {
 /// new lists in place, unless `T` is gone. Dropping the task lets its read go: an owner that keeps
 /// only its latest read's never has an older one land over it.
 pub fn read_again<T: 'static>(
-    open: Option<PathBuf>,
+    open: Shown,
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, Lists, &mut Context<T>) + 'static,
 ) -> (Option<Lists>, Task<()>) {
     let recent = recent_of(cx.global::<State>());
     let last = cx.default_global::<Listed>();
-    let meanwhile = last.meanwhile(open.as_deref());
+    let meanwhile = last.meanwhile(&open);
     let n = last.ask();
     let read = cx
         .background_executor()
-        .spawn(async move { listed(drafts::list(), &recent, open.as_deref()) });
+        .spawn(async move { listed(drafts::list(), &recent, &open) });
     let task = cx.spawn(async move |this, cx| {
         let lists = read.await;
         this.update(cx, |this, cx| {
@@ -264,7 +265,9 @@ pub struct Start {
 
 impl Start {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let (meanwhile, reading) = read_again(None, cx, |this: &mut Self, lists, cx| {
+        // Nothing is shown behind the page: it lists them all.
+        let shown = Shown::default();
+        let (meanwhile, reading) = read_again(shown, cx, |this: &mut Self, lists, cx| {
             this.show(lists);
             this.read = true;
             cx.notify();
@@ -373,9 +376,12 @@ impl Start {
                     .size(px(16.))
                     .text_color(if chosen { p.text } else { p.mute }),
             )
+            // A name too long for the row is cut, once its place has given it all its room.
             .child(
                 div()
-                    .flex_none()
+                    .debug_selector(|| format!("start-name-{ix}"))
+                    .min_w_0()
+                    .truncate()
                     .ui_text()
                     .medium()
                     .text_color(p.text)
@@ -383,6 +389,7 @@ impl Start {
             )
             .child(
                 div()
+                    .debug_selector(|| format!("start-place-{ix}"))
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -394,6 +401,7 @@ impl Start {
             )
             .child(
                 div()
+                    .debug_selector(|| format!("start-ago-{ix}"))
                     .flex_none()
                     .mono(11.5)
                     .text_color(p.faint)
@@ -430,20 +438,24 @@ fn ago(at: u64) -> String {
     }
 }
 
+/// What Rature is for, under its name.
+const TAGLINE: &str = "Read what changed, and fix it where you read it.";
+
 /// Rature's icon, `assets/brand/icon.svg`: its tile and its ink are put in the theme's colours.
 const ICON: &str = include_str!("../assets/brand/icon.svg");
-const ICON_TILE: &str = r##"<rect width="64" height="64" rx="15" fill="#161412"/>"##;
-const ICON_INK: &str = "#EDE6D8";
+const ICON_TILE: &str = r##"<rect width="256" height="256" rx="56" fill="#E0512F"/>"##;
+const ICON_INK: &str = "#161412";
 
-/// The mark: the R of the icon, in the theme's text colour on a tile of its cards.
+/// The mark: the drawing of the icon, in the theme's text colour on a tile of its cards. The ink
+/// goes first: a theme's cards may be of the ink's own colour.
 fn logo_svg(p: &Palette) -> String {
     let tile = format!(
-        r##"<rect x=".5" y=".5" width="63" height="63" rx="14.5" fill="{}" stroke="{}"/>"##,
+        r##"<rect x="2" y="2" width="252" height="252" rx="54" fill="{}" stroke="{}" stroke-width="4"/>"##,
         hex(p.card),
         hex(p.line2),
     );
-    ICON.replacen(ICON_TILE, &tile, 1)
-        .replace(ICON_INK, &hex(p.text))
+    ICON.replace(ICON_INK, &hex(p.text))
+        .replacen(ICON_TILE, &tile, 1)
 }
 
 impl Render for Start {
@@ -470,6 +482,7 @@ impl Render for Start {
         let empty = recent.is_empty();
         let heading = |label: &'static str| {
             div()
+                .debug_selector(|| label.to_string())
                 .px(space::MD)
                 .pb(space::SM)
                 .mono(11.)
@@ -516,11 +529,14 @@ impl Render for Start {
                             .child(img(logo).size(px(52.)).flex_none())
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
                                     .child(
                                         div()
+                                            .debug_selector(|| "start-title".to_string())
                                             .ui_text()
                                             .semibold()
                                             .text_size(px(26.))
@@ -529,9 +545,11 @@ impl Render for Start {
                                             .child("Rature"),
                                     )
                                     .child(
-                                        div().ui_text().text_color(p.mute).child(
-                                            "Read what changed, and fix it where you read it.",
-                                        ),
+                                        div()
+                                            .debug_selector(|| "start-tagline".to_string())
+                                            .ui_text()
+                                            .text_color(p.mute)
+                                            .child(TAGLINE),
                                     ),
                             ),
                     ))
@@ -548,8 +566,10 @@ impl Render for Start {
                     .child(enter(
                         "choosers",
                         listed.len() + 1,
+                        // The keys' help goes under the buttons when both do not fit.
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(space::SM)
                             .pt(space::XL)
@@ -558,8 +578,16 @@ impl Render for Start {
                             .child(chooser("open-file", "Open file", Icon::File, false))
                             .child(chooser("open-folder", "Open folder", Icon::Folder, true))
                             .child(div().flex_1())
-                            .child(key_hint("Ctrl-n", "new note", &p))
-                            .child(key_hint("f", "type a path", &p)),
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(space::SM)
+                                    .child(key_hint("Ctrl-n", "new note", &p))
+                                    .child(key_hint("f", "type a path", &p)),
+                            ),
                     )),
             )
     }
@@ -568,6 +596,7 @@ impl Render for Start {
 /// A key in a small frame and what it does: `[f] type a path`.
 pub fn key_hint(key: &'static str, what: &'static str, p: &Palette) -> impl IntoElement {
     div()
+        .debug_selector(|| format!("hint-{what}"))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -596,7 +625,151 @@ pub fn key_hint(key: &'static str, what: &'static str, p: &Palette) -> impl Into
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON, ICON_INK, ICON_TILE};
+    use super::{ICON, ICON_INK, ICON_TILE, Row, Start};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, Pixels, Task, TestAppContext, VisualTestContext, px, size};
+    use std::path::PathBuf;
+
+    /// The window of the README's capture.
+    const CAPTURED: f32 = 640.;
+    /// Rature asks the desktop for no minimum width: this one, narrower than any window of use,
+    /// stands for it.
+    const NARROWEST: f32 = 240.;
+
+    const LONG: &str = "observations of the weather station over the last ten years, corrected.md";
+
+    /// The page alone in its window, its lists given: a draft and a file of a long name, and a
+    /// file of a short one.
+    fn page(cx: &mut TestAppContext) -> &mut VisualTestContext {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+        });
+        let row = |path: String, draft| Row {
+            path: PathBuf::from(path),
+            at: Some(0),
+            draft,
+        };
+        let rows = vec![
+            row(format!("/drafts/{LONG}"), true),
+            row(format!("/station/{LONG}"), false),
+            row("/station/plan.md".to_string(), false),
+        ];
+        let (_, cx) = cx.add_window_view(|_, cx| Start {
+            rows,
+            drafts: 1,
+            selected: 0,
+            moved: false,
+            read: true,
+            _reading: Task::ready(()),
+            focus: cx.focus_handle(),
+            logo: None,
+        });
+        cx
+    }
+
+    /// Gives the window that width and draws it: the list's bounds, its rows' own.
+    fn list_at(width: f32, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let list = window.find(("recent-enter", 0usize)).bounds();
+            assert!(list.left() >= px(0.) && list.right() <= px(width));
+            list
+        })
+    }
+
+    fn drawn(name: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.debug_bounds(name).expect(name)
+    }
+
+    fn assert_inside(name: &str, bounds: Bounds<Pixels>, list: Bounds<Pixels>, width: f32) {
+        assert!(
+            bounds.left() >= list.left() && bounds.right() <= list.right(),
+            "{name} at {width}: {bounds:?} out of {list:?}"
+        );
+    }
+
+    /// The keys' help is inside the list, and whole: as wide as in a window with room to spare.
+    fn assert_help_fits(width: f32, cx: &mut VisualTestContext) {
+        for name in ["hint-new note", "hint-type a path"] {
+            list_at(1180., cx);
+            let whole = drawn(name, cx).size.width;
+            let list = list_at(width, cx);
+            let help = drawn(name, cx);
+            assert_inside(name, help, list, width);
+            assert_eq!(help.size.width, whole, "{name} at {width}");
+        }
+    }
+
+    /// Every other line is inside the list, what ends a row included.
+    fn assert_lines_fit(width: f32, cx: &mut VisualTestContext) {
+        let list = list_at(width, cx);
+        for name in [
+            "start-title",
+            "start-tagline",
+            "DRAFTS",
+            "RECENT",
+            "start-name-0",
+            "start-place-0",
+            "start-ago-0",
+            "start-name-1",
+            "start-place-1",
+            "start-ago-1",
+            "start-name-2",
+            "start-place-2",
+            "start-ago-2",
+        ] {
+            assert_inside(name, drawn(name, cx), list, width);
+        }
+        cx.update(|window, _| {
+            for id in ["new-note", "open-file", "open-folder"] {
+                assert_inside(id, window.find(id).bounds(), list, width);
+            }
+            let discard = window.find(("discard-draft", 0usize)).bounds();
+            assert_inside("discard-draft", discard, list, width);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_help_fits_the_list_at_640_px(cx: &mut TestAppContext) {
+        assert_help_fits(CAPTURED, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_help_fits_the_list_in_the_narrowest_window(cx: &mut TestAppContext) {
+        assert_help_fits(NARROWEST, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_other_lines_fit_the_list_at_640_px(cx: &mut TestAppContext) {
+        assert_lines_fit(CAPTURED, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_other_lines_fit_the_list_in_the_narrowest_window(cx: &mut TestAppContext) {
+        assert_lines_fit(NARROWEST, page(cx));
+    }
+
+    #[gpui_kit::test]
+    fn every_line_fits_the_list_at_any_width(cx: &mut TestAppContext) {
+        let cx = page(cx);
+        for width in (240..=1200).step_by(40) {
+            assert_help_fits(width as f32, cx);
+            assert_lines_fit(width as f32, cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_short_name_leaves_its_place_beside_it(cx: &mut TestAppContext) {
+        let cx = page(cx);
+        list_at(1180., cx);
+        let whole = drawn("start-name-2", cx).size.width;
+        list_at(CAPTURED, cx);
+        assert_eq!(drawn("start-name-2", cx).size.width, whole);
+        assert!(drawn("start-place-2", cx).size.width > px(200.));
+    }
 
     #[test]
     fn the_logo_takes_the_icon_in_the_theme_s_colours() {

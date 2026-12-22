@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use gpui_kit::Role;
 
-use crate::document::{Alert, Block, Inline, Item};
+use crate::document::{Alert, Block, Draw, ImageFile, Inline, Item};
+use crate::embed::{Embed, Embedded};
 
 /// The most characters said of one node: a longer text is cut.
 pub const TEXT: usize = 10_000;
@@ -100,9 +101,10 @@ impl Said {
                 let label = format!("{label}. {}", paragraphs(blocks));
                 Self::new(Role::DocFootnote, &label)
             }
-            Block::Image { url, alt, path } => Self::image(url, alt, path.is_some()),
+            Block::Image { url, alt, file } => Self::image(url, alt, file.as_ref()),
             Block::Details { summary, .. } => Self::new(Role::Details, &text(summary)),
             Block::Rule => return None,
+            Block::Embed(embed) => Self::embed(embed),
         })
     }
 
@@ -119,12 +121,31 @@ impl Said {
         Self::new(Role::Code, text).described(lang)
     }
 
-    /// An image by its alt text, by its address when it has none; `shown` when its file was found.
-    pub fn image(url: &str, alt: &str, shown: bool) -> Self {
+    /// An image by its alt text, by its address when it has none; its address and why when its
+    /// `file` was not found or is not drawn.
+    pub fn image(url: &str, alt: &str, file: Option<&ImageFile>) -> Self {
         let said = Self::new(Role::Image, if alt.is_empty() { url } else { alt });
-        match shown {
-            true => said,
-            false => said.described(&format!("Not shown: {url}")),
+        match file.map(|file| &file.draw) {
+            Some(Draw::Refused(why)) => said.described(&format!("Not shown: {url}. {why}")),
+            Some(_) => said,
+            None => said.described(&format!("Not shown: {url}")),
+        }
+    }
+
+    /// A file the page embeds, by its name: a note's blocks are told by themselves, inside it.
+    fn embed(embed: &Embed) -> Self {
+        let name = embed.name();
+        match &embed.shown {
+            Embedded::Image(file) => Self::image(&embed.target, &embed.alt, Some(file)),
+            Embedded::Note { missing: true, .. } => {
+                Self::new(Role::Section, &name).described("No such heading, all of it shown")
+            }
+            Embedded::Note { .. } => Self::new(Role::Section, &name).described("A note"),
+            Embedded::Canvas { .. } => Self::new(Role::Section, &name).described("A canvas"),
+            Embedded::Unread => Self::new(Role::Section, &name).described("Not shown"),
+            Embedded::Broken(why) => {
+                Self::new(Role::Section, &name).described(&format!("Not shown: {why}"))
+            }
         }
     }
 
@@ -279,8 +300,9 @@ fn cut_to(text: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{CROWDED, CUT, END, Link, Said, TEXT, links};
-    use crate::document::{Block, Document, parse};
-    use gpui_kit::Role;
+    use crate::document::{Block, Document, Draw, ImageFile, parse};
+    use gpui_kit::{Image, ImageFormat, Role};
+    use std::sync::Arc;
 
     fn read(source: &str) -> Document {
         parse(source, "#c0caf5", None)
@@ -326,7 +348,25 @@ mod tests {
         assert_eq!(described("```\na\n```"), None);
         let image = described("![A box](box.svg)");
         assert_eq!(image.as_deref(), Some("Not shown: box.svg"));
-        assert_eq!(Said::image("box.svg", "A box", true).description, None);
+        let file = |draw| ImageFile {
+            path: "box.svg".into(),
+            draw,
+        };
+        let bytes = Image::from_bytes(ImageFormat::Svg, Vec::new());
+        let drawn = file(Draw::Image(Arc::new(bytes)));
+        assert_eq!(Said::image("box.svg", "", Some(&drawn)).description, None);
+        let refused = file(Draw::Refused("It is empty.".into()));
+        assert_eq!(
+            Said::image("box.svg", "", Some(&refused)).description,
+            Some("Not shown: box.svg. It is empty.".into())
+        );
+    }
+
+    #[test]
+    fn an_embed_says_its_name_and_that_it_is_not_shown() {
+        let said = said("![[tasks]]");
+        assert_eq!((said.role, said.label.as_str()), (Role::Section, "tasks"));
+        assert_eq!(said.description.as_deref(), Some("Not shown"));
     }
 
     #[test]

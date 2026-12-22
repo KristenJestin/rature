@@ -150,7 +150,7 @@ Since #172, and #173 for the tree, read on a private bus from an alpha of each p
 |---|---|---|
 | a setting typed in a field | `entry`: its name, its text, its hint, and why a value is refused | focus; set, for the three numbers, and written at once |
 | any other setting | `panel`: its name and its hint; its control says nothing until the kit has roles | nothing |
-| the finder's field, the search in the file, a name typed in the tree | `entry`: its name and its text | focus |
+| the finder's field, the search in the file, a name typed in the tree, the search in a list of fonts | `entry`: its name and its text | focus |
 | the finder's rows | `list item`: the file, its folder, the one selected | click |
 | the folder's tree | `tree`: the folder's name | focus, not tried |
 | its rows, those out of sight too | `tree item`: the name; its path from the folder as its accessible id; `selected`, the file being read; `focused`, the row the keys are on; described when it changed since it was last read | click: opens the file, or opens or closes the folder |
@@ -173,7 +173,8 @@ a canvas. In a note, each block in sight is a node in it:
 | quote, alert | `Blockquote` | its text, after `Warning:` and its kin for an alert | |
 | code | `Code` | its text | its language |
 | table | `Table`, `Row`, `ColumnHeader`, `Cell` | a cell's text | |
-| image | `Image` | its alt text, else its address | its address, when it is not shown |
+| image | `Image` | its alt text, else its address | its address, when it is not shown, and why when its file was refused |
+| embedded note or canvas | `Section`, a note's blocks or the canvas's board ("The canvas") in it | its name | which of the two it is, or why it is not shown |
 | diagram, formula | `Image`, `Math` | what it is: a formula's source is not kept | a diagram's source |
 | front matter, footnote | `Section`, `DocFootnote` | its text | |
 | `<details>` section | `Details`, expanded or not | its summary | `Folded` or `Unfolded`, AT-SPI not being told the state |
@@ -200,10 +201,10 @@ in it:
 
 | On the board | Role | Name | Description |
 |---|---|---|---|
-| text card | `Article` | its first heading, else its first line | its Markdown, as the canvas holds it; its value too |
-| file card | `Article` | its path, and its heading | `File`, `Image` or `File not found` |
+| text card | `Article` | the text of its first block that has one | its Markdown, as the canvas holds it; its value too |
+| file card | `Article` | its path, and its heading | `File`, `Image`, `File not found`, or why the board does not show it |
 | link card | `Article` | its address | `Link` |
-| group | `Group` | its label | |
+| group | `Group` | its label | why its background is not drawn, when it is not |
 | edge | `Label` | `First card, leads to, Second card`; `leads to and from` with two arrows, `linked to` with none | its label |
 
 - **The text is the canvas's, not what is drawn**: it is the same at every zoom, those that draw
@@ -212,10 +213,13 @@ in it:
 - **Only what is in sight is told**, 2,000 cards and edges at most, then the board says so. A text
   is cut at 10,000 characters. To read a whole canvas, `rature canvas read` stays the better way.
 - **`Click` on a card or a group selects it alone** and gives the page the keys: `Enter` then types
-  in a text card. A selected one is `selected`. A card without an id cannot be selected.
+  in a text card. The pen is left then. A selected one is `selected`. A card without an id cannot be
+  selected.
+- **A canvas a note embeds tells its cards and edges too**, within bounds of its own, but is read
+  only: they have no `Click`.
 - **What changed** comes first in the description: `Added`, `Changed`, or `Moved or resized`.
-- Not told: the Markdown a file card shows (its file, opened, tells it), what was deleted, and the
-  tools of a selected edge, which wait for the kit's roles.
+- Not told: the Markdown a file card shows (its file, opened, tells it), an image card's caption, the
+  pen's strokes, what was deleted, and the board's tools, which wait for the kit's roles.
 - Nothing is worked out while no program reads the tree.
 
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)

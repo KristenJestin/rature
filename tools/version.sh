@@ -7,7 +7,8 @@
 #                                                         on next/X.Y
 #   tools/version.sh alpha [--branch <name>] [--at <rev>]  X.Y.Z-alpha.<branch>.N
 # The three exit 3, printing nothing, when nothing was committed since the release: the commit
-# is the release's own, and no channel publishes it again.
+# is the release's own, and no channel publishes it again. So do they on a next/X.Y whose version
+# dev has reached. The reason is on the standard error.
 #   tools/version.sh base [--branch <name>] [--at <rev>]   <tag> <commit> the versions count from
 # `--at` is the commit to compute for, HEAD by default, and `--branch` the branch it is built
 # on, HEAD's by default. The last release is the highest stable tag `vX.Y.Z` that a stable line
@@ -22,8 +23,9 @@
 # On a stable line `stable/X.Y`, the last release is the highest `vX.Y.*` tag of its own history,
 # only the patch moves, above every `vX.Y.*` tag wherever it is, and `Release-As` is refused; a
 # line's release is the annotated tag the `release` workflow makes, its message naming the line.
-# On `next/X.Y`, the version after dev's, the version is X.Y.0, refused (exit 1) unless it is
-# above the one computed as for dev.
+# On `next/X.Y`, the version after dev's, the version is X.Y.0: above the one computed as for dev,
+# it is published; equal to it, the line waits to be merged into dev and publishes nothing (exit
+# 3); below it, it is refused (exit 1).
 set -euo pipefail
 
 channel=${1:-}
@@ -176,10 +178,15 @@ for wanted in "${requested[@]}"; do
   if [ "$(printf '%s\n%s\n' "$wanted" "$next" | sort -V | tail -n 1)" = "$wanted" ]; then next=$wanted; fi
 done
 
-# The version after dev's: always above it.
+# The version after dev's: always above it. The same, dev's last release has made it dev's own next
+# version: the line has nothing of its own to publish until it is merged into dev.
 if [ -n "$upcoming" ]; then
+  if [ "$next" = "$upcoming" ]; then
+    echo "version.sh: $branch and dev have the same next version, $next: $branch is to be merged into dev, which publishes it (docs/releases.md)" >&2
+    exit 3
+  fi
   if [ "$(printf '%s\n%s\n' "$next" "$upcoming" | sort -V | tail -n 1)" = "$next" ]; then
-    echo "version.sh: $branch is not above dev's $next: it is merged into dev once dev's version is released (docs/releases.md)" >&2
+    echo "version.sh: $branch is below dev's $next: it is merged into dev once dev's version is released (docs/releases.md)" >&2
     exit 1
   fi
   next=$upcoming

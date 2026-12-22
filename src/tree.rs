@@ -5,11 +5,16 @@
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
 //!
+//! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]); let go
+//! within a few pixels of its press, on no canvas, the drag is the click it was meant to be.
+//!
 //! Assistive technology sees it as a tree of items (`docs/accessibility.md`), which it can click,
 //! expand and collapse.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
@@ -19,19 +24,22 @@ use gpui_kit::*;
 
 use std::f32::consts::FRAC_PI_2;
 
+use crate::canvas::same_canvas;
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
-use crate::kit::{placeholder, text_input};
+use crate::kit::{placeholder, text_input, text_width};
+use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
-use crate::{state, watch};
+use crate::{config::Config, state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, readable};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing, Placement};
 use gpui_design_system::motion::PANEL;
 use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
+use gpui_design_system::typography::BODY;
 use gpui_design_system::{
     Button, Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space,
 };
@@ -56,6 +64,81 @@ const CHANGED: &str = "Changed since it was last read";
 
 /// A row's height, which the highlight of the file being read is placed by.
 const ROW: f32 = 28.;
+
+/// What the header draws beside the folder's name and its `⋯` button. What is left out makes room
+/// for the name; ⚙ and `+` are in the menu of `⋯` too, so that nothing is ever out of reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Header {
+    /// "Open" in words, not its icon alone.
+    label: bool,
+    /// The folder's icon, before its name.
+    folder: bool,
+    gear: bool,
+    add: bool,
+}
+
+impl Header {
+    /// From all of it to the least, in the order things give way to the name.
+    const FITS: [Self; 5] = [
+        Self::of(true, true, true, true),
+        Self::of(false, true, true, true),
+        Self::of(false, false, true, true),
+        Self::of(false, false, false, true),
+        Self::of(false, false, false, false),
+    ];
+    /// An icon button's side, and the space between two.
+    const BUTTON: f32 = 28.;
+    const GAP: f32 = 2.;
+    /// The room that lets a name be known, about a dozen letters: one too long to be whole
+    /// whatever gives way takes no more buttons away once it has it.
+    const KNOWN: f32 = 96.;
+
+    const fn of(label: bool, folder: bool, gear: bool, add: bool) -> Self {
+        Self {
+            label,
+            folder,
+            gear,
+            add,
+        }
+    }
+
+    /// What a header `width` wide draws beside a name `name` wide: the most that leaves the name
+    /// whole, else the most that lets it be known. `open` is how wide "Open" is in words, none
+    /// while it and ⚙ stand elsewhere.
+    fn fit(width: f32, name: f32, open: Option<f32>) -> Self {
+        let leaves = |room: f32| {
+            Self::FITS
+                .into_iter()
+                .find(|header| header.room(width, open) >= room)
+        };
+        leaves(name)
+            .or_else(|| leaves(Self::KNOWN))
+            .unwrap_or(Self::FITS[4])
+    }
+
+    /// The space before the name: less of it once even `+` gave way.
+    fn before(self) -> Pixels {
+        if self.add { space::LG } else { space::SM }
+    }
+
+    /// The room left to the name.
+    fn room(self, width: f32, open: Option<f32>) -> f32 {
+        let sm = f32::from(space::SM);
+        let folder = if self.folder { 14. + sm } else { 0. };
+        // `⋯`, always there, then each of the others with the gap beside it.
+        let mut buttons = Self::BUTTON;
+        if self.add {
+            buttons += Self::GAP + Self::BUTTON;
+        }
+        if let Some(words) = open {
+            buttons += Self::GAP + if self.label { words } else { Self::BUTTON };
+            if self.gear {
+                buttons += Self::GAP + Self::BUTTON;
+            }
+        }
+        width - f32::from(self.before()) - folder - sm - buttons - sm
+    }
+}
 
 pub fn bind_keys(cx: &mut App) {
     let at = Some("Tree");
@@ -128,6 +211,71 @@ struct Entry {
     dir: bool,
 }
 
+/// A file dragged from the tree: dropped onto a canvas, it makes a card there. Drawn under the
+/// pointer as it goes, its icon and its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeFile {
+    pub path: PathBuf,
+    /// Set by the canvas it is dropped onto; otherwise a drag let go close by is a click.
+    taken: Rc<Cell<bool>>,
+}
+
+impl TreeFile {
+    /// What a row gives to drag: a file, never a folder.
+    fn of(entry: &Entry) -> Option<Self> {
+        (!entry.dir).then(|| Self {
+            path: entry.path.clone(),
+            taken: Rc::default(),
+        })
+    }
+
+    /// Said by the canvas it was dropped onto.
+    pub fn take(&self) {
+        self.taken.set(true);
+    }
+}
+
+/// How far from its press a drag from a row may be let go and still be a click, in pixels: a
+/// hand that shakes a little.
+const CLICK_SLOP: f32 = 8.;
+
+/// Whether a drag from a file's row, pressed at `from` and let go at `to`, opens the file as a
+/// click does: let go within [`CLICK_SLOP`], and taken by no canvas.
+fn opens_as_click(from: Point<Pixels>, to: Point<Pixels>, taken: bool) -> bool {
+    let (dx, dy) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+    !taken && dx.hypot(dy) <= CLICK_SLOP
+}
+
+/// A file being dragged from the tree, and where its row was pressed.
+struct Dragging {
+    file: TreeFile,
+    from: Point<Pixels>,
+}
+
+impl Render for TreeFile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(ROW))
+            .px(space::SM)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.side)
+            .bg(p.bg)
+            .text_color(p.text)
+            .child(icon(formats::file_icon(&self.path)).text_color(p.faint))
+            .child(name)
+    }
+}
+
 pub struct Tree {
     root: PathBuf,
     children: HashMap<PathBuf, Vec<Entry>>,
@@ -158,20 +306,41 @@ pub struct Tree {
     /// removes the watches off the main thread.
     watch: Option<(watch::Folders, Task<()>, Task<()>)>,
     /// What can be done with the folder itself, from the header: its "⋯" button, or a click on
-    /// its name.
+    /// its name; and what `+` and ⚙ do, which leave the header when the name needs their room.
     actions: Entity<Menu>,
     /// The header's "+": a note, a canvas or a folder made in the folder selected.
     add: Entity<Menu>,
     /// The window's "Open" menu, with ⚙ beside it, while the header is where they stand
     /// (`open_menu::place`): the window hands it over, and takes it back for the content's bar.
-    open_menu: Option<AnyView>,
+    open_menu: Option<Entity<OpenMenu>>,
+    /// The folder's name as the header last drew it, whole or cut: what the tests read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    name_drawn: Option<TextLayout>,
     /// The menu a right click opened: where, and on which row (none: the folder shown).
     context: Option<(Point<Pixels>, Option<Entry>)>,
+    /// What held the keys before the menu open, or about to be: one of the three at a time.
+    before: Option<WeakFocusHandle>,
+    /// The page beside the tree, which gets the keys when what held them is gone.
+    page: FocusHandle,
+    /// Leaves the block being edited, which would take the keys for the page as it ends, from a
+    /// menu just opened.
+    settle: Settle,
     naming: Option<Naming>,
+    /// Where a file's row was last pressed: where a drag from it starts.
+    pressed: Option<Point<Pixels>>,
+    dragging: Option<Dragging>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Tree {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// The tree of `root`, beside `page`; `settle` leaves the block being edited there.
+    pub fn new(
+        root: PathBuf,
+        page: FocusHandle,
+        settle: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let watch = match watch::Folders::new() {
             Ok((folders, mut events, work)) => {
                 let worker = cx.background_executor().spawn(work);
@@ -192,9 +361,22 @@ impl Tree {
                 None
             }
         };
-        let actions = cx.new(|cx| folder_actions(&root, cx));
         let tree = cx.entity().downgrade();
+        let actions = cx.new(|cx| folder_actions(&root, tree.clone(), cx));
         let add = cx.new(|cx| add_menu(tree, cx));
+        let focus = cx.focus_handle();
+        // The keys gone elsewhere (a shortcut, another window), a menu goes: `Esc` would no
+        // longer reach it.
+        let mut subscriptions = vec![cx.on_focus_out(&focus, window, |this, _, window, cx| {
+            this.close_context(window, cx)
+        })];
+        for menu in [&actions, &add] {
+            subscriptions.push(cx.observe_in(menu, window, Self::menu_changed));
+            let (held, menu) = (menu.focus_handle(cx), menu.downgrade());
+            subscriptions.push(cx.on_focus_out(&held, window, move |_, _, _, cx| {
+                menu.update(cx, |menu, cx| menu.close(cx)).ok();
+            }));
+        }
         let mut tree = Self {
             root: root.clone(),
             children: HashMap::new(),
@@ -202,7 +384,7 @@ impl Tree {
             selected: None,
             current: None,
             changed: HashSet::new(),
-            focus: cx.focus_handle(),
+            focus,
             scroll: ScrollHandle::new(),
             aim: false,
             list: Listing::default(),
@@ -214,8 +396,15 @@ impl Tree {
             actions,
             add,
             open_menu: None,
+            name_drawn: None,
             context: None,
+            before: None,
+            page,
+            settle: Box::new(settle),
             naming: None,
+            pressed: None,
+            dragging: None,
+            _subscriptions: subscriptions,
         };
         tree.load(&root, cx);
         tree.follow_open();
@@ -235,13 +424,95 @@ impl Tree {
     }
 
     /// The window's "Open" menu and ⚙ in the header, or out of it.
-    pub fn set_open_menu(&mut self, menu: Option<AnyView>, cx: &mut Context<Self>) {
+    pub fn set_open_menu(&mut self, menu: Option<Entity<OpenMenu>>, cx: &mut Context<Self>) {
         self.open_menu = menu;
         cx.notify();
     }
 
+    /// What the header draws beside `name`, at the width the tree is given.
+    fn header(&self, name: &str, window: &Window, cx: &App) -> Header {
+        let width = match cx.try_global::<Config>() {
+            Some(config) => config.tree_width,
+            None => Config::default().tree_width,
+        };
+        // A pixel more: the layout is rounded to whole ones.
+        let name = text_width(name, BODY, FontWeight::MEDIUM, window).ceil() + 1.;
+        let open = self.open_menu.is_some();
+        Header::fit(width, name, open.then(|| OpenMenu::labelled_width(window)))
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// What is being typed, in the page or in a name here, is ended before a menu opens: ending
+    /// later, it would take the keys from it.
+    fn put_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.settle)(window, cx);
+        if self.naming.is_some() {
+            window.focus(&self.focus, cx);
+            self.blurred(window, cx);
+        }
+    }
+
+    /// Notes what holds the keys, for the menu about to open.
+    fn remember(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.before = window.focused(cx).map(|focused| focused.downgrade());
+    }
+
+    /// The keys go back to what held them before the menu; the page if nothing did, or if it is
+    /// gone since.
+    fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.before.take().and_then(|before| before.upgrade());
+        let back = before.unwrap_or_else(|| self.page.clone());
+        window.focus(&back, cx);
+    }
+
+    /// One of the header's menus changed: closed with the keys still on it (`Esc`, a click
+    /// outside, an entry that took them nowhere), it gives them back.
+    fn menu_changed(&mut self, menu: Entity<Menu>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = menu.read(cx);
+        if !menu.is_open() && menu.focus_handle(cx).is_focused(window) {
+            self.give_back(window, cx);
+        }
+    }
+
+    /// Opens the menu of a right click, on `on`'s row or under the rows.
+    fn open_context(
+        &mut self,
+        at: Point<Pixels>,
+        on: Option<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.put_down(window, cx);
+        self.remember(window, cx);
+        self.context = Some((at, on));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The menu of a right click goes, if it is open; the keys go back unless they left the tree.
+    fn close_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context.take().is_none() {
+            return;
+        }
+        if self.focus.is_focused(window) {
+            self.give_back(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Every menu of the tree goes, the keys given back at once: another thing is about to take
+    /// them, and to give them back in turn.
+    pub fn close_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context(window, cx);
+        for menu in [self.actions.clone(), self.add.clone()] {
+            if menu.read(cx).is_open() {
+                menu.update(cx, |menu, cx| menu.close(cx));
+                self.menu_changed(menu, window, cx);
+            }
+        }
     }
 
     fn load(&mut self, folder: &Path, cx: &mut Context<Self>) {
@@ -265,7 +536,8 @@ impl Tree {
                 .into_iter()
                 .map(|path| {
                     let changed = state::last_read(&path).is_some_and(|old| {
-                        std::fs::read_to_string(&path).is_ok_and(|now| now != old)
+                        let now = std::fs::read_to_string(&path);
+                        now.is_ok_and(|now| differs(&path, &old, &now))
                     });
                     (path, changed)
                 })
@@ -429,13 +701,58 @@ impl Tree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context = None;
+        self.close_context(window, cx);
         window.focus(&self.focus, cx);
         cx.notify();
         let done = open.is_some_and(|open| open == self.open.contains(path));
         if self.naming.is_none() && !done {
             self.activate(path.to_path_buf(), cx);
         }
+    }
+
+    /// A file's row is dragged, `at` the pointer when it started.
+    fn drag_started(&mut self, file: TreeFile, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let from = self.pressed.take().unwrap_or(at);
+        self.dragging = Some(Dragging { file, from });
+        cx.notify();
+    }
+
+    /// The button let go `at`, a drag under way (`dragged`) or not, once any drop is done: a
+    /// drag from a row that no canvas took, let go close by, opens its file.
+    fn drag_ended(&mut self, dragged: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(Dragging { file, from }) = self.dragging.take() else {
+            return;
+        };
+        if dragged && self.naming.is_none() && opens_as_click(from, at, file.taken.get()) {
+            self.activate(file.path, cx);
+        }
+        cx.notify();
+    }
+
+    /// The button let go anywhere in the window, for a drag from the tree. Listened to at every
+    /// frame, whatever is dragged: gpui-fast does not draw between two events, and a drag may
+    /// start and end before the next frame.
+    fn drag_watch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tree = cx.entity().downgrade();
+        let watch = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let (dragged, at, tree) = (cx.has_active_drag(), event.position, tree.clone());
+                    // After the drop: a canvas has taken the file by then, or nothing has.
+                    cx.defer(move |cx| {
+                        tree.update(cx, |this, cx| this.drag_ended(dragged, at, cx))
+                            .ok();
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+        watch.into_any_element()
     }
 
     fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
@@ -486,7 +803,7 @@ impl Tree {
     }
 
     fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        self.context = None;
+        self.close_context(window, cx);
         match act {
             Act::New(kind, folder) => self.start_naming(Named::New(kind, folder), window, cx),
             Act::Rename(path) => self.start_naming(Named::Rename(path), window, cx),
@@ -732,7 +1049,12 @@ fn failure(name: &str, error: &std::io::Error) -> String {
 
 /// The header's "+": a note, a canvas or a folder made where the tree says.
 fn add_menu(tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
-    let mut menu = Menu::new("tree-add", "New note, canvas or folder", cx).glyph(Icon::Plus);
+    let menu = Menu::new("tree-add", "New note, canvas or folder", cx).glyph(Icon::Plus);
+    with_new(menu, tree)
+}
+
+/// `menu` with what "+" makes, made where the tree says.
+fn with_new(mut menu: Menu, tree: WeakEntity<Tree>) -> Menu {
     for (id, label, glyph, kind) in NEW {
         let tree = tree.clone();
         menu = menu.entry(id, label, Some(glyph), move |window, cx| {
@@ -746,10 +1068,13 @@ fn add_menu(tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
     menu
 }
 
-/// The menu of the folder a tree shows: entries are added here, each its own icon.
-fn folder_actions(root: &Path, cx: &mut Context<Menu>) -> Menu {
+/// The menu of the folder a tree shows: entries are added here, each its own icon. What `+` makes
+/// and the settings are in it whether their buttons are in the header or not: the same menu
+/// whatever the width.
+fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
     let (copied, opened) = (root.to_path_buf(), root.to_path_buf());
-    Menu::new("tree-folder-actions", "Folder actions", cx)
+    let menu = Menu::new("tree-folder-actions", "Folder actions", cx);
+    with_new(menu, tree)
         .entry("copy-path", "Copy path", Some(Icon::Copy), move |_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(path_text(&copied)));
             toast(Toast::success("Path copied"), cx);
@@ -764,6 +1089,12 @@ fn folder_actions(root: &Path, cx: &mut Context<Menu>) -> Menu {
                 None => cx.open_with_system(&opened),
                 Some(why) => toast(Toast::failure(why), cx),
             },
+        )
+        .entry(
+            "settings",
+            "Settings",
+            Some(Icon::Settings),
+            |window, cx| window.dispatch_action(settings_button().1, cx),
         )
 }
 
@@ -797,6 +1128,16 @@ fn shown_folders(
         }
     }
     shown
+}
+
+/// Whether the file at `path`, last read as `read`, holds something else `now`. A canvas is kept
+/// as Rature writes it, whatever its file's layout: it is compared by what it holds, any other
+/// file by its text.
+fn differs(path: &Path, read: &str, now: &str) -> bool {
+    match formats::is_canvas(path) {
+        true => !same_canvas(read, now),
+        false => read != now,
+    }
 }
 
 /// Goes through `folder` as the tree shows it, without hidden files nor what `.gitignore` ignores:
@@ -904,6 +1245,8 @@ impl Tree {
         };
         let path = entry.path.clone();
         let pointed = entry.clone();
+        let dragged = TreeFile::of(entry);
+        let tree = cx.entity().downgrade();
         let renaming = self.naming.as_ref().filter(
             |naming| matches!(&naming.named, Named::Rename(renamed) if *renamed == entry.path),
         );
@@ -961,14 +1304,27 @@ impl Tree {
                     this.activate(path.clone(), cx)
                 }
             }))
+            // Not while it is renamed: a drag selects the name typed.
+            .when_some(dragged.filter(|_| renaming.is_none()), |d, file| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, _| {
+                        this.pressed = Some(event.position);
+                    }),
+                )
+                .on_drag(file, move |file, _, window, cx| {
+                    let at = window.mouse_position();
+                    tree.update(cx, |this, cx| this.drag_started(file.clone(), at, cx))
+                        .ok();
+                    cx.new(|_| file.clone())
+                })
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.selected = Some(pointed.path.clone());
-                    this.context = Some((event.position, Some(pointed.clone())));
-                    window.focus(&this.focus, cx);
-                    cx.notify();
+                    this.open_context(event.position, Some(pointed.clone()), window, cx);
                 }),
             );
         // A row folding away is gone already for who does not see it go. The tree holds the keys
@@ -1120,13 +1476,11 @@ impl Tree {
         }
         let of = name_of(on.as_ref().map_or(self.root.as_path(), |on| &on.path));
         let viewport = window.viewport_size();
-        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
-            this.context = None;
-            cx.notify();
+        let close = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.close_context(window, cx);
         });
-        let close_right = cx.listener(|this, _: &MouseDownEvent, _, cx| {
-            this.context = None;
-            cx.notify();
+        let close_right = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.close_context(window, cx);
         });
         // Over the whole window, it takes the click that closes the menu.
         let backdrop = anchored().position(point(px(0.), px(0.))).child(
@@ -1345,6 +1699,29 @@ impl Render for Tree {
         }
         let context = self.context_menu(window, cx);
         let naming = self.naming.is_some();
+        let header = self.header(&name, window, cx);
+        if let Some(menu) = &self.open_menu {
+            menu.update(cx, |menu, cx| menu.set_compact(!header.label, cx));
+        }
+        let menus = div()
+            .flex_none()
+            .flex()
+            .gap(px(Header::GAP))
+            // A press gives the focus to the menu it is on, before the click that opens it: what
+            // held the keys would be forgotten, and a press let go elsewhere would leave them on
+            // a closed menu. Opening takes them.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                this.put_down(window, cx);
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                this.remember(window, cx);
+            }))
+            .when(header.add, |d| d.child(self.add.clone()))
+            .child(self.actions.clone());
+        let glyph = icon(Icon::Folder).text_color(p.mute);
+        let drawn = StyledText::new(name.clone());
+        self.name_drawn = Some(drawn.layout().clone());
         div()
             .size_full()
             .flex()
@@ -1355,7 +1732,8 @@ impl Render for Tree {
                 div()
                     .flex_none()
                     .h(px(44.))
-                    .px(space::LG)
+                    .pl(header.before())
+                    .pr(space::SM)
                     .flex()
                     .items_center()
                     .gap(space::SM)
@@ -1371,7 +1749,7 @@ impl Render for Tree {
                             .items_center()
                             .gap(space::SM)
                             .cursor_pointer()
-                            .child(icon(Icon::Folder).text_color(p.mute))
+                            .children(header.folder.then_some(glyph))
                             .child(
                                 div()
                                     .flex_1()
@@ -1381,29 +1759,41 @@ impl Render for Tree {
                                     .text_ellipsis()
                                     .medium()
                                     .text_color(p.text)
-                                    .child(name.clone()),
+                                    .child(drawn),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.put_down(window, cx);
+                                this.remember(window, cx);
                                 this.actions.update(cx, |menu, cx| menu.toggle(window, cx));
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    this.put_down(window, cx);
+                                    this.remember(window, cx);
                                     this.actions.update(cx, |menu, cx| menu.open(window, cx));
                                 }),
                             ),
                     )
-                    .children(self.open_menu.clone())
-                    .when(self.open_menu.is_some(), |d| {
-                        d.child(
-                            Button::icon("tree-settings", Icon::Settings, settings_button().0)
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(settings_button().1, cx)
-                                }),
-                        )
-                    })
-                    .child(self.add.clone())
-                    .child(self.actions.clone()),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(Header::GAP))
+                            .children(self.open_menu.clone())
+                            .when(self.open_menu.is_some() && header.gear, |d| {
+                                let (tip, _) = settings_button();
+                                d.child(
+                                    Button::icon("tree-settings", Icon::Settings, tip).on_click(
+                                        |_, window, cx| {
+                                            window.dispatch_action(settings_button().1, cx)
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(menus),
+                    ),
             )
             .child(
                 div()
@@ -1421,20 +1811,17 @@ impl Render for Tree {
                     .on_action(cx.listener(Self::close))
                     .on_action(cx.listener(Self::rename_selected))
                     .on_action(cx.listener(Self::delete_selected))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if this.context.is_some() && event.keystroke.key == "escape" {
                             cx.stop_propagation();
-                            this.context = None;
-                            cx.notify();
+                            this.close_context(window, cx);
                         }
                     }))
                     // Under the rows: what can be made in the folder shown.
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.context = Some((event.position, None));
-                            window.focus(&this.focus, cx);
-                            cx.notify();
+                            this.open_context(event.position, None, window, cx);
                         }),
                     )
                     .flex_1()
@@ -1446,6 +1833,39 @@ impl Render for Tree {
                     .test_support(),
             )
             .children(context)
+            .child(self.drag_watch(cx))
+    }
+}
+
+#[cfg(test)]
+impl Tree {
+    /// The folder's name as the header drew it: whole, or cut with an ellipsis.
+    pub fn name_drawn(&self) -> String {
+        self.name_drawn.as_ref().expect("a header drawn").text()
+    }
+
+    /// Whether a name is being typed in place.
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some()
+    }
+
+    /// Whether one of its menus is open: `+`, `⋯` or a right click's.
+    pub fn menu_open(&self, cx: &App) -> bool {
+        self.context.is_some() || self.add.read(cx).is_open() || self.actions.read(cx).is_open()
+    }
+
+    /// Whether `path` has the dot of a file changed since it was last read.
+    pub fn is_changed(&self, path: &Path) -> bool {
+        self.changed.contains(path)
+    }
+
+    /// Where the row of `path` is drawn, in the window.
+    pub fn row_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
+        let key = path.display().to_string();
+        let row = self.list.rows().position(|row| *row.key == *key)?;
+        // The highlight is drawn before the rows.
+        let first = usize::from(self.highlight.is_shown());
+        self.scroll.bounds_for_item(first + row)
     }
 }
 
@@ -1453,13 +1873,16 @@ impl Render for Tree {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        CHANGED, Entry, Named, ROW, Tree, TreeEvent, list, not_openable, path_text, shown_folders,
+        CHANGED, CLICK_SLOP, Entry, Header, Named, ROW, Tree, TreeEvent, TreeFile, list,
+        not_openable, opens_as_click, path_text, shown_folders,
     };
+    use crate::canvas::Canvas;
+    use crate::state;
     use gpui_design_system::motion::PANEL;
     use gpui_kit::accesskit::Node;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AccessibleAction, ElementId, Entity, InteractiveElement as _, Role, TestAppContext,
+        AccessibleAction, ElementId, Entity, InteractiveElement as _, Point, Role, TestAppContext,
         VisualTestContext, div, point, px,
     };
     use std::cell::{Cell, RefCell};
@@ -1494,8 +1917,9 @@ mod tests {
             cx.set_reduce_motion(reduce);
         });
         let root = root.to_path_buf();
-        let (tree, cx) = cx.add_window_view(move |_, cx| {
-            let mut tree = Tree::new(root, cx);
+        let (tree, cx) = cx.add_window_view(move |window, cx| {
+            let page = cx.focus_handle();
+            let mut tree = Tree::new(root, page, |_, _| {}, window, cx);
             // Its events come from a thread the test's clock does not hold.
             tree.watch = None;
             tree
@@ -1936,6 +2360,68 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[gpui_kit::test]
+    fn a_file_changed_outside_has_the_dot_a_canvas_laid_out_again_none(cx: &mut TestAppContext) {
+        const BOARD: &str = r#"{"nodes":[
+            {"id":"a","type":"text","text":"A","x":0,"y":0,"width":100,"height":50}
+        ],"edges":[]}"#;
+        let root = notes("dot", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        // Whether `name` has the dot, last read as `read` and holding `now`.
+        let mut dotted = |name: &str, read: &str, now: &str| {
+            let file = root.join(name);
+            state::mark_read(&file, read);
+            std::fs::write(&file, now).unwrap();
+            cx.update(|_, cx| {
+                tree.update(cx, |tree, cx| tree.recheck(file.clone(), cx));
+            });
+            cx.run_until_parked();
+            tree.read_with(cx, |tree, _| tree.is_changed(&file))
+        };
+        // What is kept of a canvas read is Rature's own writing of it.
+        let read = Canvas::read(BOARD).snapshot();
+        assert_ne!(read, BOARD);
+        let one_line = BOARD.replace('\n', "");
+        let spaced = BOARD.replace(':', ": ").replace(',', ",\n  ");
+        for same in [BOARD, &read, &one_line, &spaced, &format!("{BOARD}\n")] {
+            assert!(!dotted("board.canvas", &read, same), "{same}");
+        }
+        for other in [
+            BOARD.replace(r#""text":"A""#, r#""text":"B""#),
+            BOARD.replace(r#""x":0"#, r#""x":20"#),
+            r#"{"nodes":[],"edges":[]}"#.into(),
+            "{broken".into(),
+        ] {
+            assert!(dotted("board.canvas", &read, &other), "{other}");
+        }
+        // A note's text is what it holds: a line break more is a change.
+        assert!(!dotted("note.md", "# A\n", "# A\n"));
+        assert!(dotted("note.md", "# A\n", "# A\n\n"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_header_gives_way_to_the_name_one_thing_at_a_time() {
+        let open = Some(84.);
+        let [all, icons, no_folder, no_gear, least] = Header::FITS;
+        let rooms = Header::FITS.map(|header| header.room(260., open));
+        assert!(rooms.is_sorted_by(|a, b| a < b), "{rooms:?}");
+        // At the default width: a name as wide as the room each leaves, then a little wider.
+        for (header, room) in Header::FITS.into_iter().zip(rooms) {
+            assert_eq!(Header::fit(260., room, open), header);
+        }
+        assert_eq!(Header::fit(260., rooms[0] + 1., open), icons);
+        assert_eq!(Header::fit(260., rooms[2] + 1., open), no_gear);
+        // Too long whatever gives way: the buttons stay once the name can be known.
+        assert_eq!(Header::fit(260., 2000., open), no_folder);
+        // Wide, nothing gives way; at its narrowest, all that can does.
+        assert_eq!(Header::fit(800., 120., open), all);
+        assert_eq!(Header::fit(120., 2000., open), least);
+        assert!(least.room(120., open) >= 36., "a few letters");
+        // "Open" and ⚙ elsewhere, in the bar: their room is the name's.
+        assert_eq!(Header::fit(260., 100., None), all);
+    }
+
     #[test]
     fn only_the_folders_shown_open_are_watched() {
         let p = |s: &str| PathBuf::from(s);
@@ -1971,6 +2457,40 @@ mod tests {
             .collect();
         assert_eq!(names, ["specs", "a.md", "README.md"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_dragged_from_its_row_never_a_folder() {
+        let file = Entry {
+            path: PathBuf::from("/garden/shots/wide.png"),
+            dir: false,
+        };
+        let dragged = TreeFile::of(&file).unwrap();
+        assert_eq!(dragged.path, PathBuf::from("/garden/shots/wide.png"));
+        assert!(!dragged.taken.get());
+        // The canvas it is dropped onto says so, to every copy of it.
+        dragged.clone().take();
+        assert!(dragged.taken.get());
+        let folder = Entry {
+            path: PathBuf::from("/garden/shots"),
+            dir: true,
+        };
+        assert_eq!(TreeFile::of(&folder), None);
+    }
+
+    #[test]
+    fn a_drag_let_go_close_by_on_no_canvas_is_a_click() {
+        let at = |x: f32, y: f32| Point { x: px(x), y: px(y) };
+        let from = at(100., 50.);
+        // A hand that shakes: within 8 px, the file opens.
+        assert!(opens_as_click(from, at(103., 54.), false));
+        assert!(opens_as_click(from, at(100. + CLICK_SLOP, 50.), false));
+        assert!(opens_as_click(from, from, false));
+        // Further: a drag let go elsewhere, nothing opens.
+        assert!(!opens_as_click(from, at(106., 56.), false));
+        assert!(!opens_as_click(from, at(100., 80.), false));
+        // Dropped onto a canvas, however close: the card it made is enough.
+        assert!(!opens_as_click(from, at(101., 50.), true));
     }
 
     #[test]

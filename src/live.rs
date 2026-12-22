@@ -1,8 +1,9 @@
 //! A block's Markdown, edited where it is read: its marks (`##`, `**`, the backticks) stay in the
 //! text, faint, and what they mark is drawn as it reads, the heading at its size, the strong text
-//! bold, the code in the code font. The text is laid out by GPUI's `StyledText`; this module adds
-//! the caret, the selection, the keys and the input of text.
+//! bold, the code in the code font. The text is laid out by a `ZoomText`, as it is where it is
+//! read, on a page as on a canvas at any zoom; this module adds the caret, the selection, the keys and the input of text.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,9 @@ use markdown::mdast::Node;
 use crate::config::Config;
 use crate::document::Links;
 use crate::highlight;
+use crate::nesting::{self, Tree};
 use crate::whole::Key;
+use crate::zoom_text::{ZoomLayout, ZoomText};
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
 use gpui_design_system::palette;
 
@@ -154,7 +157,9 @@ pub struct LiveBlock {
     /// caret went.
     goal: Option<Point<Pixels>>,
     focus: FocusHandle,
-    layout: Option<TextLayout>,
+    layout: Option<ZoomLayout>,
+    /// How wide its text may be on the canvas it is typed on ([`ZoomText::across`]).
+    room: Cell<Option<f32>>,
     /// The marks left out of the layout: those away from the caret, so the block reads as it
     /// does when it is not edited.
     hidden: Vec<Range<usize>>,
@@ -171,6 +176,8 @@ pub struct LiveBlock {
     shown: Motion,
     /// A table's cell or a list's line: Enter and Backspace at its start go to its owner.
     single_line: bool,
+    /// The most bytes its text holds: what is typed or pasted past them is left out.
+    most: Option<usize>,
     /// A block of a note: Ctrl-a selects the whole note, through its owner, not this block.
     in_note: bool,
     /// The whole note is selected: the keys go to the owner (`LiveEvent::Note`).
@@ -205,6 +212,7 @@ impl LiveBlock {
             goal: None,
             focus,
             layout: None,
+            room: Cell::new(None),
             hidden: Vec::new(),
             looks: None,
             pending: Some(caret),
@@ -214,6 +222,7 @@ impl LiveBlock {
             last_edit: None,
             shown,
             single_line: false,
+            most: None,
             in_note: false,
             whole: false,
             links,
@@ -233,8 +242,20 @@ impl LiveBlock {
         cx.notify();
     }
 
+    /// Breaks its lines, on a canvas, for `room` of the canvas's pixels, as the text it stands for.
+    pub fn across(&self, room: Option<f32>) {
+        self.room.set(room);
+    }
+
     pub fn single_line(mut self) -> Self {
         self.single_line = true;
+        self
+    }
+
+    /// Its text holds no more than `most` bytes: a long paste is cut to fit ([`fitting`]). One
+    /// longer already is never made longer.
+    pub fn at_most(mut self, most: usize) -> Self {
+        self.most = Some(most);
         self
     }
 
@@ -814,6 +835,12 @@ impl EntityInputHandler for LiveBlock {
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
             .unwrap_or(self.selected.clone());
+        // Nothing of it fits, nothing replaced: no change, nothing to undo.
+        let fitted = fitting(&self.text, &range, text, self.most);
+        if fitted.is_empty() && !text.is_empty() && range.is_empty() {
+            return;
+        }
+        let text = fitted;
         let now = Instant::now();
         if self.last_edit.is_none_or(|last| now - last > TYPING) {
             self.undo.push((self.text.clone(), self.selected.clone()));
@@ -843,6 +870,7 @@ impl EntityInputHandler for LiveBlock {
             .map(|range| self.range_offsets(&range))
             .or(self.marked.clone())
             .unwrap_or(self.selected.clone());
+        let text = fitting(&self.text, &range, text, self.most);
         self.text.replace_range(range.clone(), text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         self.selected = selected
@@ -881,6 +909,17 @@ impl EntityInputHandler for LiveBlock {
     }
 }
 
+/// What of `typed` goes in place of `range` of `text`, which holds no more than `most` bytes:
+/// its start, cut at the start of the character the room left ends in. Nothing when there is no
+/// room left, `text` being as long already.
+fn fitting<'a>(text: &str, range: &Range<usize>, typed: &'a str, most: Option<usize>) -> &'a str {
+    let Some(most) = most else {
+        return typed;
+    };
+    let room = most.saturating_sub(text.len().saturating_sub(range.len()));
+    &typed[..floor_char(typed, room)]
+}
+
 /// The offset `at`, within `text` and at the start of the character it falls in: an offset kept
 /// from another text can fall inside an `é`.
 fn floor_char(text: &str, at: usize) -> usize {
@@ -911,7 +950,7 @@ fn from_shown(hidden: &[Range<usize>], at: usize) -> usize {
 }
 
 /// The rectangles a selection covers, line by line of the layout.
-fn selection(layout: &TextLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
+fn selection(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let (Some(start), Some(end)) = (
         layout.position_for_index(range.start),
         layout.position_for_index(range.end),
@@ -1008,16 +1047,7 @@ impl Render for LiveBlock {
         let runs: Vec<TextRun> = looks
             .iter()
             .map(|(range, look)| {
-                let mut font = base.font();
-                if look.mono {
-                    font.family = code_font.clone();
-                }
-                if look.bold {
-                    font.weight = FontWeight::BOLD;
-                }
-                if look.italic {
-                    font.style = FontStyle::Italic;
-                }
+                let font = face(look, base.font(), &code_font, cx.text_system());
                 text_run(look, range.len(), font, &inks)
             })
             .collect();
@@ -1043,7 +1073,9 @@ impl Render for LiveBlock {
                     )
                     .width
             });
-        let text = StyledText::new(shown_text).with_runs(runs);
+        let text = ZoomText::new(shown_text)
+            .across(self.room.get())
+            .with_runs(runs);
         let layout = text.layout().clone();
         self.layout = Some(layout.clone());
         let entity = cx.entity();
@@ -1200,6 +1232,22 @@ struct Inks {
 
 /// How `len` bytes of the text are drawn, in `font`. A link keeps its colour but no underline:
 /// in a block being edited a plain click places the caret; only Ctrl-click follows the link.
+/// The font a run is drawn in: `font`, the block's, as `look` asks. An italic in the family
+/// the block is read in, so that its text keeps its width once edited.
+fn face(look: &Look, mut font: Font, code_font: &SharedString, text: &TextSystem) -> Font {
+    if look.mono {
+        font.family = code_font.clone();
+    }
+    if look.bold {
+        font.weight = FontWeight::BOLD;
+    }
+    if look.italic {
+        font.style = FontStyle::Italic;
+        font.family = crate::fonts::italic_family(&font.family, look.mono, text);
+    }
+    font
+}
+
 fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
     TextRun {
         len,
@@ -1258,9 +1306,7 @@ fn looks(
             l.zone = zone;
         });
     }
-    if let Ok(tree) = markdown::to_mdast(text, &markdown::ParseOptions::gfm()) {
-        inline(&tree, &mut each, broken);
-    }
+    inline(&parsed(text).root, &mut each, broken);
     let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
     for (ix, look) in each.into_iter().enumerate() {
         match runs.last_mut() {
@@ -1347,6 +1393,11 @@ fn line_marker(line: &str) -> usize {
     at
 }
 
+/// `text` parsed, no deeper than a page draws it.
+fn parsed(text: &str) -> Tree {
+    Tree::read(text, &markdown::ParseOptions::gfm(), nesting::MOST)
+}
+
 /// The address of the link `at` falls in.
 fn link_at(text: &str, at: usize) -> Option<String> {
     fn find(node: &Node, at: usize) -> Option<String> {
@@ -1357,10 +1408,7 @@ fn link_at(text: &str, at: usize) -> Option<String> {
         }
         node.children()?.iter().find_map(|child| find(child, at))
     }
-    find(
-        &markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?,
-        at,
-    )
+    find(&parsed(text).root, at)
 }
 
 /// The offset of `text` a pointer is at, from the index the layout of what is drawn of it, its
@@ -1469,15 +1517,16 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Caret, Ink, Inks, LiveBlock, Modifiers, TextRun, TextStyle, floor_char, from_shown, hsla,
-        link_at, looks, over_link, source_at, text_run, to_shown,
+        Caret, Ink, Inks, LiveBlock, Modifiers, TextRun, TextStyle, face, fitting, floor_char,
+        from_shown, hsla, link_at, looks, over_link, source_at, text_run, to_shown,
     };
     use crate::config::Config;
     use crate::document::Links;
+    use crate::nesting::samples;
     use crate::render::{EDITABLE, link_cursor};
     use gpui_kit::accesskit::ActionData;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{CursorStyle, Role, TestAppContext};
+    use gpui_kit::{CursorStyle, FontStyle, Role, TestAppContext, font};
     use std::ops::Range;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -1535,6 +1584,20 @@ mod tests {
             .map(|(_, look)| look.ink)
             .collect();
         assert_eq!(inks, [Ink::Link, Ink::Broken]);
+    }
+
+    #[test]
+    fn a_text_nested_deep_is_edited() {
+        for text in [
+            samples::list(300),
+            samples::quote(5000),
+            samples::hidden_quote(2000),
+            samples::marks(500),
+        ] {
+            let runs = looks(&text, &[], &|_| false);
+            assert_eq!(runs.last().map(|(range, _)| range.end), Some(text.len()));
+            assert_eq!(link_at(&text, text.len() / 2), None);
+        }
     }
 
     /// Each text's runs as a block being edited draws them, by what they show.
@@ -1720,6 +1783,25 @@ mod tests {
     }
 
     #[test]
+    fn an_italic_being_edited_is_slanted() {
+        // GPUI's test text system slants no font: the one that comes with Rature is borrowed.
+        let cx = TestAppContext::single();
+        let text = "a *b* `c` *`d`*";
+        let runs = looks(text, &[], &|_| false);
+        let font_of = |of: &str| {
+            let found = runs.iter().find(|(range, _)| &text[range.clone()] == of);
+            let look = &found.unwrap().1;
+            let font = face(look, font("Serif"), &"Fixed".into(), cx.text_system());
+            (font.family.to_string(), font.style)
+        };
+        assert_eq!(font_of("a "), ("Serif".into(), FontStyle::Normal));
+        assert_eq!(font_of("b"), ("Geist".into(), FontStyle::Italic));
+        assert_eq!(font_of("c"), ("Fixed".into(), FontStyle::Normal));
+        assert_eq!(font_of("d"), ("Geist Mono".into(), FontStyle::Italic));
+        cx.quit();
+    }
+
+    #[test]
     fn an_offset_kept_from_another_text_lands_on_a_character() {
         // Every offset of a longer ASCII text, kept once formatting gave `é ü🎉`.
         let text = "é ü🎉";
@@ -1734,6 +1816,34 @@ mod tests {
         assert_eq!(floor_char(text, 4), 3);
         assert_eq!(floor_char(text, 6), 5);
         assert_eq!(floor_char(text, 99), text.len());
+    }
+
+    #[test]
+    fn a_paste_past_the_most_bytes_of_a_field_is_cut_to_fit() {
+        let most = Some(10);
+        // Unbounded, or with room: all of it.
+        let pasted = "x".repeat(1 << 20);
+        assert_eq!(fitting("abc", &(3..3), &pasted, None).len(), 1 << 20);
+        assert_eq!(fitting("abc", &(3..3), "defg", most), "defg");
+        // A long paste: the room left, no more.
+        assert_eq!(fitting("abc", &(3..3), &pasted, most), "x".repeat(7));
+        // In place of a selection: its bytes are room too.
+        assert_eq!(fitting("abcdefgh", &(2..6), &pasted, most), "x".repeat(6));
+        // Never inside a character: the one the room ends in is left out.
+        assert_eq!(fitting("abcdefgh", &(8..8), "éé", most), "é");
+        assert_eq!(fitting("abcdefghi", &(9..9), "é", most), "");
+        // Full, or longer already: nothing more, whatever is typed.
+        assert_eq!(fitting("abcdefghij", &(10..10), "k", most), "");
+        assert_eq!(fitting(&"a".repeat(20), &(0..1), "k", most), "");
+        // Each paste fits: the text never grows past the bound.
+        let mut text = String::new();
+        for _ in 0..3 {
+            let at = text.len();
+            let typed = fitting(&text, &(at..at), "éééé", most).to_string();
+            text.push_str(&typed);
+            assert!(text.len() <= 10, "{text}");
+        }
+        assert_eq!(text, "é".repeat(5));
     }
 
     #[test]

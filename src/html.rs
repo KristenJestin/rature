@@ -7,8 +7,9 @@ use std::ops::Range;
 
 use markdown::mdast::{Html, Node, Text};
 
-/// The most elements of one name read inside one another: deeper ones stay their source, so that
-/// what reads or draws them never goes too deep.
+/// The most elements of one name read inside one another in a text: deeper ones stay their source,
+/// so that what reads or draws them never goes too deep. Sections have the bound of what nests
+/// blocks ([`crate::nesting`]), given to [`pieces`].
 const DEPTH: usize = 32;
 
 /// The elements whose content is no HTML, or is laid out by its spaces: their source, whole.
@@ -59,12 +60,13 @@ pub fn meanings(nodes: &[Node]) -> Vec<Meaning> {
             _ => None,
         })
         .collect();
-    let pairs = pairs(kinds.iter().map(|kind| match kind {
+    let tags = kinds.iter().map(|kind| match kind {
         Some(Kind::Tag(tag)) if tag.closes || element(tag).is_some() => {
             Some((tag.name.as_str(), tag.closes))
         }
         _ => None,
-    }));
+    });
+    let pairs = pairs(tags, DEPTH);
     kinds
         .iter()
         .zip(pairs)
@@ -130,8 +132,9 @@ pub enum What<'a> {
 }
 
 /// The pieces of `nodes`, side by side. `source` is the file when they are its top-level nodes:
-/// inside a quote or a list, the source of an HTML block has their marks in it.
-pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>) -> Vec<Piece<'a>> {
+/// inside a quote or a list, the source of an HTML block has their marks in it. At most `most`
+/// sections are read one inside the other: the tags of a deeper one stay their source.
+pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>, most: usize) -> Vec<Piece<'a>> {
     let mut out = Vec::new();
     for node in nodes {
         let (span, line) = match node.position() {
@@ -152,11 +155,12 @@ pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>) -> Vec<Piece<'a>> 
             .unwrap_or(&html.value);
         cut(text, span.start, line, &mut out);
     }
-    let pairs = pairs(out.iter().map(|piece| match piece.what {
+    let tags = out.iter().map(|piece| match piece.what {
         What::Open(..) => Some(("details", false)),
         What::Close(_) => Some(("details", true)),
         _ => None,
-    }));
+    });
+    let pairs = pairs(tags, most);
     for (ix, pair) in pairs.into_iter().enumerate() {
         if let Some(end) = pair.filter(|&end| end > ix) {
             out[ix].len = end - ix + 1;
@@ -300,8 +304,12 @@ fn flowing(text: &str) -> String {
     unescape(&out)
 }
 
-/// For each of these tags (its name, whether it closes), the index of the one it goes with.
-fn pairs<'a>(tags: impl Iterator<Item = Option<(&'a str, bool)>>) -> Vec<Option<usize>> {
+/// For each of these tags (its name, whether it closes), the index of the one it goes with, those
+/// of one name paired down to `most` one inside the other.
+fn pairs<'a>(
+    tags: impl Iterator<Item = Option<(&'a str, bool)>>,
+    most: usize,
+) -> Vec<Option<usize>> {
     let mut open: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut out = Vec::new();
     for (ix, tag) in tags.enumerate() {
@@ -313,7 +321,7 @@ fn pairs<'a>(tags: impl Iterator<Item = Option<(&'a str, bool)>>) -> Vec<Option<
         if !closes {
             open.push(ix);
         } else if let Some(from) = open.pop()
-            && open.len() < DEPTH
+            && open.len() < most
         {
             out[from] = Some(ix);
             out[ix] = Some(from);
@@ -593,7 +601,7 @@ mod tests {
             position: None,
         });
         let nodes = [html];
-        let pieces = pieces(&nodes, None);
+        let pieces = pieces(&nodes, None, DEPTH);
         let told: Vec<(&str, usize)> = pieces
             .iter()
             .map(|piece| (&source[piece.span.clone()], piece.line))

@@ -19,12 +19,16 @@ ignore = "0.4.34"
 # Already built for GPUI: a rename that never replaces (`renameat2`), and the local time a
 # trashed file's `.trashinfo` is dated in.
 libc = "0.2"
-# GPUI's own, already built: an image's size read from its header, for a canvas's image cards.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# GPUI's own, already built: an image's size read from its header, for a canvas's image cards;
+# the frames of an animated gif or webp, decoded and bounded before GPUI plays them.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 markdown = "1"
 merman = { version = "=0.10.0-alpha.2", default-features = false, features = ["all-diagrams", "complete-svg"] }
 notify = { version = "8", default-features = false }
 nucleo-matcher = "0.3.1"
+# A stroke's outline drawn around the points of the pen, its thickness from the speed (MIT, no
+# dependency of its own).
+perfect_freehand = "0.1.1"
 ratex-layout = "0.1.15"
 ratex-parser = "0.1.15"
 ratex-svg = { version = "0.1.15", features = ["embed-fonts"] }
@@ -32,6 +36,8 @@ ratex-types = "0.1.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 similar = "3.2.1"
+# usvg's own, already built: what an SVG's `<style>` sheet names, read as usvg reads it.
+simplecss = "0.2.2"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 toml = "0.8"
 # `toml`'s own, already built: config.toml edited in place, its comments and key order kept.
@@ -42,7 +48,8 @@ usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
 
 [dev-dependencies]
-# GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened.
+# GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened,
+# for the tests of the tree and of the settings.
 gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets", "gpui-fast", "test-support"] }
 
 [profile.release]

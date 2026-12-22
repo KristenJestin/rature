@@ -1,10 +1,10 @@
 //! What the reader shows, built from a file's content: GPUI elements, nothing kept.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,7 +17,8 @@ const CELL_PAD: f32 = 12.;
 pub const TABLE_CELL: f32 = 90.;
 /// How strong the ground of a highlighted text is: fainter than a search's hit.
 const HIGHLIGHT: f32 = 0.2;
-/// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom.
+/// GPUI's rem: the reader leaves it as it is, a `Scaled` makes it follow the zoom, and is told by
+/// it ([`zoom_of`]).
 const REM: f32 = 16.;
 /// The page's line, against the text size: 1.6 rem at zoom 1 with the default 16 px text.
 pub const LINE: f32 = 1.6;
@@ -26,15 +27,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cache::{Cache, Slot};
+use crate::canvas_view::{self, CanvasView};
 use crate::config::Config;
 use crate::delimited::{self, Sheet};
 use crate::diagram;
 use crate::diff::{Change, Word};
-use crate::document::{self, Alert, Block, Inline, Item, Marks, Picture, Script};
+use crate::document::{self, Alert, Block, Draw, ImageFile, Inline, Item, Marks, Picture, Script};
+use crate::embed::{Embed, Embedded};
+use crate::fonts;
 use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
+use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
+use crate::zoom_text::{Piece, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -58,12 +64,26 @@ pub trait Host: Sized + 'static {
     fn asked(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.follow(link, window, cx)
     }
+    /// A file embedded in the page was clicked, `link` what leads to it: a click on it opens it
+    /// (`opens`, a canvas drawn), or a Ctrl-click does, unless a link inside it was clicked.
+    fn embed_clicked(&mut self, link: String, opens: bool) {
+        let _ = opens;
+        self.link_clicked(link)
+    }
     /// Folds or unfolds the section `key` (`Drawn::toggle`), its summary clicked: a link of the
     /// summary under the click is not followed.
     fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>);
     /// Puts `text` in the clipboard, and says so with `what`.
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>);
+    /// Whether an animated image plays here by itself, or shows its first frame unless
+    /// [`Ctx::animations`] gives what plays it: each frame GPUI plays has the whole view drawn
+    /// again.
+    const PLAYS: bool = true;
 }
+
+/// What a view gives for the frames of an animation it plays itself, in its place; none shows
+/// its first frame.
+pub type Animations<'a> = &'a dyn Fn(&Arc<RenderImage>) -> Option<AnyElement>;
 
 pub struct Ctx<'a, 'b, H: Host> {
     pub theme: &'a Palette,
@@ -76,6 +96,13 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub cx: &'a Context<'b, H>,
     /// The colour of links in this theme.
     pub link: Hsla,
+    /// The boards the canvases the page embeds are drawn on, by their place among them, with
+    /// their file: none where no canvas is drawn (a canvas's cards).
+    pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
+    /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
+    pub animations: Option<Animations<'a>>,
+    /// How wide the texts being drawn may be, in the canvas's pixels, on a canvas ([`Ctx::across`]).
+    room: Cell<Option<f32>>,
     ids: Cell<u64>,
     /// Whether what is drawn is told to assistive technology, and how many nodes were.
     telling: bool,
@@ -99,6 +126,9 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             query,
             cx,
             link: crate::kit::link(theme),
+            boards: None,
+            animations: None,
+            room: Cell::new(None),
             ids: Cell::new(0),
             telling: false,
             told: Cell::new(0),
@@ -132,6 +162,41 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
 
     pub fn size(&self, scale: f32) -> Pixels {
         px(self.config.font_size * self.zoom * scale)
+    }
+
+    /// `scale` times the text's size, in the canvas's pixels.
+    pub fn em(&self, scale: f32) -> f32 {
+        self.config.font_size * scale
+    }
+
+    /// What `draw` draws, its texts in a room of `room` of the canvas's pixels: they break their
+    /// lines for it, whatever the zoom ([`ZoomText::across`]).
+    pub fn across<R>(&self, room: Option<f32>, draw: impl FnOnce() -> R) -> R {
+        let before = self.room.replace(room);
+        let drawn = draw();
+        self.room.set(before);
+        drawn
+    }
+
+    /// What `draw` draws beside or inside what takes `by` of the canvas's pixels of the room.
+    pub fn inside<R>(&self, by: f32, draw: impl FnOnce() -> R) -> R {
+        self.across(self.room.get().map(|room| (room - by).max(1.)), draw)
+    }
+
+    /// `text`, plain, in the room it is drawn in.
+    pub fn words(&self, text: impl Into<SharedString>) -> ZoomText {
+        words(text).across(self.room.get())
+    }
+
+    /// How wide `text` is in the canvas's pixels, in `family`, `scale` times the text's size.
+    fn wide(&self, text: &str, family: &str, scale: f32) -> f32 {
+        let fonts = self.cx.text_system();
+        let font = fonts.resolve_font(&font(SharedString::from(family.to_string())));
+        let wide = |c| {
+            let advance = fonts.advance(font, px(self.em(scale)), c);
+            advance.map_or(0., |advance| f32::from(advance.width))
+        };
+        text.chars().map(wide).sum()
     }
 
     /// `v` px at zoom 1, at the page's zoom: a length the rem does not carry, so that it
@@ -291,10 +356,22 @@ pub struct Scaled {
 }
 
 pub fn scaled(zoom: f32, child: impl IntoElement) -> Scaled {
+    // Never GPUI's own rem: at zoom 1, a hair over, and the texts inside are drawn as at the
+    // zooms around it.
+    let mut rem = REM * zoom;
+    if rem == REM {
+        rem = REM.next_up();
+    }
     Scaled {
-        rem: px(REM * zoom),
+        rem: px(rem),
         child: child.into_any_element(),
     }
+}
+
+/// The zoom of the `Scaled` being laid out in `window`, `None` out of any.
+pub fn zoom_of(window: &Window) -> Option<f32> {
+    let rem = window.rem_size();
+    (rem != px(REM)).then(|| rem / px(REM))
 }
 
 impl IntoElement for Scaled {
@@ -392,7 +469,7 @@ pub fn line_height(rems_at_1: f32, font_size: f32, zoom: f32) -> Pixels {
 }
 
 /// A heading's size, against the text's.
-fn heading_scale(level: u8) -> f32 {
+pub(crate) fn heading_scale(level: u8) -> f32 {
     match level {
         1 => 1.85,
         2 => 1.5,
@@ -569,7 +646,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         }
         Block::Picture(picture) => centered(picture_element(ctx, picture)),
         Block::Diagram(source) => match ctx.drawn.diagrams.get(source) {
-            Some(Slot::Failed(error)) => broken(ctx, source, error).into_any_element(),
+            Some(Slot::Failed(error)) => broken(ctx, "", source, error).into_any_element(),
             Some(slot) if slot.shown().is_some() => {
                 centered(picture_element(ctx, slot.shown().expect("checked")))
             }
@@ -579,10 +656,10 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .text_color(t.mute)
-                .child("Drawing the diagram…")
+                .child(words("Drawing the diagram…"))
                 .into_any_element(),
         },
-        Block::Broken { source, error } => broken(ctx, source, error).into_any_element(),
+        Block::Broken { source, error } => broken(ctx, "", source, error).into_any_element(),
         Block::List {
             ordered,
             start,
@@ -598,16 +675,18 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                     .map(|(ix, it)| item(ctx, *ordered, *start as usize + ix, it)),
             )
             .into_any_element(),
-        Block::Quote(blocks) => div()
-            .border_l_4()
-            .border_color(t.line)
-            .pl_4()
-            .text_color(t.mute)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .children(blocks.iter().map(|b| within(ctx, b)))
-            .into_any_element(),
+        Block::Quote(blocks) => ctx.inside(4. + 16., || {
+            div()
+                .border_l_4()
+                .border_color(t.line)
+                .pl_4()
+                .text_color(t.mute)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(blocks.iter().map(|b| within(ctx, b)))
+                .into_any_element()
+        }),
         Block::Alert(kind, blocks) => {
             let (color, label) = match kind {
                 Alert::Note => (t.run, "Note"),
@@ -616,24 +695,26 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 Alert::Warning => (t.wait, "Warning"),
                 Alert::Caution => (t.fail, "Caution"),
             };
-            div()
-                .border_l_4()
-                .border_color(color)
-                .bg(color.opacity(0.08))
-                .rounded_r_md()
-                .px_4()
-                .py_2()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(color)
-                        .font_weight(FontWeight::BOLD)
-                        .child(label),
-                )
-                .children(blocks.iter().map(|b| within(ctx, b)))
-                .into_any_element()
+            ctx.inside(4. + 2. * 16., || {
+                div()
+                    .border_l_4()
+                    .border_color(color)
+                    .bg(color.opacity(0.08))
+                    .rounded_r_md()
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(color)
+                            .font_weight(FontWeight::BOLD)
+                            .child(ctx.words(label)),
+                    )
+                    .children(blocks.iter().map(|b| within(ctx, b)))
+                    .into_any_element()
+            })
         }
         Block::Table(rows) => grid(
             ctx.id("table"),
@@ -642,9 +723,17 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             rows.iter()
                 .enumerate()
                 .map(|(ix, row)| {
-                    row.iter()
-                        .map(|cell| table_cell(ctx, ix == 0, cell))
-                        .collect()
+                    // The columns share the table's width, no narrower than a cell gets.
+                    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
+                    let room = ctx.room.get().map(|room| {
+                        let column = ((room - 2.) / columns).max(TABLE_CELL);
+                        column - 2. * 12.
+                    });
+                    ctx.across(room, || {
+                        row.iter()
+                            .map(|cell| table_cell(ctx, ix == 0, cell))
+                            .collect()
+                    })
                 })
                 .collect(),
             |row| match ctx.tells() {
@@ -666,29 +755,45 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             .flex()
             .flex_col()
             .children(pairs.iter().map(|(key, value)| {
+                let (value, color) = front_value(t, key, value);
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().w(ctx.px(110.)).flex_none().child(key.clone()))
-                    .child(div().flex_1().text_color(t.text).child(value.clone()))
+                    .child(
+                        div()
+                            .w(ctx.px(110.))
+                            .flex_none()
+                            .child(words(key.clone()).across(Some(110.))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(color)
+                            .child(ctx.inside(110. + 12., || ctx.words(value.to_string()))),
+                    )
             }))
             .into_any_element(),
-        Block::Footnote { label, blocks } => div()
-            .text_size(ctx.size(0.88))
-            .flex()
-            .gap_2()
-            .child(div().text_color(ctx.link).child(format!("{label}.")))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .children(blocks.iter().map(|b| within(ctx, b))),
-            )
-            .into_any_element(),
+        Block::Footnote { label, blocks } => {
+            let label = format!("{label}.");
+            let beside = ctx.wide(&label, &ctx.config.font, 0.88) + 8.;
+            div()
+                .text_size(ctx.size(0.88))
+                .flex()
+                .gap_2()
+                .child(div().text_color(ctx.link).child(words(label)))
+                .child(ctx.inside(beside, || {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .children(blocks.iter().map(|b| within(ctx, b)))
+                }))
+                .into_any_element()
+        }
         // Found on disk when the file was read, not while it is drawn.
-        Block::Image { url, alt, path } => image(ctx, url, alt, path.as_deref(), None),
+        Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div().h(px(1.)).my_2().bg(t.line).into_any_element(),
+        Block::Embed(embed) => embedded(ctx, embed),
         Block::Details {
             key,
             open,
@@ -708,9 +813,11 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                         .w(ctx.px(12.))
                         .flex_none()
                         .text_color(t.mute)
-                        .child(sign),
+                        .child(words(sign)),
                 )
-                .child(div().flex_1().min_w_0().child(flow(ctx, summary)))
+                .child(ctx.inside(12. + 8., || {
+                    div().flex_1().min_w_0().child(flow(ctx, summary))
+                }))
                 .on_click(move |event, _, cx| {
                     // With Ctrl, the block's own click follows the link under it.
                     if !event.modifiers().secondary() {
@@ -725,19 +832,151 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .gap_2()
                 .child(summary)
                 .when(unfolded, |d| {
-                    d.child(
+                    d.child(ctx.inside(20., || {
                         div()
                             .pl(ctx.px(20.))
                             .flex()
                             .flex_col()
                             .gap_2()
                             // Each told by itself: the section says only its summary.
-                            .children(blocks.iter().map(|b| self::block(ctx, b))),
-                    )
+                            .children(blocks.iter().map(|b| self::block(ctx, b)))
+                    }))
                 })
                 .into_any_element()
         }
     }
+}
+
+/// What is drawn beside a front matter's `key`, and its colour: its value, or a dimmed dash when it
+/// holds nothing, since `…` says there is more. Without a key, the text is the front matter whole.
+fn front_value<'a>(theme: &Palette, key: &str, value: &'a str) -> (&'a str, Hsla) {
+    if value.is_empty() && !key.is_empty() {
+        ("—", theme.mute)
+    } else {
+        (value, theme.text)
+    }
+}
+
+/// A file the page embeds, as it was read with the page: a note's blocks in a frame, a canvas
+/// drawn on its board, an image as the page's are; else its name in red, as a broken link is,
+/// and why it is not shown.
+fn embedded<H: Host>(ctx: &Ctx<H>, embed: &Embed) -> AnyElement {
+    let t = ctx.theme;
+    let link = embed.link();
+    match &embed.shown {
+        Embedded::Image(file) => image(ctx, &embed.target, &embed.alt, Some(file), link.as_deref()),
+        Embedded::Broken(why) => broken_image(ctx, embed.name(), why).into_any_element(),
+        // Read where nothing but an image is embedded: its name says what it is.
+        Embedded::Unread => div()
+            .text_color(t.mute)
+            .child(ctx.words(format!("![[{}]]", embed.name())))
+            .into_any_element(),
+        Embedded::Note {
+            doc,
+            blocks,
+            missing,
+            ..
+        } => {
+            let name = match missing {
+                true => format!("{}: no such heading, all of it shown", embed.name()),
+                false => embed.name(),
+            };
+            let body = ctx.inside(EMBED, || {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(doc.blocks[blocks.clone()].iter().map(|b| block(ctx, b)))
+            });
+            let host = ctx.cx.entity().downgrade();
+            embed_frame(ctx, Icon::Text, name, *missing, body.into_any_element())
+                .id(ctx.id("embed"))
+                .when_some(link, |frame, link| {
+                    frame.on_click(move |_, _, cx| {
+                        host.update(cx, |this, _| this.embed_clicked(link.clone(), false))
+                            .ok();
+                    })
+                })
+                .into_any_element()
+        }
+        Embedded::Canvas { file, board } => {
+            let height = ctx.px(canvas_view::embedded_height(file.all, ctx.config.column));
+            let board = ctx
+                .boards
+                .and_then(|boards| boards.get(board))
+                .filter(|(path, _)| embed.path.as_ref() == Some(path))
+                .map(|(_, board)| board);
+            let drawn = div()
+                .id(ctx.id("embedded-board"))
+                .h(height)
+                .w_full()
+                .rounded_md()
+                .overflow_hidden()
+                .cursor(CursorStyle::PointingHand);
+            let drawn = match board {
+                Some(board) => drawn.child(board.clone()),
+                None => drawn
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.card)
+                    .text_color(t.mute)
+                    .child(words(embed.name())),
+            };
+            let host = ctx.cx.entity().downgrade();
+            let drawn = drawn.when_some(link, |drawn, link| {
+                drawn.on_click(move |_, _, cx| {
+                    host.update(cx, |this, _| this.embed_clicked(link.clone(), true))
+                        .ok();
+                })
+            });
+            embed_frame(
+                ctx,
+                crate::icons::NEW_CANVAS,
+                embed.name(),
+                false,
+                drawn.into_any_element(),
+            )
+            .into_any_element()
+        }
+    }
+}
+
+/// What the frame of what is embedded takes of its room across, at zoom 1: its borders, and the
+/// spaces inside them.
+const EMBED: f32 = 2. * (1. + 16.);
+
+/// The frame a note or a canvas embedded in the page is drawn in: its name and kind above what
+/// it shows, `missing` when it names a heading the note does not have.
+fn embed_frame<H: Host>(
+    ctx: &Ctx<H>,
+    glyph: Icon,
+    name: String,
+    missing: bool,
+    body: AnyElement,
+) -> Div {
+    let t = ctx.theme;
+    let ink = if missing { t.wait } else { t.mute };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_1()
+        .border_color(t.line2)
+        .rounded_md()
+        .px_4()
+        .py_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ctx.size(0.85))
+                .text_color(ink)
+                .child(icon(glyph).size(ctx.size(0.9)).text_color(ink))
+                .child(ctx.inside(EMBED + ctx.em(0.9) + 8., || ctx.words(name))),
+        )
+        .child(body)
 }
 
 pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
@@ -764,6 +1003,21 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
         Some(link) if secondary => Click::Follow(link),
         _ if image => Click::EditImage,
         _ => Click::Edit,
+    }
+}
+
+/// What a click on a block does when it may have fallen on a canvas the page embeds, `open` what
+/// that opens: the canvas opens, Ctrl held or not, since it is never edited there; else as
+/// [`click`].
+pub fn click_in_page(
+    open: Option<String>,
+    link: Option<String>,
+    image: bool,
+    secondary: bool,
+) -> Click {
+    match open {
+        Some(open) => Click::Follow(open),
+        None => click(link, image, secondary),
     }
 }
 
@@ -802,13 +1056,16 @@ pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle>
 /// Whether the hand shows at a point of a link layer: Ctrl held, the point inside the layer,
 /// and over a link there. `over` is asked only with Ctrl held, so a move without it costs
 /// nothing.
-fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
+pub(crate) fn hand_at(modifiers: Modifiers, inside: bool, over: impl FnOnce() -> bool) -> bool {
     modifiers.secondary() && inside && over()
 }
 
 thread_local! {
     /// Whether Ctrl was held when a layer that shows the hand was last painted.
     static PAINTED_CTRL: Cell<bool> = const { Cell::new(false) };
+    /// Where the last press with Ctrl held fell on what shows the hand, a link or an image a
+    /// Ctrl-click follows: the click there follows it ([`link_pressed`]).
+    static LINK_PRESS: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
 }
 
 /// The window's root hears every change of the modifiers, wherever the focus is: GPUI draws
@@ -816,8 +1073,45 @@ thread_local! {
 /// released since the layers were painted, the window is drawn again, and the hand comes or
 /// goes with the pointer still. Shift or Alt alone draw nothing.
 pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
-    if PAINTED_CTRL.get() != event.modifiers.secondary() {
+    forget_link_press(event.modifiers);
+    if redraws(PAINTED_CTRL.get(), event.modifiers) {
         window.refresh();
+    }
+}
+
+/// Whether the modifiers held now draw the window again, the layers that show the hand painted
+/// with Ctrl held or not (`painted_ctrl`): only when Ctrl changed.
+pub(crate) fn redraws(painted_ctrl: bool, modifiers: Modifiers) -> bool {
+    painted_ctrl != modifiers.secondary()
+}
+
+/// A press of the left button at `at`, in the capture phase, on a layer `hovered` or not: noted
+/// when it shows the hand there (`hand_at`), so that what the press does with Ctrl held where
+/// it falls (a canvas's file card opens its file) leaves the click to follow the link.
+pub(crate) fn note_press(
+    modifiers: Modifiers,
+    hovered: bool,
+    at: Point<Pixels>,
+    over: impl FnOnce() -> bool,
+) {
+    if hand_at(modifiers, hovered, over) {
+        LINK_PRESS.set(Some(at));
+    }
+}
+
+/// Whether the press at `at` fell, Ctrl held, on what shows the hand: a link, or an image a
+/// Ctrl-click follows. Asked once, by what holds the layers, as it handles the press: the
+/// answer is let go, so that a later press, at the same point but on no link, is not taken for
+/// it.
+pub fn link_pressed(at: Point<Pixels>) -> bool {
+    LINK_PRESS.take() == Some(at)
+}
+
+/// Ctrl let go: a press noted on a link that nothing asked about, outside a canvas, is
+/// forgotten.
+fn forget_link_press(modifiers: Modifiers) {
+    if !modifiers.secondary() {
+        LINK_PRESS.set(None);
     }
 }
 
@@ -828,6 +1122,7 @@ pub fn modifiers_changed(event: &ModifiersChangedEvent, window: &mut Window) {
 /// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
 /// draws nothing.
 pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+    let over = Rc::new(over);
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
@@ -838,6 +1133,16 @@ pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoEl
             if let Some(cursor) = link_cursor(shown, modifiers) {
                 window.set_cursor_style(cursor, &hitbox);
             }
+            let (pressed, on) = (hitbox.clone(), over.clone());
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the layer handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = pressed.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || {
+                        on(event.position)
+                    });
+                }
+            });
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 // Capture: nothing in front stops it.
                 if phase == DispatchPhase::Capture
@@ -868,15 +1173,30 @@ fn image_layer(edits: bool) -> impl IntoElement {
             let modifiers = window.modifiers();
             // Over the whole image, so only Ctrl changes it (`modifiers_changed`).
             PAINTED_CTRL.set(modifiers.secondary());
-            if edits || modifiers.secondary() {
-                window.set_cursor_style(image_cursor(true, modifiers), &hitbox);
+            if let Some(cursor) = image_layer_cursor(edits, modifiers) {
+                window.set_cursor_style(cursor, &hitbox);
             }
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                // Capture: before what holds the image handles the press.
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = hitbox.is_hovered(window);
+                    note_press(event.modifiers, hovered, event.position, || true);
+                }
+            });
         },
     )
     .absolute()
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// The cursor an image layer asks for, a Ctrl-click on the image following something always:
+/// `image_cursor` where the block holding it shows `EDITABLE` (`edits`), else only the hand
+/// while Ctrl is held, the cursor of what holds it showing otherwise (a canvas's card: the
+/// board's).
+pub(crate) fn image_layer_cursor(edits: bool, modifiers: Modifiers) -> Option<CursorStyle> {
+    (edits || modifiers.secondary()).then(|| image_cursor(true, modifiers))
 }
 
 /// Laid out after the text of a link that leaves Rature, the room its icon is drawn in: no-break
@@ -931,7 +1251,7 @@ fn icon_box(first: Point<Pixels>, last: Point<Pixels>, line: Pixels) -> Option<B
 
 /// A layer the size of a laid out text, `layout`, that draws in `color` the icons after its links
 /// that leave Rature, each across its room, once the text is placed.
-fn icons_layer(layout: TextLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
+fn icons_layer(layout: ZoomLayout, rooms: Vec<Range<usize>>, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |_, _, window, cx| {
@@ -1117,12 +1437,12 @@ fn address_layer(
 /// left out, its address no more than its source says. None when none is left.
 pub fn kept_images<H: Host>(ctx: &Ctx<H>, block: &Block) -> Option<Div> {
     let mut images = document::block_images(block);
-    images.retain(|shown| shown.path.is_some());
+    images.retain(|shown| shown.file.is_some());
     (!images.is_empty()).then(|| {
         div().flex().flex_col().gap_2().children(
             images
                 .into_iter()
-                .map(|shown| told_image(ctx, shown.url, shown.alt, shown.path, shown.link)),
+                .map(|shown| told_image(ctx, shown.url, shown.alt, shown.file, shown.link)),
         )
     })
 }
@@ -1132,34 +1452,41 @@ fn told_image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
     alt: &str,
-    path: Option<&Path>,
+    file: Option<&ImageFile>,
     link: Option<&str>,
 ) -> AnyElement {
-    let element = image(ctx, url, alt, path, link);
+    let element = image(ctx, url, alt, file, link);
     match ctx.tells() {
-        true => say(ctx, Said::image(url, alt, path.is_some()), &[], element),
+        true => say(ctx, Said::image(url, alt, file), &[], element),
         false => element,
     }
 }
 
-/// An image of the document, as its file was found when the document was read; its address
-/// when it was not, or is on the web. A click on the image leaves its block as it is, and
-/// follows with Ctrl held the link it sits in (`link`), or else the image itself; a click on the
-/// address, as on a link's text, edits the block, which shows what to correct.
+/// An image of the document, as its file was found and checked when the document was read; its
+/// address when it was not, or is on the web, and why it is not drawn when its file was refused.
+/// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
+/// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
+/// block, which shows what to correct.
 fn image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
     alt: &str,
-    path: Option<&Path>,
+    file: Option<&ImageFile>,
     link: Option<&str>,
 ) -> AnyElement {
-    let drawn = path.is_some();
-    let shown = match path {
-        Some(path) => centered(img(path.to_path_buf()).max_w_full().into_any_element()),
-        None => div()
-            .text_color(ctx.theme.mute)
-            .child(format!("[{alt}] {url}"))
-            .into_any_element(),
+    let address = || format!("[{alt}] {url}");
+    let (shown, drawn) = match file {
+        Some(file) => match drawn_file(ctx, file) {
+            Ok(element) => (centered(element), true),
+            Err(why) => (broken_image(ctx, address(), why).into_any_element(), false),
+        },
+        None => (
+            div()
+                .text_color(ctx.theme.mute)
+                .child(ctx.words(address()))
+                .into_any_element(),
+            false,
+        ),
     };
     let host = ctx.cx.entity().downgrade();
     let link = link.unwrap_or(url).to_string();
@@ -1188,6 +1515,40 @@ fn image<H: Host>(
         .into_any_element()
 }
 
+/// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
+/// or an animation's frames decoded from them, never its path ([`Draw`]).
+fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
+    match &file.draw {
+        Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
+        // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one
+        // without stays on its first frame. The same frames shown twice play together.
+        Draw::Frames(frames) if H::PLAYS => Ok(img(frames.clone())
+            .id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
+            .max_w_full()
+            .into_any_element()),
+        Draw::Frames(frames) => Ok(ctx
+            .animations
+            .and_then(|play| play(frames))
+            .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
+        Draw::Refused(why) => Err(why),
+    }
+}
+
+/// An image whose file is not drawn: its `label` in red, as a broken link is, and `why` below.
+fn broken_image<H: Host>(ctx: &Ctx<H>, label: String, why: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(ctx.theme.fail).child(ctx.words(label)))
+        .child(
+            div()
+                .text_color(ctx.theme.mute)
+                .text_size(ctx.size(0.8))
+                .child(ctx.words(why.to_string())),
+        )
+}
+
 fn centered(element: AnyElement) -> AnyElement {
     div()
         .flex()
@@ -1196,7 +1557,8 @@ fn centered(element: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn broken<H: Host>(ctx: &Ctx<H>, source: &str, error: &str) -> Div {
+/// A `source` in `lang` shown as it is written, under `error`, which says why.
+fn broken<H: Host>(ctx: &Ctx<H>, lang: &str, source: &str, error: &str) -> Div {
     div()
         .flex()
         .flex_col()
@@ -1205,9 +1567,9 @@ fn broken<H: Host>(ctx: &Ctx<H>, source: &str, error: &str) -> Div {
             div()
                 .text_color(ctx.theme.fail)
                 .text_size(ctx.size(0.8))
-                .child(error.to_string()),
+                .child(ctx.words(error.to_string())),
         )
-        .child(code(ctx, "", source))
+        .child(code(ctx, lang, source))
 }
 
 /// A table's cell, `head` in its first row.
@@ -1222,6 +1584,12 @@ fn table_cell<H: Host>(ctx: &Ctx<H>, head: bool, cell: &[Inline]) -> AnyElement 
 fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> AnyElement {
     let tells = ctx.tells();
     let size = ctx.size(1.);
+    // As `bullet` lays it out: a long number is wider than its column.
+    let mut beside = ctx.em(1.4);
+    if ordered && item.checked.is_none() {
+        let number = format!("{number}.");
+        beside = beside.max(ctx.wide(&number, &ctx.config.code_font, 0.85));
+    }
     let line = bullet(
         size,
         marker(
@@ -1232,12 +1600,14 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
             ordered,
             number,
         ),
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(item.checked == Some(true), |d| d.text_color(ctx.theme.mute))
-            .children(item.blocks.iter().map(|b| within(ctx, b))),
+        ctx.inside(beside + 8., || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(item.checked == Some(true), |d| d.text_color(ctx.theme.mute))
+                .children(item.blocks.iter().map(|b| within(ctx, b)))
+        }),
     )
     .into_any_element();
     match tells {
@@ -1292,7 +1662,7 @@ pub fn marker(
             .text_color(t.faint)
             .font_family(SharedString::from(code_font.to_string()))
             .text_size(size * 0.85)
-            .child(format!("{number}."))
+            .child(words(format!("{number}.")))
             .into_any_element(),
         (None, false) => div()
             .mt(size * 0.68)
@@ -1331,7 +1701,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         let Inline::Image {
             url,
             alt,
-            path,
+            file,
             marks,
         } = inline
         else {
@@ -1340,7 +1710,7 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         };
         column = column.children(text_between(ctx, std::mem::take(&mut text)));
         let link = marks.link.as_deref();
-        column = column.child(told_image(ctx, url, alt, path.as_deref(), link));
+        column = column.child(told_image(ctx, url, alt, file.as_ref(), link));
     }
     column.children(text_between(ctx, text))
 }
@@ -1370,39 +1740,10 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let t = ctx.theme;
     let (text, pieces, rooms) = laid_out(inlines);
     let mut each = vec![HighlightStyle::default(); text.len()];
-    let mut code = Vec::new();
     for (range, marks) in &pieces {
-        let style = HighlightStyle {
-            font_weight: marks.strong.then_some(FontWeight::BOLD),
-            font_style: marks.emphasis.then_some(FontStyle::Italic),
-            strikethrough: marks.strike.then_some(StrikethroughStyle {
-                thickness: px(1.),
-                color: None,
-            }),
-            color: marks
-                .link
-                .as_ref()
-                .map(|_| if marks.broken { t.fail } else { ctx.link }),
-            underline: (marks.underline || marks.link.is_some()).then_some(UnderlineStyle {
-                thickness: px(1.),
-                color: None,
-                wavy: false,
-            }),
-            background_color: match (marks.code, marks.highlight) {
-                (true, _) => Some(t.card2),
-                (false, true) => Some(t.wait.opacity(HIGHLIGHT)),
-                (false, false) => None,
-            },
-            ..Default::default()
-        };
-        each[range.clone()].fill(style);
-        if marks.code {
-            code.push((
-                range.clone(),
-                SharedString::from(ctx.config.code_font.clone()),
-            ));
-        }
+        each[range.clone()].fill(highlight_of(marks, t, ctx.link));
     }
+    let families = families(&pieces, ctx.config, ctx.cx.text_system());
     let links = link_ranges(&pieces, &rooms);
     if let Some(query) = ctx.query.filter(|q| !q.is_empty()) {
         let lower = text.to_lowercase();
@@ -1424,9 +1765,10 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             _ => highlights.push((ix..ix + 1, style)),
         }
     }
-    let styled = StyledText::new(text)
+    let styled = ZoomText::new(text)
+        .across(ctx.room.get())
         .with_highlights(highlights)
-        .with_font_family_overrides(code);
+        .with_font_family_overrides(families);
     if links.is_empty() {
         return styled.into_any_element();
     }
@@ -1479,6 +1821,70 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             host.update(cx, |this, _| this.link_clicked(link)).ok();
         })
         .into_any_element()
+}
+
+/// How a piece of text is drawn for its `marks`, its family aside ([`family_of`]).
+fn highlight_of(marks: &Marks, t: &Palette, link: Hsla) -> HighlightStyle {
+    HighlightStyle {
+        font_weight: marks.strong.then_some(FontWeight::BOLD),
+        font_style: marks.emphasis.then_some(FontStyle::Italic),
+        strikethrough: marks.strike.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        color: marks
+            .link
+            .as_ref()
+            .map(|_| if marks.broken { t.fail } else { link }),
+        underline: (marks.underline || marks.link.is_some()).then_some(UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        }),
+        background_color: match (marks.code, marks.highlight) {
+            (true, _) => Some(t.card2),
+            (false, true) => Some(t.wait.opacity(HIGHLIGHT)),
+            (false, false) => None,
+        },
+        ..Default::default()
+    }
+}
+
+/// The font of a piece of text, when it is not simply the page's: the code's, and what an italic
+/// is drawn in, a slanted face at hand whatever the font chosen ([`fonts::italic_family`]).
+fn family_of(marks: &Marks, config: &Config, text: &TextSystem) -> Option<SharedString> {
+    let own = match (marks.code, marks.emphasis) {
+        (false, false) => return None,
+        (true, _) => &config.code_font,
+        (false, true) => &config.font,
+    };
+    let own = SharedString::from(own.clone());
+    Some(match marks.emphasis {
+        true => fonts::italic_family(&own, marks.code, text),
+        false => own,
+    })
+}
+
+/// The ranges of a laid out text drawn in a font of their own. Those of one font that touch are
+/// one: a run of text takes a font only from a range that holds it whole.
+fn families(
+    pieces: &[(Range<usize>, &Marks)],
+    config: &Config,
+    text: &TextSystem,
+) -> Vec<(Range<usize>, SharedString)> {
+    let mut families: Vec<(Range<usize>, SharedString)> = Vec::new();
+    for (range, marks) in pieces {
+        let Some(family) = family_of(marks, config, text) else {
+            continue;
+        };
+        match families.last_mut() {
+            Some((last, name)) if last.end == range.start && *name == family => {
+                last.end = range.end;
+            }
+            _ => families.push((range.clone(), family)),
+        }
+    }
+    families
 }
 
 /// The pieces of a laid out text, by the range each takes in it, with their marks.
@@ -1534,20 +1940,29 @@ fn link_ranges(
     text.chain(rooms).collect()
 }
 
+/// The ranges of a paragraph's text, as `text_flow` lays it out, a click follows a link from.
+#[cfg(test)]
+pub(crate) fn link_ranges_of(inlines: &[Inline]) -> Vec<Range<usize>> {
+    let (_, pieces, rooms) = laid_out(inlines);
+    let links = link_ranges(&pieces, &rooms);
+    links.into_iter().map(|(range, _, _)| range).collect()
+}
+
 /// Which of `links`, ranges of a laid out text, the character at `ix` falls in.
-fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
+pub(crate) fn link_under(links: &[Range<usize>], ix: usize) -> Option<usize> {
     links.iter().position(|range| range.contains(&ix))
 }
 
 /// Text with formulas: laid out word by word, a formula kept on the line of what follows it.
 fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
-    let mut row = div().flex().flex_wrap().items_baseline();
+    let mut row: Vec<Piece> = Vec::new();
     let size = f32::from(ctx.size(1.));
     // The page's line, as set around it: in or out of a `Scaled`, the same px.
     let line = f32::from(ctx.line_height(LINE));
     let below = formula_drop(size, line);
     // A formula waits for what follows: punctuation right after it stays on its line.
-    let mut formula: Option<Div> = None;
+    let mut formula: Option<(Div, f32)> = None;
+    let alone = |(formula, wide): (Div, f32)| Piece::new(formula.into_any_element(), None, wide);
     for (ix, inline) in inlines.iter().enumerate() {
         let next = match inlines.get(ix + 1) {
             Some(Inline::Text(_, marks)) => Some(marks),
@@ -1557,27 +1972,26 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             // The row lines its pieces up by their bottom edge (margins aside): moved so the
             // formula's baseline meets the text's, where the line box ends `below` under it.
             Inline::Math(picture) => {
-                row = row.children(formula.take());
-                formula = Some(
-                    div().flex().items_baseline().child(
-                        div()
-                            .relative()
-                            .top(ctx.px(picture.depth) - px(below))
-                            .child(picture_element(ctx, picture)),
-                    ),
+                row.extend(formula.take().map(alone));
+                let drawn = div().flex().items_baseline().child(
+                    div()
+                        .relative()
+                        .top(ctx.px(picture.depth) - px(below))
+                        .child(picture_element(ctx, picture)),
                 );
+                formula = Some((drawn, picture.width));
             }
             // Laid out by `with_images`, never here.
             Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
-                row = row.children(formula.take()).child(div().w_full())
+                row.extend(formula.take().map(alone));
+                row.push(Piece::end());
             }
             // A code span is one piece: split, its background would show a gap per word.
             Inline::Text(text, marks) if marks.code => {
                 let icon = icon_after(marks, next).is_some();
-                row = row
-                    .children(formula.take())
-                    .child(word(ctx, text, marks, Change::Same, icon))
+                row.extend(formula.take().map(alone));
+                row.push(word(ctx, text, marks, Change::Same, icon));
             }
             Inline::Text(text, marks) => {
                 let ends = icon_after(marks, next).is_some();
@@ -1585,17 +1999,34 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                 while let Some(piece) = pieces.next() {
                     let icon = ends && pieces.peek().is_none();
                     let piece = word(ctx, &piece.replace('\n', " "), marks, Change::Same, icon);
-                    row = match formula.take() {
-                        Some(f) if !text.starts_with(char::is_whitespace) => {
-                            row.child(f.child(piece))
+                    match formula.take() {
+                        Some((f, wide)) if !text.starts_with(char::is_whitespace) => {
+                            let both = f.child(piece.element).into_any_element();
+                            row.push(Piece::new(both, piece.words, piece.more + wide));
                         }
-                        f => row.children(f).child(piece),
-                    };
+                        f => {
+                            row.extend(f.map(alone));
+                            row.push(piece);
+                        }
+                    }
                 }
             }
         }
     }
-    row.children(formula)
+    row.extend(formula.map(alone));
+    in_lines(ctx, row)
+}
+
+/// The pieces of a text, side by side in lines as wide as their room.
+fn in_lines<H: Host>(ctx: &Ctx<H>, pieces: Vec<Piece>) -> Div {
+    match ctx.room.get() {
+        Some(room) => div().child(ZoomWords::new(pieces, room)),
+        None => div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .children(pieces.into_iter().map(|piece| piece.element)),
+    }
 }
 
 /// How far under the text's baseline its line box ends, for text `size` px high on a line
@@ -1607,30 +2038,26 @@ fn formula_drop(size: f32, line: f32) -> f32 {
 
 /// The words of a paragraph or a heading that changed, the old ones struck.
 pub fn changed_words<H: Host>(ctx: &Ctx<H>, words: &[Word]) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_baseline()
-        .children(words.iter().enumerate().map(|(ix, w)| {
-            let next = next_word(words, ix).map(|next| &next.marks);
-            let icon = icon_after(&w.marks, next).is_some();
-            word(ctx, &w.text, &w.marks, w.change, icon)
-        }))
+    let pieces = words.iter().enumerate().map(|(ix, w)| {
+        let next = next_word(words, ix).map(|next| &next.marks);
+        let icon = icon_after(&w.marks, next).is_some();
+        word(ctx, &w.text, &w.marks, w.change, icon)
+    });
+    in_lines(ctx, pieces.collect())
 }
 
 /// A word, `icon` when it ends a link that leaves Rature: the icon follows it, and never goes
 /// to the next line without it.
-fn word<H: Host>(
-    ctx: &Ctx<H>,
-    text: &str,
-    marks: &Marks,
-    change: Change,
-    icon: bool,
-) -> AnyElement {
+fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: bool) -> Piece {
     let t = ctx.theme;
+    let written = words(text.to_string());
+    let layout = Some(written.layout().clone());
+    // The spaces around code.
+    let more = if marks.code { 2. * 4. } else { 0. };
     let hit = ctx
         .query
         .is_some_and(|q| !q.is_empty() && text.to_lowercase().contains(q));
+    let family = family_of(marks, ctx.config, ctx.cx.text_system());
     let element = div()
         .flex_none()
         .whitespace_nowrap()
@@ -1638,14 +2065,11 @@ fn word<H: Host>(
         .when(marks.emphasis, |d| d.italic())
         .when(marks.strike, |d| d.line_through())
         .when(marks.sup, |d| d.text_size(ctx.size(0.7)))
+        .when_some(family, |d, family| d.font_family(family))
         .when(marks.underline, |d| d.underline())
         .when(marks.highlight, |d| d.bg(t.wait.opacity(HIGHLIGHT)))
         .when(marks.code, |d| {
-            d.font_family(ctx.config.code_font.clone())
-                .text_size(ctx.size(0.875))
-                .bg(t.card)
-                .rounded_sm()
-                .px_1()
+            d.text_size(ctx.size(0.875)).bg(t.card).rounded_sm().px_1()
         })
         .when_some(marks.script, |d, script| {
             let down = match script {
@@ -1665,7 +2089,7 @@ fn word<H: Host>(
             d.bg(t.fail.opacity(0.2)).line_through().text_color(t.mute)
         })
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
-        .child(text.to_string());
+        .child(written);
     let shown = match &marks.link {
         Some(link) => {
             let link = link.clone();
@@ -1691,7 +2115,7 @@ fn word<H: Host>(
         .clone()
         .filter(|link| !marks.broken && document::external(link))
     else {
-        return shown;
+        return Piece::new(shown, layout, more);
     };
     // Beside the word, not in it: the word's underline and strike would reach the icon and the
     // tooltip.
@@ -1700,7 +2124,7 @@ fn word<H: Host>(
     } else {
         ctx.link
     };
-    div()
+    let element = div()
         .relative()
         .flex()
         .flex_none()
@@ -1708,14 +2132,21 @@ fn word<H: Host>(
         .child(shown)
         .when(icon, |d| d.child(icon_word(ctx, color)))
         .child(address_layer(move |_| Some(address.clone()), t))
-        .into_any_element()
+        .into_any_element();
+    // The icon and the space before it, as `icon_word` has them.
+    let icon = if icon { ctx.em(ICON_WORD + 0.2) } else { 0. };
+    Piece::new(element, layout, more + icon)
 }
 
-/// A file of code, told as a block of it is.
-pub fn code_file<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> AnyElement {
-    let element = code(ctx, lang, text).into_any_element();
+/// A file of code, told as a block of it is; under `why` its text is shown, when it is not drawn
+/// as its kind is, which is told in place of its language.
+pub fn code_file<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str, why: Option<&str>) -> AnyElement {
+    let element = match why {
+        Some(why) => broken(ctx, lang, text, why).into_any_element(),
+        None => code(ctx, lang, text).into_any_element(),
+    };
     match ctx.tells() {
-        true => say(ctx, Said::code(lang, text), &[], element),
+        true => say(ctx, Said::code(why.unwrap_or(lang), text), &[], element),
         false => element,
     }
 }
@@ -1764,7 +2195,7 @@ fn code<H: Host>(ctx: &Ctx<H>, lang: &str, text: &str) -> Div {
                 .cursor_pointer()
                 .opacity(0.)
                 .group_hover(group, |s| s.opacity(1.))
-                .child("Copy")
+                .child(words("Copy"))
                 .on_click(ctx.cx.listener(move |this: &mut H, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.copy(copied.clone(), "Code copied", cx)
@@ -1786,7 +2217,7 @@ fn code_line<H: Host>(
         line.to_string().into()
     };
     let styled = match spans {
-        Some(spans) => StyledText::new(text).with_highlights(
+        Some(spans) => ZoomText::new(text).with_highlights(
             spans.iter().filter(|s| s.range.end <= line.len()).map(|s| {
                 (
                     s.range.clone(),
@@ -1799,7 +2230,7 @@ fn code_line<H: Host>(
                 )
             }),
         ),
-        None => StyledText::new(text),
+        None => ZoomText::new(text),
     };
     div()
         .whitespace_nowrap()
@@ -2148,11 +2579,26 @@ fn one_line(text: &str) -> String {
 
 /// A formula or a diagram, drawn for zoom 1, at the page's zoom.
 pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
-    img(picture.image.clone())
-        .w(ctx.px(picture.width))
-        .h(ctx.px(picture.height))
-        .max_w_full()
-        .into_any_element()
+    let (width, height) = (ctx.px(picture.width), ctx.px(picture.height));
+    if picture.sharp.is_none() {
+        return img(picture.image.clone())
+            .w(width)
+            .h(height)
+            .max_w_full()
+            .into_any_element();
+    }
+    let (picture, zoom) = (picture.clone(), ctx.zoom);
+    let ratio = picture.width / picture.height;
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| math::paint(&picture, zoom, bounds, window, cx),
+    )
+    .w(width)
+    .h(height)
+    .max_w_full()
+    // As an image has: a formula wider than the page is shrunk whole.
+    .when(ratio.is_normal(), |formula| formula.aspect_ratio(ratio))
+    .into_any_element()
 }
 
 /// A block as it was, struck: what "what changed" shows of a removed block.
@@ -2198,17 +2644,26 @@ pub fn marked<H: Host>(
         .into_any_element()
 }
 
-pub fn image_file(path: &Path) -> AnyElement {
-    centered(img(Arc::<Path>::from(path)).max_w_full().into_any_element())
+/// An image file opened on its own: drawn as a page's image is, or why it is not.
+pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
+    match drawn_file(ctx, file) {
+        Ok(element) => centered(element),
+        Err(why) => {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+            broken_image(ctx, name.to_string_lossy().into_owned(), why).into_any_element()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
-        address_tip, address_under, block_cursor, click, data_lines, formula_drop, hand_at,
-        icon_after, icon_box, image_cursor, laid_out, line_height, lines, link_cursor, link_node,
-        link_ranges, link_under, next_word, node, node_at, one_line, sheet_column, shown_address,
+        address_tip, address_under, block_cursor, click, click_in_page, data_lines,
+        forget_link_press, formula_drop, hand_at, icon_after, icon_box, image_cursor,
+        image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node, link_pressed,
+        link_ranges, link_under, next_word, node, node_at, note_press, one_line, redraws,
+        sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -2453,6 +2908,67 @@ mod tests {
         );
         assert_eq!(image_cursor(follows, ctrl()), CursorStyle::Arrow);
         assert_eq!(IMAGE, CursorStyle::Arrow);
+    }
+
+    #[test]
+    fn an_image_layer_leaves_the_cursor_to_what_holds_it_unless_ctrl_or_a_click_edits() {
+        // In a block a click edits: the arrow, the hand with Ctrl held.
+        let plain = Modifiers::default();
+        assert_eq!(image_layer_cursor(true, plain), Some(CursorStyle::Arrow));
+        assert_eq!(
+            image_layer_cursor(true, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+        // Elsewhere (a canvas's card): none of its own, the hand with Ctrl held.
+        assert_eq!(image_layer_cursor(false, plain), None);
+        assert_eq!(
+            image_layer_cursor(false, ctrl()),
+            Some(CursorStyle::PointingHand)
+        );
+    }
+
+    #[test]
+    fn only_ctrl_pressed_or_let_go_draws_the_window_again() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(redraws(false, ctrl()));
+        assert!(redraws(true, Modifiers::default()));
+        assert!(!redraws(false, shift));
+        assert!(!redraws(true, ctrl()));
+    }
+
+    #[test]
+    fn a_press_with_ctrl_on_a_link_is_noted_and_asked_about_once() {
+        let (at, beside) = (point(px(40.), px(60.)), point(px(41.), px(60.)));
+        assert!(!link_pressed(at));
+        // Without Ctrl, off the layer, or beside its links: nothing noted, nothing asked.
+        let asked = std::cell::Cell::new(0);
+        let over = |answer: bool| {
+            asked.set(asked.get() + 1);
+            answer
+        };
+        note_press(Modifiers::default(), true, at, || over(true));
+        note_press(ctrl(), false, at, || over(true));
+        assert_eq!(asked.get(), 0);
+        note_press(ctrl(), true, at, || over(false));
+        assert!(!link_pressed(at));
+        // On a link: noted, and asked about once.
+        note_press(ctrl(), true, at, || over(true));
+        assert!(link_pressed(at));
+        assert!(!link_pressed(at));
+        // The next press, elsewhere and on no link, is not taken for it, nor one after it.
+        note_press(ctrl(), true, at, || true);
+        assert!(!link_pressed(beside));
+        assert!(!link_pressed(at));
+        // Ctrl still held, a note nothing asked about is kept; let go, it is forgotten.
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(ctrl());
+        assert!(link_pressed(at));
+        note_press(ctrl(), true, at, || true);
+        forget_link_press(Modifiers::default());
+        assert!(!link_pressed(at));
     }
 
     #[test]
@@ -2776,6 +3292,49 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_canvas_embedded_opens_it_and_a_note_embedded_edits_unless_ctrl_is_held() {
+        let canvas = || Some("/v/board.canvas".to_string());
+        // Opened, Ctrl held or not: it is never edited in the page.
+        for secondary in [false, true] {
+            assert_eq!(
+                click_in_page(canvas(), None, false, secondary),
+                Click::Follow("/v/board.canvas".into())
+            );
+        }
+        // A note's frame leads to it as a link does; a link inside it comes first.
+        let note = || Some("/v/beds.md".to_string());
+        assert_eq!(click_in_page(None, note(), false, false), Click::Edit);
+        assert_eq!(
+            click_in_page(None, note(), false, true),
+            Click::Follow("/v/beds.md".into())
+        );
+        assert_eq!(click_in_page(None, None, false, true), Click::Edit);
+    }
+
+    #[test]
+    fn a_canvas_embedded_is_as_high_as_its_cards_within_bounds() {
+        use crate::canvas_view::{Area, embedded_height};
+        let area = |width: f32, height: f32| {
+            Some(Area {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            })
+        };
+        // As high as its cards for the column's width.
+        assert_eq!(embedded_height(area(1000., 400.), 760.), 304.);
+        // Never lower nor higher than its bounds.
+        assert_eq!(embedded_height(area(1000., 10.), 760.), 160.);
+        assert_eq!(embedded_height(area(100., 4000.), 760.), 420.);
+        // Nothing on it, or of no size, or past what a number holds: the lowest.
+        assert_eq!(embedded_height(None, 760.), 160.);
+        assert_eq!(embedded_height(area(0., 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(f32::INFINITY, 400.), 760.), 160.);
+        assert_eq!(embedded_height(area(1e-30, f32::MAX), 760.), 160.);
+    }
+
+    #[test]
     fn the_line_grows_with_the_zoom_and_stays_put_at_zoom_1() {
         // At zoom 1, the line the page always had: 1.6 rem, 25.6 px.
         assert_eq!(line_height(LINE, 16., 1.), rems(1.6).to_pixels(px(REM)));
@@ -2809,9 +3368,10 @@ mod tests {
             assert!(line > 1.362 * text, "zoom {zoom}");
         }
         assert!((f32::from(line_height(LINE, size, 1.)) - 38.4).abs() < 1e-3);
-        // A text size of nothing reads as 1 px: the line is never empty.
+        // A text size of nothing reads as the smallest the settings take: the line is never
+        // empty.
         let none = Config::parse("font_size = 0\n").unwrap().font_size;
-        assert_eq!(f32::from(line_height(LINE, none, 1.)), 1.6);
+        assert!((f32::from(line_height(LINE, none, 1.)) - 12.8).abs() < 1e-3);
     }
 
     #[test]
@@ -2830,6 +3390,19 @@ mod tests {
             let drop = formula_drop(16. * zoom, line_px(zoom));
             assert!((drop - at_1 * zoom).abs() < 1e-3, "zoom {zoom}");
         }
+    }
+
+    #[test]
+    fn an_empty_front_matter_value_is_a_dimmed_dash_and_no_other_is() {
+        let theme = gpui_design_system::Palette::base();
+        assert_ne!(theme.mute, theme.text);
+        let shown = |key, value| super::front_value(&theme, key, value);
+        assert_eq!(shown("tags", ""), ("—", theme.mute));
+        for value in ["Garden", "…", "—"] {
+            assert_eq!(shown("tags", value), (value, theme.text));
+        }
+        // Front matter with nothing in it has no key to put a dash beside.
+        assert_eq!(shown("", ""), ("", theme.text));
     }
 
     fn scalar(key: Option<&str>, text: &str) -> Node {
@@ -2876,5 +3449,285 @@ mod tests {
         assert!(matches!(&y.value, Value::Scalar(text, _) if text == "y"));
         assert!(node_at(&tree, &[0, 1, 0]).is_none());
         assert_eq!(one_line("a\nb"), "a↵b");
+    }
+}
+
+/// What nests deep, read with a worker's stack (a test's thread has as much) and laid out on
+/// GPUI's test platform with the main thread's.
+#[cfg(test)]
+mod depth_tests {
+    use super::{Ctx, Drawn, Host, block, families, highlight_of, laid_out};
+    use crate::canvas_view::{CanvasFile, CardKind};
+    use crate::config::Config;
+    use crate::document::{Block, Document, Inline, parse, parse_page};
+    use crate::embed::Embedded;
+    use crate::formats::{self, Content};
+    use crate::nesting::{MOST, MOST_EMBEDDED, samples};
+    use gpui_design_system::Palette;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AnyElement, Context, FontStyle, FontWeight, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, div, hsla,
+    };
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    const INK: &str = "#000000";
+    /// The main thread's stack on Linux.
+    const STACK: usize = 8 * 1024 * 1024;
+
+    /// A document drawn whole, and whether it was.
+    struct Page(Arc<Document>, Rc<Cell<bool>>);
+
+    impl Host for Page {
+        fn link_clicked(&mut self, _: String) {}
+        fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+        fn summary_clicked(&mut self, _: &str, _: &mut Context<Self>) {}
+        fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (theme, config, drawn) = (Palette::base(), Config::default(), Drawn::default());
+            // Told to assistive technology too: each level lays out more elements then.
+            let ctx = Ctx::new(&theme, &config, 1., &drawn, None, cx).telling(true);
+            let blocks: Vec<AnyElement> = self.0.blocks.iter().map(|b| block(&ctx, b)).collect();
+            self.1.set(true);
+            div().size_full().flex().flex_col().children(blocks)
+        }
+    }
+
+    fn is_drawn(doc: Arc<Document>) {
+        let draw = move || {
+            let mut cx = TestAppContext::single();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            });
+            let drawn = Rc::new(Cell::new(false));
+            let page = Page(doc, drawn.clone());
+            cx.add_window_view(move |_, _| page);
+            cx.quit();
+            assert!(drawn.get());
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        thread.spawn(draw).unwrap().join().unwrap();
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let name = format!("rature-depth-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// A formula of a page is drawn at the very size it is seen at, once it was.
+    #[test]
+    fn a_formula_is_drawn_at_the_size_it_is_seen_at() {
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+        });
+        let doc = Arc::new(parse("Inline $x-y=z$.\n\n$$\na+b\n$$\n", INK, None));
+        let page = Page(doc.clone(), Rc::new(Cell::new(false)));
+        let (_, window) = cx.add_window_view(move |_, _| page);
+        window.run_until_parked();
+        let scale = window.update(|window, _| window.scale_factor());
+        let mut formulas = Vec::new();
+        for block in &doc.blocks {
+            match block {
+                Block::Picture(picture) => formulas.push(picture),
+                Block::Paragraph(inlines) => {
+                    formulas.extend(inlines.iter().filter_map(|inline| match inline {
+                        Inline::Math(picture) => Some(picture),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(formulas.len(), 2);
+        for picture in formulas {
+            let side = |side: f32| (side * scale).round() as u32;
+            assert_eq!(
+                picture.sharp.as_ref().unwrap().last_size(),
+                Some((side(picture.width), side(picture.height)))
+            );
+        }
+        cx.quit();
+    }
+
+    /// The issue's note: each emphasis asks for an italic, in a font that has one.
+    const EMPHASIS: &str = "Plain, *slanted*, **bold**, ***both***, *`code`*.";
+
+    /// `block` is [`EMPHASIS`], drawn slanted where it is emphasised and nowhere else.
+    fn is_slanted(block: &Block) {
+        let Block::Paragraph(inlines) = block else {
+            panic!("not a paragraph")
+        };
+        // GPUI's test text system slants no font: the one that comes with Rature is borrowed.
+        let cx = TestAppContext::single();
+        let (text, pieces, _) = laid_out(inlines);
+        let families = families(&pieces, &Config::default(), cx.text_system());
+        let fonts: Vec<(&str, &str)> = families
+            .iter()
+            .map(|(range, family)| (&text[range.clone()], family.as_str()))
+            .collect();
+        assert_eq!(
+            fonts,
+            [
+                ("slanted", "Geist"),
+                ("both", "Geist"),
+                ("code", "Geist Mono")
+            ]
+        );
+        let (theme, link) = (Palette::base(), hsla(0., 0., 0., 1.));
+        for (range, marks) in &pieces {
+            let piece = &text[range.clone()];
+            let style = highlight_of(marks, &theme, link);
+            let slanted = ["slanted", "both", "code"].contains(&piece);
+            let bold = ["bold", "both"].contains(&piece);
+            assert_eq!(style.font_style, slanted.then_some(FontStyle::Italic));
+            assert_eq!(style.font_weight, bold.then_some(FontWeight::BOLD));
+        }
+        cx.quit();
+    }
+
+    #[test]
+    fn an_emphasis_is_slanted_in_a_note_a_card_and_an_embed() {
+        is_slanted(&parse(EMPHASIS, INK, None).blocks[0]);
+
+        let card = serde_json::json!({
+            "id": "a", "type": "text", "text": EMPHASIS,
+            "x": 0, "y": 0, "width": 200, "height": 100,
+        });
+        let canvas = serde_json::json!({ "nodes": [card], "edges": [] }).to_string();
+        let file = CanvasFile::read_beside(&canvas, INK, None, None).unwrap();
+        let CardKind::Text(doc) = &file.cards[0].kind else {
+            panic!("not a text card")
+        };
+        is_slanted(&doc.blocks[0]);
+
+        let folder = folder("emphasis");
+        let note = folder.join("note.md");
+        std::fs::write(&note, EMPHASIS).unwrap();
+        // The note a file card shows.
+        let loaded = formats::load_card(&note, INK, None).unwrap();
+        let Content::Markdown(doc) = loaded.content else {
+            panic!("not a note")
+        };
+        is_slanted(&doc.blocks[0]);
+        // The note a page embeds.
+        let page = parse_page("![[note]]\n", INK, &folder.join("page.md"), None);
+        let Block::Embed(embed) = &page.blocks[0] else {
+            panic!("not an embed")
+        };
+        let Embedded::Note { doc, .. } = &embed.shown else {
+            panic!("not a note")
+        };
+        is_slanted(&doc.blocks[0]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Two emphases that touch are one range: their text, one run, would take no font from two.
+    #[test]
+    fn emphases_that_touch_share_their_font() {
+        let doc = parse("*one\ntwo ~~three~~*", INK, None);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let cx = TestAppContext::single();
+        let (text, pieces, _) = laid_out(inlines);
+        assert!(pieces.len() > 1);
+        let families = families(&pieces, &Config::default(), cx.text_system());
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].0, 0..text.len());
+        cx.quit();
+    }
+
+    #[test]
+    fn a_note_nested_deep_is_drawn() {
+        let alerts: String = (1..=60)
+            .map(|level| format!("{}[!NOTE]\n", "> ".repeat(level)))
+            .collect();
+        for source in [
+            samples::list(60),
+            samples::list(300),
+            samples::list(1000),
+            samples::quote(60),
+            samples::quote(5000),
+            samples::quote(100_000),
+            samples::hidden_quote(2000),
+            samples::marks(500),
+            "- > ".repeat(40) + "deep",
+            "[^a]: ".repeat(40) + "deep",
+            samples::sections(500, "deep\n"),
+            alerts,
+        ] {
+            is_drawn(Arc::new(parse(&source, INK, None)));
+        }
+    }
+
+    #[test]
+    fn a_canvas_s_cards_nested_deep_are_drawn() {
+        let folder = folder("cards");
+        for source in [
+            samples::list(60),
+            samples::list(300),
+            samples::list(1000),
+            samples::quote(5000),
+        ] {
+            let card = serde_json::json!({
+                "id": "a", "type": "text", "text": source,
+                "x": 0, "y": 0, "width": 200, "height": 100,
+            });
+            let canvas = serde_json::json!({ "nodes": [card], "edges": [] }).to_string();
+            let file = CanvasFile::read_beside(&canvas, INK, None, None).unwrap();
+            let CardKind::Text(doc) = &file.cards[0].kind else {
+                panic!("not a text card")
+            };
+            is_drawn(doc.clone());
+            // The note a file card shows.
+            let note = folder.join("note.md");
+            std::fs::write(&note, &source).unwrap();
+            let loaded = formats::load_card(&note, INK, None).unwrap();
+            let Content::Markdown(doc) = loaded.content else {
+                panic!("not a note")
+            };
+            is_drawn(doc);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The deepest a page goes: each note down to its bound, in lists, in sections or in both, the
+    /// next embedded at its bottom.
+    #[test]
+    fn notes_embedded_at_the_bottom_of_each_other_are_drawn() {
+        let folder = folder("embeds");
+        for halves in 0..=2 {
+            let holding = |levels: usize, note: &str| {
+                let sections = levels * halves / 2;
+                let inside = match levels - sections {
+                    0 => format!("![[{note}]]\n"),
+                    lists => {
+                        let above = samples::list(lists - 1);
+                        format!("{above}{}- ![[{note}]]\n", "  ".repeat(lists - 1))
+                    }
+                };
+                samples::sections(sections, &inside)
+            };
+            std::fs::write(folder.join("a.md"), holding(MOST_EMBEDDED, "b")).unwrap();
+            std::fs::write(folder.join("b.md"), holding(MOST_EMBEDDED, "c")).unwrap();
+            let last = samples::sections(30 * halves, &samples::list(60));
+            std::fs::write(folder.join("c.md"), last).unwrap();
+            let page = holding(MOST, "a");
+            let doc = parse_page(&page, INK, &folder.join("page.md"), None);
+            // The last note is there, down to what it shows as it is written.
+            assert_eq!(doc.embedded.len(), 3);
+            is_drawn(Arc::new(doc));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
