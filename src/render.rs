@@ -2587,7 +2587,7 @@ mod tests {
     use super::{
         ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
         address_tip, address_under, block_cursor, click, click_in_page, data_lines,
-        forget_link_press, formula_drop, formula_zoom, hand_at, icon_after, icon_box, image_cursor,
+        forget_link_press, formula_drop, hand_at, icon_after, icon_box, image_cursor,
         image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node, link_pressed,
         link_ranges, link_under, next_word, node, node_at, note_press, one_line, redraws,
         sheet_column, shown_address,
@@ -3383,7 +3383,7 @@ mod tests {
 /// GPUI's test platform with the main thread's.
 #[cfg(test)]
 mod depth_tests {
-    use super::{Ctx, Drawn, Host, block, families, highlight_of, laid_out};
+    use super::{Ctx, Drawn, Host, block, families, formula_zoom, highlight_of, laid_out};
     use crate::canvas_view::{CanvasFile, CardKind};
     use crate::config::Config;
     use crate::document::{Block, Document, Inline, parse, parse_page};
