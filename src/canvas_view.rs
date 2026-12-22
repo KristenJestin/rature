@@ -13803,6 +13803,41 @@ pub(crate) mod zoom_tests {
         });
     }
 
+    #[test]
+    fn a_link_and_a_file_not_there_stay_once_a_zoom_out_rests_close_up() {
+        // In a folder, the file is looked for, and is not there.
+        let mut kinds = Kinds::new("missing");
+        kinds.text = format!(
+            r#"{{"nodes":[
+            {{"id":"g","type":"link","url":"https://{g}.gg/","x":0,"y":200,"width":300,"height":100}},
+            {{"id":"q","type":"file","file":"{q}.md","x":500,"y":200,"width":300,"height":100}}
+            ],"edges":[]}}"#,
+            g = "g".repeat(8),
+            q = "q".repeat(8),
+        );
+        let mut board = kinds.open(false, (1600., 1000.));
+        let first = board.seen_at(1.);
+        // Its name, and that it is not there.
+        assert_eq!(first.letters[&'q'].len(), 16);
+        let mut moved = Vec::new();
+        for _ in 0..7 {
+            board.zoom(-1.);
+            board.rest();
+            let left = board.left_on_screen();
+            let (again, zoom) = (board.written(), left.camera.zoom);
+            assert_eq!((left.camera, left.detail), (again.camera, Detail::Full));
+            for c in ['g', 'q'] {
+                let (redrawn, far) = (left.apart(&again, c), left.apart(&first, c));
+                if redrawn > 0. || far > APART {
+                    moved.push(format!(
+                        "{c} at {zoom:.3}: {redrawn:.1} device pixels from where it is drawn again, {far:.1} from its place"
+                    ));
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{} {moved:#?}", moved.len());
+    }
+
     /// The middle of a glyph's ink from its origin, in device pixels; none without ink.
     type Middle = Option<[f32; 2]>;
 
