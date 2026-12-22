@@ -12972,6 +12972,318 @@ mod zoom_tests {
         assert!(width(&mut board) > before);
         fs::remove_dir_all(folder).unwrap();
     }
+
+    /// The kinds of text of a canvas, each written in a letter of its own.
+    const KINDS: [(char, &str); 10] = [
+        ('a', "a card's text"),
+        ('q', "a heading"),
+        ('c', "code in a text"),
+        ('b', "bold text"),
+        ('f', "a file card's name"),
+        ('e', "a file card's Markdown"),
+        ('g', "a link card"),
+        ('i', "a group's title"),
+        ('j', "an edge's label"),
+        ('k', "an image's caption"),
+    ];
+    /// Those drawn as a summary, further out.
+    const SUMMED: [char; 6] = ['a', 'q', 'f', 'g', 'i', 'j'];
+    /// How far a letter may be from its place on its card, in device pixels, two to a pixel: it is
+    /// painted on a whole one, and a text's box is as many whole pixels wide.
+    const APART: f32 = 2.5;
+
+    /// `count` characters of words of the letter `c`.
+    fn words(c: char, count: usize) -> String {
+        let letter = |i| if i % 5 == 4 { ' ' } else { c };
+        (0..count).map(letter).collect()
+    }
+
+    /// A folder of its own holding a canvas with every kind of text, and the files it shows.
+    struct Kinds {
+        folder: std::path::PathBuf,
+        text: String,
+    }
+
+    impl Drop for Kinds {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    impl Kinds {
+        fn new(name: &str) -> Self {
+            let folder = format!("rature-zoom-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).unwrap();
+            let file = format!("{}.md", "f".repeat(40));
+            fs::write(folder.join(&file), words('e', 49)).unwrap();
+            let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="56" height="12"><rect width="56" height="12"/></svg>"#;
+            fs::write(folder.join("buoy.svg"), svg).unwrap();
+            let text = format!(
+                r###"{{"nodes":[
+                {{"id":"a","type":"text","text":"{a}","x":0,"y":0,"width":560,"height":100}},
+                {{"id":"q","type":"text","text":"## {q}\n\n`{c}` **{b}**","x":700,"y":0,"width":560,"height":160}},
+                {{"id":"f","type":"file","file":"{file}","x":0,"y":160,"width":560,"height":140}},
+                {{"id":"g","type":"link","url":"https://{g}.gg/","x":700,"y":220,"width":560,"height":100}},
+                {{"id":"i","type":"group","label":"{i}","x":0,"y":380,"width":560,"height":100}},
+                {{"id":"m","type":"text","text":"o","x":0,"y":520,"width":300,"height":60}},
+                {{"id":"n","type":"text","text":"o","x":760,"y":520,"width":300,"height":60}},
+                {{"id":"k","type":"file","file":"buoy.svg","rature-caption":"{k}","x":0,"y":640,"width":560,"height":120}}
+                ],"edges":[{{"id":"j","fromNode":"m","toNode":"n","label":"{j}"}}]}}"###,
+                a = words('a', 59),
+                q = words('q', 29),
+                c = words('c', 24),
+                b = words('b', 24),
+                g = "g".repeat(40),
+                i = words('i', 49),
+                j = words('j', 29),
+                k = words('k', 59),
+            );
+            fs::write(folder.join("board.canvas"), &text).unwrap();
+            Self { folder, text }
+        }
+
+        fn open(&self, embedded: bool, window: (f32, f32)) -> Board {
+            Board::new(&self.text, Some(&self.folder), embedded, window)
+        }
+    }
+
+    /// Where each letter is painted, by letter, in the order they are read.
+    struct Written {
+        camera: Camera,
+        detail: Detail,
+        scale: f32,
+        /// Its left and its line's foot, in device pixels.
+        letters: std::collections::BTreeMap<char, Vec<(f32, f32)>>,
+    }
+
+    impl Written {
+        /// The letters `c`, in the canvas's pixels.
+        fn on_canvas(&self, c: char) -> Vec<(f32, f32)> {
+            let at = |&(x, y): &(f32, f32)| self.camera.to_canvas(x / self.scale, y / self.scale);
+            self.letters.get(&c).into_iter().flatten().map(at).collect()
+        }
+
+        /// How far the letters `c` are at most from where `first` has them on the canvas, in
+        /// device pixels; endless when they are not as many, or none.
+        fn apart(&self, first: &Self, c: char) -> f32 {
+            let (here, there) = (self.on_canvas(c), first.on_canvas(c));
+            if here.is_empty() || here.len() != there.len() {
+                return f32::INFINITY;
+            }
+            let pairs = here.iter().zip(&there);
+            let far = pairs.map(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs()));
+            far.fold(0., f32::max) * self.camera.zoom * self.scale
+        }
+
+        /// The letters `c` from the first of them, in pixels of the screen.
+        fn from_first(&self, c: char) -> Vec<(f32, f32)> {
+            let letters = &self.letters[&c];
+            let (x, y) = letters[0];
+            let from = |at: &(f32, f32)| ((at.0 - x) / self.scale, (at.1 - y) / self.scale);
+            letters.iter().map(from).collect()
+        }
+
+        /// How many letters `c` each line holds.
+        fn lines(&self, c: char) -> Vec<usize> {
+            let letters = &self.letters[&c];
+            letters
+                .chunk_by(|a, b| a.1 == b.1)
+                .map(<[_]>::len)
+                .collect()
+        }
+    }
+
+    impl Board {
+        fn written(&mut self) -> Written {
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                .expect("the window");
+            let written = self.handle.update(&mut self.cx, |view, window, _| {
+                let mut letters = std::collections::BTreeMap::<char, Vec<(f32, f32)>>::new();
+                for scene in scenes(window.painted_scene()) {
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let foot = bounds.origin.y.0 + bounds.size.height.0;
+                        let (c, _) = letter(bounds.size);
+                        letters
+                            .entry(c)
+                            .or_default()
+                            .push((bounds.origin.x.0, foot));
+                    }
+                }
+                for places in letters.values_mut() {
+                    places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
+                }
+                Written {
+                    camera: view.camera().expect("no camera"),
+                    detail: view.detail.expect("no frame"),
+                    scale: window.scale_factor(),
+                    letters,
+                }
+            });
+            written.expect("the board")
+        }
+
+        /// Seen at `zoom`, the canvas's corner 40 from the window's.
+        fn seen_at(&mut self, zoom: f32) -> Written {
+            self.look(Camera {
+                x: -40. / zoom,
+                y: -40. / zoom,
+                zoom,
+            });
+            self.written()
+        }
+    }
+
+    /// `from`, then steps of half a percent up to 6 % more: a slow gesture on a touchpad.
+    fn slowly(from: f32) -> impl Iterator<Item = f32> {
+        (0..=12).map(move |i| from * (1. + i as f32 * 0.005))
+    }
+
+    /// Checks that each of the `kinds` keeps its letters at their places on the canvas in `seen`,
+    /// one frame per zoom.
+    fn stays_on_its_card(seen: &[Written], kinds: &[char], detail: Detail) {
+        let mut jumps = Vec::new();
+        for (c, name) in KINDS.iter().filter(|(c, _)| kinds.contains(c)) {
+            let far = seen.iter().map(|w| (w.apart(&seen[0], *c), w.camera.zoom));
+            let (far, zoom) = far.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            if far > APART {
+                jumps.push(format!("{name}: {far:.1} device pixels away at {zoom:.4}"));
+            }
+        }
+        assert!(seen.iter().all(|w| w.detail == detail));
+        assert!(jumps.is_empty(), "{jumps:#?}");
+    }
+
+    #[test]
+    fn every_text_follows_its_card_through_a_slow_zoom() {
+        let kinds = Kinds::new("full");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let all = KINDS.map(|(c, _)| c);
+        for from in [0.6, 1.] {
+            let seen: Vec<_> = slowly(from).map(|zoom| board.seen_at(zoom)).collect();
+            stays_on_its_card(&seen, &all, Detail::Full);
+        }
+    }
+
+    #[test]
+    fn every_summary_follows_its_card_through_a_slow_zoom() {
+        let kinds = Kinds::new("light");
+        let mut board = kinds.open(false, (1600., 1000.));
+        let seen: Vec<_> = slowly(0.42).map(|zoom| board.seen_at(zoom)).collect();
+        stays_on_its_card(&seen, &SUMMED, Detail::Light);
+    }
+
+    #[test]
+    fn every_text_of_an_embedded_canvas_follows_its_card_as_the_page_widens() {
+        let kinds = Kinds::new("embedded");
+        let all = KINDS.map(|(c, _)| c);
+        let widths = slowly(900.);
+        let seen: Vec<_> = widths
+            .map(|width| kinds.open(true, (width, 1000.)).written())
+            .collect();
+        assert!(seen[12].camera.zoom > seen[0].camera.zoom * 1.05);
+        stays_on_its_card(&seen, &all, Detail::Full);
+    }
+
+    /// The kinds of text that are typed on the board.
+    const TYPED: [char; 4] = ['a', 'i', 'j', 'k'];
+
+    /// Starts typing in the text of the kind `c`, on the card or the edge named after it.
+    fn type_in(board: &mut Board, c: char) {
+        board
+            .handle
+            .update(&mut board.cx, |view, window, cx| {
+                let id = c.to_string();
+                match c {
+                    'a' => view.type_in(id, super::Caret::End, window, cx),
+                    'i' => view.type_title(id, window, cx),
+                    'j' => view.type_label(id, super::Caret::End, window, cx),
+                    'k' => view.type_caption(id, super::Caret::End, window, cx),
+                    _ => unreachable!(),
+                }
+                assert!(view.edits.typing.is_some());
+            })
+            .expect("the board");
+    }
+
+    #[test]
+    fn a_text_being_typed_follows_its_card_through_a_slow_zoom() {
+        let kinds = Kinds::new("typed");
+        for c in TYPED {
+            let mut board = kinds.open(false, (1600., 1000.));
+            type_in(&mut board, c);
+            let seen: Vec<_> = slowly(1.).map(|zoom| board.seen_at(zoom)).collect();
+            stays_on_its_card(&seen, &[c], Detail::Full);
+        }
+    }
+
+    #[test]
+    fn a_text_being_typed_has_the_size_and_the_lines_it_is_displayed_with() {
+        // The card's text on two lines, the others' on one.
+        let mut kinds = Kinds::new("displayed");
+        let (short, long) = (words('a', 59), words('a', 119));
+        kinds.text = kinds.text.replace(&short, &long);
+        fs::write(kinds.folder.join("board.canvas"), &kinds.text).unwrap();
+        for c in TYPED {
+            let mut displayed = kinds.open(false, (1600., 1000.));
+            let mut typed = kinds.open(false, (1600., 1000.));
+            type_in(&mut typed, c);
+            for zoom in [0.6, 1., 1.013, 1.029] {
+                let (one, other) = (displayed.seen_at(zoom), typed.seen_at(zoom));
+                assert_eq!(one.lines(c), other.lines(c), "{c} at {zoom}");
+                let (one, other) = (one.from_first(c), other.from_first(c));
+                for (a, b) in one.iter().zip(&other) {
+                    let far = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                    assert!(far <= 1., "{c} at {zoom}: {a:?}, typed {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_breaks_its_lines_alike_at_every_zoom() {
+        // 20 characters to a line, with half a pixel to spare.
+        let text = format!(
+            r#"{{"nodes":[{{"id":"a","type":"text","text":"{}","x":0,"y":0,"width":200.5,"height":200}}],"edges":[]}}"#,
+            words('a', 99)
+        );
+        let mut board = Board::new(&text, None, false, (1600., 1200.));
+        let lines = board.seen_at(1.).lines('a');
+        assert!(lines.len() > 3, "{lines:?}");
+        let mut zoom = 0.5;
+        while zoom < super::MAX_ZOOM {
+            assert_eq!(board.seen_at(zoom).lines('a'), lines, "at {zoom}");
+            zoom *= 1.013;
+        }
+    }
+
+    #[test]
+    fn every_text_is_the_same_once_the_gesture_ends_between_two_sizes() {
+        let kinds = Kinds::new("rest");
+        let mut board = kinds.open(false, (1600., 1000.));
+        for zoom in [0.433, 0.617, 1.013, 1.029] {
+            board.look(Camera {
+                x: -40.,
+                y: -40.,
+                zoom: zoom / STEP,
+            });
+            board.frame();
+            board.zoom(1.);
+            let (moving, letters) = (board.frame(), board.written().letters);
+            assert!(moving.gesturing);
+            board.rest();
+            let resting = board.frame();
+            assert!(!resting.gesturing);
+            assert_eq!(moving.detail, resting.detail, "at {zoom}");
+            assert_eq!(letters, board.written().letters, "at {zoom}");
+            let shown = |c: &&char| letters.contains_key(*c);
+            assert_eq!(SUMMED.iter().filter(shown).count(), SUMMED.len());
+        }
+    }
 }
 
 /// The labels of the edges, as a frame of the board draws them. A character of the test
