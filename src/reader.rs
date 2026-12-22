@@ -4569,26 +4569,65 @@ mod formula_tests {
     }
 
     #[test]
-    fn a_formula_alone_out_of_a_table_is_where_it_is_after_text() {
+    fn a_formula_alone_on_its_line_is_where_it_is_after_text() {
+        // As many letters as a line holds: what follows them is on the next one.
+        let full = "q".repeat((text_of(1000., 0.).1 / (LETTER * TEXT)) as usize - 1);
+        let places = [
+            ("paragraph", String::new(), ""),
+            ("list", "- ".to_string(), ""),
+            ("heading", "# ".to_string(), ""),
+            ("quote", "> ".to_string(), ""),
+            ("cell", "| a | b |\n|---|---|\n| ".to_string(), " | c |"),
+            ("written-line", "q\\\n".to_string(), "\\\nq"),
+            ("broken-line", format!("{full} "), ""),
+        ];
         let mut wrong = Vec::new();
-        let top = |name: &str, text: String| {
-            let mut note = Note::new(name, &text, "");
-            let (formulas, _) = note.painted();
-            assert_eq!(formulas.len(), 1, "{text}: {formulas:?}");
-            formulas[0].top
-        };
-        for (name, mark) in [
-            ("paragraph", ""),
-            ("list", "- "),
-            ("heading", "# "),
-            ("quote", "> "),
-        ] {
-            let beside = top(&format!("after-{name}"), format!("a\n\n{mark}q {SHORT}\n"));
-            let alone = top(&format!("alone-{name}"), format!("a\n\n{mark}{SHORT}\n"));
-            if (alone - beside).abs() > 0.5 {
-                wrong.push(format!("{name}: at {alone}, after text at {beside}"));
+        for (name, before, after) in places {
+            let [beside, alone] = ["q ", ""].map(|text| {
+                let formula = format!("{before}{text}{SHORT}{after}");
+                place(&format!("alone-{name}"), &formula)
+            });
+            // It, and what is under it.
+            let (off, under) = (alone.0.top - beside.0.top, alone.1 - beside.1);
+            if off.abs() > 0.5 || under.abs() > 0.5 {
+                wrong.push(format!("{name}: {off} px off, {under} px under it"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the only formula of `block` is, between two paragraphs, and the foot of the one after.
+    fn place(name: &str, block: &str) -> (Painted, f32) {
+        let mut note = Note::new(name, &format!("a\n\n{block}\n\nz\n"), "");
+        let (formulas, letters) = note.painted();
+        assert_eq!(formulas.len(), 1, "{block}: {formulas:?}");
+        let after = letters.iter().find(|(c, ..)| *c == 'z');
+        (formulas[0], after.expect("the paragraph after").2)
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_and_alone_on_it_touches_no_other_line() {
+        let line = 1.6 * TEXT;
+        for (before, after) in [("", ""), ("q\\\n", "\\\nq")] {
+            // Where the line of the formula starts, and how far under it the foot of the text is.
+            let (short, foot) = place("line", &format!("{before}q {SHORT}{after}"));
+            let (small, below) = (picture(SHORT), (line - 1.362 * TEXT) / 2. + 0.293 * TEXT);
+            let start = short.top - (line - below - (small.height - small.depth));
+            let under = foot - start - line;
+            for source in [
+                TALL,
+                r"$\dfrac{a}{\dfrac{b}{c}}$",
+                r"$\dfrac{\dfrac{a}{b}}{c}$",
+                r"$\displaystyle\sum_{i=1}^{n} a_i$",
+            ] {
+                let picture = picture(source);
+                assert!(picture.height > line, "{source} is no higher than a line");
+                let (formula, foot) = place("high", &format!("{before}{source}{after}"));
+                let said = format!("{source}: {formula:?} from {start}, {foot} after");
+                assert!((formula.height - picture.height).abs() <= 1., "{said}");
+                assert!(formula.top >= start - 1., "{said}");
+                assert!(formula.top + formula.height <= foot - under + 1., "{said}");
+            }
+        }
     }
 }

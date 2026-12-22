@@ -1411,6 +1411,25 @@ mod size_tests {
     }
 
     #[test]
+    fn a_formula_alone_on_a_slide_s_line_is_where_it_is_after_text() {
+        let text = format!("---\nmarp: true\n---\n\nq {SHORT}\n\nz\n\n---\n\n{SHORT}\n\nz\n");
+        let mut screen = Slides::new(DeckFile::read(text, None, None, None));
+        let mut wrong = Vec::new();
+        for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+            let [beside, alone] = [0, 1].map(|ix| {
+                let after = screen.at(ix, (spot, scale), 3)[&'z'][0].1;
+                (screen.formulas()[0].top, after)
+            });
+            // It, and what is under it.
+            let (off, under) = (alone.0 - beside.0, alone.1 - beside.1);
+            if off.abs() > 0.5 || under.abs() > 0.5 {
+                wrong.push(format!("at {scale}: {off} px off, {under} px under it"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
     fn a_formula_alone_in_a_slide_s_cell_is_on_the_line_of_the_text_beside_it() {
         let long = sum(30);
         let pictures = [SHORT, SHORT, SHORT, &long, TALL].map(|source| {

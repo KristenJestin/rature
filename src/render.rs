@@ -2105,34 +2105,63 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         None => (f32::from(ctx.size(1.)), f32::from(ctx.line_height(LINE))),
     };
     let below = formula_drop(size, line);
-    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
-    // its baseline meets the text's, where the line box ends `below` under it. With it, how wide it
-    // is drawn, in the canvas's pixels: no wider than its room, less what is `beside` it.
-    let placed = |picture: &Picture, beside: f32| {
+    // The zoom a formula is drawn at, and how wide, in the canvas's pixels: no wider than its room,
+    // less what is `beside` it.
+    let fitted = |picture: &Picture, beside: f32| {
         let wide = picture.width * formula_zoom(1., ctx.set.get());
         let fit = formula_fit(wide, ctx.room.get(), beside);
-        let zoom = ctx.formula_zoom() * fit;
+        (ctx.formula_zoom() * fit, wide * fit)
+    };
+    // The row lines its pieces up by their bottom edge (margins aside): a formula is moved so that
+    // its baseline meets the text's, where the line box ends `below` under it.
+    let placed = |picture: &Picture, beside: f32| {
+        let (zoom, wide) = fitted(picture, beside);
         let drawn = div().flex().items_baseline().child(
             div()
                 .relative()
                 .top(px(picture.depth * zoom - below))
                 .child(formula_element(picture, zoom)),
         );
-        (drawn, wide * fit)
+        (drawn, wide)
     };
-    let alone = |picture: &Picture| {
-        let (drawn, wide) = placed(picture, 0.);
+    let ends = |inline: Option<&Inline>| match inline {
+        Some(Inline::Text(text, _)) => text == "\n",
+        other => other.is_none(),
+    };
+    // A formula with nothing drawn against it, `lone` when its line is written with nothing else. It
+    // has the height of a line of text, which nothing else gives a line it is alone on, as written or
+    // once broken. Higher than that, it makes room for itself only when `lone`: text beside it would
+    // move.
+    let alone = |(picture, lone): (&Picture, bool)| {
+        let (zoom, wide) = fitted(picture, 0.);
+        let up = (picture.height - picture.depth) * zoom;
+        let down = picture.depth * zoom;
+        let (high, low) = (up.max(line - below), down.max(below));
+        let within = up <= line - below && down <= below;
+        let drawn = match within || lone {
+            true => div().flex().items_start().h(px(high + low)).child(
+                div()
+                    .relative()
+                    .top(px(high - up))
+                    .child(formula_element(picture, zoom)),
+            ),
+            false => placed(picture, 0.).0,
+        };
         Piece::new(drawn.into_any_element(), None, wide)
     };
     // A formula waits for what follows: punctuation right after it stays on its line.
-    let mut formula: Option<&Picture> = None;
+    let mut formula: Option<(&Picture, bool)> = None;
     for (ix, inline) in inlines.iter().enumerate() {
         let next = match inlines.get(ix + 1) {
             Some(Inline::Text(_, marks)) => Some(marks),
             _ => None,
         };
         match inline {
-            Inline::Math(picture) => row.extend(formula.replace(picture).map(alone)),
+            Inline::Math(picture) => {
+                let before = ix.checked_sub(1).and_then(|before| inlines.get(before));
+                let lone = ends(before) && ends(inlines.get(ix + 1));
+                row.extend(formula.replace((picture, lone)).map(alone));
+            }
             // Laid out by `with_images`, never here.
             Inline::Image { .. } => {}
             Inline::Text(text, _) if text == "\n" => {
@@ -2152,7 +2181,7 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                     let icon = ends && pieces.peek().is_none();
                     let piece = word(ctx, &written.replace('\n', " "), marks, Change::Same, icon);
                     match formula.take() {
-                        Some(picture) if !text.starts_with(char::is_whitespace) => {
+                        Some((picture, _)) if !text.starts_with(char::is_whitespace) => {
                             let family = family_of(marks, ctx.config, ctx.cx.text_system());
                             let family = family.as_deref().unwrap_or(&ctx.config.font);
                             let set = ctx.set.get().map(|(size, _)| size / ctx.config.font_size);
