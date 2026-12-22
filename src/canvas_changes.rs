@@ -298,6 +298,23 @@ impl BoardChanges {
         })
     }
 
+    /// What assistive technology is told happened to the card `id`.
+    pub fn card_change(&self, id: &str) -> Option<&'static str> {
+        Some(match self.cards.get(id)?.change {
+            NodeChange::Added => "Added",
+            NodeChange::Changed { content: true, .. } => "Changed",
+            NodeChange::Changed { .. } => "Moved or resized",
+        })
+    }
+
+    /// What it is told happened to the edge `id`.
+    pub fn edge_change(&self, id: &str) -> Option<&'static str> {
+        Some(match self.edges.get(id)? {
+            EdgeChange::Added => "Added",
+            EdgeChange::Changed => "Changed",
+        })
+    }
+
     /// The blocks of the text card `id`, its Markdown `doc`, with the reader's marks of what
     /// changed in its text, the blocks removed struck where they were; `None` when its text did
     /// not change, or when `doc` is not the Markdown it was compared as (being edited).
@@ -1050,6 +1067,20 @@ mod tests {
         assert_eq!(changes.card_colors("d", &p), Some((p.ok, Some(p.ok_bg))));
         assert_eq!(changes.card_colors("x", &p), None);
         assert_eq!(changes.edge_color("cd", &p), Some(p.ok));
+    }
+
+    #[test]
+    fn what_happened_to_a_card_or_an_edge_is_said() {
+        let changes = board(READ, NOW);
+        assert_eq!(changes.card_change("a"), Some("Changed"));
+        assert_eq!(changes.card_change("c"), Some("Moved or resized"));
+        assert_eq!(changes.card_change("d"), Some("Added"));
+        assert_eq!(changes.card_change("x"), None);
+        assert_eq!(changes.edge_change("cd"), Some("Added"));
+        let relabelled = READ.replace(r#""toNode":"c"}"#, r#""toNode":"c","label":"x"}"#);
+        let changes = board(READ, &relabelled);
+        assert_eq!(changes.edge_change("bc"), Some("Changed"));
+        assert_eq!(changes.card_change("b"), None);
     }
 
     #[test]

@@ -59,6 +59,9 @@
 //! ink; a press on its text is a press on its card, beside it on what lies there. `Enter` on the
 //! image card selected alone, or a double click on its caption, types it in a [`LiveBlock`] of one
 //! line, which `Enter` ends. Typed blank, it is removed.
+//!
+//! Assistive technology is told of the cards and edges in sight (`docs/accessibility.md`) by
+//! nodes laid over them, their text the canvas's own: the same whatever the zoom draws of them.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -99,6 +102,7 @@ use crate::document::{self, Document, Links};
 use crate::live::{Caret, LiveBlock, LiveEvent};
 use crate::reader::{Jump, Reader};
 use crate::render::{self, Ctx, Drawn, Host, Wanted};
+use crate::spoken::{NODES, Said};
 use crate::tree::TreeFile;
 use crate::{formats, icons, timing, watch, wikilink};
 
@@ -3408,6 +3412,30 @@ impl CanvasView {
         }
     }
 
+    /// The card `id` selected alone, asked by assistive technology wherever the pointer is; the
+    /// page takes the keys, as from a click, and the pen is left, with which nothing is selected.
+    /// Nothing while the pointer holds something, or when the card is gone or typed in.
+    pub fn select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let card = self.file.cards.iter().find(|card| card.id == id);
+        if self.edits.held.is_some() || card.is_none_or(|card| self.is_typed(card)) {
+            return;
+        }
+        let focus = self
+            .reader
+            .read_with(cx, |reader, _| reader.focus_handle().clone());
+        if let Ok(focus) = focus {
+            window.focus(&focus, cx);
+        }
+        self.stop_typing(cx);
+        if self.pen.on {
+            self.leave_tool(cx);
+        }
+        self.edits.click = None;
+        self.edits.edge = None;
+        self.edits.selected = vec![id.to_string()];
+        cx.notify();
+    }
+
     /// Undoes the last action, or does again the last undone, and writes it. A card a deletion
     /// undone gives back, or a text, is shown as soon as its Markdown is read.
     fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
@@ -6640,6 +6668,169 @@ impl CanvasView {
     }
 }
 
+/// What assistive technology is told of the board.
+impl CanvasView {
+    /// What is told of `card`, `text` the Markdown of a text card: of a file or a group's
+    /// background that is not drawn, why, as the board says it.
+    fn card_said(&self, card: &Card, text: &str) -> Said {
+        let name = called(card);
+        match &card.kind {
+            CardKind::Text(_) => Said::card(name, text),
+            CardKind::Group => {
+                let refused = self.files.background_refused(card);
+                Said {
+                    description: refused.map(|why| format!("Background image. {why}")),
+                    ..Said::group(name)
+                }
+            }
+            CardKind::File(file) => match self.preview(file) {
+                Some(Preview::Refused(why) | Preview::Unread(why)) => Said::other_card(name, why),
+                _ if self.broken(card) => Said::other_card(name, "File not found"),
+                _ if self.is_image(card) => Said::other_card(name, "Image"),
+                _ => Said::other_card(name, "File"),
+            },
+            CardKind::Link => Said::other_card(name, "Link"),
+            CardKind::Other => Said::other_card(name, "Unknown type of card"),
+        }
+    }
+
+    /// A node for each card and edge in sight, laid over it and drawing nothing, [`NODES`] at
+    /// most; and whether that leaves some out.
+    fn nodes_told(
+        &self,
+        camera: Camera,
+        bounds: Bounds<Pixels>,
+        cx: &Context<Self>,
+    ) -> (Vec<AnyElement>, bool) {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let seen = camera.seen(width, height, 0.);
+        let edits = &self.edits;
+        let disk = &*self.file.canvas;
+        let canvas = edits.board.as_ref().map_or(disk, Board::canvas);
+        // The first of an id, as an operation finds it.
+        let mut edited: HashMap<&str, &Node> = HashMap::new();
+        for node in edits.board.iter().flat_map(|board| board.canvas().nodes()) {
+            if let Some(id) = node.id() {
+                edited.entry(id).or_insert(node);
+            }
+        }
+        let text = |card: &Card| {
+            let node = edited.get(card.id.as_str()).copied();
+            node.or_else(|| disk.nodes().get(card.index))
+                .and_then(Node::text)
+                .unwrap_or_default()
+        };
+        let marks = self.changes.changes();
+        let board = cx.entity().downgrade();
+        let mut card_ids = HashSet::new();
+        let cards = self
+            .file
+            .cards
+            .iter()
+            .filter(|card| card.area.meets(&seen))
+            .map(|card| {
+                let said = self.card_said(card, text(card));
+                // Embedded, nothing is selected on it: what holds it opens the canvas.
+                let selects = if self.embedded { "" } else { card.id.as_str() };
+                let change = marks.and_then(|marks| marks.card_change(&card.id));
+                let node = card_node(
+                    told_id(&mut card_ids, "told-card", &card.id, card.index),
+                    said.noted(change, false),
+                    selects,
+                    edits.selected.contains(&card.id),
+                    board.clone(),
+                );
+                placed(node, camera.on_screen(card.area))
+                    .test_support()
+                    .into_any_element()
+            });
+        let by_id: HashMap<&str, &Card> = self
+            .file
+            .cards
+            .iter()
+            .map(|card| (card.id.as_str(), card))
+            .collect();
+        let name = |id: Option<&str>| {
+            let card = id.and_then(|id| by_id.get(id).copied());
+            card.map_or("", called)
+        };
+        let mut edge_ids = HashSet::new();
+        let edges = self
+            .file
+            .edges
+            .iter()
+            .filter(|edge| area(edge.line.bounds).meets(&seen))
+            .filter_map(|line| {
+                let edge = canvas.edges().get(line.index)?;
+                let arrows = (
+                    edge.source_end() == End::Arrow,
+                    edge.target_end() == End::Arrow,
+                );
+                let (from, to) = (name(edge.source_node()), name(edge.target_node()));
+                let said = Said::edge(from, to, arrows, line.label.as_deref());
+                let change = marks.and_then(|marks| marks.edge_change(&line.id));
+                let id = told_id(&mut edge_ids, "told-edge", &line.id, line.index);
+                let node = render::saying(div().id(id), said.noted(change, false));
+                Some(
+                    placed(node, camera.on_screen(area(line.line.bounds)))
+                        .test_support()
+                        .into_any_element(),
+                )
+            });
+        let mut told: Vec<AnyElement> = cards.chain(edges).take(NODES + 1).collect();
+        let full = told.len() > NODES;
+        told.truncate(NODES);
+        (told, full)
+    }
+}
+
+/// What a card is called: its title, or what it is when it has none.
+fn called(card: &Card) -> &str {
+    match (card.title.trim(), &card.kind) {
+        ("", CardKind::Text(_)) => "Empty card",
+        ("", CardKind::Group) => "Group without a label",
+        ("", _) => "Card without a name",
+        (title, _) => title,
+    }
+}
+
+/// The element's id of the node of a card or an edge: made from its own `id`, the same whatever
+/// is in sight; from its `index` when it has none, or one already `seen`, since two nodes of one
+/// id break the tree.
+fn told_id<'a>(
+    seen: &mut HashSet<&'a str>,
+    kind: &'static str,
+    id: &'a str,
+    index: usize,
+) -> ElementId {
+    match !id.is_empty() && seen.insert(id) {
+        true => (ElementId::from(kind), id.to_string()).into(),
+        false => (kind, index).into(),
+    }
+}
+
+/// The node of the card `card`, hearing nothing of the pointer: its `Click` selects the card, but
+/// for one given no id, which is never selected. GPUI's own answer, a press on its middle, would
+/// be taken by the card above it.
+fn card_node(
+    id: ElementId,
+    said: Said,
+    card: &str,
+    selected: bool,
+    board: WeakEntity<CanvasView>,
+) -> Stateful<Div> {
+    let card = card.to_string();
+    render::saying(div().id(id), said)
+        .aria_selected(selected)
+        .when(!card.is_empty(), |d| {
+            d.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                board
+                    .update(cx, |board, cx| board.select(&card, window, cx))
+                    .ok();
+            })
+        })
+}
+
 /// How far above an edge's middle (or its label) its tools stand, on screen: their height and a
 /// gap.
 const TOOLS_ABOVE: f32 = 42.;
@@ -8163,8 +8354,9 @@ impl Render for CanvasView {
                 self.flight = None;
             }
         }
+        let name = name(&self.edits.path);
         let (Some(camera), Some(bounds)) = (self.camera, self.bounds) else {
-            return board;
+            return render::saying(board, Said::board(&name, false)).test_support();
         };
         let seen = camera.seen(
             f32::from(bounds.size.width),
@@ -8294,6 +8486,12 @@ impl Render for CanvasView {
             window.request_animation_frame();
             board = board.children(self.fresh_layer(&shown, camera, now, cx.reduce_motion(), &p));
         }
+        // Worked out only for a client that reads it: this runs at every frame.
+        let (told, full) = match window.is_a11y_active() || cfg!(test) {
+            true => self.nodes_told(camera, bounds, cx),
+            false => (Vec::new(), false),
+        };
+        board = render::saying(board, Said::board(&name, full)).children(told);
         // Embedded, nothing is found, typed, selected nor drawn on it, and it has no toolbar.
         if !embedded {
             board = board.children(self.found_layer(&shown, camera, &p));
@@ -8335,7 +8533,7 @@ impl Render for CanvasView {
                 .size_0(),
             );
         }
-        board
+        board.test_support()
     }
 }
 
@@ -10656,6 +10854,67 @@ mod typing_tests {
 }
 
 #[cfg(test)]
+mod told_tests {
+    use super::{CanvasFile, called, card_node, told_id};
+    use crate::kit::told;
+    use crate::spoken::Said;
+    use gpui_kit::{AccessibleAction, Role, WeakEntity};
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_card_s_node_says_its_text_whether_it_is_selected_and_offers_a_click() {
+        let node = |id: &str, selected| {
+            let said = Said::card("Plan", "# Plan\n\nSow.");
+            let board = WeakEntity::new_invalid();
+            told(&card_node("told".into(), said, id, selected, board))
+        };
+        let card = node("a", true);
+        assert_eq!(card.role(), Role::Article);
+        assert_eq!(card.label(), Some("Plan"));
+        assert_eq!(card.value(), Some("# Plan\n\nSow."));
+        assert_eq!(card.description(), Some("# Plan\n\nSow."));
+        assert_eq!(card.is_selected(), Some(true));
+        assert!(card.supports_action(AccessibleAction::Click));
+        assert_eq!(node("a", false).is_selected(), Some(false));
+        // Without an id, a card is never selected.
+        assert!(!node("", false).supports_action(AccessibleAction::Click));
+    }
+
+    #[test]
+    fn each_node_has_an_id_of_its_own_made_from_the_cards() {
+        let mut seen = HashSet::new();
+        let ids = [("a", 0), ("b", 1), ("a", 2), ("", 3), ("", 4)]
+            .map(|(id, index)| told_id(&mut seen, "told-card", id, index));
+        for (i, id) in ids.iter().enumerate() {
+            assert!(!ids[i + 1..].contains(id), "{id:?} twice");
+        }
+        // Moved in the file, or alone in sight: the same node.
+        assert_eq!(told_id(&mut HashSet::new(), "told-card", "b", 7), ids[1]);
+    }
+
+    #[test]
+    fn a_card_without_a_title_is_named_by_what_it_is() {
+        let text = r#"{"nodes":[
+            {"id":"g","type":"group","x":0,"y":0,"width":9,"height":9},
+            {"id":"t","type":"text","text":" ","x":0,"y":0,"width":9,"height":9},
+            {"id":"f","type":"file","x":0,"y":0,"width":9,"height":9},
+            {"id":"l","type":"link","url":"a.org","x":0,"y":0,"width":9,"height":9}
+        ],"edges":[]}"#;
+        let file = CanvasFile::read(text, "#000000", None).unwrap();
+        let names: Vec<&str> = file.cards.iter().map(called).collect();
+        assert_eq!(
+            names,
+            [
+                "Group without a label",
+                "Empty card",
+                "Card without a name",
+                "a.org"
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod edge_tests {
     use super::{
         Camera, CanvasFile, Ends, coloring, ending, find_edge, label_waits, labelling, link_at,
@@ -12448,6 +12707,14 @@ mod bounds_tests {
             if let CardKind::File(_) = card.kind {
                 let held = ["f-near", "f-in"].contains(&card.id.as_str());
                 assert_eq!(view.broken(card), !held, "{}", card.id);
+                // Assistive technology is told why too.
+                let what = match card.id.as_str() {
+                    "f-near" => "Image",
+                    "f-in" => "File",
+                    _ => why(vault),
+                };
+                let said = view.card_said(card, "").description;
+                assert_eq!(said.as_deref(), Some(what), "{}", card.id);
             }
         }
         watches_the_garden_alone(view, place);
@@ -12466,6 +12733,10 @@ mod bounds_tests {
         let (leak, near) = (card("g-leak"), card("g-near"));
         assert!(view.files.background(leak).is_none());
         assert_eq!(view.files.background_refused(leak), Some(why(vault)));
+        let said = |card| view.card_said(card, "").description;
+        let told = format!("Background image. {}", why(vault));
+        assert_eq!(said(leak), Some(told));
+        assert_eq!(said(near), None);
         assert!(view.files.background(near).is_some());
         assert_eq!(view.files.background_refused(near), None);
         watches_the_garden_alone(view, place);
