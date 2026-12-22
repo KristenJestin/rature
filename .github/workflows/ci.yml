@@ -184,7 +184,7 @@ jobs:
 
   # The packages (docs/releases.md): main is stable, dev beta, a stable line rc, a next line next,
   # a feature branch's pull request its alpha. `build` runs the branch's code with a token that
-  # can only read; `publish`, once `verify` passed on the commit, runs none of it and alone may
+  # can only read; `publish`, once `verify` and `window` passed, runs none of it and alone may
   # write the releases and the tags. main is built when the `release` workflow (release.yml)
   # starts this one on it: the ref it moved with its own token started no push run. So is a stable
   # line's release, on the tag it made, and next/X.Y once forward.yml merged dev into it.
@@ -385,14 +385,16 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    needs: [verified-on-dev, alpha, verify, build]
+    needs: [verified-on-dev, alpha, verify, build, window]
     # `verify` passed here, or was skipped because this commit passed it on dev (or its line):
-    # never on a commit no `verify` passed on. A failed or skipped `build` publishes nothing.
+    # never on a commit no `verify` passed on. A failed or skipped `build` publishes nothing, nor
+    # does a binary whose `window` did not pass.
     if: >-
       !cancelled()
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         || needs.alpha.outputs.publish == 'true')
       && needs.build.result == 'success' && needs.build.outputs.skip != 'true'
+      && needs.window.result == 'success'
       && (needs.verify.result == 'success'
         || (needs.verify.result == 'skipped' && needs.verified-on-dev.outputs.verified == 'true'))
     runs-on: ubuntu-latest
