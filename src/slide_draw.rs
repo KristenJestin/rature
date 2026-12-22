@@ -1046,3 +1046,244 @@ mod tests {
         assert_eq!(narrow.fit(1920., 1080.), 1.5);
     }
 }
+
+/// A slide at the sizes it is drawn at, its text read back from the letters a window of GPUI's test
+/// platform painted.
+#[cfg(test)]
+mod size_tests {
+    use super::{Art, DeckFile, Drawn, Host, Plain, slide};
+    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, words};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use crate::slide_canvas::{Boards, Spot};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, WindowHandle, div, px, size,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// A thumbnail of the list, the slide edited, a full screen of 1920 px.
+    const SIZES: [(Spot, f32); 3] = [(Spot::List, 0.125), (Spot::Stage, 0.703), (Spot::Show, 1.5)];
+
+    /// A view that draws one slide.
+    struct Screen {
+        file: DeckFile,
+        boards: Boards,
+        drawn: Drawn,
+        ix: usize,
+        spot: Spot,
+        scale: f32,
+    }
+
+    impl Host for Screen {
+        fn link_clicked(&mut self, _: String) {}
+        fn follow(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+        fn summary_clicked(&mut self, _: &str, _: &mut Context<Self>) {}
+        fn copy(&mut self, _: String, _: &str, _: &mut Context<Self>) {}
+    }
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (ix, spot, scale) = (self.ix, self.spot, self.scale);
+            self.boards.ready(&self.file, ix, spot, scale, cx);
+            let art = Art {
+                drawn: &self.drawn,
+                boards: &self.boards,
+                spot,
+            };
+            let slide = slide(&self.file, ix, scale, art, &Plain, false, cx);
+            div().size_full().child(slide)
+        }
+    }
+
+    /// Where each letter is painted, in the window's pixels: its left and its line's foot, by
+    /// letter, in the order they are read.
+    type Places = BTreeMap<char, Vec<(f32, f32)>>;
+
+    struct Slides {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<Screen>,
+    }
+
+    impl Slides {
+        fn new(file: DeckFile) -> Self {
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // A canvas's folder is watched on a thread of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_global(Config::default());
+                cx.set_reduce_motion(true);
+            });
+            let screen = Screen {
+                file,
+                boards: Boards::default(),
+                drawn: Drawn::default(),
+                ix: 0,
+                spot: Spot::Show,
+                scale: 1.,
+            };
+            let handle = cx
+                .open_window(size(px(2000.), px(1200.)), |_, cx| cx.new(|_| screen))
+                .expect("a window");
+            Self { cx, handle }
+        }
+
+        /// The slide `ix` at `scale`, once drawn `frames` times.
+        fn at(&mut self, ix: usize, (spot, scale): (Spot, f32), frames: usize) -> Places {
+            self.handle
+                .update(&mut self.cx, |screen, _, cx| {
+                    (screen.ix, screen.spot, screen.scale) = (ix, spot, scale);
+                    cx.notify();
+                })
+                .expect("the slide");
+            for _ in 0..frames {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+            }
+            let places = self.handle.update(&mut self.cx, |_, window, _| {
+                let (mut places, pixel) = (Places::new(), window.scale_factor());
+                for scene in scenes(window.painted_scene()) {
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let (c, face) = letter(bounds.size);
+                        // An icon is a sprite too, of no face a slide's text is written in.
+                        if face > BOLD {
+                            continue;
+                        }
+                        let foot = bounds.origin.y.0 + bounds.size.height.0;
+                        let place = (bounds.origin.x.0 / pixel, foot / pixel);
+                        places.entry(c).or_default().push(place);
+                    }
+                }
+                for places in places.values_mut() {
+                    places.sort_by(|a, b| (a.1, a.0).partial_cmp(&(b.1, b.0)).unwrap());
+                }
+                places
+            });
+            places.expect("the slide")
+        }
+    }
+
+    /// How many letters `c` each line holds.
+    fn lines(places: &Places, c: char) -> Vec<usize> {
+        let places = places.get(&c).into_iter().flatten().collect::<Vec<_>>();
+        let lines = places.chunk_by(|a, b| a.1 == b.1);
+        lines.map(<[_]>::len).collect()
+    }
+
+    #[test]
+    fn a_slide_s_text_breaks_its_lines_alike_in_the_list_the_editor_and_full_screen() {
+        // Written in letters that what stands for the image is not.
+        let (text, other) = (words('q', 99), words('j', 99));
+        let title = words('y', 47);
+        let mut slides = Vec::new();
+        // Beside an image a little wider each time: lines fill some of these places.
+        for share in 30..45 {
+            let beside = format!("![bg right:{share}%](gone.png)");
+            for start in [
+                "",
+                "## ",
+                "- ",
+                "10. ",
+                "> ",
+                "> [!NOTE]\n> ",
+                "| z |\n|---|\n| ",
+                "H<sub>z</sub>O ",
+                "$x$ ",
+            ] {
+                slides.push(format!("# {title}\n\n{start}{text}\n\n{beside}"));
+            }
+            slides.push(format!(
+                "<!-- _class: title -->\n\n# {title}\n\n{text}\n\n{beside}"
+            ));
+            slides.push(format!(
+                "<!-- _class: two-columns -->\n\n# {title}\n\n{text}\n\n{beside}\n\n<!-- rature: column -->\n\n{other}"
+            ));
+            // Its caption is as wide whatever the image: longer each time instead.
+            let caption = words('q', share + 60);
+            slides.push(format!(
+                "<!-- _class: image -->\n\n# {caption}\n\n![bg](gone.png)"
+            ));
+        }
+        let text = format!(
+            "---\nmarp: true\npaginate: true\nheader: {}\nfooter: {}\n---\n\n{}\n",
+            words('v', 159),
+            words('k', 159),
+            slides.join("\n\n---\n\n")
+        );
+        let file = DeckFile::read(text, None, None, None);
+        assert_eq!(file.docs.len(), slides.len());
+        let mut screen = Slides::new(file);
+        let mut broken = Vec::new();
+        for (ix, slide) in slides.iter().enumerate() {
+            let one = screen.at(ix, (Spot::Preview, 1.), 2);
+            for c in ['v', 'k', 'q'] {
+                assert!(lines(&one, c).len() > 1, "{c} of {slide}");
+            }
+            for size in SIZES {
+                let seen = screen.at(ix, size, 2);
+                for c in ['v', 'k', 'y', 'q', 'j', 'z'] {
+                    let (now, before) = (lines(&seen, c), lines(&one, c));
+                    if now != before {
+                        broken.push(format!(
+                            "{c} at {}: {now:?}, not {before:?}: {slide:?}",
+                            size.1
+                        ));
+                    }
+                }
+            }
+        }
+        let some = &broken[..broken.len().min(20)];
+        assert!(broken.is_empty(), "{} {some:#?}", broken.len());
+    }
+
+    #[test]
+    fn a_slide_s_canvas_has_the_same_text_at_the_same_places_at_every_size() {
+        let folder = std::env::temp_dir().join(format!("rature-slide-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Eight cards, each a pixel wider than the one before: lines fill some of them.
+        let card = |i: usize| {
+            let c = char::from(b'a' + i as u8);
+            let (text, x, y) = (words(c, 49), i % 4 * 270, i / 4 * 220);
+            format!(
+                r#"{{"id":"{c}","type":"text","text":"{text}","x":{x},"y":{y},"width":{},"height":200}}"#,
+                232 + i
+            )
+        };
+        let cards: Vec<_> = (0..8).map(card).collect();
+        let board = format!(r#"{{"nodes":[{}],"edges":[]}}"#, cards.join(","));
+        std::fs::write(folder.join("plan.canvas"), board).unwrap();
+        let text = "---\nmarp: true\n---\n\n![](plan.canvas)\n\n---\n\n![bg](plan.canvas)\n";
+        let file = DeckFile::read(text.into(), Some(&folder), None, None);
+        let mut screen = Slides::new(file);
+        for ix in 0..2 {
+            let one = screen.at(ix, (Spot::Preview, 1.), 4);
+            for (spot, scale) in SIZES {
+                let seen = screen.at(ix, (spot, scale), 4);
+                for c in 'a'..='h' {
+                    if spot == Spot::List {
+                        // Too small to be read: its cards are drawn without their text.
+                        assert_eq!(seen.get(&c), None, "{c} of {ix}");
+                        continue;
+                    }
+                    assert!(lines(&one, c).len() > 1, "{c} of {ix}");
+                    assert_eq!(lines(&seen, c), lines(&one, c), "{c} of {ix} at {scale}");
+                    for (now, before) in seen[&c].iter().zip(&one[&c]) {
+                        let far = (now.0 - before.0 * scale).abs();
+                        let far = far.max((now.1 - before.1 * scale).abs());
+                        assert!(far <= 2., "{c} of {ix} at {scale}: {far} px away");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}

@@ -12619,7 +12619,7 @@ mod order_tests {
 /// What a card shows while the camera moves, against what it shows at rest there: read from the
 /// frames a window of GPUI's test platform painted, its text read back from its glyphs.
 #[cfg(test)]
-mod zoom_tests {
+pub(crate) mod zoom_tests {
     use super::{Area, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
     use crate::config::Config;
     use crate::icons::Assets;
@@ -12657,7 +12657,7 @@ mod zoom_tests {
     const POINTER: (f32, f32) = (100., 200.);
 
     /// The faces [`Letters`] tells apart: bold, slanted, code's, and those together.
-    const BOLD: usize = 1;
+    pub(crate) const BOLD: usize = 1;
     const SLANTED: usize = 2;
     const CODE: usize = 4;
     /// The letters it tells apart: ASCII's from the space, and one for any other.
@@ -12668,7 +12668,7 @@ mod zoom_tests {
     /// A text system whose glyphs are boxes, each of a size that says its letter and its face:
     /// what a frame painted is read back from its sprites ([`letter`]). The test platform's own
     /// has no glyph to paint.
-    struct Letters;
+    pub(crate) struct Letters;
 
     fn boxed(face: usize, glyph: u32) -> Size<DevicePixels> {
         let code = face * KNOWN + (glyph as usize).wrapping_sub(32).min(KNOWN - 1);
@@ -12679,7 +12679,7 @@ mod zoom_tests {
     }
 
     /// The letter, and its face, of a glyph of [`Letters`] painted `size` large.
-    fn letter(size: Size<ScaledPixels>) -> (char, usize) {
+    pub(crate) fn letter(size: Size<ScaledPixels>) -> (char, usize) {
         let code = (size.height.0 as usize - 1) * SIDE + size.width.0 as usize - 1;
         let letter = match code % KNOWN {
             c if c == KNOWN - 1 => char::REPLACEMENT_CHARACTER,
@@ -12916,7 +12916,7 @@ mod zoom_tests {
 
     /// `scene` and those in it: gpui-fast paints what a box with round corners clips, a card's
     /// text, as a scene of its own.
-    fn scenes(scene: &Scene) -> Vec<&Scene> {
+    pub(crate) fn scenes(scene: &Scene) -> Vec<&Scene> {
         let inside = scene.layers.frames.iter();
         let inside = inside.filter_map(|frame| frame.content.scene());
         [scene].into_iter().chain(inside.flat_map(scenes)).collect()
@@ -13153,7 +13153,7 @@ mod zoom_tests {
     const APART: f32 = 2.5;
 
     /// `count` characters of words of the letter `c`.
-    fn words(c: char, count: usize) -> String {
+    pub(crate) fn words(c: char, count: usize) -> String {
         let letter = |i| if i % 5 == 4 { ' ' } else { c };
         (0..count).map(letter).collect()
     }
