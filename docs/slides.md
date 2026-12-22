@@ -120,8 +120,9 @@ on the slide does too. It is stored as an image's link, nothing of Rature's own:
 - It follows its file: changed on disk, on its board in another window for one, it changes on the
   slide, in the list and on the screen being presented.
 - While presenting, a click on a canvas does nothing: the keys, or a click beside it, go on.
-- One out of the deck's folder, or of its vault, is refused, even through a symbolic link, as an
-  image is. One that is missing, or is no canvas, says so in its place. A slide draws 8 at most.
+- One out of the folder shown, or of the deck's vault, is refused, even through a symbolic link, as
+  an image is; for a deck opened alone, with neither, one beside its folder is drawn, as an image
+  is. One that is missing, or is no canvas, says so in its place. A slide draws 8 at most.
 
 ## Themes and fonts
 

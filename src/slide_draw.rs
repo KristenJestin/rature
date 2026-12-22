@@ -836,7 +836,12 @@ mod tests {
             "![bg](near.canvas)",
             "![](near.canvas)",
         ]);
-        for shown in [None, Some(garden.as_path())] {
+        // Beside the folder shown, then in a vault.
+        for vault in [false, true] {
+            let shown = (!vault).then_some(garden.as_path());
+            if vault {
+                std::fs::create_dir(garden.join(".obsidian")).unwrap();
+            }
             let file = DeckFile::read(text.clone(), Some(&garden), shown, None);
             for ix in 0..4 {
                 let why = why(&file, ix).expect("refused");
@@ -852,6 +857,10 @@ mod tests {
             let inside = |path: &Path| path.starts_with(&garden) || path.starts_with(&real);
             assert!(file.watched().iter().all(|path| inside(path)));
         }
+        // With neither, nothing says what holds the deck: beside it, as an image is.
+        std::fs::remove_dir(garden.join(".obsidian")).unwrap();
+        let alone = DeckFile::read(text, Some(&garden), None, None);
+        assert_eq!(cards(&alone, 0), [1]);
         std::fs::remove_dir_all(top).unwrap();
     }
 
