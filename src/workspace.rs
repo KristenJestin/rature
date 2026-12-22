@@ -856,7 +856,7 @@ impl Workspace {
     fn ask_delete(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return toast(
-                Toast::failure(format!("{} is not there", path.display())),
+                Toast::failure(format!("{} is not there", shown_name(&path))),
                 cx,
             );
         };

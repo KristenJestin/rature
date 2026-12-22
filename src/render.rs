@@ -1429,8 +1429,8 @@ fn told_image<H: Host>(
 }
 
 /// An image of the document, as its file was found and checked when the document was read; its
-/// address, as the document writes it, when it is on the web, and why it is not drawn when its file
-/// was not found or refused.
+/// address, as the document writes it, after its `alt` if it has one, when it is on the web, and
+/// why it is not drawn when its file was not found or refused.
 /// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
 /// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
 /// block, which shows what to correct.
@@ -1441,7 +1441,13 @@ fn image<H: Host>(
     file: Option<&ImageFile>,
     link: Option<&str>,
 ) -> AnyElement {
-    let address = || format!("[{alt}] {}", ImageFile::named(file, url));
+    let address = || {
+        let name = ImageFile::named(file, url);
+        match alt.is_empty() {
+            true => name.to_string(),
+            false => format!("[{alt}] {name}"),
+        }
+    };
     let (shown, drawn) = match file {
         Some(file) => match drawn_file(ctx, file) {
             Ok(element) => (centered(element), true),
