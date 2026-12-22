@@ -283,10 +283,12 @@ fn main() {
     check("inline SVG icons", !icons.contains("Number(0"), &icons);
     // Their paint is the page's CSS (`svg.i`, a colour on their parent), which Servo's image of
     // an <svg> never sees: the header's leaf is stroked in the accent green, not filled black.
+    // `page.js` writes it in the XML namespace.
     run.wait(Duration::from_millis(500));
     let written = run.eval(
         "(() => { const s = document.querySelector('header svg'); \
-         return ['fill', 'stroke', 'stroke-width'].map(n => s.getAttribute(n)).join('|') })()",
+         return ['fill', 'stroke', 'stroke-width'].map(n => \
+           s.getAttributeNS('http://www.w3.org/XML/1998/namespace', n)).join('|') })()",
     );
     let rect = run.eval(
         "(() => { const r = document.querySelector('header svg').getBoundingClientRect(); \
