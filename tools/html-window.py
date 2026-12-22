@@ -23,6 +23,8 @@ PAGE = HERE.parent / "tests/fixtures/html/window"
 WIDTH, HEIGHT = 1000, 700
 # Under rature's bar, 44 px high: where style.css puts the page's elements, their middle.
 BAR = (500, 20)
+# The bar's button that shows the source or the page, at the same place in both.
+SWITCH = (889, 21)
 BUTTON, FIELD, LOCAL, WEB = (120, 94), (200, 164), (100, 244), (100, 304)
 EMPTY = (700, 500)
 # Servo's first start on a runner's software drivers; anything after.
@@ -150,6 +152,15 @@ def check(what, ok, detail):
     print(f"ok   {what}: {detail}", flush=True)
 
 
+def typed_in_source(session, what, index, letter):
+    """The source is shown: only it, an editor, takes what is typed into the file."""
+    before = index.read_text()
+    session.keys("i", letter)
+    now = wait_for(what, lambda: (text := index.read_text()) != before and text)
+    one = now.count(letter) == before.count(letter) + 1 and now.replace(letter, "") == before.replace(letter, "")
+    check(what, one, f"one {letter} more in the file" if one else "the file changed otherwise")
+
+
 def drive(session, binary):
     site = session.dir / "site/page"
     shutil.copytree(PAGE, site)
@@ -213,17 +224,20 @@ def drive(session, binary):
     session.keys("r")
     time.sleep(2)
     session.shot("6-source")
-    before = index.read_text()
-    # Only the source, an editor, takes what is typed into the file.
-    session.keys("i", "x")
-    wait_for("r shows the source, typed in", lambda: index.read_text() != before)
-    check("r shows the source, typed in", index.read_text().replace("x", "") == before.replace("x", ""), "one x more in the file")
+    typed_in_source(session, "r shows the source, typed in", index, "x")
     session.keys("Escape", "r")
     session.says("r shows the page again", r"T ready origin=https://page-3\.rature\.invalid.*")
+
+    session.click(SWITCH)
+    time.sleep(2)
+    session.shot("7-source-by-button")
+    typed_in_source(session, "the bar's button shows the source, typed in", index, "z")
+    session.click(SWITCH)
+    session.says("the bar's button shows the page again", r"T ready origin=https://page-4\.rature\.invalid.*")
     session.click(FIELD)
     session.keys("q")
     session.says("q typed in the page stays in it", r"T typed q")
-    session.shot("7-page-again")
+    session.shot("8-page-again")
 
     session.keys("Escape", "q")
     try:
