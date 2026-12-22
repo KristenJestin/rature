@@ -12620,7 +12620,9 @@ mod order_tests {
 /// frames a window of GPUI's test platform painted, its text read back from its glyphs.
 #[cfg(test)]
 pub(crate) mod zoom_tests {
-    use super::{Area, BODY_PAD, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP};
+    use super::{
+        Area, BODY_PAD, Camera, CanvasFile, CanvasView, Detail, NOTCH, SETTLE, STEP, edge_width,
+    };
     use crate::config::Config;
     use crate::icons::Assets;
     use gpui_design_system::Palette;
@@ -13122,9 +13124,9 @@ pub(crate) mod zoom_tests {
                 width: 300. - 2. * BODY_PAD,
                 height: 160.,
             };
-            // Moved by the card's border, which does not follow the zoom.
+            // A card's text starts inside its border.
             let mut room = frame.camera.on_screen(text);
-            (room.x, room.width) = (room.x - 2., room.width + 4.);
+            room.x += edge_width(zoom, false);
             let painted = board.handle.update(&mut board.cx, |_, window, _| {
                 let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
                 let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
