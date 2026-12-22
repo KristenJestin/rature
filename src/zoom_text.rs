@@ -561,7 +561,9 @@ impl Element for ZoomText {
         let align = window.text_style().text_align;
         for line in &placed.lines {
             #[cfg(test)]
-            probe::note(line, origin, high);
+            if !self.unseen {
+                probe::note(line, origin, high);
+            }
             // A glyph GPUI cannot draw is left out, as it leaves it out itself.
             line.paint_background(origin, high, align, Some(placed.bounds), window, cx)
                 .ok();

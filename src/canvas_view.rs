@@ -13571,20 +13571,32 @@ pub(crate) mod zoom_tests {
 
     #[test]
     fn a_card_kept_from_afar_follows_the_theme_in_the_middle_of_a_zoom() {
-        let mut board = opened(&one_card(KEPT, 400, ""));
+        let text = one_card(KEPT, 400, "");
+        let (mut board, mut fresh) = (opened(&text), opened(&text));
+        let light = |board: &mut Board| {
+            (board.cx).update(|cx| set_palette(Palette::own(Shade::Light), cx));
+            (board.handle)
+                .update(&mut board.cx, |view, _, cx| view.fill_drawn(cx))
+                .expect("the board");
+            board.cx.run_until_parked();
+        };
+        let moved = |board: &mut Board| {
+            board.zoom(-1.);
+            // Laid out once more when its picture was let go of, then painted from the new one.
+            board.frame();
+            PAINTED.take();
+            let frame = board.frame();
+            assert!(frame.gesturing);
+            assert_eq!(PAINTED.take(), 1);
+            frame.card
+        };
+        light(&mut fresh);
         assert_eq!(from_afar(&mut board).1, 1);
-        board.zoom(-1.);
-        PAINTED.take();
-        assert!(board.frame().gesturing);
-        assert_eq!(PAINTED.take(), 1);
-        (board.cx).update(|cx| set_palette(Palette::own(Shade::Light), cx));
-        board.zoom(-1.);
-        PAINTED.take();
-        assert!(board.frame().gesturing);
-        // Its picture is in the colours it had.
-        assert_eq!(PAINTED.take(), 0);
-        board.rest();
-        assert_eq!(from_afar(&mut board).1, 1);
+        assert_eq!(from_afar(&mut fresh).1, 1);
+        let (dark, lit) = (moved(&mut board), moved(&mut fresh));
+        assert_ne!(dark, lit);
+        light(&mut board);
+        assert_eq!(moved(&mut board), moved(&mut fresh));
     }
 
     #[test]
@@ -13604,7 +13616,10 @@ pub(crate) mod zoom_tests {
     #[test]
     fn a_card_kept_from_afar_shows_what_is_searched_selected_and_typed() {
         let text = one_card(KEPT, 400, "");
-        let mut board = opened(&text);
+        // Only a canvas that is a file is typed in.
+        let kinds = Kinds::new("far-typed");
+        fs::write(kinds.folder.join("board.canvas"), &text).unwrap();
+        let mut board = Board::new(&text, Some(&kinds.folder), false, (1600., 1000.));
         let before = from_afar(&mut board).0;
         let search = |board: &mut Board, query: &str| {
             (board.handle)
@@ -13700,6 +13715,10 @@ pub(crate) mod zoom_tests {
             let scenes = scenes(window.painted_scene());
             let quads = scenes.iter().flat_map(|scene| &scene.quads);
             let quads = quads.filter(|quad| within(&quad.bounds, at, scale));
+            // The button over a block of code, there for the pointer, is painted without colour.
+            let quads = quads.filter(|quad| {
+                !(quad.background.is_transparent() && quad.border_color.is_transparent())
+            });
             quads
                 .map(|quad| {
                     let (from, size) = (quad.bounds.origin, quad.bounds.size);
@@ -13737,17 +13756,18 @@ pub(crate) mod zoom_tests {
         };
         let close = boxes(&mut board, at(0.5));
         PAINTED.take();
-        // Laid out once more as it is first seen from afar, then painted from its picture.
-        boxes(&mut board, at(0.4999));
+        // The first zoom past a hair under half; laid out once more as it is first seen from afar,
+        // then painted from its picture.
+        boxes(&mut board, at(0.4998));
         PAINTED.take();
-        let far = boxes(&mut board, at(0.4999));
+        let far = boxes(&mut board, at(0.4998));
         near(&mut board, &close, &far, true);
         let back = boxes(&mut board, at(0.5));
         near(&mut board, &far, &back, false);
         // And every text of a canvas.
         let kinds = Kinds::new("half");
         let mut board = kinds.open(false, (1600., 1000.));
-        let seen = [0.501, 0.5, 0.4999, 0.499, 0.4999, 0.5].map(|zoom| board.seen_at(zoom));
+        let seen = [0.501, 0.5, 0.4998, 0.499, 0.4998, 0.5].map(|zoom| board.seen_at(zoom));
         for (c, name) in KINDS {
             for written in &seen {
                 let zoom = written.camera.zoom;
