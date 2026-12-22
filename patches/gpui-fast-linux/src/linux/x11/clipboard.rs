@@ -47,7 +47,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use crate::linux::platform::{HTML_MAX_BYTES, HTML_READ_TIMEOUT};
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -77,7 +78,7 @@ x11rb::atom_manager! {
         TEXT,
         TEXT_MIME_UNKNOWN: b"text/plain",
 
-        // HTML: b"text/html",
+        HTML: b"text/html",
         // URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
@@ -373,11 +374,33 @@ impl Inner {
             .collect()
     }
 
+    /// The HTML version of `selection`, within its limits.
+    fn read_html(&self, selection: ClipboardKind) -> Result<String> {
+        let reader = XContext::new(&self.display)?;
+        let limits = (Instant::now() + HTML_READ_TIMEOUT, HTML_MAX_BYTES);
+        let data = self.read_single_within(&reader, selection, self.atoms.HTML, Some(limits))?;
+        if data.format != self.atoms.HTML || data.bytes.len() > HTML_MAX_BYTES {
+            return Err(Error::ConversionFailure);
+        }
+        String::from_utf8(data.bytes).map_err(|_| Error::ConversionFailure)
+    }
+
     fn read_single(
         &self,
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
+    ) -> Result<ClipboardData> {
+        self.read_single_within(reader, selection, target_format, None)
+    }
+
+    /// `limits`: when to give up, whatever has come, and past how many bytes.
+    fn read_single_within(
+        &self,
+        reader: &XContext,
+        selection: ClipboardKind,
+        target_format: Atom,
+        limits: Option<(Instant, usize)>,
     ) -> Result<ClipboardData> {
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
@@ -407,6 +430,11 @@ impl Inner {
         let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 
         while Instant::now() < timeout_end {
+            if let Some((deadline, most)) = limits
+                && (Instant::now() >= deadline || incr_data.len() > most)
+            {
+                break;
+            }
             let event = reader.conn.poll_for_event().map_err(into_unknown)?;
             let event = match event {
                 Some(e) => e,
@@ -607,7 +635,8 @@ impl Inner {
                     .value32()
                     .and_then(|mut vals| vals.next())
                     .unwrap_or(0);
-                incr_data.reserve(min_data_len as usize);
+                // Only a hint, from another program: not trusted with more than this.
+                incr_data.reserve((min_data_len as usize).min(HTML_MAX_BYTES));
             }
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
@@ -1070,6 +1099,22 @@ impl Clipboard {
             String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
         };
         Ok(ClipboardItem::new_string(text))
+    }
+
+    /// As [`Self::get_any`], a string with its HTML version, when it has one, as its metadata.
+    pub(crate) fn get_any_with_html(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        let mut item = self.get_any(selection)?;
+        if let [ClipboardEntry::String(text)] = item.entries.as_mut_slice() {
+            text.metadata = self.inner.read_html(selection).ok();
+        }
+        Ok(item)
+    }
+
+    /// Another handle on the same clipboard, for another thread: the last one dropped ends it.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {

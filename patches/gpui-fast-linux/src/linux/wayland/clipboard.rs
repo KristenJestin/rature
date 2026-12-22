@@ -5,18 +5,25 @@ use std::{
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
-use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+use crate::linux::platform::{
+    HTML_MAX_BYTES, HTML_READ_TIMEOUT, PIPE_READ_TIMEOUT, read_fd_with_timeout, read_fd_within,
+};
+use gpui::{
+    BackgroundExecutor, ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat, Task,
+    hash,
+};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+
+const HTML_MIME_TYPE: &str = "text/html";
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -76,7 +83,8 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
-    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+    /// Asks for the data as `mime_type`: what is returned gives it as the other program writes it.
+    fn request(&self, connection: &Connection, mime_type: &str) -> FileDescriptor {
         let pipe = Pipe::new().unwrap();
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
@@ -85,7 +93,11 @@ impl<T: ReceiveData> DataOffer<T> {
         drop(pipe.write);
 
         connection.flush().unwrap();
+        fd
+    }
 
+    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        let fd = self.request(connection, mime_type);
         match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -206,6 +218,61 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// As [`Self::read`], but the other program is only asked here: what it writes is read on
+    /// `executor`, so that a slow one blocks nothing. A string comes with its HTML version, when
+    /// one is offered and read within its limits, as its metadata.
+    pub fn read_async(&self, executor: &BackgroundExecutor) -> Task<Option<ClipboardItem>> {
+        let Some(offer) = self.current_offer.as_ref() else {
+            return Task::ready(None);
+        };
+        if offer.has_mime_type(&self.self_mime) {
+            return Task::ready(self.contents.clone());
+        }
+        let text_type = offer
+            .mime_types
+            .iter()
+            .find(|mime_type| ALLOWED_TEXT_MIME_TYPES.contains(&mime_type.as_str()));
+        if let Some(text_type) = text_type {
+            let text = offer.request(&self.connection, text_type);
+            let html = offer
+                .has_mime_type(HTML_MIME_TYPE)
+                .then(|| offer.request(&self.connection, HTML_MIME_TYPE));
+            return executor.spawn(async move {
+                let text = read_fd_with_timeout(text, PIPE_READ_TIMEOUT)
+                    .and_then(|bytes| Ok(String::from_utf8(bytes)?))
+                    .inspect_err(|err| log::error!("error reading clipboard text: {err:?}"))
+                    .ok()?;
+                let html = html.and_then(|html| {
+                    read_fd_within(html, HTML_READ_TIMEOUT, HTML_MAX_BYTES)
+                        .and_then(|bytes| Ok(String::from_utf8(bytes)?))
+                        .inspect_err(|err| log::warn!("clipboard HTML left out: {err:?}"))
+                        .ok()
+                });
+                Some(ClipboardItem {
+                    entries: vec![ClipboardEntry::String(ClipboardString {
+                        text: text.replace("\r\n", "\n"),
+                        metadata: html,
+                    })],
+                })
+            });
+        }
+        let Some(format) =
+            ImageFormat::iter().find(|format| offer.has_mime_type(format.mime_type()))
+        else {
+            return Task::ready(None);
+        };
+        let image = offer.request(&self.connection, format.mime_type());
+        executor.spawn(async move {
+            let bytes = read_fd_with_timeout(image, PIPE_READ_TIMEOUT)
+                .inspect_err(|err| log::error!("error reading clipboard image: {err:?}"))
+                .ok()?;
+            let id = hash(&bytes);
+            Some(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+            })
+        })
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

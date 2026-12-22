@@ -36,11 +36,11 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardReadError,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -1119,6 +1119,19 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().read_from_clipboard()
     }
 
+    /// Unlike the synchronous read, never waits for the program that holds the clipboard on the
+    /// calling thread, and gives a string's HTML version, when there is one, as its metadata.
+    fn read_from_clipboard_async(
+        &self,
+    ) -> Task<std::result::Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let executor = self.background_executor();
+        let read = self
+            .connection
+            .borrow()
+            .read_from_clipboard_async(&executor);
+        executor.spawn(async move { Ok(read.await) })
+    }
+
     fn add_recent_document(&self, _path: &Path) {}
 }
 
@@ -1294,6 +1307,56 @@ pub(super) fn read_fd_with_timeout(
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
+            Ok(len) => buffer.extend_from_slice(&chunk[..len]),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// The limits of the HTML version of a copied text. It is an extra: past either, the text is given
+/// without it.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const HTML_READ_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) const HTML_MAX_BYTES: usize = 1024 * 1024;
+
+/// Reads `fd` to its end, within `timeout` in all and `most` bytes.
+#[cfg(feature = "wayland")]
+pub(super) fn read_fd_within(
+    mut fd: filedescriptor::FileDescriptor,
+    timeout: Duration,
+    most: usize,
+) -> Result<Vec<u8>> {
+    fd.set_non_blocking(true)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            anyhow::bail!("not read to its end after {timeout:?}");
+        }
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: fd.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        match filedescriptor::poll(&mut poll_fds, Some(left)) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(filedescriptor::Error::Poll(err))
+                if err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        match fd.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(len) if buffer.len() + len > most => anyhow::bail!("longer than {most} bytes"),
             Ok(len) => buffer.extend_from_slice(&chunk[..len]),
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock

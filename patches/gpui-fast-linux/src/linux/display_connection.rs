@@ -1,8 +1,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardItem, CursorStyle, GraphicalEnvironment, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
+    AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, GraphicalEnvironment,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, Task, WindowParams, WindowingModes,
 };
 
 #[cfg(feature = "wayland")]
@@ -188,6 +188,17 @@ impl DisplayConnection {
 
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
+    }
+
+    pub(crate) fn read_from_clipboard_async(
+        &self,
+        executor: &BackgroundExecutor,
+    ) -> Task<Option<ClipboardItem>> {
+        dispatch!(
+            self,
+            connection => connection.read_from_clipboard_async(executor),
+            headless => Task::ready(None)
+        )
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

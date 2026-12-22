@@ -1913,6 +1913,26 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    pub(crate) fn read_from_clipboard_async(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> gpui::Task<Option<gpui::ClipboardItem>> {
+        let state = self.0.borrow();
+        if state
+            .clipboard
+            .is_owner(clipboard::ClipboardKind::Clipboard)
+        {
+            return gpui::Task::ready(state.clipboard_item.clone());
+        }
+        let clipboard = state.clipboard.share();
+        executor.spawn(async move {
+            clipboard
+                .get_any_with_html(clipboard::ClipboardKind::Clipboard)
+                .context("X11: Failed to read from clipboard (clipboard)")
+                .log_with_level(log::Level::Debug)
+        })
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         let state = self.0.borrow();
         state.keyboard_focused_window.and_then(|focused_window| {
