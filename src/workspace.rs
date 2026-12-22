@@ -1537,8 +1537,18 @@ mod tests {
             cx.run_until_parked();
         };
         // One that leads nowhere is said, and the page stays.
-        ask("gone.md", cx);
-        assert_eq!(shown(&workspace, cx), Some(plan.clone()));
+        // By the name in its link, not by its full path; a folder too.
+        std::fs::create_dir(root.join("docs/beds")).unwrap();
+        for (link, said) in [
+            ("gone.md", "gone.md is not there"),
+            ("../far/gone.md", "../far/gone.md is not there"),
+            ("beds", "beds is a folder"),
+        ] {
+            ask(link, cx);
+            let told = workspace.read_with(cx, |workspace, cx| workspace.told(cx));
+            assert!(told.iter().any(|told| told == said), "{told:?}");
+            assert_eq!(shown(&workspace, cx), Some(plan.clone()));
+        }
 
         cx.update(|window, cx| {
             reader.update(cx, |reader, cx| {
@@ -1588,6 +1598,25 @@ mod tests {
     ],"edges":[
         {"id":"ab","fromNode":"a","toNode":"b","label":"then"}
     ]}"##;
+
+    #[gpui_kit::test]
+    fn a_card_opened_whose_file_is_not_there_is_said_as_the_canvas_writes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes("card-gone");
+        let path = root.join("docs/plan.canvas");
+        let text = r##"{"nodes":[{"id":"f","type":"file","file":"../far/gone.md","subpath":"#Beds","x":0,"y":0,"width":200,"height":100}],"edges":[]}"##;
+        std::fs::write(&path, text).unwrap();
+        let (workspace, cx) = window(&path, cx);
+        draw(cx);
+        let card = at(&workspace, (100., 50.), cx);
+        cx.simulate_click(card, Modifiers::secondary_key());
+        draw(cx);
+        let told = workspace.read_with(cx, |workspace, cx| workspace.told(cx));
+        assert_eq!(told, ["../far/gone.md is not there"]);
+        assert_eq!(shown(&workspace, cx), Some(path));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// The texts of the cards the window tells, from the top.
     fn texts(cx: &mut VisualTestContext) -> Vec<Option<String>> {
