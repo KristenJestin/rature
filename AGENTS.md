@@ -94,7 +94,7 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 | `open_menu.rs` | The "Open" menu, with a file open: the start page's drafts, recent files and chooser, a new note, and the settings; where its button and ⚙ stand, the tree's header while it is shown, else the content's bar |
 | `config.rs` | `~/.config/rature/config.toml`, every key optional: read off the main thread at start and again whenever it changes (a file that does not read keeps the config in use); a key set by an edit of the file that keeps its comments, key order and unknown keys (`toml_edit`), written through `fsio` by one thread, one write after the other; a number typed checked against its bounds; the theme handed to the kit |
 | `settings.rs` | The settings (`Ctrl-,`, ⚙, the "Open" menu), a modal over the window: a bar of sections, and the section's keys as compact cards, each with what it does, its default and a reset; the keys through them (`Tab`, the arrows); a font's list with its search, only the rows in sight built; a change written, then in use; a value refused said in its card and not written; tested in a window of GPUI's test platform |
-| `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code |
+| `fonts.rs` | The fonts installed, free of GPUI's elements: listed, and the fixed-width ones told by the width of their `i` and `M`, off the main thread; the rows of a font's list, searched, the fixed-width ones first for the code; the italics of Geist and Geist Mono, which the design system does not bundle, and the font an italic is drawn in when its own has none |
 | `highlight.rs` | Code colouring, by syntect with two-face's languages, loaded once off the main thread; each line coloured up to a bound, the rest drawn plain |
 | `diagram.rs` | Mermaid diagrams drawn to SVG by merman, off the main thread; `guard` catches the renderer's panics |
 | `math.rs` | Formulas drawn to SVG by RaTeX, then, off the main thread, in the very device pixels they are seen in, so that no thin bar (a `-`, a `+`) is lost by shrinking a larger drawing; what is partly covered shown stronger where the bars are thinner than a pixel; a few sizes kept per formula |
@@ -108,8 +108,9 @@ The last three are CI's `verify` job (`.github/workflows/ci.yml`), on Rust 1.95,
 Besides `src/`:
 
 - `build.rs`: the version `rature --version` prints (`docs/releases.md`, "The version").
-- `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the fonts' licence,
-  the Mermaid syntax for highlighting.
+- `assets/`: the brand (`assets/brand/`, its PNGs made by `tools/brand.sh`), the italics
+  of Geist and Geist Mono and the fonts' licence (`assets/fonts/`), the Mermaid syntax for
+  highlighting.
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
