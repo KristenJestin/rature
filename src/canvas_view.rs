@@ -12658,6 +12658,7 @@ pub(crate) mod zoom_tests {
     use crate::config::{Config, Grid};
     use crate::icons::Assets;
     use crate::live::LiveBlock;
+    use crate::math::MADE;
     use crate::zoom_picture::{LAID_OUT, PAINTED};
     use crate::zoom_text::probe::{ASKED, Asked};
     use gpui_design_system::Palette;
@@ -14459,24 +14460,185 @@ pub(crate) mod zoom_tests {
         follows_its_image("under-tall", r"![](tall.png)\n\nvvvv vvvv", true);
     }
 
+    /// How wide each image is on screen, and how wide what it is painted from, in pixels.
+    fn wide(board: &mut Board) -> Vec<(f32, f32)> {
+        let images = board.handle.update(&mut board.cx, |_, window, _| {
+            let scenes = scenes(window.painted_scene());
+            let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+            let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+            images
+                .map(|image| {
+                    let from = image.tile.bounds.size.width.0;
+                    (image.bounds.size.width.0, from as f32)
+                })
+                .collect::<Vec<_>>()
+        });
+        images.expect("the board")
+    }
+
+    /// Lets what is drawn off the main thread be drawn, `most` steps of it at most: whether
+    /// nothing was left to draw before. `run_until_parked` would not return from a board that
+    /// draws without end.
+    fn settles(board: &mut Board, most: usize) -> bool {
+        let executor = board.cx.background_executor().clone();
+        let mut left = most;
+        for _ in 0..4 {
+            board.frame();
+            while executor.tick() {
+                left -= 1;
+                if left == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// A board at 100 % with six cards of six widths, each narrower than what it shows: `card`,
+    /// the fields that say what.
+    fn six_widths(kinds: &Kinds, card: &str) -> Board {
+        let cards = [200, 250, 300, 350, 400, 450].iter().enumerate();
+        let cards = cards.map(|(ix, width)| {
+            let (x, y) = (ix % 3 * 500, ix / 3 * 300);
+            format!(r#"{{"id":"{ix}",{card},"x":{x},"y":{y},"width":{width},"height":220}}"#)
+        });
+        let cards = cards.collect::<Vec<_>>().join(",");
+        let text = format!(r#"{{"nodes":[{cards}],"edges":[]}}"#);
+        // Opened on another canvas: a board is opened with `run_until_parked`.
+        let mut board = opened_in(kinds, &one_card("o", 300, ""));
+        board.seen_at(1.);
+        let file = CanvasFile::read(&text, "#000000", Some(&kinds.folder));
+        let file = Arc::new(file.expect("a canvas"));
+        (board.handle)
+            .update(&mut board.cx, |view, _, cx| view.set_file(file, cx))
+            .expect("the board");
+        board.seen_at(1.);
+        board
+    }
+
+    /// Checks that `board`, at rest, stops drawing, and that each of the six it shows is painted
+    /// from as many pixels as it has on screen.
+    fn rests_with_six_drawn(board: &mut Board) {
+        let settled = settles(board, 600);
+        let made = MADE.get();
+        let still = settles(board, 600);
+        let more = MADE.get() - made;
+        assert!(
+            settled && still && more == 0,
+            "nothing moves: {made} drawings made, then {more} more"
+        );
+        let shown = wide(board);
+        let widths: std::collections::BTreeSet<_> =
+            shown.iter().map(|(seen, _)| seen.round() as u32).collect();
+        assert_eq!((shown.len(), widths.len()), (6, 6), "{shown:?}");
+        for (seen, from) in &shown {
+            assert!((seen - from).abs() <= 1., "{seen} wide from {from}");
+        }
+    }
+
+    const QUAY: &str = r#""type":"text","text":"![](quay.svg)""#;
+
+    /// The sizes its SVG is kept drawn at.
+    fn kept(board: &mut Board) -> usize {
+        let kept = (board.handle).update(&mut board.cx, |view, _, _| view.drawn.svg_sizes());
+        kept.expect("the board").len()
+    }
+
+    #[test]
+    fn an_svg_at_six_widths_is_no_longer_drawn_once_nothing_moves() {
+        let kinds = above_a_text("six-svg");
+        rests_with_six_drawn(&mut six_widths(&kinds, QUAY));
+    }
+
+    #[test]
+    fn a_diagram_at_six_widths_is_no_longer_drawn_once_nothing_moves() {
+        let kinds = Kinds::new("six-diagram");
+        let nodes = ["North quay", "South quay", "East quay", "West quay"];
+        let nodes = nodes.map(|name| format!("{}[{name} and its lamps]", &name[..1]));
+        let text = format!(r"```mermaid\nflowchart LR\n{}\n```", nodes.join(" --> "));
+        let card = format!(r#""type":"text","text":"{text}""#);
+        rests_with_six_drawn(&mut six_widths(&kinds, &card));
+    }
+
+    #[test]
+    fn a_note_s_formula_at_six_widths_is_no_longer_drawn_once_nothing_moves() {
+        let kinds = Kinds::new("six-formula");
+        let sum = ["x"; 40].join("+");
+        fs::write(kinds.folder.join("sum.md"), format!("$$\n{sum}\n$$\n")).unwrap();
+        rests_with_six_drawn(&mut six_widths(&kinds, r#""type":"file","file":"sum.md""#));
+    }
+
+    /// The six shown, and the one just drawn.
+    const MOST_KEPT: usize = 7;
+
+    #[test]
+    fn few_drawings_of_an_svg_are_kept_through_a_long_zoom() {
+        let kinds = above_a_text("six-zoom");
+        let mut board = six_widths(&kinds, QUAY);
+        settles(&mut board, 60);
+        for notches in [1., -1., 1.] {
+            for _ in 0..26 {
+                board.zoom(notches);
+                settles(&mut board, 60);
+                let kept = kept(&mut board);
+                assert!(kept <= MOST_KEPT, "{kept} kept");
+            }
+        }
+        board.seen_at(1.);
+        rests_with_six_drawn(&mut board);
+        assert_eq!(kept(&mut board), 6);
+    }
+
+    #[test]
+    fn few_drawings_of_an_svg_are_kept_while_a_card_is_resized() {
+        let kinds = above_a_text("six-resize");
+        let mut board = six_widths(&kinds, QUAY);
+        settles(&mut board, 60);
+        let button = MouseButton::Left;
+        // On the first card, which selects it, then on its corner.
+        for at in [(140., 240.), (240., 260.)] {
+            let position = point(px(at.0), px(at.1));
+            board.send(MouseDownEvent {
+                button,
+                position,
+                click_count: 1,
+                ..MouseDownEvent::default()
+            });
+            if at.0 < 200. {
+                board.send(MouseUpEvent {
+                    button,
+                    position,
+                    click_count: 1,
+                    ..MouseUpEvent::default()
+                });
+            }
+            board.frame();
+        }
+        let before = MADE.get();
+        for by in 10..50 {
+            board.send(MouseMoveEvent {
+                position: point(px(240. + by as f32), px(260.)),
+                pressed_button: Some(button),
+                // Off the grid: pixel by pixel.
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            });
+            settles(&mut board, 60);
+            let kept = kept(&mut board);
+            assert!(kept <= MOST_KEPT, "{kept} kept");
+        }
+        // The pointer stays between two of the other widths.
+        let made = MADE.get() - before;
+        assert!(made >= 40, "{made} drawings made: the card is not resized");
+        rests_with_six_drawn(&mut board);
+        assert_eq!(kept(&mut board), 6);
+    }
+
     #[test]
     fn an_image_in_a_card_is_as_sharp_as_its_file_at_every_zoom() {
         let kinds = above_a_text("sharp");
-        // Wide on screen, and wide in what it is painted from, in pixels.
-        let wide = |board: &mut Board| {
-            let images = board.handle.update(&mut board.cx, |_, window, _| {
-                let scenes = scenes(window.painted_scene());
-                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
-                let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
-                images
-                    .map(|image| {
-                        let from = image.tile.bounds.size.width.0;
-                        (image.bounds.size.width.0, from as f32)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            images.expect("the board")
-        };
         let at = |image: &str, zoom: f32| {
             let mut board = opened_in(&kinds, &one_card(&format!("![]({image})"), 300, ""));
             // Seen small first: what was drawn then is not stretched.

@@ -117,6 +117,12 @@ impl Sharp {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The sizes kept drawn.
+    #[cfg(test)]
+    pub fn sizes(&self) -> Vec<(u32, u32)> {
+        self.drawings().drawn.iter().map(|drawn| drawn.0).collect()
+    }
+
     /// The size it was seen at last.
     #[cfg(test)]
     pub fn last_size(&self) -> Option<(u32, u32)> {
@@ -160,6 +166,12 @@ impl Drawings {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many drawings were made.
+    pub(crate) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Paints the formula or the diagram `picture`, seen at `zoom`, in `bounds`: a pixel of its drawing for each of
 /// the screen's. The drawing is made off the main thread; one of another size stands in for it
 /// meanwhile, if any.
@@ -198,6 +210,8 @@ pub fn paint(
             .spawn(async move { rasterize(&renderer, svg.bytes(), width, height, em) });
         cx.spawn(async move |cx| {
             let image = drawn.await;
+            #[cfg(test)]
+            MADE.set(MADE.get() + 1);
             let (gone, waiting) = sharp.drawings().done((width, height), image);
             cx.update(|cx| {
                 if let Some(gone) = gone {

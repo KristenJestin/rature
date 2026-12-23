@@ -387,6 +387,13 @@ impl Drawn {
         }
     }
 
+    /// The sizes the SVG files are kept drawn at.
+    #[cfg(test)]
+    pub fn svg_sizes(&self) -> Vec<(u32, u32)> {
+        let svgs = self.svgs.borrow();
+        svgs.values().flat_map(|sharp| sharp.sizes()).collect()
+    }
+
     pub fn clear(&mut self) {
         self.diagrams.clear();
         self.highlights.clear();
