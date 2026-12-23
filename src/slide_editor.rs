@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,6 +28,7 @@ use crate::slide_format::{self as format, Format, Kind};
 use crate::slide_show::{self, Show, ShowEvent, Stage};
 use crate::slide_themes::{FACES, THEMES, Theme};
 use crate::slides::{self, Layout, Paginate, Part, Play, Transition};
+use crate::transition::{Arrival, Glide, Opening, Sight};
 use crate::{canvas, formats, icons, slide_paste, state, tree};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::toast::{Toast, toast};
@@ -333,6 +334,15 @@ pub struct SlidesView {
     source: Option<Source>,
     deck_open: bool,
     thumbs: UniformListScrollHandle,
+    /// The slides just added, opening their places in the list.
+    opening: Opening,
+    /// The list on its way to one of them.
+    glide: Option<Glide>,
+    /// The slide edited fading in, once added.
+    arrival: Arrival,
+    /// When this frame is drawn, and what the list has yet to open at that time, in pixels.
+    drawn_at: Instant,
+    shut: f32,
     /// The room the slide edited has, as last laid out.
     room: Size<Pixels>,
     /// The transition to the next slide, played over the slide.
@@ -413,6 +423,11 @@ impl SlidesView {
             source: None,
             deck_open: false,
             thumbs: UniformListScrollHandle::new(),
+            opening: Opening::default(),
+            glide: None,
+            arrival: Arrival::default(),
+            drawn_at: cx.background_executor().now(),
+            shut: 0.,
             room: size(px(900.), px(760.)),
             preview: None,
             show: None,
@@ -420,7 +435,7 @@ impl SlidesView {
             _subscriptions: subscriptions,
         };
         view.refreshed(cx);
-        view.sight();
+        view.sight(cx);
         view
     }
 
@@ -505,8 +520,78 @@ impl SlidesView {
         cx.notify();
     }
 
-    fn sight(&self) {
-        self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+    /// The height of a row of the list.
+    fn row(&self) -> f32 {
+        let (width, height) = self.file.size();
+        height * THUMB / width + THUMB_ROOM
+    }
+
+    /// Brings the current slide in sight in the list: smoothly while one opens its place there,
+    /// to where the slide will be then.
+    fn sight(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.glide = None;
+        let list = self.thumbs.0.borrow().base_handle.clone();
+        let sight = Sight {
+            scrolled: -f32::from(list.offset().y),
+            // Without what it was made longer by, to draw what opening leaves in sight.
+            height: f32::from(list.bounds().size.height) - self.shut,
+            row: self.row(),
+        };
+        if !self.opening.is_running(now) || sight.height <= 0. {
+            self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+            return;
+        }
+        self.thumbs.0.borrow_mut().deferred_scroll_to_item = None;
+        let to = sight.nearest(sight.row * self.at as f32);
+        if to != sight.scrolled {
+            self.glide = Some(Glide::new(sight.scrolled, to, now));
+        }
+    }
+
+    /// `op` was done, and the slide it leaves to be seen is `at`: one added opens its place in the
+    /// list and fades in, unless a field typed keeps another slide in the editor.
+    fn play_added(&mut self, op: &Op, at: usize, cx: &mut Context<Self>) {
+        match op {
+            Op::Add(..) | Op::Duplicate(_) => {
+                let (now, reduce) = (cx.background_executor().now(), cx.reduce_motion());
+                self.opening.add(at, now, reduce);
+                if self.typing.is_none() {
+                    self.arrival.play(now, reduce);
+                }
+            }
+            // The slides are no more where they were.
+            Op::Delete(_) | Op::Move(..) | Op::Restore(..) => self.settle_motion(),
+            _ => {}
+        }
+    }
+
+    /// What an added slide plays ends at once.
+    fn settle_motion(&mut self) {
+        self.opening.clear();
+        self.arrival = Arrival::default();
+        if self.glide.take().is_some() {
+            self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Takes what an added slide plays to `now`; another frame is asked for only while it does.
+    fn step_motion(&mut self, now: Instant, window: &Window) {
+        self.drawn_at = now;
+        self.shut = self.opening.shut(usize::MAX, now) * self.row();
+        if let Some(glide) = &mut self.glide {
+            let list = self.thumbs.0.borrow().base_handle.clone();
+            let to = glide.follow(-f32::from(list.offset().y), now);
+            if let Some(to) = to {
+                list.set_offset(point(px(0.), px(-to)));
+            }
+            if to.is_none() || !glide.is_running(now) {
+                self.glide = None;
+            }
+        }
+        if self.opening.is_running(now) || self.arrival.is_running(now) || self.glide.is_some() {
+            window.request_animation_frame();
+        }
     }
 
     pub fn select(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -515,7 +600,8 @@ impl SlidesView {
             self.stop_typing(cx);
             self.at = at;
             self.preview = None;
-            self.sight();
+            self.arrival = Arrival::default();
+            self.sight(cx);
             cx.notify();
         }
     }
@@ -624,13 +710,14 @@ impl SlidesView {
         if file.deck.text != self.file.deck.text {
             self.keep(op);
             self.file = file;
+            self.play_added(op, at, cx);
             self.refreshed(cx);
             self.write_later(typed, cx);
         }
         // What was typed on a slide left since does not bring it back.
         if !typed && self.typing.is_none() {
             self.at = at.min(self.file.deck.slides.len() - 1);
-            self.sight();
+            self.sight(cx);
         }
         cx.notify();
     }
@@ -646,8 +733,10 @@ impl SlidesView {
             {
                 self.keep(&op);
                 self.file = self.read(text);
+                self.play_added(&op, at, cx);
                 if !matches!(op, Op::Type { .. }) {
                     self.at = at.min(self.file.deck.slides.len() - 1);
+                    self.sight(cx);
                 }
                 changed = true;
             }
@@ -733,6 +822,7 @@ impl SlidesView {
         self.file = file;
         tell_theme(&self.path, &self.file, cx);
         self.at = self.at.min(self.file.deck.slides.len() - 1);
+        self.settle_motion();
         // They would bring back a text without what the other program wrote.
         self.undos.clear();
         self.redos.clear();
@@ -1280,7 +1370,7 @@ impl SlidesView {
 
     fn finish_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle(cx);
-        self.sight();
+        self.sight(cx);
         self.start_typing(Part::Title, Caret::End, window, cx);
     }
 
@@ -1649,22 +1739,58 @@ impl SlidesView {
             .bg(p.side)
             .child(head)
             .child(
-                uniform_list(
-                    "slides",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                        // One alone is the list measuring its rows.
-                        if range.len() > 1 {
-                            this.boards.keep(Spot::List, |ix| range.contains(&ix));
-                        }
-                        range
-                            .map(|ix| this.thumb(ix, window, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .track_scroll(&self.thumbs),
+                div().flex_1().min_h_0().relative().overflow_hidden().child(
+                    uniform_list(
+                        "slides",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                            // One alone is the list measuring its rows.
+                            if range.len() > 1 {
+                                this.boards.keep(Spot::List, |ix| range.contains(&ix));
+                            }
+                            range
+                                .map(|ix| {
+                                    let thumb = this.thumb(ix, window, cx);
+                                    this.opened(ix, thumb)
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    // The rows under a place still opening are drawn above their own: the list
+                    // is longer by as much, for those that come up at its foot, and ends its
+                    // scroll where they do.
+                    .bottom(px(-self.shut))
+                    .track_scroll(&self.thumbs),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The row `thumb` of the slide `ix` where it is while places open in the list, whose rows are
+    /// all as high: a new one cut to what it has opened, those under it that much higher.
+    fn opened(&self, ix: usize, thumb: AnyElement) -> AnyElement {
+        if self.shut == 0. {
+            return thumb;
+        }
+        let (row, now) = (self.row(), self.drawn_at);
+        let open = self.opening.open(ix, now);
+        div()
+            .relative()
+            .w_full()
+            .h(px(row))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-self.opening.shut(ix, now) * row))
+                    .left_0()
+                    .right_0()
+                    .h(px(row * open))
+                    .when(open < 1., |d| d.overflow_hidden().opacity(open))
+                    .child(thumb),
             )
             .into_any_element()
     }
@@ -1773,6 +1899,11 @@ impl SlidesView {
         let art = self.art(Spot::Stage);
         let slide = slide_draw::slide(&self.file, self.at, scale, art, &dress, true, cx);
         let (width, height) = (wide * scale, high * scale);
+        // In its frame, which stays.
+        let slide = div()
+            .size_full()
+            .opacity(self.arrival.look(self.drawn_at).opacity)
+            .child(slide);
         let preview = self.preview.as_ref().map(|(stage, _)| {
             let now = cx.background_executor().now();
             div().absolute().inset_0().occlude().child(stage.draw(
@@ -2702,6 +2833,7 @@ impl Render for SlidesView {
         {
             window.request_animation_frame();
         }
+        self.step_motion(now, window);
         let p = palette(cx);
         let (width, height) = (f32::from(self.room.width), f32::from(self.room.height));
         let width = (width - 56.).clamp(160., WIDEST);
