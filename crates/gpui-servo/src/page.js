@@ -160,18 +160,7 @@
   function paint(svgs, moved) {
     let told = moved;
     const back = Array.from(svgs, (svg) => [svg, restore(svg)]);
-    // Reading a style lays the page out. Servo then starts to draw a new <svg> as it is, before it
-    // is painted; once the paint discards that drawing, Servo waits for it for ever, says no more
-    // that the page's images are there, and hold.rs holds nothing after. So a new one is no image
-    // Servo can read meanwhile: it has the same attribute twice, once serialised without prefixes.
-    const fresh = Array.from(svgs).filter((svg) => !known.has(svg));
-    for (const svg of fresh) {
-      if (!svg.hasAttribute(SERIAL)) svg.setAttribute(SERIAL, "");
-      svg.setAttributeNS(XML, "xml:" + SERIAL, "");
-    }
-    const all = back.map(([svg, any]) => [svg, any, read(svg)]);
-    for (const svg of fresh) svg.removeAttributeNS(XML, SERIAL);
-    for (const [svg, restored, elements] of all) {
+    for (const [svg, restored, elements] of back.map(([svg, any]) => [svg, any, read(svg)])) {
       let changed = restored || !known.has(svg);
       for (const [el, values, parent] of elements) {
         if (!known.has(el)) {
