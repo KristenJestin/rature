@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Prints the accessibility tree of rature's window on a file, as AT-SPI gives it: one element per
 line, with its role, name, value, description, id, actions and states. The window is in a nested
-headless Weston and on a private bus, never the user's session (docs/accessibility.md), and
-everything started is closed before the command ends.
+headless Weston (tools/nested.sh) and on a private bus, never the user's session
+(docs/accessibility.md), and everything started is closed before the command ends.
 usage: tools/a11y-tree.py [file-or-folder]; with none, rature starts on its start page.
 RATURE_BIN: the binary, target/release/rature by default.
 KEYS: keys typed into the window before it is read, as tools/xkeys.py takes them ("ctrl+comma").
 W, H: the window's size, 1280 by 1700: only what is in sight of a note or a canvas is told.
-needs: weston (with Xwayland), dbus-daemon, at-spi2-core, python-gobject."""
+needs: weston (with Xwayland), bwrap (bubblewrap), dbus-daemon, at-spi2-core, python-gobject."""
 import ctypes
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -23,6 +22,7 @@ import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+NESTED = HERE / "nested.sh"
 KEYS = os.environ.get("KEYS", "").split()
 LAUNCHERS = ["/usr/lib/at-spi-bus-launcher", "/usr/libexec/at-spi-bus-launcher"]
 # How long the window may take to show up and to stop changing, and the reading as a whole.
@@ -89,22 +89,28 @@ def wait_for(what, found, seconds=10):
 
 
 def start_session(dir, env):
-    """The nested display and the private bus. Gives the display's name."""
+    """The nested display, then the private bus."""
     launcher = next((path for path in LAUNCHERS if os.path.exists(path)), None)
     if not launcher:
         raise Failed("at-spi-bus-launcher is not installed (at-spi2-core)")
     (dir / "wrun").mkdir(mode=0o700)
     size = [f"--width={os.environ.get('W', 1280)}", f"--height={os.environ.get('H', 1700)}"]
-    weston = ["weston", "--backend=headless", "--renderer=pixman", "--xwayland", "--shell=kiosk", "--fake-seat"]
-    start(weston + ["--socket=wl-rature"] + size, dir / "weston.log", env | {"XDG_RUNTIME_DIR": str(dir / "wrun")})
-    # The accessibility bus is the only service this bus can start.
+    log = dir / "weston.log"
+    weston = start([NESTED, dir, "weston"] + size, log, env)
+
+    def up():
+        if weston.poll() is not None:
+            raise Failed("the nested display did not come up")
+        return "xserver listening on display :0" in log.read_text()
+
+    wait_for("the nested display", up)
+    # The accessibility bus is the only service this bus can start. Accessibility is on from its start:
+    # an older one (2.52, Ubuntu 24.04) does not turn it on for a program that listens.
     (dir / "services").mkdir()
-    (dir / "services/org.a11y.Bus.service").write_text(f"[D-BUS Service]\nName=org.a11y.Bus\nExec={launcher}\n")
+    (dir / "services/org.a11y.Bus.service").write_text(f"[D-BUS Service]\nName=org.a11y.Bus\nExec={launcher} --a11y=1\n")
     (dir / "dbus.conf").write_text(BUS.format(dir=dir))
     start(["dbus-daemon", "--nofork", f"--config-file={dir}/dbus.conf"], dir / "dbus.log", env)
     wait_for("the private bus", (dir / "bus").exists)
-    listening = re.compile(r"xserver listening on display (:\d+)")
-    return wait_for("the nested display", lambda: listening.search((dir / "weston.log").read_text())).group(1)
 
 
 def quoted(text):
@@ -138,7 +144,7 @@ def lines(Atspi, node, depth=0):
             yield from lines(Atspi, child, depth + 1)
 
 
-def read(dir, env, display, binary, file):
+def read(dir, env, binary, file):
     """Starts rature and prints its tree. Runs in a process of its own: libatspi may end the one it
     is in when its bus goes."""
     os.environ.clear()
@@ -162,8 +168,7 @@ def read(dir, env, display, binary, file):
     # Accessibility is on while a program listens: this one does until it ends.
     listener = Atspi.EventListener.new(lambda event: None)
     listener.register("window:activate")
-    shown = env | {"DISPLAY": display}
-    app = start([binary] + ([file] if file else []), dir / "rature.log", shown)
+    app = start([NESTED, dir, "run", binary] + ([file] if file else []), dir / "rature.log", env)
 
     def tree():
         while GLib.MainContext.default().iteration(False):
@@ -195,7 +200,7 @@ def read(dir, env, display, binary, file):
 
     result = settled()
     if KEYS:
-        subprocess.run([sys.executable, HERE / "xkeys.py", *KEYS], env=shown, check=True)
+        subprocess.run([NESTED, dir, "run", sys.executable, HERE / "xkeys.py", *KEYS], env=env, check=True)
         result = settled()
     print(result)
 
@@ -291,8 +296,8 @@ def main():
     code = 1
     try:
         env = private_env(dir)
-        display = start_session(dir, env)
-        code = in_child(lambda: read(dir, env, display, binary, file))
+        start_session(dir, env)
+        code = in_child(lambda: read(dir, env, binary, file))
     except Failed as error:
         print(f"a11y-tree: {error}", file=sys.stderr)
     finally:

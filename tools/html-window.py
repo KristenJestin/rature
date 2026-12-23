@@ -2,11 +2,12 @@
 """Drives rature's window on an HTML file, end to end, and checks each step: the page rendered by
 Servo, a click, keys, the wheel, a file it read rewritten, the theme, its links, its source and back,
 then `q` with the page shown, which must end rature with exit code 0. CI runs it on the binary it
-packages. The window is in a nested headless Weston and on a private bus, never the user's session,
-and everything started is closed before the command ends.
+packages. The window is in a nested headless Weston (tools/nested.sh) and on a private bus, never the
+user's session, and everything started is closed before the command ends.
 usage: tools/html-window.py [out-folder]; a screenshot of each step and rature's output go there.
 RATURE_BIN: the binary, target/release/rature by default.
-needs: weston (with Xwayland), weston-screenshooter, dbus-daemon, libXtst, a Vulkan driver, libEGL."""
+needs: weston (with Xwayland), bwrap (bubblewrap), weston-screenshooter, dbus-daemon, libXtst, a Vulkan
+driver, libEGL."""
 import ctypes
 import os
 import re
@@ -19,6 +20,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+NESTED = HERE / "nested.sh"
 PAGE = HERE.parent / "tests/fixtures/html/window"
 WIDTH, HEIGHT = 1000, 700
 # Under rature's bar, 44 px high: where style.css puts the page's elements, their middle.
@@ -90,22 +92,22 @@ class Session:
         return process
 
     def open(self, binary, file):
-        self.wrun = {"XDG_RUNTIME_DIR": f"{self.dir}/wrun"}
-        weston = ["weston", "--backend=headless", "--renderer=pixman", "--xwayland", "--shell=kiosk", "--debug"]
-        # Weston 13 (Ubuntu 24.04) has no seat to fake.
-        if "--fake-seat" in subprocess.run(["weston", "--help"], capture_output=True, text=True).stdout:
-            weston.append("--fake-seat")
         log = self.out / "weston.log"
-        self.start(weston + ["--socket=wl-rature", f"--width={WIDTH}", f"--height={HEIGHT}"], log, **self.wrun)
+        weston = self.start([NESTED, self.dir, "weston", f"--width={WIDTH}", f"--height={HEIGHT}"], log)
+
+        def up():
+            if weston.poll() is not None:
+                raise Failed("the nested display did not come up")
+            return "xserver listening on display :0" in log.read_text()
+
+        wait_for("the nested display", up)
         (self.dir / "dbus.conf").write_text(BUS.format(dir=self.dir))
         self.start(["dbus-daemon", "--nofork", f"--config-file={self.dir}/dbus.conf"], self.dir / "dbus.log")
         wait_for("the private bus", (self.dir / "bus").exists)
-        listening = re.compile(r"xserver listening on display (:\d+)")
-        self.env["DISPLAY"] = wait_for("the nested display", lambda: listening.search(log.read_text())).group(1)
-        self.rature = self.start([binary, file], self.log, RATURE_FOREGROUND="1", GPUI_SERVO_DEBUG="1")
+        self.rature = self.start([NESTED, self.dir, "run", binary, file], self.log, RATURE_FOREGROUND="1", GPUI_SERVO_DEBUG="1")
 
     def keys(self, *keys):
-        subprocess.run([sys.executable, HERE / "xkeys.py", *keys], env=self.env, check=True)
+        subprocess.run([NESTED, self.dir, "run", sys.executable, HERE / "xkeys.py", *keys], env=self.env, check=True)
 
     def click(self, at, held=""):
         self.keys(f"{held}click:{at[0]},{at[1]}")
@@ -129,7 +131,7 @@ class Session:
     def shot(self, name):
         for old in self.dir.glob("wayland-screenshot*"):
             old.unlink()
-        env = self.env | self.wrun | {"WAYLAND_DISPLAY": "wl-rature"}
+        env = self.env | {"XDG_RUNTIME_DIR": f"{self.dir}/wrun", "WAYLAND_DISPLAY": "wl-rature"}
         subprocess.run(["weston-screenshooter"], cwd=self.dir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for made in self.dir.glob("wayland-screenshot*.png"):
             shutil.copy(made, self.out / f"{name}.png")

@@ -391,7 +391,12 @@ jobs:
       - name: Weston, Mesa and the window's libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y weston xwayland dbus libxtst6 mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libfontconfig1 fonts-dejavu-core
+          sudo apt-get install -y weston xwayland bubblewrap dbus libxtst6 mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libfontconfig1 fonts-dejavu-core
+          # What tools/capture.sh and tools/a11y-tree.py need besides.
+          sudo apt-get install -y imagemagick at-spi2-core python3-gi gir1.2-atspi-2.0
+      # Ubuntu keeps user namespaces, which bubblewrap is made of, from programs without a profile.
+      - name: Let bubblewrap make its namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: The window on an HTML file
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -399,6 +404,13 @@ jobs:
           mkdir bin
           tar -C bin --strip-components=1 -xzf release/assets/*.tar.gz
           RATURE_BIN=bin/rature tools/html-window.py window
+      - name: The window tools leave the desktop's X display alone
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          # Ubuntu 24.04's ImageMagick is version 6, which has no `magick`.
+          command -v magick || sudo ln -s /usr/bin/convert /usr/local/bin/magick
+          RATURE_BIN=bin/rature tools/test-nested.py window/nested
       - uses: actions/upload-artifact@v4
         if: always()
         with:

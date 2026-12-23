@@ -281,8 +281,9 @@ application "rature"
 `tools/capture.sh` cannot do it: its private bus offers no service, so the accessibility bus cannot
 start there. What makes it work, for a check that needs more than this command:
 
-- The nested Weston of `tools/capture.sh`, and a private `HOME`, XDG folders and
-  `XDG_RUNTIME_DIR`.
+- The nested Weston of `tools/nested.sh`, never one started directly, which can take the desktop's X
+  display; the programs shown in it started by `tools/nested.sh DIR run`, which alone gives them its
+  `DISPLAY`; and a private `HOME`, XDG folders and `XDG_RUNTIME_DIR`.
 - A `dbus-daemon` whose configuration has a `<servicedir>` holding one file:
 
   ```
