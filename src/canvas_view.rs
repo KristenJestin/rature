@@ -4229,7 +4229,8 @@ impl CanvasView {
                 Typed::Caption | Typed::Title => {
                     field.single_line().at_most(canvas_caption::LOOKED)
                 }
-                Typed::Text | Typed::Label => field,
+                Typed::Text => field.with_headings(),
+                Typed::Label => field,
             }
         });
         let events = cx.subscribe_in(
@@ -12656,6 +12657,7 @@ pub(crate) mod zoom_tests {
     };
     use crate::config::{Config, Grid};
     use crate::icons::Assets;
+    use crate::live::LiveBlock;
     use crate::zoom_picture::{LAID_OUT, PAINTED};
     use crate::zoom_text::probe::{ASKED, Asked};
     use gpui_design_system::Palette;
@@ -12663,12 +12665,12 @@ pub(crate) mod zoom_tests {
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
     use gpui_kit::{
-        AppContext as _, Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle,
-        GlyphId, HeadlessAppContext, InputEvent, LineLayout, Modifiers, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, PinchEvent, Pixels,
-        PlatformTextSystem, RenderGlyphParams, Result, ScaledPixels, Scene, ScrollDelta,
-        ScrollWheelEvent, ShapedGlyph, ShapedRun, Size, TextRenderingMode, TouchPhase, WeakEntity,
-        WindowHandle, point, px, size,
+        AppContext as _, Bounds, Context, DevicePixels, EntityInputHandler as _, Font, FontId,
+        FontMetrics, FontRun, FontStyle, GlyphId, HeadlessAppContext, InputEvent, LineLayout,
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem,
+        PinchEvent, Pixels, PlatformTextSystem, RenderGlyphParams, Result, ScaledPixels, Scene,
+        ScrollDelta, ScrollWheelEvent, ShapedGlyph, ShapedRun, Size, TextRenderingMode, TouchPhase,
+        WeakEntity, Window, WindowHandle, point, px, size,
     };
     use std::borrow::Cow;
     use std::fs;
@@ -14781,6 +14783,390 @@ pub(crate) mod zoom_tests {
                 let (one, other) = (displayed.seen_at(zoom), typed.seen_at(zoom));
                 assert_eq!(one.lines('a'), lines, "{width} at {zoom}");
                 assert_eq!(other.lines('a'), lines, "{width} at {zoom}, typed");
+            }
+        }
+    }
+
+    /// A heading, a text of two lines and a list's item, each in a letter of its own.
+    fn headed(marks: &str) -> String {
+        let (a, b, d) = (words('a', 59), words('b', 119), words('d', 19));
+        format!("{marks} {a}\n\n{b}\n\n- {d}")
+    }
+
+    /// A card holding `text`, on a board that displays it; and on one where it is typed in, the
+    /// caret at its end.
+    fn displayed_and_typed(kinds: &Kinds, text: &str) -> [Board; 2] {
+        let text = text.replace('\n', "\\n");
+        let card = format!(
+            r#"{{"nodes":[{{"id":"a","type":"text","text":"{text}","x":0,"y":0,"width":560,"height":300}}],"edges":[]}}"#
+        );
+        fs::write(kinds.folder.join("board.canvas"), &card).unwrap();
+        let displayed = opened_in(kinds, &card);
+        let mut typed = opened_in(kinds, &card);
+        type_in(&mut typed, 'a');
+        [displayed, typed]
+    }
+
+    /// The sizes and the faces the letters `c` are drawn in, seen at `zoom`.
+    fn faces_at(board: &mut Board, zoom: f32, c: char) -> Vec<(f32, usize)> {
+        ASKED.take();
+        board.seen_at(zoom);
+        let asked = ASKED.take();
+        let of = asked.iter().filter(|glyph| glyph.glyph.0 == u32::from(c));
+        let mut faces: Vec<_> = of.map(|glyph| (glyph.size, glyph.font.0)).collect();
+        faces.dedup();
+        faces
+    }
+
+    /// Does `act` on the field typed in.
+    fn in_field<R>(
+        board: &mut Board,
+        act: impl FnOnce(&mut LiveBlock, &mut Window, &mut Context<LiveBlock>) -> R,
+    ) -> R {
+        let done = board.handle.update(&mut board.cx, |view, window, cx| {
+            let field = view.edits.typing.as_ref().expect("typing").field.clone();
+            field.update(cx, |field, cx| act(field, window, cx))
+        });
+        done.expect("the board")
+    }
+
+    fn put_caret(board: &mut Board, at: usize) {
+        in_field(board, |field, window, cx| field.enter_at(at, window, cx));
+        board.frame();
+    }
+
+    fn caret(board: &mut Board) -> usize {
+        in_field(board, |field, _, _| field.caret())
+    }
+
+    /// Where the `nth` letter `c` of `text` is in it.
+    fn offset(text: &str, c: char, nth: usize) -> usize {
+        text.match_indices(c).nth(nth).expect("the letter").0
+    }
+
+    /// The left of the `nth` letter `c` as `seen`, and the middle of its line, in device pixels.
+    /// The foot of a letter of [`Letters`] is that far under it, whose descent is above its foot:
+    /// a heading's, the letters `a`, is under its line.
+    fn on_line(seen: &Written, c: char, nth: usize) -> (f32, f32) {
+        let (x, foot) = seen.letters[&c][nth];
+        let size = if c == 'a' { 16. * 1.85 } else { 16. };
+        let under = size * (1.025 + 0.275) / 2. * seen.camera.zoom;
+        (x, foot - under * seen.scale)
+    }
+
+    /// A point of the window on the `nth` letter `c`, as `seen`.
+    fn on_letter(seen: &Written, c: char, nth: usize) -> gpui_kit::Point<Pixels> {
+        let (x, middle) = on_line(seen, c, nth);
+        point(
+            px(x / seen.scale + 2. * seen.camera.zoom),
+            px(middle / seen.scale),
+        )
+    }
+
+    #[test]
+    fn a_heading_typed_has_the_size_and_the_lines_it_is_displayed_with() {
+        let kinds = Kinds::new("headings");
+        for level in 1..=6 {
+            let text = headed(&"#".repeat(level));
+            let [mut displayed, mut typed] = displayed_and_typed(&kinds, &text);
+            for zoom in [0.3, 0.73, 1., 1.013, 1.37, 2.] {
+                let what = format!("level {level} at {zoom}");
+                let faces = faces_at(&mut displayed, zoom, 'a');
+                assert_eq!(faces.len(), 1, "{what}: {faces:?}");
+                assert_eq!(faces_at(&mut typed, zoom, 'a'), faces, "{what}");
+                let (one, other) = (displayed.written(), typed.written());
+                for c in ['a', 'b', 'd'] {
+                    assert_eq!(other.lines(c), one.lines(c), "{c}, {what}");
+                }
+                for c in ['a', 'b'] {
+                    for (a, b) in one.spread(c).iter().zip(&other.spread(c)) {
+                        let far = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                        assert!(far <= 1., "{c}, {what}: {a:?}, typed {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heading_keeps_its_size_and_its_lines_as_its_typing_ends() {
+        let kinds = Kinds::new("headings-left");
+        for zoom in [0.73, 1., 1.37] {
+            let [_, mut board] = displayed_and_typed(&kinds, &headed("#"));
+            let faces = faces_at(&mut board, zoom, 'a');
+            let typed = board.written();
+            (board.handle)
+                .update(&mut board.cx, |view, _, cx| view.stop_typing(cx))
+                .expect("the board");
+            board.cx.run_until_parked();
+            // The card stays selected, and the bar over it has an `a` of its own.
+            (board.handle)
+                .update(&mut board.cx, |view, _, _| view.edits.selected.clear())
+                .expect("the board");
+            // Its size is read as the board is drawn at another zoom.
+            board.seen_at(1.1);
+            assert_eq!(faces_at(&mut board, zoom, 'a'), faces, "at {zoom}");
+            let displayed = board.written();
+            assert_eq!(displayed.lines('a').len(), 2, "at {zoom}");
+            assert_eq!(typed.lines('a'), displayed.lines('a'), "at {zoom}");
+            // Nor does it move: it is the first of the card.
+            let far = typed.apart(&displayed, 'a');
+            assert!(far <= APART, "{far} at {zoom}");
+        }
+    }
+
+    #[test]
+    fn a_heading_being_typed_follows_its_card_through_a_slow_zoom() {
+        let kinds = Kinds::new("headings-zoom");
+        for from in [0.6, 1.] {
+            let [_, mut board] = displayed_and_typed(&kinds, &headed("#"));
+            let seen: Vec<_> = slowly(from).map(|zoom| board.seen_at(zoom)).collect();
+            for c in ['a', 'b', 'd'] {
+                let apart = seen.iter().map(|w| w.apart(&seen[0], c));
+                let far = apart.fold(0., f32::max);
+                assert!(far <= APART, "{c} from {from}: {far}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_touches_a_heading_typed_is_as_far_from_it_as_displayed() {
+        let kinds = Kinds::new("headings-close");
+        let (a, b, q, d) = (
+            words('a', 19),
+            words('b', 19),
+            words('q', 19),
+            words('d', 19),
+        );
+        let text = format!("# {a}\n{b}\n### {q}\n{d}");
+        let [mut displayed, mut typed] = displayed_and_typed(&kinds, &text);
+        for zoom in [0.73, 1., 1.37] {
+            let (one, other) = (displayed.seen_at(zoom), typed.seen_at(zoom));
+            // The caret is on the last line: no mark shows.
+            for c in ['a', 'b', 'q', 'd'] {
+                let far = other.apart(&one, c);
+                assert!(far <= 2.5 * zoom.max(1.), "{c} at {zoom}: {far}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_heading_s_marks_show_at_its_size_while_the_caret_is_in_it() {
+        let kinds = Kinds::new("headings-marks");
+        let [_, mut typed] = displayed_and_typed(&kinds, &headed("##"));
+        for zoom in [1., 1.37] {
+            put_caret(&mut typed, 5);
+            let faces = faces_at(&mut typed, zoom, '#');
+            assert_eq!(faces.len(), 1, "{faces:?} at {zoom}");
+            assert!((faces[0].0 - 24. * zoom).abs() <= 0.1, "{faces:?}");
+            assert_eq!(faces_at(&mut typed, zoom * 1.01, '#').len(), 1);
+            put_caret(&mut typed, headed("##").len());
+            assert!(faces_at(&mut typed, zoom, '#').is_empty(), "at {zoom}");
+        }
+    }
+
+    #[test]
+    fn a_click_lands_on_the_letter_under_it_in_a_heading_and_in_a_text() {
+        let kinds = Kinds::new("headings-click");
+        let text = headed("#");
+        for zoom in [0.73, 1., 1.37] {
+            let [mut displayed, mut typed] = displayed_and_typed(&kinds, &text);
+            for (c, nth) in [
+                ('a', 0),
+                ('a', 27),
+                ('b', 3),
+                ('a', 47),
+                ('b', 80),
+                ('d', 5),
+            ] {
+                put_caret(&mut typed, text.len());
+                // In the heading, where the card displays the letter.
+                let seen = match c {
+                    'a' => displayed.seen_at(zoom),
+                    _ => typed.seen_at(zoom),
+                };
+                typed.seen_at(zoom);
+                click(&mut typed, on_letter(&seen, c, nth), Modifiers::default());
+                let at = offset(&text, c, nth);
+                let selected = in_field(&mut typed, |field, _, _| field.selection());
+                assert_eq!(selected, at..at, "{c} {nth} at {zoom}");
+                // And the caret is drawn there.
+                let seen = typed.written();
+                let place = on_line(&seen, c, nth);
+                assert!(draws_a_caret(&mut typed, place), "{c} {nth} at {zoom}");
+            }
+        }
+    }
+
+    /// Whether a caret, two pixels wide, is painted at `x`, on the line whose middle is `middle`.
+    fn draws_a_caret(board: &mut Board, (x, middle): (f32, f32)) -> bool {
+        let drawn = board.handle.update(&mut board.cx, |_, window, _| {
+            let scale = window.scale_factor();
+            let scenes = scenes(window.painted_scene());
+            let mut quads = scenes.iter().flat_map(|scene| &scene.quads);
+            quads.any(|quad| {
+                let (at, size) = (quad.bounds.origin, quad.bounds.size);
+                (size.width.0 - 2. * scale).abs() <= 0.5
+                    && (at.x.0 - x).abs() <= 1.5
+                    && (at.y.0..at.y.0 + size.height.0).contains(&middle)
+            })
+        });
+        drawn.expect("the board")
+    }
+
+    #[test]
+    fn a_selection_goes_from_a_heading_to_a_text_and_back() {
+        let kinds = Kinds::new("headings-select");
+        let text = headed("#");
+        for zoom in [1., 1.37] {
+            let [mut displayed, mut typed] = displayed_and_typed(&kinds, &text);
+            let (a, b) = (offset(&text, 'a', 24), offset(&text, 'b', 60));
+            for down in [true, false] {
+                put_caret(&mut typed, text.len());
+                typed.seen_at(zoom);
+                let button = MouseButton::Left;
+                let from = match down {
+                    true => on_letter(&displayed.seen_at(zoom), 'a', 24),
+                    false => on_letter(&typed.written(), 'b', 60),
+                };
+                typed.send(MouseDownEvent {
+                    button,
+                    position: from,
+                    click_count: 1,
+                    ..MouseDownEvent::default()
+                });
+                // The heading's marks came with the caret.
+                let seen = typed.written();
+                let to = match down {
+                    true => on_letter(&seen, 'b', 60),
+                    false => on_letter(&seen, 'a', 24),
+                };
+                typed.send(MouseMoveEvent {
+                    position: to,
+                    pressed_button: Some(button),
+                    ..MouseMoveEvent::default()
+                });
+                typed.send(MouseUpEvent {
+                    button,
+                    position: to,
+                    click_count: 1,
+                    ..MouseUpEvent::default()
+                });
+                let selected = in_field(&mut typed, |field, _, _| field.selection());
+                assert_eq!(selected, a..b, "down: {down}, at {zoom}");
+            }
+        }
+    }
+
+    fn press_key(board: &mut Board, key: impl gpui_kit::Action) {
+        let key = Box::new(key);
+        (board.handle)
+            .update(&mut board.cx, |_, window, cx| {
+                window.dispatch_action(key, cx)
+            })
+            .expect("the board");
+        board.cx.run_until_parked();
+        board.frame();
+    }
+
+    #[test]
+    fn up_and_down_go_through_each_line_of_a_heading_and_of_a_text() {
+        let kinds = Kinds::new("headings-lines");
+        let text = headed("#");
+        let line = |at: usize| text[..at].matches('\n').count();
+        for zoom in [0.73, 1., 1.37] {
+            let [_, mut typed] = displayed_and_typed(&kinds, &text);
+            put_caret(&mut typed, 10);
+            let seen = typed.seen_at(zoom);
+            let nth = text[..10].matches('a').count();
+            let goal = seen.letters[&'a'][nth].0;
+            let mut walk = |down: bool| {
+                let mut lines = Vec::new();
+                for _ in 0..6 {
+                    let before = typed.written();
+                    match down {
+                        true => press_key(&mut typed, crate::live::Down),
+                        false => press_key(&mut typed, crate::live::Up),
+                    }
+                    let at = caret(&mut typed);
+                    lines.push(line(at));
+                    let c = text[at..].chars().next().unwrap_or('\n');
+                    if !c.is_ascii_lowercase() {
+                        continue;
+                    }
+                    // On the letter that was there as the key was pressed: the marks that come
+                    // with the caret then push it, onto the next line even.
+                    let nth = text[..at].matches(c).count();
+                    let far = (goal - before.letters[&c][nth].0) / before.scale / zoom;
+                    assert!((-1.5..=14.8 + 1.5).contains(&far), "{c} {nth}: {far}");
+                    let place = on_line(&typed.written(), c, nth);
+                    assert!(draws_a_caret(&mut typed, place), "{c} {nth} at {zoom}");
+                }
+                (lines, caret(&mut typed))
+            };
+            assert_eq!(walk(true).0, [0, 1, 2, 2, 3, 4], "at {zoom}");
+            assert_eq!(walk(false), (vec![3, 2, 2, 1, 0, 0], 10), "at {zoom}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_go_on_under_the_same_letter_after_a_zoom() {
+        let kinds = Kinds::new("headings-goal");
+        let mut carets = Vec::new();
+        for zoom in [1., 1.37] {
+            let [_, mut typed] = displayed_and_typed(&kinds, &headed("#"));
+            put_caret(&mut typed, 10);
+            typed.seen_at(1.);
+            press_key(&mut typed, crate::live::Down);
+            typed.seen_at(zoom);
+            for _ in 0..3 {
+                press_key(&mut typed, crate::live::Down);
+                carets.push(caret(&mut typed));
+            }
+        }
+        assert_eq!(carets[..3], carets[3..]);
+    }
+
+    #[test]
+    fn what_is_typed_in_a_heading_is_written_and_nothing_else_changes() {
+        let kinds = Kinds::new("headings-written");
+        let text = headed("#");
+        let [_, mut typed] = displayed_and_typed(&kinds, &text);
+        put_caret(&mut typed, 4);
+        in_field(&mut typed, |field, window, cx| {
+            field.replace_text_in_range(None, "z", window, cx)
+        });
+        (typed.handle)
+            .update(&mut typed.cx, |view, _, cx| view.stop_typing(cx))
+            .expect("the board");
+        let path = kinds.folder.join("board.canvas");
+        let expected = format!("{}z{}", &text[..4], &text[4..]);
+        // Written on a thread of its own.
+        let written = (0..200).any(|_| {
+            typed.cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let canvas = crate::canvas::Canvas::read(&fs::read_to_string(&path).unwrap());
+            canvas.node("a").and_then(|node| node.text()) == Some(expected.as_str())
+        });
+        assert!(written, "{}", fs::read_to_string(&path).unwrap());
+    }
+
+    #[test]
+    fn a_title_a_label_and_a_caption_typed_keep_their_size_after_a_heading_s_marks() {
+        let mut kinds = Kinds::new("headings-others");
+        for (c, count) in [('i', 49), ('j', 29), ('k', 59)] {
+            let words = words(c, count);
+            kinds.text = kinds.text.replace(&words, &format!("# {words}"));
+        }
+        fs::write(kinds.folder.join("board.canvas"), &kinds.text).unwrap();
+        for c in ['i', 'j', 'k'] {
+            let mut displayed = kinds.open(false, (1600., 1000.));
+            let mut typed = kinds.open(false, (1600., 1000.));
+            type_in(&mut typed, c);
+            for zoom in [0.73, 1., 1.37] {
+                let faces = faces_at(&mut displayed, zoom, c);
+                assert_eq!(faces.len(), 1, "{c} at {zoom}: {faces:?}");
+                assert_eq!(faces_at(&mut typed, zoom, c), faces, "{c} at {zoom}");
             }
         }
     }

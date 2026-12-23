@@ -2,6 +2,10 @@
 //! text, faint, and what they mark is drawn as it reads, the heading at its size, the strong text
 //! bold, the code in the code font. The text is laid out by a `ZoomText`, as it is where it is
 //! read, on a page as on a canvas at any zoom; this module adds the caret, the selection, the keys and the input of text.
+//!
+//! A canvas's card is typed whole, its blocks one text: its headings are drawn at their size among
+//! the rest ([`LiveBlock::with_headings`]). Elsewhere a block is typed alone, and what holds it
+//! gives it its size.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -17,8 +21,9 @@ use crate::config::Config;
 use crate::document::Links;
 use crate::highlight;
 use crate::nesting::{self, Tree};
+use crate::render::{heading_scale, heading_space};
 use crate::whole::Key;
-use crate::zoom_text::{ZoomLayout, ZoomText};
+use crate::zoom_text::{Apart, ZoomLayout, ZoomText};
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
 use gpui_design_system::{Palette, palette};
 
@@ -152,10 +157,10 @@ pub struct LiveBlock {
     /// Text being composed by an input method.
     marked: Option<Range<usize>>,
     /// Where vertical moves aim, kept across them.
-    /// The x vertical moves aim at, and the top of the line they reached from the text's
-    /// top: an index where a line wraps is drawn at the end of the line above, not where the
-    /// caret went.
-    goal: Option<Point<Pixels>>,
+    /// The x vertical moves aim at, and the top of the line they reached, from the text's corner
+    /// and in heights of a line, so that they go on after a zoom: an index where a line wraps is
+    /// drawn at the end of the line above, not where the caret went.
+    goal: Option<Point<f32>>,
     focus: FocusHandle,
     layout: Option<ZoomLayout>,
     /// How wide its text may be on the canvas it is typed on ([`ZoomText::across`]).
@@ -164,8 +169,10 @@ pub struct LiveBlock {
     /// does when it is not edited.
     hidden: Vec<Range<usize>>,
     /// How its text is drawn (marks, fenced code's colours, broken links), for the text and theme
-    /// it was found for: found again when the text changes, not on each frame.
-    looks: Option<(String, bool, Runs)>,
+    /// it was found for: found again when the text changes, not on each frame. With its headings.
+    looks: Option<(String, bool, Runs, Vec<Heading>)>,
+    /// Its headings are drawn at their size: a card's, whose text is typed whole.
+    headed: bool,
     /// A caret placed from the window's coordinates once the text is laid out.
     pending: Option<Caret>,
     selecting: bool,
@@ -228,6 +235,7 @@ impl LiveBlock {
             room: Cell::new(None),
             hidden: Vec::new(),
             looks: None,
+            headed: false,
             pending: Some(caret),
             selecting: false,
             undo: Vec::new(),
@@ -249,6 +257,12 @@ impl LiveBlock {
     /// Drawn in the colours of `palette`, its code in `code_font`: a slide's, not the window's.
     pub fn dressed(mut self, palette: Palette, code_font: SharedString) -> Self {
         self.dress = Some((palette, code_font));
+        self
+    }
+
+    /// Draws the headings of its text at the size they are read at, on a canvas: a card's.
+    pub fn with_headings(mut self) -> Self {
+        self.headed = true;
         self
     }
 
@@ -477,24 +491,15 @@ impl LiveBlock {
     /// The index one line of the layout above or below `at`, none past the block's edge.
     fn vertical(&mut self, at: usize, down: bool) -> Option<usize> {
         let layout = self.layout.as_ref()?;
-        let height = layout.line_height();
-        let bounds = layout.bounds();
-        let here = match self.goal {
-            Some(goal) => point(goal.x, bounds.top() + goal.y),
-            None => layout.position_for_index(to_shown(&self.hidden, at))?,
-        };
-        let top = if down {
-            here.y + height
-        } else {
-            here.y - height
-        };
-        let y = top + height * 0.5;
-        if y < bounds.top() || y > bounds.bottom() {
-            return None;
-        }
-        self.goal = Some(point(here.x, top - bounds.top()));
+        let (corner, height) = (layout.bounds().origin, layout.line_height());
+        let aimed = self.goal.map(|goal| corner.y + height * goal.y);
+        let here = layout.caret(to_shown(&self.hidden, at), aimed)?;
+        let x = self.goal.map_or(here.x, |goal| corner.x + height * goal.x);
+        let top = layout.beside(here.y, down)?;
+        self.goal = Some(point((x - corner.x) / height, (top - corner.y) / height));
+        // A hair right: at the edge of a letter, what is rounded would find the one before.
         let shown = layout
-            .index_for_position(point(here.x, y))
+            .index_for_position(point(x + px(0.05), top + height * 0.5))
             .unwrap_or_else(|ix| ix);
         // The layout can be a frame older than the text.
         Some(floor_char(&self.text, from_shown(&self.hidden, shown)))
@@ -801,6 +806,17 @@ impl LiveBlock {
             cx.emit(LiveEvent::Change);
             cx.notify();
         }
+    }
+
+    /// The lines of what is drawn of its text that its `headings` have drawn otherwise, `size` the
+    /// text's size.
+    fn apart(&self, headings: &[Heading], size: f32) -> Vec<Apart> {
+        let shown = |line: Apart| Apart {
+            at: to_shown(&self.hidden, line.at.start)..to_shown(&self.hidden, line.at.end),
+            ..line
+        };
+        let lines = apart(&self.text, headings, size).into_iter();
+        lines.map(shown).collect()
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
@@ -1117,17 +1133,23 @@ impl Render for LiveBlock {
         if self
             .looks
             .as_ref()
-            .is_none_or(|(text, was_dark, _)| *text != self.text || *was_dark != dark)
+            .is_none_or(|(text, was_dark, ..)| *text != self.text || *was_dark != dark)
         {
             let colours = code_colours(&self.text, dark);
             let links = self.links.clone();
-            let found = looks(&self.text, &colours, &|link| links.broken(link));
-            self.looks = Some((self.text.clone(), dark, found));
+            let tree = parsed(&self.text);
+            let headings = match self.headed {
+                true => headings(&self.text, &tree.root),
+                false => Vec::new(),
+            };
+            let broken = |link: &str| links.broken(link);
+            let found = looks(&self.text, &tree.root, &colours, &headings, &broken);
+            self.looks = Some((self.text.clone(), dark, found, headings));
         }
-        let looks = self
+        let (looks, headings) = self
             .looks
             .as_ref()
-            .map(|(_, _, looks)| looks.clone())
+            .map(|(_, _, looks, headings)| (looks.clone(), headings.clone()))
             .unwrap_or_default();
         // Marks show around the caret only. Closing, they go at once but for a line's leading
         // ones, which slide away; a block not yet given its caret is laid out as it is read,
@@ -1184,7 +1206,9 @@ impl Render for LiveBlock {
                     && !self.text.starts_with(['`', '~'])
             })
             .map_or(px(0.), |(range, _)| {
-                let font_size = base.font_size.to_pixels(window.rem_size());
+                let heading = headings.first().filter(|heading| heading.at.start == 0);
+                let scale = heading.map_or(1., |heading| heading_scale(heading.level));
+                let font_size = base.font_size.to_pixels(window.rem_size()) * scale;
                 window
                     .text_system()
                     .shape_line(
@@ -1197,6 +1221,7 @@ impl Render for LiveBlock {
             });
         let text = ZoomText::new(shown_text)
             .across(self.room.get())
+            .with_apart(self.apart(&headings, cx.global::<Config>().font_size))
             .with_runs(runs);
         let layout = text.layout().clone();
         self.layout = Some(layout.clone());
@@ -1208,7 +1233,7 @@ impl Render for LiveBlock {
             drawn(self.caret()),
         );
         let (caret_ink, selection_ink) = (p.acc, p.run.opacity(0.28));
-        let line_top = self.goal.map(|goal| goal.y);
+        let goal = self.goal;
         let placing = self.pending.is_some();
         let whole = self.whole;
         let (source, hidden) = (self.text.clone(), self.hidden.clone());
@@ -1291,16 +1316,12 @@ impl Render for LiveBlock {
                         for rect in selection(&layout, &selected) {
                             window.paint_quad(fill(rect, selection_ink));
                         }
+                        let height = layout.line_height();
+                        let aimed = goal.map(|goal| layout.bounds().top() + height * goal.y);
                         if selected.is_empty()
-                            && let Some(mut at) = layout.position_for_index(caret)
+                            && let Some(at) = layout.caret(caret, aimed)
                         {
-                            // Moved down onto where a line wraps: the start of the line below.
-                            if let Some(top) = line_top.map(|y| layout.bounds().top() + y)
-                                && top != at.y
-                            {
-                                at = point(layout.bounds().left(), top);
-                            }
-                            let caret = Bounds::new(at, size(px(2.), layout.line_height()));
+                            let caret = Bounds::new(at, size(px(2.), height));
                             window.paint_quad(fill(caret, caret_ink));
                         }
                     },
@@ -1389,16 +1410,94 @@ fn text_run(look: &Look, len: usize, font: Font, inks: &Inks) -> TextRun {
     }
 }
 
-/// The looks of `text`, in runs that cover it whole: its marks faint, what they mark drawn as it
-/// reads.
+/// A heading of a text, its lines but the one that underlines it.
+#[derive(Clone, Debug, PartialEq)]
+struct Heading {
+    at: Range<usize>,
+    level: u8,
+}
+
+/// The headings of `text`, parsed as `root`, in order. One with nothing in it yet shows nothing
+/// once read: its marks are text until then.
+fn headings(text: &str, root: &Node) -> Vec<Heading> {
+    let mut found = Vec::new();
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        if let (Node::Heading(heading), Some(inner)) = (node, inner(node)) {
+            let start = text[..inner.start].rfind('\n').map_or(0, |ix| ix + 1);
+            let end = text[inner.end..].find('\n');
+            found.push(Heading {
+                at: start..end.map_or(text.len(), |ix| inner.end + ix),
+                level: heading.depth,
+            });
+        } else if let Some(children) = node.children() {
+            left.extend(children.iter().rev());
+        }
+    }
+    found
+}
+
+/// The space between two blocks of a card, in the canvas's pixels.
+const BETWEEN: f32 = 8.;
+
+/// The lines of `text` drawn otherwise than the rest, its `headings`, at offsets of the text: at
+/// their size, and as far from what touches them as once read, `size` the text's. Where a blank
+/// line parts them already, no more.
+fn apart(text: &str, headings: &[Heading], size: f32) -> Vec<Apart> {
+    let mut lines: Vec<Apart> = Vec::new();
+    for Heading { at, level } in headings {
+        let above = text[..at.start].strip_suffix('\n');
+        let above = above.map(|above| above.rsplit('\n').next().unwrap_or_default());
+        let space = heading_space(*level) * size;
+        let mut space = match above {
+            None => space,
+            Some(line) if line.trim().is_empty() => 0.,
+            Some(_) => space + BETWEEN,
+        };
+        // It was taken for the text under the heading before.
+        if lines.last().is_some_and(|last| last.at.start == at.start) {
+            lines.pop();
+        }
+        let mut start = at.start;
+        for line in text[at.clone()].split('\n') {
+            lines.push(Apart {
+                at: start..start + line.len(),
+                scale: heading_scale(*level),
+                above: std::mem::take(&mut space),
+            });
+            start += line.len() + 1;
+        }
+        let Some(under) = text.get(start..) else {
+            continue;
+        };
+        let under = under.split('\n').next().unwrap_or_default();
+        // Nor under what underlines it, which is not shown once read.
+        if !under.trim().trim_matches(['=', '-']).is_empty() {
+            lines.push(Apart {
+                at: start..start + under.len(),
+                scale: 1.,
+                above: BETWEEN,
+            });
+        }
+    }
+    lines
+}
+
+/// The looks of `text`, parsed as `root`, in runs that cover it whole: its marks faint, what they
+/// mark drawn as it reads, its `headings` bold.
 fn looks(
     text: &str,
+    root: &Node,
     colours: &[(Range<usize>, Rgba)],
+    headings: &[Heading],
     broken: &dyn Fn(&str) -> bool,
 ) -> Vec<(Range<usize>, Look)> {
     let mut each = vec![Look::default(); text.len()];
     for (range, colour) in colours {
         paint(&mut each, range.clone(), |l| l.colour = Some(*colour));
+    }
+    for heading in headings {
+        paint(&mut each, heading.at.clone(), |l| l.bold = true);
     }
     let mut fenced = false;
     let mut at = 0;
@@ -1428,7 +1527,7 @@ fn looks(
             l.zone = zone;
         });
     }
-    inline(&parsed(text).root, &mut each, broken);
+    inline(root, &mut each, broken);
     let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
     for (ix, look) in each.into_iter().enumerate() {
         match runs.last_mut() {
@@ -1639,8 +1738,9 @@ fn inline(node: &Node, each: &mut [Look], broken: &dyn Fn(&str) -> bool) {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        Caret, Ink, Inks, LiveBlock, Modifiers, TextRun, TextStyle, face, fitting, floor_char,
-        from_shown, hsla, link_at, looks, over_link, source_at, text_run, to_shown,
+        Caret, Ink, Inks, LiveBlock, Modifiers, Rgba, Runs, TextRun, TextStyle, apart, face,
+        fitting, floor_char, from_shown, headings, hsla, link_at, over_link, parsed, source_at,
+        text_run, to_shown,
     };
     use crate::config::Config;
     use crate::document::Links;
@@ -1685,6 +1785,49 @@ mod tests {
         let several = (Some(Role::MultilineTextInput), "a\nb".to_string());
         assert_eq!(told(false), several);
         assert_eq!(told(true), (Some(Role::TextInput), "a b".to_string()));
+    }
+
+    /// The looks of a block typed alone, no heading at its size among other lines.
+    fn looks(text: &str, colours: &[(Range<usize>, Rgba)], broken: &dyn Fn(&str) -> bool) -> Runs {
+        super::looks(text, &parsed(text).root, colours, &[], broken)
+    }
+
+    #[test]
+    fn the_headings_of_a_card_are_found_with_the_space_around_them() {
+        // The lines, their size and the space above them, in a text of 10 px.
+        let found = |text: &str| -> Vec<(String, f32, f32)> {
+            let headings = headings(text, &parsed(text).root);
+            let lines = apart(text, &headings, 10.).into_iter();
+            let line = |line: super::Apart| (text[line.at].to_string(), line.scale, line.above);
+            lines.map(line).collect()
+        };
+        let line = |text: &str, scale: f32, above: f32| (text.to_string(), scale, above);
+        assert!(found("a\n\nb # c\n\n```\n# d\n```").is_empty());
+        // Nothing in it yet.
+        assert!(found("#\n\n## \n\n#tag").is_empty());
+        assert_eq!(
+            found("# é\n\ntext\n\n### b\n\ntext"),
+            [line("# é", 1.85, 6.), line("### b", 1.25, 0.)]
+        );
+        // Touching each other, then a text.
+        assert_eq!(
+            found("a\n# b\n## c\nd"),
+            [
+                line("# b", 1.85, 14.),
+                line("## c", 1.5, 14.),
+                line("d", 1., 8.)
+            ]
+        );
+        // Underlined, in a quote, in a list; and the last line of a text, ended or not.
+        assert_eq!(
+            found("a\nb\n===\n\n> ## c\n\n- # d\n"),
+            [
+                line("a", 1.85, 6.),
+                line("b", 1.85, 0.),
+                line("> ## c", 1.5, 0.),
+                line("- # d", 1.85, 0.)
+            ]
+        );
     }
 
     fn marked(text: &str) -> String {

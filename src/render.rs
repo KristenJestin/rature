@@ -658,6 +658,11 @@ pub(crate) fn heading_scale(level: u8) -> f32 {
     }
 }
 
+/// The space above a heading, more than any block's, against the text's size.
+pub(crate) fn heading_space(level: u8) -> f32 {
+    if level <= 2 { 0.6 } else { 0.3 }
+}
+
 /// A block, told to assistive technology as it is drawn.
 pub fn block<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let tells = ctx.tells();
@@ -1216,7 +1221,7 @@ pub fn heading<H: Host>(ctx: &Ctx<H>, level: u8, inner: Div) -> Div {
     inner
         .text_size(ctx.size(heading_scale(level)))
         .font_weight(FontWeight::BOLD)
-        .pt(ctx.size(if level <= 2 { 0.6 } else { 0.3 }))
+        .pt(ctx.size(heading_space(level)))
 }
 
 /// What a click on a block does, given the link under it (`link`), whether it fell on an image
