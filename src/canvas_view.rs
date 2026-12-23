@@ -5566,6 +5566,7 @@ pub(crate) fn card_body<H: Host>(
                 .line_height(ctx.line_height(render::LINE)),
         )
     };
+    ctx.on_a_card();
     let drawn = body(ctx);
     let placing = match stand {
         Stand::Typed(placing) => placing,
