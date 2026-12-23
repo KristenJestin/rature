@@ -38,9 +38,10 @@ only, merged by squash; `next/*` too, but for the merges forward of `dev`.
 ## First publication
 
 GitHub runs a branch's `delete` workflow, and lets a workflow be started by hand, from the
-default branch's own files only. While `main`, which has neither, is the default,
-`alpha-cleanup.yml` does not run when a branch is deleted, so its alphas stay, and `release.yml`
-cannot be started. So the first time, in this order:
+default branch's own files only. This is done: `dev`, which has both, is the default branch. With a
+default branch that has neither, `alpha-cleanup.yml` would not run when a branch is deleted, so its
+alphas would stay, and `release.yml` could not be started. So a repository published for the first
+time follows this order:
 
 1. Push `dev`.
 2. Make `dev` the default branch on GitHub (the repository's settings, "Default branch").
@@ -436,11 +437,12 @@ curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.2.1-rc.1
 ```
 
-`main` has an `install.sh` once the first stable release is out; until then take `dev`'s, or
-the line each release's notes give, of its own commit. From a clone, `./install.sh` does the
-same. No Rust and no root are needed: `curl`, `tar`, `sha256sum`, GNU `sort` (it compares
-versions) and `uname`, on Linux x86_64, all checked first. Its body is one function called on its
-last line, so a download cut short runs nothing. It follows Flottille's `install.sh`.
+The stable install takes `main`'s `install.sh`, the one of the latest stable release. For a beta, an
+alpha or a given version, take `dev`'s, or the line each release's notes give, of its own commit.
+From a clone, `./install.sh` does the same. No Rust and no root are needed: `curl`, `tar`,
+`sha256sum`, GNU `sort` (it compares versions) and `uname`, on Linux x86_64, all checked first. Its
+body is one function called on its last line, so a download cut short runs nothing. It follows
+Flottille's `install.sh`.
 
 - **Which release**, read from GitHub's API (`/releases/latest`, `/releases/tags/v<version>`,
   `/releases?per_page=100`) with `curl`, `sed`, `awk`, `tr` and `sort`, no `jq`:
@@ -486,32 +488,53 @@ shell).
 ## What only a real push proves
 
 The version and changelog scripts were tried by hand on throwaway repositories; only what
-`version.sh` says of a `next/X.Y` line has committed tests (`tests/version.rs`); the archive is made from a binary, and `install.sh` runs against a fake API. What
-cannot run off GitHub is the workflows themselves: deleting a branch removing its alphas; the
-first squash into `dev`
-publishing `0.1.0-beta.N`; the first `release` run moving `main` with the workflow's token, the
-pull request shown merged, `ci.yml` started on `main`, `v0.1.0` tagged on the commit released
-and marked latest, its binary starting without Rust; a run from another branch or of a commit
-not on `dev` moving nothing and saying why; GitHub's API answering as `install.sh` reads it, and
-the curl lines installing the stable, a beta and a branch's alpha on a machine without Rust,
-`rature --version` printing each one's version and channel. For the next line: the first push to
-`next/0.2` publishing `v0.2.0-next.N`, a pre-release never latest; the first push to `dev` after
-it merged forward into `next/0.2` and `ci.yml` started there; a conflict opening its
-`forward/` pull request, and a later push waiting for it.
+`version.sh` says of a `next/X.Y` line has committed tests (`tests/version.rs`); the archive is made
+from a binary, and `install.sh` runs against a fake API. `ci.yml`'s version step and the
+commit-message script were run by hand in the same way. What cannot run off GitHub is the workflows
+themselves. This is what their runs had shown on 2026-12-23, after the release of 0.4.0; a number is
+a run's, at `https://github.com/KristenJestin/rature/actions/runs/<number>`.
 
-For the pull requests: a push to a `feat/` branch running nothing; its pull request's run
-checking the commits and the title, and publishing the alpha from `pull_request` with the job's
-token, from the head commit, only once its `verify` passed; a second push publishing the next
-alpha beside the first; a fork's pull request and a `ci/` branch's publishing none. For
-`verified-on-dev`: the first release finding the push run of `dev` through the API and skipping
-`verify` on `main`, and a commit without one running it. For a stable line: its first push
-publishing nothing (no commit since its tag), the push of a backport publishing `-rc.1`; the
-first `release` run on a line making the annotated tag through the API, starting `ci.yml` on the
-tag, `verified-on-dev` finding the line's run, the release marked latest only when above. For the
-backports: the first label `backport X.Y` bringing the squash on its push, the cherry-pick through
-the API, its pull request and the `ci.yml` it starts taken as that pull request's checks, a pick
-that does not apply commented on. For the betas: `beta-cleanup.yml` deleting with the job's token
-under the tag ruleset, which must let it. The rulesets themselves are the maintainer's to set
-("GitHub settings"). The version, changelog and commit-message scripts, and `ci.yml`'s version
-step, were run by hand on throwaway repositories for this; but for `tests/version.rs`, none of
-these checks is committed.
+**Shown by a run:**
+
+| What | Run |
+|---|---|
+| A push to `dev` publishes a beta | 43691041810, the first one: `v0.1.0-beta.96` |
+| A release moves `main` with the workflow's token, its pull request then shown merged, and starts `ci.yml` on `main` | 51080453419 (#233), then 51080911609 |
+| `v0.1.0` is published, tagged on the commit released | 51080911609 |
+| `verified-on-dev` finds the push run of `dev`, and `verify` is skipped on `main` | 51080911609, and the four releases since |
+| A push to `next/X.Y` publishes a pre-release, not marked latest | 50136457981: `v0.2.0-next.107` |
+| A push to `dev` is merged forward into `next/X.Y`, and `ci.yml` started there | 50133790420, then 50133838573 |
+| A conflict opens a `forward/` pull request | 50536525460 (#67) |
+| A later push waits for that pull request | 50808744640 |
+| A pull request's run checks its commits and its title, and publishes the alpha of its head commit | 51327942333 (#293) |
+| No alpha when `verify` fails | 51307456154 |
+| A second push publishes the next alpha, the first one kept | 51305653652 (`.108`), then 51309014936 (`.110`), on `fix/286-icons-check-slow` |
+| A pull request from a `ci/` branch publishes nothing | 50136645563 |
+| Deleting a branch deletes its alphas, under the tag ruleset too | 51322451271, on that same branch |
+| `beta-cleanup.yml` deletes the betas beyond the last ten | 51056625203, before the tag ruleset was made |
+
+A push to a `feat/` or `fix/` branch running nothing shows as no run at all: `ci.yml` has had none on
+such a push since 2026-12-17.
+
+**Tried by hand**, with a temporary `HOME` and XDG folders: `main`'s `install.sh` reads GitHub's API
+and installs the stable (`0.4.0`), a beta (`0.4.1-beta.1`) and a branch's alpha
+(`0.4.1-alpha.fix-288-after-0-4.2`), `rature --version` printing each one's version and channel. It
+was downloaded, then run: not piped from `curl`, and on a machine that has Rust.
+
+**Not verified**, no run having shown it:
+
+- `release.yml` refusing anything: a run started from another branch than `dev`, a commit that is not
+  on `dev`, one of `next/*` among them. Its five runs were all started from `dev`, and succeeded.
+- `verify` running on `main` for a commit without a successful push run on `dev`.
+- The binary starting, and the curl lines installing, on a machine without Rust.
+- A fork's pull request publishing nothing: there has been none.
+- **Stable lines, all of it**: no `stable/X.Y` was ever made. Its first push publishing nothing, a
+  backport's publishing `-rc.1`; a release of the line making the annotated tag, `ci.yml` started on
+  it, `verified-on-dev` finding the line's run, the release marked latest only when above.
+- **Backports, all of it**: no pull request was ever labelled `backport X.Y`. The cherry-pick through
+  the API, its pull request, the `ci.yml` started taken as its checks, the comment when the pick does
+  not apply. The runs of `backport.yml` found nothing to bring.
+- `beta-cleanup.yml` deleting a beta under the tag ruleset: no version has had more than ten betas
+  since it was made.
+- The rulesets ("GitHub settings") refusing anyone. The five are active since 2026-12-22, but the
+  maintainer's account, an admin's, bypasses them.

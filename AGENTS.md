@@ -142,9 +142,10 @@ Besides `src/`:
   the texts the crates' own sources lack, each with its address (`docs/releases.md`, "The archive").
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
-- `examples/weather-station/`: a small invented project that covers every view (Markdown with
-  links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a
-  canvas, `station.canvas`, and a deck, `talk.md`, which tests read and write back byte for byte).
+- `examples/weather-station/`: a small invented project that covers every view but an HTML page
+  (Markdown with links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image,
+  code; a canvas, `station.canvas`, and a deck, `talk.md`, which tests read and write back byte for
+  byte).
 - `tools/`:
   - `nested.sh`: the nested headless Weston of the tools below, and the programs shown in it, kept off
     the desktop's X display by `bwrap`, or not started; `test-nested.py` checks it on each of them, in
@@ -204,9 +205,9 @@ See `docs/releases.md`, "Branches", "First publication", "Releasing" and "Stable
   `dev`. **These two prefixes are the only ones**, whatever the commit's type: a documentation
   change goes on `feat/<n>-<topic>` or `fix/<n>-<topic>`, and its squash keeps its `docs(...)`
   type.
-- **No `feat/` or `fix/` branch is pushed or deleted before `dev` is GitHub's default branch**:
-  until then the alpha cleanup does not run and the release cannot be started. The order of the
-  first publication is in `docs/releases.md`, "First publication".
+- **No `feat/` or `fix/` branch is pushed or deleted before `dev` is GitHub's default branch**,
+  which it now is: without that, the alpha cleanup does not run and the release cannot be started.
+  The order of the first publication is in `docs/releases.md`, "First publication".
 - **Never commit, merge, rebase, push or force-push on `main` or `dev` directly.** On one of them,
   create a branch first.
 - **`dev` is reached by the squash of a pull request only.** The title is a plain Angular

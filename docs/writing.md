@@ -28,6 +28,7 @@ The canvases of the examples are in `garden/boards/`.
   `chart` code block is shown as code.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
+- A note whose front matter says `marp: true` is a deck, and opens as slides (see Slides).
 - `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
   check there what Rature did not draw.
 
@@ -228,6 +229,14 @@ tags = ["beans", "peas"]
 ```
 
 Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
+
+### Slides
+
+A Markdown file whose front matter says `marp: true` is a deck: it opens as slides rather than as a
+page, each horizontal rule (`---`) starting a new one. Embedded in a note, or on a canvas's card, it
+is drawn as a note. How to write one (the directives, the layouts, the themes, speaker notes, what is
+kept and not drawn) is in
+[docs/slides.md](https://github.com/KristenJestin/rature/blob/main/docs/slides.md).
 
 ### HTML
 
@@ -530,7 +539,7 @@ In the window, a toolbar at the foot of the board makes what a canvas holds with
 Select (`Esc`), Hand (a drag pans), Pen (`p`, a stroke), Edge (a drag from a card onto
 another), Text card (a click puts one down), Image (a png, jpeg, gif, webp or svg chosen
 through the desktop's file chooser, put down as a file card) and Group (a drag frames one);
-beside them, undo, redo and delete. What they make is written as the fields above, as `rature canvas` writes
+beside them, undo, redo, delete and duplicate. What they make is written as the fields above, as `rature canvas` writes
 them.
 
 ### `rature canvas`: a canvas without a window
