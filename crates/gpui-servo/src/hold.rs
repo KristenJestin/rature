@@ -34,11 +34,14 @@ pub struct Hold {
     asked: bool,
     /// The page changed its SVGs again since: the answer to come may not be about them.
     again: bool,
+    /// When the page changed its SVGs, until Servo answers for them.
+    since: Option<Instant>,
 }
 
 impl Hold {
     /// The page changed its SVGs.
     pub fn changed(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
         if self.asked {
             self.again = true;
         } else {
@@ -56,13 +59,16 @@ impl Hold {
         ask
     }
 
-    /// Servo's answer: the images it was asked for are in the frame it just drew.
-    pub fn settled(&mut self) {
+    /// Servo's answer: the images it was asked for are in the frame it just drew. When the page
+    /// changed them, unless it did again since and another answer is to come.
+    pub fn settled(&mut self) -> Option<Instant> {
         self.asked = false;
         if std::mem::take(&mut self.again) {
             self.to_ask = true;
+            None
         } else {
             self.frames = Frames::Sent;
+            self.since.take()
         }
     }
 
@@ -103,7 +109,7 @@ mod tests {
         assert!(hold.holds());
         assert!(hold.ask());
         assert!(!hold.ask(), "asked once");
-        hold.settled();
+        assert_eq!(hold.settled(), Some(now));
         assert!(!hold.holds());
         assert_eq!(hold.until(), None);
     }
@@ -116,11 +122,11 @@ mod tests {
         assert!(hold.ask());
         hold.changed(now + LONGEST / 2);
         assert!(!hold.ask(), "an answer is still to come");
-        hold.settled();
+        assert_eq!(hold.settled(), None);
         assert!(hold.holds());
         assert!(hold.ask());
         assert_eq!(hold.until(), Some(now + LONGEST));
-        hold.settled();
+        assert_eq!(hold.settled(), Some(now));
         assert!(!hold.holds());
     }
 

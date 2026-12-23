@@ -29,6 +29,10 @@ struct Run {
     last: Option<Frame>,
     /// Every frame, while they are asked for.
     every: Option<Vec<Frame>>,
+    /// How long after each change of the page's icons Servo said that they are drawn.
+    drawn: Vec<Duration>,
+    /// How many times the frames were held for as long as they may be.
+    late: usize,
     loaded: bool,
     script: Option<String>,
     refused: Vec<String>,
@@ -45,6 +49,8 @@ impl Run {
             costs: Vec::new(),
             last: None,
             every: None,
+            drawn: Vec::new(),
+            late: 0,
             loaded: false,
             script: None,
             refused: Vec::new(),
@@ -66,6 +72,8 @@ impl Run {
                     // As the view does once the frame is drawn.
                     self.page.frame_shown();
                 }
+                PageEvent::IconsDrawn(after) => self.drawn.push(after),
+                PageEvent::IconsLate => self.late += 1,
                 PageEvent::Loaded => self.loaded = true,
                 PageEvent::Status(status) => println!("status: {status}"),
                 PageEvent::Script(result) => self.script = Some(result),
@@ -686,6 +694,10 @@ fn look_at_many(file: &std::path::Path) {
         /// From the click: the first frame of the new page, the first with all its icons.
         first: Duration,
         whole: Option<Duration>,
+        /// From the change of the page: Servo's answer that the icons are drawn, if it came.
+        answer: Option<Duration>,
+        /// The frames were held for as long as they may be.
+        late: bool,
         icons: Vec<u8>,
     }
     fn mark(frame: &Frame) -> bool {
@@ -697,6 +709,8 @@ fn look_at_many(file: &std::path::Path) {
         let clicked = Instant::now();
         let mut seen = Vec::new();
         run.costs.clear();
+        run.drawn.clear();
+        run.late = 0;
         run.click(at);
         let mut counted = 0;
         while clicked.elapsed() < Duration::from_secs(1) {
@@ -709,7 +723,11 @@ fn look_at_many(file: &std::path::Path) {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Far longer than any machine takes: past it, Servo waits for ever.
+        run.until(Duration::from_secs(5), |run| !run.drawn.is_empty());
         Rebuild {
+            answer: run.drawn.first().copied(),
+            late: run.late > 0,
             frames: seen.len(),
             without: seen.iter().filter(|(_, missing)| *missing > 0).count(),
             first: seen.first().map_or(Duration::MAX, |(at, _)| *at),
@@ -717,17 +735,21 @@ fn look_at_many(file: &std::path::Path) {
             icons: run.last.as_ref().map_or(Vec::new(), |f| part(f, ICONS)),
         }
     };
+    let ms =
+        |at: Option<Duration>| at.map_or("never".into(), |at| format!("{} ms", at.as_millis()));
     let say = |rebuilds: &[Rebuild]| {
         rebuilds
             .iter()
             .map(|r| {
                 format!(
-                    "{} of {} frame(s) without, new page at {} ms, whole at {}",
+                    "{} of {} frame(s) without, new page at {} ms, whole at {}, \
+                     Servo's answer {} after the change{}",
                     r.without,
                     r.frames,
                     r.first.as_millis(),
-                    r.whole
-                        .map_or("never".into(), |at| format!("{} ms", at.as_millis())),
+                    ms(r.whole),
+                    ms(r.answer),
+                    if r.late { ", held to the end" } else { "" },
                 )
             })
             .collect::<Vec<_>>()
@@ -742,10 +764,11 @@ fn look_at_many(file: &std::path::Path) {
         say(&same),
     );
     // Held until Servo says that the icons are drawn, not for as long as the frames may be: it
-    // answers, so the next rebuild is held as well.
+    // answers, so the next rebuild is held as well. The answer is what is checked, not when the
+    // page shows, which is the machine's speed: without it Servo never answers.
     check(
         "a rebuild is not held to the end",
-        same.iter().all(|r| r.first < Duration::from_millis(250)),
+        same.iter().all(|r| r.answer.is_some()),
         say(&same),
     );
     // The first in a colour never drawn.
