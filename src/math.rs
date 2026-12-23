@@ -105,6 +105,12 @@ impl Sharp {
         Self::new(line / BAR)
     }
 
+    /// Of an SVG that is an image's file: drawn as it is, nothing of it shown stronger, from half
+    /// its size up.
+    pub fn of_image() -> Self {
+        Self::of_lines(2.)
+    }
+
     fn drawings(&self) -> MutexGuard<'_, Drawings> {
         self.drawings
             .lock()

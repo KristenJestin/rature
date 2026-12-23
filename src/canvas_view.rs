@@ -116,7 +116,7 @@ pub const MAX_ZOOM: f32 = 4.;
 /// A step of zoom: a key, a notch of the wheel.
 pub const STEP: f32 = 1.1;
 /// From this zoom up, images are drawn; below it, tinted boxes.
-pub(crate) const FULL: f32 = 0.5;
+const FULL: f32 = 0.5;
 /// The least size of a group's title being typed, on screen: what is typed is read.
 const TYPED_LEAST: f32 = 6.;
 /// How round a card's and a group's corners are, in the canvas's pixels: as round on screen as
@@ -5681,8 +5681,8 @@ fn taken_by(image: &Image, frames: Option<&RenderImage>) -> u64 {
 /// The animations the cards `shown` draw at the full detail, their files read into `files`, each
 /// with whether it plays ([`playing::plays`]) on a board `board` wide and high seen by `camera`,
 /// with `motion` or without: an image card's, where its box lies; a Markdown card's, at its own
-/// size no wider than its card, where its card lies (where in the card is known only once it is
-/// laid out).
+/// size times the zoom, no wider than its card, where its card lies (where in the card is known only
+/// once it is laid out).
 fn animations(
     shown: &[&Card],
     files: &Files,
@@ -5730,7 +5730,7 @@ fn animations(
             let nth = met.entry(frames.id.0).or_default();
             let size = frames.size(0);
             let (width, height) = (size.width.0 as f32, size.height.0 as f32);
-            let drawn = width.min(area.width);
+            let drawn = (width * camera.zoom).min(area.width);
             let size = (drawn, drawn * height / width.max(1.));
             wanted.push(Playable {
                 key: Key {
@@ -8822,6 +8822,7 @@ impl Render for CanvasView {
             let play = |frames: &Arc<RenderImage>| players.met(frames);
             let mut ctx = Ctx::new(&p, &config, camera.zoom, &self.drawn, query, cx);
             ctx.animations = Some(&play);
+            ctx.grows = true;
             ctx.boxes = detail == Detail::Light;
             let style = self.style;
             board
@@ -14319,6 +14320,189 @@ pub(crate) mod zoom_tests {
             };
             let (close, far) = (foot(0.5), foot(0.4998));
             assert!((close - far).abs() <= 1., "{width}: {close} then {far}");
+        }
+    }
+
+    /// A folder with the images the tests below put above a text: `chip.svg`, 12 high, `wide.svg`,
+    /// as wide as the room a card 300 wide has, `quay.svg`, wider, `tall.png`, `pump.gif`,
+    /// animated, and `torn.png`, which is no image.
+    fn above_a_text(name: &str) -> Kinds {
+        use crate::animation::samples::{BLUE, RED, gif};
+        let kinds = Kinds::new(name);
+        for (file, wide, high) in [("chip", 100, 12), ("wide", 260, 90), ("quay", 520, 180)] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{high}"><rect width="{wide}" height="{high}"/></svg>"#
+            );
+            fs::write(kinds.folder.join(format!("{file}.svg")), svg).unwrap();
+        }
+        let pump = gif(64, 48, &[(RED, 100), (BLUE, 200)]);
+        fs::write(kinds.folder.join("pump.gif"), pump).unwrap();
+        let tall = super::tests::png(200, 80);
+        fs::write(kinds.folder.join("tall.png"), tall).unwrap();
+        fs::write(kinds.folder.join("torn.png"), "no image").unwrap();
+        kinds
+    }
+
+    /// Checks that in a card showing `text`, its own or a note's, the letters `v`, and the image
+    /// above them if one is `drawn`, are at each zoom where they are at 100 %, times the zoom: a
+    /// pixel away at most.
+    fn follows_its_image(name: &str, text: &str, drawn: bool) {
+        let kinds = above_a_text(name);
+        let note = text.replace(r"\n", "\n");
+        fs::write(kinds.folder.join("note.md"), note).unwrap();
+        let shown = r#"{"nodes":[{"id":"a","type":"file","file":"note.md","x":0,"y":0,"width":300,"height":700}],"edges":[]}"#;
+        for (card, canvas) in [
+            ("a text card", one_card(text, 300, "")),
+            ("a note's", shown.to_string()),
+        ] {
+            card_follows_its_image(card, opened_in(&kinds, &canvas), drawn);
+        }
+    }
+
+    fn card_follows_its_image(card: &str, mut board: Board, drawn: bool) {
+        without_grid(&mut board);
+        let first = board.seen_at(1.);
+        let image = images(&mut board, first.camera);
+        assert_eq!(image.len(), usize::from(drawn), "{card}: {image:?}");
+        // The canvas's corner is there at every zoom.
+        let corner = 40. * first.scale;
+        // Two device pixels to a pixel.
+        assert_eq!(first.scale, 2.);
+        // In the card, however wide the image: so it is at every zoom, being where it is then.
+        for at in &image {
+            let (left, right) = (corner, corner + 300. * 2.);
+            assert!(at[0] > left && at[2] < right, "{card}: {at:?}");
+        }
+        let mut far = Vec::new();
+        for zoom in [0.5, 2., 0.1, 0.3, 0.4998, 0.75, 1.95, 3., 1.] {
+            let seen = board.seen_at(zoom);
+            let apart = seen.apart(&first, 'v');
+            // From afar, as far as every other text may be.
+            let most = if zoom < 0.5 { APART } else { 2. };
+            if apart > most {
+                let down = |seen: &Written| seen.on_canvas('v').first().map(|at| at.1);
+                let (is, was) = (down(&seen), down(&first));
+                far.push(format!(
+                    "the text at {zoom}: {apart:.1} device pixels away, its first line at {is:?} of the canvas, not {was:?}"
+                ));
+            }
+            let Some(image) = image.first() else {
+                continue;
+            };
+            let place = image.map(|at| corner + (at - corner) * zoom);
+            // From afar, a box stands for it.
+            let painted = match seen.detail {
+                Detail::Full => images(&mut board, seen.camera),
+                Detail::Light => boxes(&mut board, seen.camera),
+            };
+            let away = |at: &[f32; 4]| {
+                let away = at.iter().zip(&place).map(|(a, b)| (a - b).abs());
+                away.fold(0., f32::max)
+            };
+            if !painted.iter().any(|at| away(at) <= 2.) {
+                far.push(format!("the image at {zoom}: {painted:?}, not {place:?}"));
+            }
+        }
+        assert!(far.is_empty(), "{card}: {far:#?}");
+    }
+
+    #[test]
+    fn a_text_under_a_small_image_stays_under_it_at_every_zoom() {
+        follows_its_image("under-chip", r"![](chip.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_as_wide_as_its_card_stays_under_it_at_every_zoom() {
+        follows_its_image("under-wide", r"![](wide.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_wider_than_its_card_stays_under_it_at_every_zoom() {
+        follows_its_image("under-quay", r"![](quay.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_a_tall_image_stays_under_it_at_every_zoom() {
+        follows_its_image("under-tall", r"![](tall.png)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn an_image_in_a_card_is_as_sharp_as_its_file_at_every_zoom() {
+        let kinds = above_a_text("sharp");
+        // Wide on screen, and wide in what it is painted from, in pixels.
+        let wide = |board: &mut Board| {
+            let images = board.handle.update(&mut board.cx, |_, window, _| {
+                let scenes = scenes(window.painted_scene());
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                images
+                    .map(|image| {
+                        let from = image.tile.bounds.size.width.0;
+                        (image.bounds.size.width.0, from as f32)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            images.expect("the board")
+        };
+        let at = |image: &str, zoom: f32| {
+            let mut board = opened_in(&kinds, &one_card(&format!("![]({image})"), 300, ""));
+            // Seen small first: what was drawn then is not stretched.
+            for zoom in [0.5, zoom] {
+                board.seen_at(zoom);
+                board.cx.run_until_parked();
+            }
+            board.written();
+            let seen = wide(&mut board);
+            assert_eq!(seen.len(), 1, "{image} at {zoom}: {seen:?}");
+            seen[0]
+        };
+        for zoom in [0.5, 1., 2., 4.] {
+            // An SVG: a pixel of its drawing for each of the screen's, two to one of the board's.
+            let (seen, from) = at("chip.svg", zoom);
+            assert!((seen - 200. * zoom).abs() <= 1., "{seen} wide at {zoom}");
+            assert!((seen - from).abs() <= 1., "{seen} from {from} at {zoom}");
+            // Any other: all the pixels it has.
+            let (seen, from) = at("tall.png", zoom);
+            assert!((seen - 400. * zoom).abs() <= 1., "{seen} wide at {zoom}");
+            assert_eq!(from, 200., "at {zoom}");
+        }
+    }
+
+    #[test]
+    fn a_text_after_an_image_among_it_stays_after_it_at_every_zoom() {
+        follows_its_image("among", r"oooo ![](chip.svg) vvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_that_cannot_be_opened_stays_under_it_at_every_zoom() {
+        follows_its_image("under-torn", r"![](torn.png)\n\nvvvv vvvv", false);
+        follows_its_image("under-gone", r"![](gone.png)\n\nvvvv vvvv", false);
+    }
+
+    #[test]
+    fn a_text_under_an_animation_stays_under_it_at_every_zoom() {
+        follows_its_image("under-pump", r"![](pump.gif)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_stays_under_it_through_a_zoom_out_and_back() {
+        let kinds = above_a_text("under-slow");
+        for image in ["chip.svg", "wide.svg"] {
+            let text = format!(r"![]({image})\n\nvvvv vvvv");
+            let mut board = opened_in(&kinds, &one_card(&text, 300, ""));
+            let first = board.seen_at(1.);
+            let mut far = Vec::new();
+            for notches in [-1., 1.] {
+                for _ in 0..26 {
+                    board.zoom(notches);
+                    let seen = board.written();
+                    let apart = seen.apart(&first, 'v');
+                    if apart > APART {
+                        far.push(format!("{apart:.1} device pixels at {}", seen.camera.zoom));
+                    }
+                }
+            }
+            assert!(far.is_empty(), "{image}: {far:#?}");
         }
     }
 

@@ -174,10 +174,8 @@ impl Render for Animation {
         if self.fill {
             painted.size_full()
         } else {
-            painted
-                .w(px(width))
-                .max_w_full()
-                .aspect_ratio(width / height)
+            // As wide as the room the card gives it, which follows the zoom.
+            painted.w_full().aspect_ratio(width / height)
         }
     }
 }
