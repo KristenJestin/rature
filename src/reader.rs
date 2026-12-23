@@ -196,6 +196,15 @@ fn name_from(folder: &Path, target: &Path) -> String {
     named.to_string_lossy().into_owned()
 }
 
+/// How many blank rows, each `high`, end a list of `count` rows, to keep `room` at least under the
+/// last: as rows, since `uniform_list` draws none over its bottom padding, wherever it is scrolled.
+fn blank_rows(count: usize, room: f32, high: Pixels) -> usize {
+    match count {
+        0 => 0,
+        _ => (room / f32::from(high)).ceil() as usize,
+    }
+}
+
 pub enum ReaderEvent {
     Opened(PathBuf),
     MarkedRead(PathBuf),
@@ -3431,7 +3440,6 @@ impl Reader {
         let page = |list: UniformList| {
             list.size_full()
                 .pt(space::XXXL)
-                .pb(px(160.))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .track_scroll(&self.rows)
         };
@@ -3447,6 +3455,7 @@ impl Reader {
                 let footer = render::sheet_footer(&ctx, sheet, self.cell);
                 // The head is the first row: the list holds those under it.
                 let count = sheet.rows.len().saturating_sub(1);
+                let count = count + blank_rows(count, 48., render::sheet_row_height(&ctx));
                 let view = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     this.table_rows(range, cx)
                 });
@@ -3454,7 +3463,6 @@ impl Reader {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pb(px(48.))
                     .track_scroll(&self.rows);
                 // A sideways swipe moves the table, not its rows; the table only goes sideways.
                 rows.style().restrict_scroll_to_axis = Some(true);
@@ -3488,7 +3496,9 @@ impl Reader {
                     .into_any_element()
             }
             Content::Data(_) => {
+                let line = render::line_height(1.5, config.font_size, self.zoom);
                 let count = self.data_lines.len();
+                let count = count + blank_rows(count, 160., line);
                 let view = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     this.data_rows(range, cx)
                 });
@@ -3504,7 +3514,7 @@ impl Reader {
                             .max_w(px(config.column))
                             .font_family(config.code_font.clone())
                             .text_size(px(config.font_size * 0.875 * self.zoom))
-                            .line_height(render::line_height(1.5, config.font_size, self.zoom))
+                            .line_height(line)
                             .child(page(uniform_list("data", count, view)).px_8()),
                     )
                     .into_any_element()
@@ -3525,11 +3535,14 @@ impl Reader {
         let query = (!self.query.is_empty()).then(|| self.query.clone());
         let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
         let widths = self.sheet_widths(sheet, &config);
-        // The list's rows are those under the head.
+        // The list's rows are those under the head, then the blank ones.
         range
-            .map(|ix| ix + 1)
-            .filter(|ix| *ix < sheet.rows.len())
-            .map(|ix| render::sheet_row(&ctx, sheet, ix, &widths, self.cell))
+            .map(|ix| match ix + 1 {
+                ix if ix < sheet.rows.len() => {
+                    render::sheet_row(&ctx, sheet, ix, &widths, self.cell)
+                }
+                _ => div().into_any_element(),
+            })
             .collect()
     }
 
@@ -3560,9 +3573,10 @@ impl Reader {
         let query = (!self.query.is_empty()).then(|| self.query.clone());
         let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
         range
-            .filter_map(|ix| {
-                let row = self.data_lines.get(ix)?;
-                Some(render::data_row(&ctx, nodes, row, &self.folded))
+            .map(|ix| match self.data_lines.get(ix) {
+                Some(row) => render::data_row(&ctx, nodes, row, &self.folded),
+                // A blank one, under the last.
+                None => div().into_any_element(),
             })
             .collect()
     }
