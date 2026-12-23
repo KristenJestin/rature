@@ -186,6 +186,21 @@ pub fn picture(svg: String, width: f32, height: f32) -> Picture {
     }
 }
 
+/// A diagram of four boxes, one under the other.
+#[cfg(test)]
+pub const DOWN: &str =
+    "flowchart TD\n    A[One] --> B[Two]\n    B -.-> C[Three]\n    C ==> D[Four]";
+
+/// [`DOWN`] as a window of the default config draws it.
+#[cfg(test)]
+pub fn down() -> Picture {
+    let colors = Colors {
+        font: crate::config::Config::default().font,
+        ..Colors::of(&Palette::base())
+    };
+    render(DOWN, &colors).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
