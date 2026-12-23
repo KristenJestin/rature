@@ -206,8 +206,10 @@ build, and the newer run publishes the tip.
   read by it alone and evict theirs from the repository's 10 GB.
 - **`window`**, once `build` packaged a binary: that binary's window on an HTML file, in a nested
   headless Weston, clicked, typed in, turned to its source and back by `r` and by the bar's
-  button, then quit with exit code 0 (`tools/html-window.py`). Its screenshots are the run's
-  `window` artifact, for 3 days. `publish` waits for it: when it fails, nothing is published.
+  button, then quit with exit code 0 (`tools/html-window.py`). Then each tool that
+  opens a window is run beside a socket that stands for a desktop's X display, which it must leave as
+  it is, and again with user namespaces turned off, when it must start nothing
+  (`tools/test-nested.py`). The screenshots and what the tools wrote are the run's `window` artifact, for 3 days. `publish` waits for it: when it fails, nothing is published.
 - **`verified-on-dev`**, on `main` and on a line's release tag only (see "Releasing"): `verify` is
   skipped there when the same commit's push run on `dev` (or on `stable/X.Y`, for its tag)
   succeeded.

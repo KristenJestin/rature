@@ -863,7 +863,7 @@ covers every view: Markdown with links, a broken one, an alert, a table and foot
 JSON, YAML, an image, code, and a canvas (`station.canvas`).
 
 [`tools/capture.sh`](tools/capture.sh) captures the window into a PNG, inside a nested headless
-Weston with its own `HOME` and XDG folders, never your session:
+Weston with its own `HOME`, XDG folders and X display, never your session:
 
 ```sh
 tools/capture.sh examples/weather-station out.png
@@ -872,7 +872,14 @@ tools/capture.sh examples/weather-station out.png
 Environment variables tune it: `KEYS` types keys into the window first, `THEN` runs a command
 afterwards (to change the file, say), `STATE` starts from a given state folder, `OMARCHY=1` uses
 a copy of the current Omarchy theme, `W` and `H` set the size. It needs `weston` (with
-Xwayland), `weston-screenshooter`, `dbus-daemon` and ImageMagick.
+Xwayland), `bwrap` (bubblewrap), `weston-screenshooter`, `dbus-daemon` and ImageMagick.
+
+[`tools/nested.sh`](tools/nested.sh) is how this tool and the two below start Weston. Left to
+itself, Weston can take your desktop's X display and remove its socket when it stops, so it gets,
+through `bwrap`, a `/tmp` and a network of its own, and the programs it shows see its X socket
+alone. They have no network. Where `bwrap` may not make user namespaces, as on Ubuntu 24.04 by
+default, the tools stop and say so, and nothing is started.
+[`tools/test-nested.py`](tools/test-nested.py) checks all this, in CI only.
 
 [`tools/a11y-tree.py`](tools/a11y-tree.py) prints what assistive technology is told of the window,
 isolated the same way: see [docs/accessibility.md](docs/accessibility.md), "Testing it again".

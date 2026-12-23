@@ -87,11 +87,9 @@ class Tools:
         self.env = os.environ | {"PATH": f"{dir}/bin:{os.environ['PATH']}", "RATURE_BIN": f"{dir}/bin/rature"}
         self.env |= {"W": "1000", "H": "900", "WAIT": "10"}
         (dir / "bin").mkdir()
-        # Ubuntu 24.04's Weston has no seat to fake, and refuses the option: it is left out here.
-        seatless = 'for a; do shift; [ "$a" = --fake-seat ] || set -- "$@" "$a"; done\n'
         for name, program in (("weston", "/usr/bin/weston"), ("dbus-daemon", "/usr/bin/dbus-daemon"), ("rature", binary)):
             wrapper = dir / "bin" / name
-            wrapper.write_text(f'#!/bin/sh\necho {name} >>"{self.started}"\n{seatless}exec "{program}" "$@"\n')
+            wrapper.write_text(f'#!/bin/sh\necho {name} >>"{self.started}"\nexec "{program}" "$@"\n')
             wrapper.chmod(0o755)
 
     def run(self, case, tool, *args):

@@ -146,6 +146,9 @@ Besides `src/`:
   links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a
   canvas, `station.canvas`, and a deck, `talk.md`, which tests read and write back byte for byte).
 - `tools/`:
+  - `nested.sh`: the nested headless Weston of the tools below, and the programs shown in it, kept off
+    the desktop's X display by `bwrap`, or not started; `test-nested.py` checks it on each of them, in
+    CI only (the `window` job);
   - `capture.sh`: the window captured into a PNG, in a nested headless Weston;
   - `screenshots.sh`: the README's images made again from the example, through `capture.sh`;
   - `a11y-tree.py`: the window's accessibility tree printed, from a nested headless Weston and a
@@ -189,6 +192,8 @@ Besides `src/`:
   platform). A screenshot, or a look at the running window, goes through `tools/capture.sh`: a
   nested headless Weston with its own bus, `HOME` and XDG folders, never the user's session. What
   assistive technology is told is read with `tools/a11y-tree.py`, isolated the same way.
+- **Never start Weston or an X server directly**, not even in a trial script: Weston can take the
+  desktop's own X display and remove its socket. `tools/nested.sh` starts it, or refuses to.
 
 ## Branches and releases (non-negotiable)
 
