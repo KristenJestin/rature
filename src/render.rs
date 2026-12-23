@@ -3068,6 +3068,12 @@ pub fn sheet_column(font_size: f32, zoom: f32, chars: usize) -> Pixels {
     px((font_size * CHAR * chars as f32 + 2. * CELL_PAD) * zoom)
 }
 
+/// How high a row of a CSV file is ([`sheet_row`]), at the page's zoom: its line, the room above
+/// and under it, and the rule under it.
+pub fn sheet_row_height<H: Host>(ctx: &Ctx<H>) -> Pixels {
+    line_height(LINE, ctx.config.font_size, ctx.zoom) + px(9.)
+}
+
 /// Row `ix` of a CSV file, its first the head: one line, its cells as wide as `widths` and cut to
 /// them, so that every row is as high and only those shown are built. A numeric column is
 /// aligned right. A cell cut is read whole by hovering it; a click selects a cell, `selected`,

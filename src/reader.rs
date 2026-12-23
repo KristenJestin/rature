@@ -196,6 +196,15 @@ fn name_from(folder: &Path, target: &Path) -> String {
     named.to_string_lossy().into_owned()
 }
 
+/// How many blank rows, each `high`, end a list of `count` rows, to keep `room` at least under the
+/// last: as rows, since `uniform_list` draws none over its bottom padding, wherever it is scrolled.
+fn blank_rows(count: usize, room: f32, high: Pixels) -> usize {
+    match count {
+        0 => 0,
+        _ => (room / f32::from(high)).ceil() as usize,
+    }
+}
+
 pub enum ReaderEvent {
     Opened(PathBuf),
     MarkedRead(PathBuf),
@@ -3431,7 +3440,6 @@ impl Reader {
         let page = |list: UniformList| {
             list.size_full()
                 .pt(space::XXXL)
-                .pb(px(160.))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .track_scroll(&self.rows)
         };
@@ -3447,6 +3455,7 @@ impl Reader {
                 let footer = render::sheet_footer(&ctx, sheet, self.cell);
                 // The head is the first row: the list holds those under it.
                 let count = sheet.rows.len().saturating_sub(1);
+                let count = count + blank_rows(count, 48., render::sheet_row_height(&ctx));
                 let view = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     this.table_rows(range, cx)
                 });
@@ -3454,7 +3463,6 @@ impl Reader {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pb(px(48.))
                     .track_scroll(&self.rows);
                 // A sideways swipe moves the table, not its rows; the table only goes sideways.
                 rows.style().restrict_scroll_to_axis = Some(true);
@@ -3488,7 +3496,9 @@ impl Reader {
                     .into_any_element()
             }
             Content::Data(_) => {
+                let line = render::line_height(1.5, config.font_size, self.zoom);
                 let count = self.data_lines.len();
+                let count = count + blank_rows(count, 160., line);
                 let view = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     this.data_rows(range, cx)
                 });
@@ -3504,7 +3514,7 @@ impl Reader {
                             .max_w(px(config.column))
                             .font_family(config.code_font.clone())
                             .text_size(px(config.font_size * 0.875 * self.zoom))
-                            .line_height(render::line_height(1.5, config.font_size, self.zoom))
+                            .line_height(line)
                             .child(page(uniform_list("data", count, view)).px_8()),
                     )
                     .into_any_element()
@@ -3525,11 +3535,14 @@ impl Reader {
         let query = (!self.query.is_empty()).then(|| self.query.clone());
         let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
         let widths = self.sheet_widths(sheet, &config);
-        // The list's rows are those under the head.
+        // The list's rows are those under the head, then the blank ones.
         range
-            .map(|ix| ix + 1)
-            .filter(|ix| *ix < sheet.rows.len())
-            .map(|ix| render::sheet_row(&ctx, sheet, ix, &widths, self.cell))
+            .map(|ix| match ix + 1 {
+                ix if ix < sheet.rows.len() => {
+                    render::sheet_row(&ctx, sheet, ix, &widths, self.cell)
+                }
+                _ => div().into_any_element(),
+            })
             .collect()
     }
 
@@ -3560,9 +3573,10 @@ impl Reader {
         let query = (!self.query.is_empty()).then(|| self.query.clone());
         let ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx);
         range
-            .filter_map(|ix| {
-                let row = self.data_lines.get(ix)?;
-                Some(render::data_row(&ctx, nodes, row, &self.folded))
+            .map(|ix| match self.data_lines.get(ix) {
+                Some(row) => render::data_row(&ctx, nodes, row, &self.folded),
+                // A blank one, under the last.
+                None => div().into_any_element(),
             })
             .collect()
     }
@@ -4730,5 +4744,363 @@ mod formula_tests {
         }
         assert!((1..11).contains(&alone), "alone at {alone} widths of 11");
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+}
+
+/// The rows of a JSON or YAML tree and of a CSV table, down to the foot of the view: read from the
+/// frames a window of GPUI's test platform painted.
+#[cfg(test)]
+mod rows_tests {
+    use super::Reader;
+    use crate::canvas_view::zoom_tests::{Letters, letter, scenes};
+    use crate::config::Config;
+    use crate::icons::Assets;
+    use crate::state::State;
+    use crate::workspace::Workspace;
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        AppContext as _, Context, HeadlessAppContext, InputEvent as _, Modifiers, ScrollDelta,
+        ScrollWheelEvent, TouchPhase, Window, WindowHandle, point, px, size,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// The room kept under the last row, at least.
+    const TREE_ROOM: f32 = 160.;
+    const TABLE_ROOM: f32 = 48.;
+    /// The beds of the garden, each five rows of its tree.
+    const BEDS: usize = 60;
+
+    fn yaml() -> String {
+        let bed =
+            |n: usize| format!("bed_{n}:\n  plant: leek\n  rows: 4\n  water:\n    morning: true\n");
+        (0..BEDS).map(bed).collect::<String>() + "zinnia: 1\n"
+    }
+
+    fn json() -> String {
+        let bed = |n: usize| {
+            format!(r#""bed_{n}":{{"plant":"leek","rows":4,"water":{{"morning":true}}}},"#)
+        };
+        format!(
+            r#"{{{}"zinnia":1}}"#,
+            (0..BEDS).map(bed).collect::<String>()
+        )
+    }
+
+    fn csv() -> String {
+        let row = |n: usize| format!("bed {n},leek,4\n");
+        let rows = (0..200).map(row).collect::<String>();
+        format!("place,plant,rows\n{rows}zinnia,rose,1\n")
+    }
+
+    /// A window of Rature on a file shown in rows.
+    struct Page {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<Workspace>,
+        folder: PathBuf,
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// What the list of rows shows.
+    struct Shown {
+        bottom: f32,
+        /// The rows from the top down: the foot of each one's letters, and what it says, its spaces
+        /// left out.
+        rows: Vec<(f32, String)>,
+    }
+
+    impl Shown {
+        fn pitch(&self) -> f32 {
+            self.rows[1].0 - self.rows[0].0
+        }
+
+        /// How far above the foot of the view the letters of the row after the last one drawn would
+        /// stand: more than nothing, that row is missing.
+        fn empty(&self) -> f32 {
+            self.bottom - self.last().0 - self.pitch()
+        }
+
+        fn last(&self) -> &(f32, String) {
+            self.rows.last().expect("a row")
+        }
+
+        fn said(&self) -> Vec<&str> {
+            self.rows.iter().map(|(_, text)| text.as_str()).collect()
+        }
+    }
+
+    impl Page {
+        fn new(test: &str, file: &str, text: &str) -> Self {
+            let folder = format!("rature-rows-{test}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = folder.canonicalize().unwrap();
+            let path = folder.join(file);
+            std::fs::write(&path, text).unwrap();
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // The files are watched on threads of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_reduce_motion(true);
+                cx.set_global(Config::default());
+                cx.set_global(State::default());
+                crate::windows::init(cx);
+            });
+            let handle = cx
+                .open_window(size(px(1000.), px(700.)), |window, cx| {
+                    cx.new(|cx| Workspace::new(window, cx))
+                })
+                .expect("a window");
+            let mut page = Self { cx, handle, folder };
+            page.handle
+                .update(&mut page.cx, |workspace, window, cx| {
+                    workspace.open(Some(path), window, cx)
+                })
+                .expect("the file");
+            for _ in 0..5 {
+                page.rest();
+            }
+            page
+        }
+
+        fn reader<R>(
+            &mut self,
+            f: impl FnOnce(&mut Reader, &mut Window, &mut Context<Reader>) -> R,
+        ) -> R {
+            self.handle
+                .update(&mut self.cx, |workspace, window, cx| {
+                    let reader = workspace.reader().clone();
+                    reader.update(cx, |reader, cx| f(reader, window, cx))
+                })
+                .expect("the reader")
+        }
+
+        /// Draws a frame that scrolls nothing, whole.
+        fn rest(&mut self) {
+            self.cx.run_until_parked();
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                .expect("the window");
+        }
+
+        /// How far down the rows are scrolled, and how far they can be.
+        fn scrolled(&mut self) -> (f32, f32) {
+            self.reader(|reader, _, _| {
+                let rows = reader.rows.0.borrow().base_handle.clone();
+                (-f32::from(rows.offset().y), f32::from(rows.max_offset().y))
+            })
+        }
+
+        /// The rows scrolled down to `y`, at rest.
+        fn at(&mut self, y: f32) -> Shown {
+            self.reader(|reader, _, cx| {
+                let rows = reader.rows.0.borrow().base_handle.clone();
+                rows.set_offset(point(px(0.), px(-y)));
+                cx.notify();
+            });
+            self.rest();
+            self.shown()
+        }
+
+        /// Turns the wheel over the rows: down by `by`, in a frame of its own.
+        fn wheel(&mut self, by: f32) {
+            let event = ScrollWheelEvent {
+                position: point(px(300.), px(400.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+            };
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.dispatch_event(event.to_platform_input(), cx);
+                })
+                .expect("the window");
+        }
+
+        /// The rows of the frame last drawn.
+        fn shown(&mut self) -> Shown {
+            self.reader(|reader, window, _| {
+                let view = reader.rows.0.borrow().base_handle.bounds();
+                let (top, bottom) = (f32::from(view.top()), f32::from(view.bottom()));
+                let (left, right) = (f32::from(view.left()), f32::from(view.right()));
+                let pixel = window.scale_factor();
+                let mut letters = Vec::new();
+                for scene in scenes(window.painted_scene()) {
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let (x, y) = (bounds.origin.x.0 / pixel, bounds.origin.y.0 / pixel);
+                        let foot = y + bounds.size.height.0 / pixel;
+                        if foot > top && y < bottom && x >= left && x < right {
+                            letters.push((foot, x, letter(bounds.size).0));
+                        }
+                    }
+                }
+                letters.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut rows: Vec<(f32, Vec<(f32, char)>)> = Vec::new();
+                for (foot, x, c) in letters {
+                    match rows.last_mut() {
+                        Some(row) if foot - row.0 < 4. => row.1.push((x, c)),
+                        _ => rows.push((foot, vec![(x, c)])),
+                    }
+                }
+                let rows = rows.into_iter().map(|(foot, mut row)| {
+                    row.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let text = row.iter().map(|(_, c)| c);
+                    (foot, text.filter(|c| !c.is_whitespace()).collect())
+                });
+                Shown {
+                    bottom,
+                    rows: rows.collect(),
+                }
+            })
+        }
+
+        /// Checks that rows are drawn down to the foot of the view from `y` on, wherever a row is
+        /// cut by it.
+        fn is_filled(&mut self, y: f32) {
+            let mut wrong = Vec::new();
+            for by in 0..8 {
+                let y = y + 5. * by as f32;
+                let shown = self.at(y);
+                assert_eq!(self.scrolled().0, y);
+                if shown.empty() > 1. {
+                    wrong.push(format!("at {y}: {} px empty", shown.empty()));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// Checks that the last row comes in with the scroll as any other does, then that it is
+        /// whole at the end, `room` under it and less than two rows more.
+        fn ends(&mut self, room: f32) {
+            let end = self.scrolled().1;
+            let shown = self.at(end);
+            let last = shown.last().clone();
+            assert!(last.1.starts_with("zinnia"), "{last:?}");
+            let under = shown.bottom - last.0;
+            let most = room + 2. * shown.pitch();
+            assert!((room..most).contains(&under), "{under} px under the last");
+            // No further.
+            assert_eq!(self.at(end + 1000.).last(), &last);
+            assert!((self.scrolled().0 - end).abs() < 0.1);
+
+            let mut wrong = Vec::new();
+            for back in (0..=200).step_by(10).map(|back| back as f32) {
+                let shown = self.at(end - back);
+                let foot = last.0 + back;
+                let right = match foot < shown.bottom - 1. {
+                    true => shown.last().1 == last.1 && (shown.last().0 - foot).abs() <= 1.,
+                    false => shown.empty() <= 1.,
+                };
+                if !right {
+                    wrong.push(format!("{back} px before the end: {:?}", shown.last()));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        /// Checks that as many rows are drawn while the wheel turns as once it stopped.
+        fn is_the_same_at_rest(&mut self) {
+            self.at(1000.);
+            let mut scrolling = Vec::new();
+            for _ in 0..12 {
+                self.wheel(30.);
+                scrolling.push(self.shown().empty());
+            }
+            assert_eq!(self.scrolled().0, 1360.);
+            let last = self.shown();
+            // Drawn again for something else than a scroll, then whole.
+            self.reader(|_, _, cx| cx.notify());
+            let notified = self.shown();
+            self.rest();
+            let rest = self.shown();
+            let empty = [last.empty(), notified.empty(), rest.empty()];
+            assert_eq!(last.said(), notified.said(), "{empty:?} px, {scrolling:?}");
+            assert_eq!(last.said(), rest.said(), "{empty:?} px, {scrolling:?}");
+            // The first frames of a scroll are drawn as those at rest.
+            assert!(scrolling.iter().all(|px| *px <= 1.), "{scrolling:?}");
+        }
+    }
+
+    #[test]
+    fn a_yaml_tree_scrolled_to_its_middle_is_drawn_down_to_the_foot_of_the_view() {
+        Page::new("yaml-middle", "garden.yaml", &yaml()).is_filled(2000.);
+    }
+
+    #[test]
+    fn a_yaml_tree_is_drawn_down_to_the_foot_of_the_view_at_its_top() {
+        Page::new("yaml-top", "garden.yaml", &yaml()).is_filled(0.);
+    }
+
+    #[test]
+    fn a_json_tree_is_drawn_down_to_the_foot_of_the_view() {
+        let mut page = Page::new("json", "garden.json", &json());
+        page.is_filled(0.);
+        page.is_filled(2000.);
+    }
+
+    #[test]
+    fn a_tree_s_last_row_comes_in_whole_and_keeps_the_room_under_it() {
+        Page::new("yaml-end", "garden.yaml", &yaml()).ends(TREE_ROOM);
+    }
+
+    #[test]
+    fn a_tree_draws_as_many_rows_at_rest_as_while_it_scrolls() {
+        Page::new("yaml-wheel", "garden.yaml", &yaml()).is_the_same_at_rest();
+    }
+
+    #[test]
+    fn a_csv_table_is_drawn_down_to_the_foot_of_the_view() {
+        let mut page = Page::new("csv", "garden.csv", &csv());
+        page.is_filled(0.);
+        page.is_filled(2000.);
+    }
+
+    #[test]
+    fn a_csv_table_s_last_row_comes_in_whole_and_keeps_the_room_under_it() {
+        Page::new("csv-end", "garden.csv", &csv()).ends(TABLE_ROOM);
+    }
+
+    #[test]
+    fn a_map_folded_near_the_foot_of_the_view_leaves_no_empty_band() {
+        let mut page = Page::new("fold", "garden.yaml", &yaml());
+        let before = page.at(2000.);
+        // The last bed in sight.
+        let bed = before.rows.iter().rev().find_map(|(_, text)| {
+            let (_, name) = text.split_once("bed_")?;
+            name.split_once(':')?.0.parse::<usize>().ok()
+        });
+        let bed = bed.expect("a bed in sight");
+        let mut toggled = |bed: usize| {
+            page.reader(|reader, _, cx| reader.toggle_fold(vec![0, bed], cx));
+            page.rest();
+            page.shown()
+        };
+        let folded = toggled(bed);
+        assert!(folded.said().iter().any(|text| text.ends_with("3keys")));
+        assert!(folded.empty() <= 1., "folded: {} px", folded.empty());
+        let unfolded = toggled(bed);
+        assert!(unfolded.empty() <= 1., "unfolded: {} px", unfolded.empty());
+        assert_eq!(unfolded.said(), before.said());
+
+        // At the end, the tree made shorter: the room under it is what it was.
+        let under = |shown: &Shown| shown.bottom - shown.last().0;
+        let end = page.scrolled().1;
+        let whole = page.at(end);
+        page.reader(|reader, _, cx| reader.toggle_fold(vec![0, BEDS - 1], cx));
+        page.rest();
+        let folded = page.shown();
+        assert!(folded.said().iter().any(|text| text.ends_with("3keys")));
+        assert!(folded.last().1.starts_with("zinnia"));
+        assert!((under(&folded) - under(&whole)).abs() <= 1.);
     }
 }
