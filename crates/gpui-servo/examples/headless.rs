@@ -676,6 +676,7 @@ fn look_at_many(file: &std::path::Path) {
     // What is drawn once is drawn, and the page at rest.
     run.wait(Duration::from_secs(2));
     check("thirty icons are drawn", shown, format!("shown: {shown}"));
+    let first = run.last.as_ref().map_or(Vec::new(), |f| part(f, ICONS));
 
     /// What a click's rebuild showed.
     struct Rebuild {
@@ -762,8 +763,8 @@ fn look_at_many(file: &std::path::Path) {
     );
     check(
         "an icon kept is drawn as it was",
-        same.iter().all(|r| r.icons == same[0].icons) && turns[1].icons == same[0].icons,
-        "the same pixels",
+        same.iter().all(|r| r.icons == first) && turns[1].icons == first,
+        "the same pixels as the first time",
     );
     // Never drawn before: they may come late, but they come.
     let fresh: Vec<Rebuild> = (0..5).map(|_| rebuild(FRESH)).collect();
@@ -772,6 +773,45 @@ fn look_at_many(file: &std::path::Path) {
         "icons never drawn come",
         fresh.iter().all(|r| r.whole.is_some()),
         say(&fresh),
+    );
+
+    // What is kept is bounded: neither a large drawing, nor more than 512 (`page.js`), whose rules
+    // are the last style sheet's, after the one they share.
+    let rules = "[...document.styleSheets].at(-1).cssRules.length";
+    let before = run.eval(rules);
+    let large = "(() => { const lot = document.getElementById('lot') || \
+         document.body.appendChild(document.createElement('div')); lot.id = 'lot'; \
+         lot.innerHTML = '<svg viewBox=\"0 0 24 24\" style=\"width: 200px; height: 200px\">\
+         <path d=\"M4 4h16v16H4z\"/></svg>'; })()";
+    run.eval(large);
+    run.wait(Duration::from_secs(2));
+    run.eval(large);
+    run.wait(Duration::from_millis(500));
+    let worn = run.eval("document.querySelector('#lot svg').hasAttribute('data-gpui-servo-kept')");
+    let after = run.eval(rules);
+    check(
+        "a large drawing is not kept",
+        worn.contains("Boolean(false)") && before == after,
+        format!("worn: {worn}; rules: {before}, then {after}"),
+    );
+    run.eval(
+        "document.getElementById('lot').innerHTML = Array.from({ length: 700 }, (_, i) => \
+         `<svg class=\"i\" viewBox=\"0 0 24 24\"><path d=\"M${i / 100} 4h9\"/></svg>`).join('')",
+    );
+    let mut kept = String::new();
+    for _ in 0..20 {
+        run.wait(Duration::from_secs(1));
+        kept = run.eval(rules);
+        if kept.contains("Number(513") {
+            break;
+        }
+    }
+    run.wait(Duration::from_secs(2));
+    kept = format!("{kept}, then {}", run.eval(rules));
+    check(
+        "the drawings kept are bounded",
+        kept.matches("Number(513").count() == 2,
+        format!("rules after 700 more: {kept}"),
     );
 }
 
