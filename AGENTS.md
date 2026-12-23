@@ -142,8 +142,8 @@ Besides `src/`:
   the texts the crates' own sources lack, each with its address (`docs/releases.md`, "The archive").
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
-- `examples/weather-station/`: a small invented project that covers every view (Markdown with
-  links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a
+- `examples/weather-station/`: a small invented project that covers every view but an HTML page
+  (Markdown with links, a broken one, an alert, a table and footnotes; CSV, JSON, YAML, an image, code; a
   canvas, `station.canvas`, and a deck, `talk.md`, which tests read and write back byte for byte).
 - `tools/`:
   - `nested.sh`: the nested headless Weston of the tools below, and the programs shown in it, kept off

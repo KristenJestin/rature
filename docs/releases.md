@@ -436,8 +436,9 @@ curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/dev/install.sh | sh -s -- --version 0.2.1-rc.1
 ```
 
-`main` has an `install.sh` once the first stable release is out; until then take `dev`'s, or
-the line each release's notes give, of its own commit. From a clone, `./install.sh` does the
+The stable install takes `main`'s `install.sh`, the one of the latest stable release. For a beta, an
+alpha or a given version, take `dev`'s, or the line each release's notes give, of its own commit.
+From a clone, `./install.sh` does the
 same. No Rust and no root are needed: `curl`, `tar`, `sha256sum`, GNU `sort` (it compares
 versions) and `uname`, on Linux x86_64, all checked first. Its body is one function called on its
 last line, so a download cut short runs nothing. It follows Flottille's `install.sh`.

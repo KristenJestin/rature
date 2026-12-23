@@ -375,8 +375,9 @@ Rature is installed from a built release: no Rust, no build, no root.
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/rature/main/install.sh | sh
 ```
 
-Until the first stable release, take the script from `dev` (`…/rature/dev/install.sh`), or the
-line a release's notes give. The same script runs from a clone as `./install.sh`.
+`main` holds the latest stable release, its script included. For a beta, an alpha or a given
+version, take the script from `dev` (`…/rature/dev/install.sh`), as below, or the line a release's
+notes give. The same script runs from a clone as `./install.sh`.
 
 Requirements:
 
@@ -859,8 +860,9 @@ CI checks every push and pull request, and publishes a build of `main` (stable),
 and each `feat/` or `fix/` branch (alpha): see [docs/releases.md](docs/releases.md).
 
 [`examples/weather-station/`](examples/weather-station/) is a small invented project that
-covers every view: Markdown with links, a broken one, an alert, a table and footnotes, plus CSV,
-JSON, YAML, an image, code, and a canvas (`station.canvas`).
+covers every view but an HTML page: Markdown with links, a broken one, an alert, a table and
+footnotes, plus CSV, JSON, YAML, an image, code, a canvas (`station.canvas`) and slides
+(`talk.md`).
 
 [`tools/capture.sh`](tools/capture.sh) captures the window into a PNG, inside a nested headless
 Weston with its own `HOME`, XDG folders and X display, never your session:

@@ -28,6 +28,7 @@ The canvases of the examples are in `garden/boards/`.
   `chart` code block is shown as code.
 - A canvas is JSON Canvas 1.0, as Obsidian writes it. Make or change one without a window with
   `rature canvas` (`rature canvas --help`).
+- A note whose front matter says `marp: true` is a deck, and opens as slides (see Slides).
 - `r` shows the text of a note or a canvas exactly as written, beside the view it is drawn in:
   check there what Rature did not draw.
 
@@ -228,6 +229,14 @@ tags = ["beans", "peas"]
 ```
 
 Shows: front matter `title`: `Garden`; front matter `tags`: `beans, peas`
+
+### Slides
+
+A Markdown file whose front matter says `marp: true` is a deck: it opens as slides rather than as a
+page, each horizontal rule (`---`) starting a new one. Embedded in a note, or on a canvas's card, it
+is drawn as a note. How to write one (the directives, the layouts, the themes, speaker notes, what is
+kept and not drawn) is in
+[docs/slides.md](https://github.com/KristenJestin/rature/blob/main/docs/slides.md).
 
 ### HTML
 

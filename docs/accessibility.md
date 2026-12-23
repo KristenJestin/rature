@@ -20,9 +20,9 @@ GPUI stack (see "What this says of Flottille").
 
 Rature 0.2.0-next.155, `agent-desktop` 1.4.1, at-spi2-core 2.62.2, in a nested headless Weston
 15.0.1, on a private session bus. That the window stays, and leaves with the last listener, was
-seen through X11 and through Wayland; the rest was tried through X11 only. `dev` and `next/0.2` lock the same
-`gpui-fast` 0.1.10 and the same `gpui-design-system` v0.1.0. Not tested: Hyprland, the user's own
-session, a screen reader.
+seen through X11 and through Wayland; the rest was tried through X11 only. Rature 0.4.0 still locks
+`gpui-fast` 0.1.10 and `gpui-design-system` v0.1.0. Not tested: Hyprland, the user's own
+session, a screen reader. Slides came later, in 0.4.0, and were not part of this ("Slides").
 
 ## 1. Is the adapter enabled?
 
@@ -226,6 +226,27 @@ in it:
   pen's strokes, what was deleted, and the board's tools, which wait for the kit's roles.
 - Nothing is worked out while no program reads the tree.
 
+### Slides
+
+**Nothing of a deck was tried with a screen reader**, nor read on a private bus. This is what the
+code gives:
+
+- **In the editor**, the page is a `Document` named after the file, and the blocks of the current
+  slide are nodes in it, as a note's are. A canvas on that slide tells its cards and edges, as one
+  a note embeds does. The text being typed is a `MultilineTextInput` or a `TextInput`, `Text being
+  edited`.
+- **Not told**: the list of slides, which slide is the current one, a slide's background images, and
+  its speaker notes unless they are being typed.
+- **While presenting**, neither the slide nor the presenter's view, its notes included, tells
+  anything.
+- The editor's menus are a `Menu`, the layouts to choose from are `MenuItem`s, the "Deck" line of the
+  source panel is a `Button`, and the fields of the footer and of a link's address are `TextInput`s.
+  What the kit draws has no role here either.
+
+The raw view of a deck (`r`) tells only the `Document`, as any raw view does.
+
+### The rest
+
 The start page's rows (`ListBoxOption`) and the box of a task in a list being edited (`CheckBox`)
 have a role too, tested without a bus. What the kit draws (`Button`, `Switch`, `RadioChoices`,
 dialogs) has none yet.
@@ -306,6 +327,7 @@ start there. What makes it work, for a check that needs more than this command:
 
 - That GPUI's own answer to a `Click`, a press on the element's centre, works in Rature: the
   finder's rows, clicked from AT-SPI in #172, answer it themselves.
+- Slides, with a screen reader or on a bus: read in the code only ("Slides").
 - `Shift-Tab` with a focus handle tracked twice: read in GPUI's code, not tried.
 - The cost of the tree on a large canvas, and of a note's in milliseconds: what is told is bounded
   instead ("The open note", "The canvas").
