@@ -5286,10 +5286,27 @@ mod number_tests {
     }
 
     #[test]
-    fn the_empty_line_after_the_last_line_break_is_numbered() {
-        let mut page = Page::source("end", "garden.yaml", "- leek\n- rose\n");
+    fn the_empty_line_after_a_last_line_break_is_numbered_and_none_is_without_one() {
+        let mut page = Page::source("break", "garden.yaml", "- leek\n- rose\n");
         assert_eq!(page.numbers(), up_to(3));
         assert_eq!(page.lines()[2].text, "");
+        let mut page = Page::source("no-break", "garden.yaml", "- leek\n- rose");
+        assert_eq!(page.numbers(), up_to(2));
+        assert_eq!(page.lines()[1].text, "-rose");
+    }
+
+    #[test]
+    fn the_column_has_room_for_three_digits_then_widens_from_a_thousand_lines() {
+        let starts = |lines: usize| {
+            let text = repeated("- leek", lines);
+            let mut page = Page::source("width", "garden.yaml", &text);
+            page.lines()[0].starts
+        };
+        let narrow = starts(9);
+        assert_eq!(starts(999), narrow);
+        let wide = starts(1000);
+        assert!(wide > narrow + 5., "{narrow} px, then {wide} px");
+        assert!(starts(10_000) > wide + 5.);
     }
 
     const DECK: &str = "---\nmarp: true\n---\n\n# Beds\n\nleek\n\n---\n\n# End\n";
