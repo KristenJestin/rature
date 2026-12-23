@@ -340,6 +340,37 @@ fn rows(lines: &[WrappedLine]) -> usize {
         .sum()
 }
 
+/// A line of a text on screen.
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub high: Pixels,
+    /// Where it ends below.
+    pub bottom: Pixels,
+    /// Where its letters do: a heading's, higher than their line, go under it.
+    pub letters: Pixels,
+}
+
+impl Row {
+    /// The one at `y`, or the nearest, of `rows` each `high`, the first at `top`, whose letters are
+    /// `letters` high.
+    pub fn at(y: Pixels, top: Pixels, rows: usize, high: Pixels, letters: Pixels) -> Self {
+        let row = (f32::from(y - top) / f32::from(high)).floor();
+        let top = top + high * row.clamp(0., rows.max(1) as f32 - 1.);
+        Self {
+            high,
+            bottom: top + high,
+            letters: top + (high + letters) * 0.5,
+        }
+    }
+}
+
+/// How high the letters of `lines` are, from the highest to the lowest a letter goes.
+pub fn letters<'a>(lines: impl IntoIterator<Item = &'a WrappedLineLayout>) -> Pixels {
+    let lines = lines.into_iter().map(|line| &line.unwrapped_layout);
+    let high = lines.map(|line| f32::from(line.ascent + line.descent));
+    px(high.fold(0., f32::max))
+}
+
 /// A text placed on a canvas.
 #[derive(Default)]
 struct Placed {
@@ -380,6 +411,25 @@ impl ZoomLayout {
             Laid::Plain(layout) => layout.line_height(),
             Laid::Zoomed(placed) => placed.line_height,
         }
+    }
+
+    /// The line at `position` in the window, or the nearest.
+    pub fn row_at(&self, position: Point<Pixels>) -> Row {
+        let (bounds, high) = (self.bounds(), self.line_height());
+        let (rows, letters) = match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => {
+                let index = layout.index_for_position(position);
+                let line = layout.line_layout_for_index(index.unwrap_or_else(|near| near));
+                let rows = (f32::from(bounds.size.height) / f32::from(high)).round();
+                (rows as usize, letters(line.as_deref()))
+            }
+            Laid::Zoomed(placed) => {
+                let lines = placed.lines.iter().map(|line| &***line);
+                (rows(&placed.lines), letters(lines))
+            }
+        };
+        Row::at(position.y, bounds.top(), rows, high, letters)
     }
 
     /// The character at `position` in the window; `Err` with the nearest when it is on none.

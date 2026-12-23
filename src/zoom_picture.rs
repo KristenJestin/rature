@@ -212,6 +212,15 @@ impl Text {
         None
     }
 
+    /// The line at `y`, in the body at zoom 1, or the nearest.
+    fn row_at(&self, y: Pixels) -> zoom_text::Row {
+        let lines = self.lines.borrow();
+        let lines = || lines.iter().map(|shaped| &*shaped.layout);
+        let rows = lines().map(|line| line.wrap_boundaries.len() + 1).sum();
+        let letters = zoom_text::letters(lines());
+        zoom_text::Row::at(y, self.at.y, rows, self.line_height, letters)
+    }
+
     /// Where the character at `index` is, in the body at zoom 1.
     fn position_of(&self, index: usize) -> Option<Point<Pixels>> {
         let (mut origin, mut start) = (self.at, 0);
@@ -361,6 +370,14 @@ impl Picture {
     /// Where the link `ix` leads, and whether that leaves Rature.
     pub fn link(&self, ix: usize) -> Option<(&Arc<str>, bool)> {
         self.links.get(ix).map(|link| (&link.to, link.leaves))
+    }
+
+    /// The line of the link `ix` at `y`, in the body at zoom 1, when it is on words.
+    pub fn row_at(&self, ix: usize, y: Pixels) -> Option<zoom_text::Row> {
+        match &self.links.get(ix)?.on {
+            On::Words(text, _) => Some(text.row_at(y)),
+            On::Box(_) => None,
+        }
     }
 
     /// Paints it at `zoom`, its corner at `corner` in the window.

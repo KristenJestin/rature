@@ -42,7 +42,7 @@ use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
 use crate::zoom_picture::{self, Line, Links, Mark, Radius};
 use crate::zoom_place::{self, Placing};
-use crate::zoom_text::{Piece, ZoomLayout, ZoomText, ZoomWords, words};
+use crate::zoom_text::{Piece, Row, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -1600,18 +1600,33 @@ fn address_under(
     (modifiers.secondary() && inside).then(under).flatten()
 }
 
+/// The highest line 20 px are enough on, in whole pixels: a note's, at the default text size.
+const USUAL_LINE: f32 = 26.;
+
+/// What the tooltip of an address stays under, on the line `line`: it and its letters, or its
+/// letters alone on a line of the usual height, whose last pixels are empty.
+fn address_foot(line: Row) -> Pixels {
+    if line.high > px(USUAL_LINE) {
+        line.bottom.max(line.letters)
+    } else {
+        line.letters
+    }
+}
+
 /// Where the tooltip of an address, `tip` its size, stands in a window of the size `room`: 20 px
-/// below the pointer, moved left only as far as needed. With no room below, above the pointer by
-/// the height of the link's `line` at least: wherever the pointer is on it, the line is clear.
+/// below the pointer, or lower to be under `foot`, moved left only as far as needed. With no room
+/// below, above the pointer by the height of the link's `line` at least: wherever the pointer is
+/// on it, the line is clear.
 fn address_place(
     pointer: Point<Pixels>,
+    foot: Pixels,
     line: Pixels,
     tip: Size<Pixels>,
     room: Size<Pixels>,
 ) -> Point<Pixels> {
     let gap = px(20.);
     let left = pointer.x.min((room.width - tip.width).floor()).max(px(0.));
-    let below = pointer.y + gap;
+    let below = (pointer.y + gap).max(foot.ceil());
     let above = (pointer.y - line.max(gap) - tip.height).floor();
     let top = if below + tip.height > room.height && above >= px(0.) {
         above
@@ -1623,11 +1638,13 @@ fn address_place(
 
 /// A layer the size of what holds it, laid over links, that shows below the pointer, while Ctrl
 /// is held, the address of the link that leaves Rature `under` says it is over: what a click
-/// opens then. As `link_layer`, it reads the pointer only while Ctrl is held, is drawn again by
-/// `modifiers_changed` when Ctrl changes, and draws the window again when a move with Ctrl held
-/// changes the address under the pointer. The tooltip is drawn above the page, on its own text
-/// style: what holds the layer may be bold or a heading.
+/// opens then. `row` says the line of that link, which it leaves clear. As `link_layer`, it reads
+/// the pointer only while Ctrl is held, is drawn again by `modifiers_changed` when Ctrl changes,
+/// and draws the window again when a move with Ctrl held changes the address under the pointer.
+/// The tooltip is drawn above the page, on its own text style: what holds the layer may be bold or
+/// a heading.
 fn address_layer(
+    row: impl Fn(Point<Pixels>) -> Option<Row> + 'static,
     under: impl Fn(Point<Pixels>) -> Option<Arc<str>> + 'static,
     p: &Palette,
 ) -> impl IntoElement {
@@ -1663,10 +1680,13 @@ fn address_layer(
                     .into_any_element()
                     .layout_as_root(AvailableSpace::min_size(), window, cx);
             // GPUI gives a line's height rounded: a pixel more is never short of it.
-            let line = window.line_height() + px(1.);
+            let row = row(pointer);
+            let line = row.map_or(window.line_height(), |row| row.high) + px(1.);
+            let foot = row.map_or(px(0.), address_foot);
+            let room = window.viewport_size();
             let mut tip = anchored()
                 .snap_to_window()
-                .position(address_place(pointer, line, size, window.viewport_size()))
+                .position(address_place(pointer, foot, line, size, room))
                 .child(tip())
                 .into_any_element();
             // GPUI places what is deferred, and panics when it was not laid out.
@@ -2148,6 +2168,10 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     let rooms: Vec<Range<usize>> = rooms.into_iter().map(|(room, _)| room).collect();
     let drawn = (!rooms.is_empty()).then(|| icons_layer(styled.layout().clone(), rooms, ctx.link));
     let layout = styled.layout().clone();
+    let row = {
+        let layout = layout.clone();
+        move |position| Some(layout.row_at(position))
+    };
     // Not `InteractiveText`: it shows the hand over its links whatever the modifiers.
     let link_at = move |ranges: &[Range<usize>], position| {
         let ix = layout.index_for_position(position).ok()?;
@@ -2168,7 +2192,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .child(styled)
         .children(drawn)
         .child(link_layer(over))
-        .when(leaves, |d| d.child(address_layer(address, t)))
+        .when(leaves, |d| d.child(address_layer(row, address, t)))
         .on_click(move |event, _, cx| {
             // Pressed and released on the same link, as a link's click is.
             let ClickEvent::Mouse(click) = event else {
@@ -2483,7 +2507,8 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
             ..Links::default()
         });
     }
-    let layout = Some(written.layout().clone());
+    let line = written.layout().clone();
+    let layout = Some(line.clone());
     // The spaces around code.
     let more = if marks.code { 2. * 4. } else { 0. };
     let hit = ctx
@@ -2570,7 +2595,11 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         .items_center()
         .child(shown)
         .when(icon, |d| d.child(icon_word(ctx, color)))
-        .child(address_layer(move |_| Some(address.clone()), t))
+        .child(address_layer(
+            move |position| Some(line.row_at(position)),
+            move |_| Some(address.clone()),
+            t,
+        ))
         .into_any_element();
     // The icon and the space before it, as `icon_word` has them.
     let icon = if icon { ctx.em(ICON_WORD + 0.2) } else { 0. };
@@ -2668,11 +2697,24 @@ pub fn pictured<H: Host>(
     if !picture.has_links() {
         return painted.into_any_element();
     }
+    let from = corner.clone();
     let link_at = {
         let picture = picture.clone();
         move |position: Point<Pixels>| {
             let from = position - corner();
             picture.link_at(point(from.x / zoom, from.y / zoom))
+        }
+    };
+    let row = {
+        let (picture, link_at) = (picture.clone(), link_at.clone());
+        move |position: Point<Pixels>| {
+            let top = from().y;
+            let row = picture.row_at(link_at(position)?, (position.y - top) / zoom)?;
+            Some(Row {
+                high: row.high * zoom,
+                bottom: top + row.bottom * zoom,
+                letters: top + row.letters * zoom,
+            })
         }
     };
     let over = {
@@ -2693,7 +2735,7 @@ pub fn pictured<H: Host>(
         .child(painted)
         .child(link_layer(over))
         .when(picture.leaves(), |d| {
-            d.child(address_layer(address, ctx.theme))
+            d.child(address_layer(row, address, ctx.theme))
         })
         .on_click(move |event, _, cx| {
             // As the click on a text's links: the card's own follows it, with Ctrl held.
@@ -3275,11 +3317,11 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 mod tests {
     use super::{
         ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
-        address_tip, address_under, block_cursor, click, click_in_page, data_lines,
-        forget_link_press, formula_drop, hand_at, icon_after, icon_box, image_cursor,
-        image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node, link_pressed,
-        link_ranges, link_under, next_word, node, node_at, note_press, one_line, redraws,
-        sheet_column, shown_address,
+        address_foot, address_place, address_tip, address_under, block_cursor, click,
+        click_in_page, data_lines, forget_link_press, formula_drop, hand_at, icon_after, icon_box,
+        image_cursor, image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node,
+        link_pressed, link_ranges, link_under, next_word, node, node_at, note_press, one_line,
+        redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -3289,6 +3331,7 @@ mod tests {
     use crate::spoken::{Link, Said};
     use gpui_kit::{
         AccessibleAction, CursorStyle, DefiniteLength, Modifiers, Role, Toggled, point, px, rems,
+        size,
     };
     use std::collections::HashSet;
     use std::ops::Range;
@@ -3825,6 +3868,28 @@ mod tests {
         // An address of any length is cut as fast: only its ends are read.
         let huge = format!("https://x.org/{}", "a".repeat(8 << 20));
         assert_eq!(shown_address(&huge).chars().count(), ADDRESS_SHOWN);
+    }
+
+    #[test]
+    fn an_address_stays_under_its_line_and_its_letters() {
+        // Where the tooltip's top is, the pointer `at` px under the top of a line `line` high.
+        let top = |at: f32, line: f32, letters: f32| {
+            let (high, bottom, letters) = (px(line), px(line), px(letters));
+            let foot = address_foot(crate::zoom_text::Row {
+                high,
+                bottom,
+                letters,
+            });
+            let (tip, room) = (size(px(200.), px(26.)), size(px(800.), px(600.)));
+            f32::from(address_place(point(px(9.), px(at)), foot, px(line), tip, room).y)
+        };
+        // A note's line at the default size: 20 px, or as little more as its letters need.
+        assert_eq!([0., 4., 25.].map(|at| top(at, 25.6, 23.2)), [24., 24., 45.]);
+        // A card's, zoomed in: the whole line, then 20 px again near its foot.
+        let tops = [0., 80., 100.].map(|at| top(at, 102.4, 92.8));
+        assert_eq!(tops, [103., 103., 120.]);
+        // A heading's letters go under its line.
+        assert_eq!(top(0., 102.4, 128.2), 129.);
     }
 
     #[test]
