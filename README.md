@@ -100,7 +100,7 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   does one anywhere with `Space` held. Only the cards in sight are built. Every text
   of the board, a card's, a group's label, an edge's label, a caption, follows the zoom: what
   fits a card at 100 % fits it at every zoom, and it is drawn whole at every zoom, even too small
-  to read. Below 50 %, images are tinted boxes. A nested group's label never lies over its parent's. An edge's label its two cards
+  to read. A card's images follow the zoom with its text; below 50 %, they are tinted boxes. A nested group's label never lies over its parent's. An edge's label its two cards
   would hide is wrapped to the gap between them, or drawn whole above them when the gap is
   narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's

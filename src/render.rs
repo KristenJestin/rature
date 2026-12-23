@@ -1,6 +1,6 @@
 //! What the reader shows, built from a file's content: GPUI elements, nothing kept.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
@@ -105,6 +105,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
+    /// Whether images follow the zoom, as the text around them does: a canvas's. A page's keep
+    /// their size.
+    pub grows: bool,
     /// Whether images are drawn as tinted boxes of their size: a canvas's, seen from afar.
     pub boxes: bool,
     /// Whether what is drawn is noted, to be painted again without its layout
@@ -145,6 +148,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             link: crate::kit::link(theme),
             boards: None,
             animations: None,
+            grows: false,
             boxes: false,
             noting: false,
             set: Cell::new(None),
@@ -235,6 +239,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
         Self {
             zoom: 1.,
             boards: self.boards,
+            grows: self.grows,
             boxes: self.boxes,
             set: self.set.clone(),
             room: self.room.clone(),
@@ -328,7 +333,10 @@ pub struct Drawn {
     /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
     /// when written `open`.
     pub toggled: HashSet<String>,
-    /// Another each time one of these changes: what they are drawn in is laid out again.
+    /// The drawings of the SVG files that follow the zoom, by the id of their bytes: kept as GPUI
+    /// keeps what it decodes of the other images.
+    svgs: RefCell<HashMap<u64, Arc<math::Sharp>>>,
+    /// Another each time one of the others changes: what they are drawn in is laid out again.
     pub stamp: u64,
 }
 
@@ -1782,19 +1790,8 @@ fn image<H: Host>(
 /// The image `file` draws, or why it was refused. GPUI is given its bytes as they were checked,
 /// or an animation's frames decoded from them, never its path ([`Draw`]).
 fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyElement, &'f str> {
-    if let Some((width, height)) = file.size.filter(|_| ctx.boxes) {
-        let ratio = width / height;
-        // Drawn, it is as large on screen whatever the zoom: its box goes smaller from there.
-        return Ok(div()
-            .w(ctx.px(width / canvas_view::FULL))
-            .h(ctx.px(height / canvas_view::FULL))
-            .max_w_full()
-            .when(ratio.is_normal(), |shown| shown.aspect_ratio(ratio))
-            .bg(canvas_view::image_tint(ctx.theme))
-            .children(
-                ctx.noted(|| Mark::filled(canvas_view::image_tint(ctx.theme), Radius::All(0.))),
-            )
-            .into_any_element());
+    if let Some((width, height)) = file.size.filter(|_| ctx.grows) {
+        return grown(ctx, file, width, height);
     }
     match &file.draw {
         Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
@@ -1810,6 +1807,54 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
             .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
         Draw::Refused(why) => Err(why),
     }
+}
+
+/// The image `file`, `width` by `height` at zoom 1, as large as the zoom makes it and no wider than
+/// its room: from afar a tinted box, else an SVG drawn at the size it is seen at, any other image
+/// from all its pixels.
+fn grown<'f, H: Host>(
+    ctx: &Ctx<H>,
+    file: &'f ImageFile,
+    width: f32,
+    height: f32,
+) -> Result<AnyElement, &'f str> {
+    let ratio = width / height;
+    let room = div()
+        .relative()
+        .w(ctx.px(width))
+        .h(ctx.px(height))
+        .max_w_full()
+        .when(ratio.is_normal(), |room| room.aspect_ratio(ratio));
+    let shown = match &file.draw {
+        Draw::Refused(why) => return Err(why),
+        _ if ctx.boxes => {
+            let tint = canvas_view::image_tint(ctx.theme);
+            let noted = ctx.noted(|| Mark::filled(tint, Radius::All(0.)));
+            return Ok(room.bg(tint).children(noted).into_any_element());
+        }
+        Draw::Image(image) if image.format() == ImageFormat::Svg => {
+            let mut svgs = ctx.drawn.svgs.borrow_mut();
+            let sharp = svgs
+                .entry(image.id())
+                .or_insert_with(|| Arc::new(math::Sharp::of_image()));
+            let picture = Picture {
+                image: image.clone(),
+                width,
+                height,
+                depth: 0.,
+                sharp: Some(sharp.clone()),
+            };
+            return Ok(formula_element(&picture, ctx.zoom));
+        }
+        Draw::Image(image) => img(image.clone()).size_full().into_any_element(),
+        Draw::Frames(frames) => ctx
+            .animations
+            .and_then(|play| play(frames))
+            .unwrap_or_else(|| img(frames.clone()).size_full().into_any_element()),
+    };
+    // Out of the layout: the room alone says how large it is, loaded or not.
+    let filled = div().absolute().top_0().left_0().size_full().child(shown);
+    Ok(room.child(filled).into_any_element())
 }
 
 /// What stands for an image not drawn, found by its text in the tests.
@@ -3155,7 +3200,7 @@ pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
     formula_element(picture, ctx.formula_zoom())
 }
 
-/// A formula, drawn for zoom 1, at `zoom`.
+/// A formula, or an SVG file, drawn for zoom 1, at `zoom`.
 fn formula_element(picture: &Picture, zoom: f32) -> AnyElement {
     let picture = picture.clone();
     let (width, height) = (px(picture.width * zoom), px(picture.height * zoom));

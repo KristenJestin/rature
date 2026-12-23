@@ -116,7 +116,7 @@ pub const MAX_ZOOM: f32 = 4.;
 /// A step of zoom: a key, a notch of the wheel.
 pub const STEP: f32 = 1.1;
 /// From this zoom up, images are drawn; below it, tinted boxes.
-pub(crate) const FULL: f32 = 0.5;
+const FULL: f32 = 0.5;
 /// The least size of a group's title being typed, on screen: what is typed is read.
 const TYPED_LEAST: f32 = 6.;
 /// How round a card's and a group's corners are, in the canvas's pixels: as round on screen as
@@ -5681,8 +5681,8 @@ fn taken_by(image: &Image, frames: Option<&RenderImage>) -> u64 {
 /// The animations the cards `shown` draw at the full detail, their files read into `files`, each
 /// with whether it plays ([`playing::plays`]) on a board `board` wide and high seen by `camera`,
 /// with `motion` or without: an image card's, where its box lies; a Markdown card's, at its own
-/// size no wider than its card, where its card lies (where in the card is known only once it is
-/// laid out).
+/// size times the zoom, no wider than its card, where its card lies (where in the card is known only
+/// once it is laid out).
 fn animations(
     shown: &[&Card],
     files: &Files,
@@ -5730,7 +5730,7 @@ fn animations(
             let nth = met.entry(frames.id.0).or_default();
             let size = frames.size(0);
             let (width, height) = (size.width.0 as f32, size.height.0 as f32);
-            let drawn = width.min(area.width);
+            let drawn = (width * camera.zoom).min(area.width);
             let size = (drawn, drawn * height / width.max(1.));
             wanted.push(Playable {
                 key: Key {
@@ -8822,6 +8822,7 @@ impl Render for CanvasView {
             let play = |frames: &Arc<RenderImage>| players.met(frames);
             let mut ctx = Ctx::new(&p, &config, camera.zoom, &self.drawn, query, cx);
             ctx.animations = Some(&play);
+            ctx.grows = true;
             ctx.boxes = detail == Detail::Light;
             let style = self.style;
             board
