@@ -319,6 +319,31 @@ impl ZoomLayout {
         }
     }
 
+    /// Where the line at `position` in the window ends below, and where its letters do: a heading's,
+    /// higher than its line, go under it.
+    pub fn feet(&self, position: Point<Pixels>) -> (Pixels, Pixels) {
+        let letters = |line: &LineLayout| f32::from(line.ascent + line.descent);
+        let letters = match &*self.0.borrow() {
+            Laid::Nowhere => panic!("{PLACED}"),
+            Laid::Plain(layout) => {
+                let index = layout
+                    .index_for_position(position)
+                    .unwrap_or_else(|near| near);
+                let line = layout.line_layout_for_index(index);
+                line.map_or(0., |line| letters(&line.unwrapped_layout))
+            }
+            Laid::Zoomed(placed) => {
+                let lines = placed.lines.iter();
+                lines.fold(0., |most, line| most.max(letters(&line.unwrapped_layout)))
+            }
+        };
+        let (bounds, line) = (self.bounds(), f32::from(self.line_height()));
+        let rows = (f32::from(bounds.size.height) / line).round().max(1.);
+        let row = (f32::from(position.y - bounds.top()) / line).floor();
+        let top = f32::from(bounds.top()) + row.clamp(0., rows - 1.) * line;
+        (px(top + line), px(top + (line + letters) / 2.))
+    }
+
     /// The character at `position` in the window; `Err` with the nearest when it is on none.
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         match &*self.0.borrow() {
