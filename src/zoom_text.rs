@@ -13,10 +13,15 @@
 //!
 //! Where it is on its card is not rounded either: [`crate::zoom_place`] says it.
 //!
+//! Lines of a text may be drawn larger than the others, with a space above them ([`Apart`]): the
+//! headings of a card, while its Markdown is typed as one text.
+//!
 //! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
 //! is GPUI's own text ([`StyledText`]).
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,6 +56,48 @@ fn glyph_size(size: f32) -> f32 {
     ((size * sizes).round() / sizes).max(1. / sizes)
 }
 
+/// A line of a text, up to its line break, drawn otherwise than the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Apart {
+    pub at: Range<usize>,
+    /// Its size, against the text's. It is as high as the others, as a heading's lines are.
+    pub scale: f32,
+    /// The space above it, in the canvas's pixels.
+    pub above: f32,
+}
+
+impl Apart {
+    /// The one of `lines`, in order, that starts at `start`, or holds it.
+    fn of(lines: &[Self], start: usize) -> Option<&Self> {
+        let side = |line: &Self| match line.at.end < start {
+            true => Ordering::Less,
+            false if line.at.start > start => Ordering::Greater,
+            false => Ordering::Equal,
+        };
+        lines.binary_search_by(side).ok().map(|ix| &lines[ix])
+    }
+}
+
+/// The runs of the next `len` bytes, taken off `runs`.
+fn taken(runs: &mut VecDeque<TextRun>, mut len: usize) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    while len > 0
+        && let Some(mut run) = runs.pop_front()
+    {
+        if run.len > len {
+            let left = TextRun {
+                len: run.len - len,
+                ..run.clone()
+            };
+            runs.push_front(left);
+            run.len = len;
+        }
+        len -= run.len;
+        out.push(run);
+    }
+    out
+}
+
 /// A text, plain.
 pub fn words(text: impl Into<SharedString>) -> ZoomText {
     ZoomText::new(text)
@@ -67,6 +114,7 @@ pub struct ZoomText {
     room: Option<f32>,
     /// Which line it is of a text laid out a line at a time.
     line: usize,
+    apart: Vec<Apart>,
     /// Laid out but not seen, until the pointer is over it.
     unseen: bool,
     /// What the picture of a card knows of its links.
@@ -85,6 +133,7 @@ impl ZoomText {
             layout: ZoomLayout::default(),
             room: None,
             line: 0,
+            apart: Vec::new(),
             unseen: false,
             links: Links::default(),
             plain: None,
@@ -126,6 +175,13 @@ impl ZoomText {
     /// of their heights does not add up down the text.
     pub fn nth(mut self, line: usize) -> Self {
         self.line = line;
+        self
+    }
+
+    /// Its lines drawn otherwise than the others, in order. On a canvas alone, and not in the
+    /// picture of a card: none is noted while it is typed in.
+    pub fn with_apart(mut self, apart: Vec<Apart>) -> Self {
+        self.apart = apart;
         self
     }
 
@@ -201,6 +257,8 @@ pub struct Shaper {
     size: Pixels,
     /// [`ZoomText::across`].
     room: Option<f32>,
+    /// [`ZoomText::with_apart`].
+    apart: Vec<Apart>,
     zoom: f32,
     /// What it was last asked: its box is measured several times a frame, and each shaping of a
     /// text looks for its fonts and its glyphs again.
@@ -220,13 +278,61 @@ impl Shaper {
         window: &Window,
     ) -> Lines {
         let clamp = self.style.line_clamp;
-        let lines = window
-            .text_system()
-            .shape_text(text, self.size, runs, room.map(px), clamp);
-        lines.map_or_else(
-            |_| Rc::default(),
-            |lines| Rc::new(lines.into_iter().collect()),
-        )
+        let shape = |text, size, runs: &[TextRun]| {
+            let fonts = window.text_system();
+            fonts.shape_text(text, size, runs, room.map(px), clamp)
+        };
+        if self.apart.is_empty() {
+            return shape(text, self.size, runs).map_or_else(
+                |_| Rc::default(),
+                |lines| Rc::new(lines.into_iter().collect()),
+            );
+        }
+        let (mut runs, mut lines) = (runs.iter().cloned().collect(), Vec::new());
+        for (range, scale) in self.sizes(&text) {
+            let runs_of = taken(&mut runs, range.len());
+            // Its line break.
+            taken(&mut runs, 1);
+            let part = SharedString::from(text[range].to_string());
+            // Rounded as the size of a heading displayed is ([`Shaper::size`]).
+            let size = (f32::from(self.size) * scale * 1024.).round() / 1024.;
+            match shape(part, px(size), &runs_of) {
+                Ok(shaped) => lines.extend(shaped),
+                Err(_) => return Rc::default(),
+            }
+        }
+        Rc::new(lines)
+    }
+
+    /// `text` cut where the size of its lines changes, each part without its last line break,
+    /// with its size against the text's.
+    fn sizes(&self, text: &str) -> Vec<(Range<usize>, f32)> {
+        let mut sizes: Vec<(Range<usize>, f32)> = Vec::new();
+        let mut start = 0;
+        for line in text.split('\n') {
+            let end = start + line.len();
+            let scale = Apart::of(&self.apart, start).map_or(1., |line| line.scale);
+            match sizes.last_mut() {
+                Some((range, last)) if *last == scale => range.end = end,
+                _ => sizes.push((start..end, scale)),
+            }
+            start = end + 1;
+        }
+        sizes
+    }
+
+    /// The space above each of `lines`, in the canvas's pixels; none when no line has any.
+    fn spaces(&self, lines: &[WrappedLine]) -> Vec<f32> {
+        if self.apart.is_empty() {
+            return Vec::new();
+        }
+        let mut start = 0;
+        let above = |line: &WrappedLine| {
+            let above = Apart::of(&self.apart, start).map_or(0., |line| line.above);
+            start += line.len() + 1;
+            above
+        };
+        lines.iter().map(above).collect()
     }
 
     /// Its lines at zoom 1, broken only where it says.
@@ -375,6 +481,8 @@ pub fn letters<'a>(lines: impl IntoIterator<Item = &'a WrappedLineLayout>) -> Pi
 #[derive(Default)]
 struct Placed {
     lines: Vec<WrappedLine>,
+    /// The space above each on screen, none given when none has any.
+    spaces: Vec<Pixels>,
     line_height: Pixels,
     bounds: Bounds<Pixels>,
 }
@@ -449,19 +557,70 @@ impl ZoomLayout {
             Laid::Zoomed(placed) => placed.position_for_index(index),
         }
     }
+
+    /// Where a caret before the character at `index` is in the window. Where a line wraps, that is
+    /// the end of the line above; or the start of the line below, when it is the one `aimed` at,
+    /// by its top.
+    pub fn caret(&self, index: usize, aimed: Option<Pixels>) -> Option<Point<Pixels>> {
+        let at = self.position_for_index(index)?;
+        let (left, high) = (self.bounds().left(), self.line_height());
+        let starts = |top: &Pixels| {
+            (*top - at.y - high).abs() < high * 0.5
+                && self.index_for_position(point(left, *top + high * 0.5)) == Ok(index)
+        };
+        let below = aimed.filter(starts).map(|top| point(left, top));
+        Some(below.unwrap_or(at))
+    }
+
+    /// The top of the line on screen above or below the one whose top is `top`; none past the
+    /// text's edge.
+    pub fn beside(&self, top: Pixels, down: bool) -> Option<Pixels> {
+        if let Laid::Zoomed(placed) = &*self.0.borrow() {
+            return placed.beside(top, down);
+        }
+        let (bounds, high) = (self.bounds(), self.line_height());
+        let next = if down { top + high } else { top - high };
+        let middle = next + high * 0.5;
+        (bounds.top() <= middle && middle <= bounds.bottom()).then_some(next)
+    }
 }
 
 impl Placed {
-    /// As [`TextLayout::index_for_position`].
+    fn space(&self, line: usize) -> Pixels {
+        self.spaces.get(line).copied().unwrap_or_default()
+    }
+
+    /// [`ZoomLayout::beside`].
+    fn beside(&self, top: Pixels, down: bool) -> Option<Pixels> {
+        let (mut tops, mut at) = (Vec::new(), self.bounds.top());
+        for (ix, line) in self.lines.iter().enumerate() {
+            at += self.space(ix);
+            for _ in 0..=line.wrap_boundaries.len() {
+                tops.push(at);
+                at += self.line_height;
+            }
+        }
+        let far = |at: &Pixels| f32::from(*at - top).abs();
+        let here = (0..tops.len()).min_by(|a, b| far(&tops[*a]).total_cmp(&far(&tops[*b])))?;
+        let next = match down {
+            true => here + 1,
+            false => here.checked_sub(1)?,
+        };
+        tops.get(next).copied()
+    }
+
+    /// As [`TextLayout::index_for_position`]; the space above a line is that line's.
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         if position.y < self.bounds.top() {
             return Err(0);
         }
         let (mut origin, mut start) = (self.bounds.origin, 0);
-        for line in &self.lines {
+        for (ix, line) in self.lines.iter().enumerate() {
+            origin.y += self.space(ix);
             let bottom = origin.y + line.size(self.line_height).height;
             if position.y <= bottom {
-                let found = line.index_for_position(position - origin, self.line_height);
+                let within = point(position.x, position.y.max(origin.y)) - origin;
+                let found = line.index_for_position(within, self.line_height);
                 return match found {
                     Ok(index) => Ok(start + index),
                     Err(index) => Err(start + index),
@@ -476,7 +635,8 @@ impl Placed {
     /// As [`TextLayout::position_for_index`].
     fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
         let (mut origin, mut start) = (self.bounds.origin, 0);
-        for line in &self.lines {
+        for (ix, line) in self.lines.iter().enumerate() {
+            origin.y += self.space(ix);
             let end = start + line.len();
             if index <= end {
                 let within = index.checked_sub(start)?;
@@ -534,6 +694,7 @@ impl Element for ZoomText {
             // Zoomed then not, a size comes back a hair off: it would be shaped again.
             size: px((f32::from(size) / zoom * 1024.).round() / 1024.),
             room: self.room,
+            apart: std::mem::take(&mut self.apart),
             zoom,
             whole: RefCell::default(),
             broken: RefCell::default(),
@@ -552,7 +713,9 @@ impl Element for ZoomText {
                 let lines = measured.lines(width, window, cx);
                 let widest = px(widest(&lines) * zoom);
                 // As high as at zoom 1, where GPUI has it on whole pixels, at this zoom.
-                let high = window.pixel_snap(line_height / zoom * rows(&lines) as f32) * zoom;
+                let spaces = px(measured.spaces(&lines).iter().sum());
+                let high = line_height / zoom * rows(&lines) as f32 + spaces;
+                let high = window.pixel_snap(high) * zoom;
                 Size {
                     width: width.map_or(widest, |width| widest.min(width)),
                     // GPUI rounds it up: to the nearest pixel, a column of texts drifts less.
@@ -580,9 +743,12 @@ impl Element for ZoomText {
             return;
         };
         let lines = shaper.lines(Some(bounds.size.width), window, cx);
+        let spaces = shaper.spaces(&lines).into_iter();
+        let spaces: Vec<_> = spaces.map(|space| px(space * shaper.zoom)).collect();
+        let above = spaces.iter().fold(px(0.), |all, space| all + *space);
         let exact = size(
             px(widest(&lines) * shaper.zoom),
-            *line_height * rows(&lines) as f32,
+            *line_height * rows(&lines) as f32 + above,
         );
         let bounds = zoom_place::text(bounds, self.text.len(), exact);
         let mut lines = shaper.give(lines);
@@ -597,6 +763,7 @@ impl Element for ZoomText {
         let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
+            spaces,
             line_height: *line_height,
             bounds,
         });
@@ -622,7 +789,8 @@ impl Element for ZoomText {
         };
         let (mut origin, high) = (placed.bounds.origin, placed.line_height);
         let align = window.text_style().text_align;
-        for line in &placed.lines {
+        for (ix, line) in placed.lines.iter().enumerate() {
+            origin.y += placed.space(ix);
             #[cfg(test)]
             if !self.unseen {
                 probe::note(line, origin, high);

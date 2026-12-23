@@ -104,7 +104,8 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   would hide is wrapped to the gap between them, or drawn whole above them when the gap is
   narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
-  Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
+  Markdown where it is read, its headings at their size. A click selects a card, an edge or a
+  stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
   inside it), a corner of the card selected resizes it, `Delete` deletes them, `Ctrl-d`
   duplicates them a step of the grid away, with the edges between them, and selects the copies
