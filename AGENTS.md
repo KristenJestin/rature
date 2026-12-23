@@ -136,6 +136,8 @@ Besides `src/`:
   be built beside, and `gpui-fast-linux`, which reads the clipboard's HTML too; each `Cargo.toml`
   says why.
 - `packaging/MPL-2.0.txt`: the licence's text, which ends the archive's third-party notice.
+- `packaging/Apache-2.0.txt`, `packaging/licences/`: for the archive's `LICENSE-dependencies.txt`,
+  the texts the crates' own sources lack, each with its address (`docs/releases.md`, "The archive").
 - `packaging/linux/`: the desktop entry and the icons, installed by `install.sh` and packaged by
   `tools/package.sh`.
 - `examples/weather-station/`: a small invented project that covers every view (Markdown with
@@ -154,8 +156,9 @@ Besides `src/`:
     the brand's PNGs from its SVGs;
   - `version.sh`, `changelog.sh`, `package.sh`: the version, the notes and the archive of a
     build (`docs/releases.md`);
-  - `notice.sh`, `check-package.sh`: the archive's third-party notice, made from `Cargo.lock`, and
-    the packaged archive checked in CI (`docs/releases.md`, "The archive");
+  - `notice.sh`, `licences.py`, `check-package.sh`: the archive's third-party notice and the licences
+    of its dependencies, made from `Cargo.lock`, and the packaged archive checked in CI
+    (`docs/releases.md`, "The archive");
   - `commit-message.sh`: the Angular convention of "Commits" checked, on a message or a range;
   - `test-install.sh`: `install.sh` run against fake releases from a local server, in temporary
     `HOME` and XDG folders.

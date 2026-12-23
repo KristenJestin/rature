@@ -386,8 +386,8 @@ The workflows cannot set these; the maintainer does, once, in the repository's s
 
 `tools/package.sh <version> <binary> <out folder>` makes `rature-<version>-x86_64-linux.tar.gz`:
 one folder `rature-<version>/` with `rature`, `LICENSE`, `LICENSE-fonts.txt`,
-`LICENSE-third-party.txt` and `share/` (the desktop entry and the icons of `packaging/linux`, the
-launcher's and the symbolic one), the same bytes from the same files. Its `.sha256` beside it is
+`LICENSE-third-party.txt`, `LICENSE-dependencies.txt` and `share/` (the desktop entry and the icons
+of `packaging/linux`, the launcher's and the symbolic one), the same bytes from the same files. Its `.sha256` beside it is
 read by `sha256sum --check`. Linux x86_64 only. `tests/packaging.rs` checks the archive's list of
 files.
 
@@ -398,9 +398,30 @@ adds of its own, and the licence's text (`packaging/MPL-2.0.txt`). `tools/notice
 Servo needs nothing here. It fails on a crate that names no licence, and on one under the MPL whose
 source it cannot say. A crate that offers the MPL as one choice of several is not in it.
 
+**`LICENSE-dependencies.txt`** gives the licences of everything built in: each crate of `Cargo.lock`
+built for Linux x86_64 and Rust's own library, with its version, its licence and the numbers of its
+texts, then each text once, with the components it applies to. `tools/notice.sh --dependencies
+<version>` writes it, through `tools/licences.py`, which needs `python3` and nothing else:
+
+- **The texts are those of the crates' own sources**, as cargo downloaded them: the licence, copyright
+  and notice files (`NOTICE` included), those of the code a crate carries from elsewhere too
+  (FreeType, zstd, what SpiderMonkey includes), but for its tests, examples and build tools. The
+  syntaxes' come from the acknowledgements `two-face` holds, the standard library's from the notice
+  the Rust toolchain ships.
+- **A crate under several licences is given under one**, by the order of `CHOICE` in
+  `tools/licences.py`, written there only: MIT first, whose text carries the copyright lines. The
+  text of a licence not taken is left out; a file that is not known to be one is kept.
+- **A crate that offers Apache-2.0 and whose sources give no text** is under it, with the licence's own
+  text (`packaging/Apache-2.0.txt`).
+- **Any other crate without its licence's text stops the packaging, named.** The text is then added to
+  `packaging/licences/`, a file each: `for:` (the repository its manifest names, for all its crates,
+  or a crate's name), `source:` (the text's address, at a commit), maybe `note:`, an empty line, the
+  text. A file no crate built in needs any more stops it too, so that none is left behind.
+
 **`tools/check-package.sh <archive>`**, run by `build` on the archive to publish, fails when the
-notice is missing, does not name the Servo of `Cargo.lock` or lacks the licence, and when the
-binary needs a library to start (`readelf -d`) that the README's requirements do not name.
+notice is missing, does not name the Servo of `Cargo.lock` or lacks the licence, when
+`LICENSE-dependencies.txt` is missing, lacks a crate of `Cargo.lock` built in or the text of one, and
+when the binary needs a library to start (`readelf -d`) that the README's requirements do not name.
 
 ## Installing
 
