@@ -1899,7 +1899,8 @@ impl SlidesView {
         let art = self.art(Spot::Stage);
         let slide = slide_draw::slide(&self.file, self.at, scale, art, &dress, true, cx);
         let (width, height) = (wide * scale, high * scale);
-        // In its frame, which stays.
+        // In its frame, over its own ground: a dark deck in a light window would flash.
+        let ground = dress.p.bg;
         let slide = div()
             .size_full()
             .opacity(self.arrival.look(self.drawn_at).opacity)
@@ -1925,6 +1926,7 @@ impl SlidesView {
             .overflow_hidden()
             .border_1()
             .border_color(p.line)
+            .bg(ground)
             .child(slide)
             .children(preview)
             // An image or a canvas let go on the slide.
