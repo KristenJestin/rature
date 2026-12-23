@@ -856,8 +856,10 @@ install -m 0755 target/release/rature ~/.local/bin/.rature.new && mv -f ~/.local
 on `127.0.0.1` (it needs `python3`), in a temporary home: never GitHub, never your `~/.local`.
 `TEST_SH=dash tools/test-install.sh` runs it under another shell.
 
-CI checks every push and pull request, and publishes a build of `main` (stable), `dev` (beta)
-and each `feat/` or `fix/` branch (alpha): see [docs/releases.md](docs/releases.md).
+CI checks every pull request, and every push to `dev`, `main`, `stable/*` and `next/*`; a push to
+another branch runs nothing until it has a pull request. Once the checks pass, it publishes a build
+of `main` (stable), `dev` (beta), `stable/X.Y` (rc), `next/X.Y` (next) and each pull request from a
+`feat/` or `fix/` branch (alpha): see [docs/releases.md](docs/releases.md).
 
 [`examples/weather-station/`](examples/weather-station/) is a small invented project that
 covers every view but an HTML page: Markdown with links, a broken one, an alert, a table and

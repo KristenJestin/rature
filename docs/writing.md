@@ -539,7 +539,7 @@ In the window, a toolbar at the foot of the board makes what a canvas holds with
 Select (`Esc`), Hand (a drag pans), Pen (`p`, a stroke), Edge (a drag from a card onto
 another), Text card (a click puts one down), Image (a png, jpeg, gif, webp or svg chosen
 through the desktop's file chooser, put down as a file card) and Group (a drag frames one);
-beside them, undo, redo and delete. What they make is written as the fields above, as `rature canvas` writes
+beside them, undo, redo, delete and duplicate. What they make is written as the fields above, as `rature canvas` writes
 them.
 
 ### `rature canvas`: a canvas without a window
