@@ -300,6 +300,10 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   be restored. On another file system than the trash, the dialog says it is removed for good
   instead. A renamed file stays open where you were, in every window that shows it; a deleted
   one leaves them all. Links to it are not rewritten.
+- "Open folder", in the same right click, opens the file manager: on a folder, that folder; on a
+  file, the folder that holds it, the file selected when the desktop can do it
+  (`org.freedesktop.FileManager1`); under the rows, the folder shown, as `⋯` does. When nothing
+  opens, or the file is gone, the window says so.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it, and the pointer turns
@@ -640,7 +644,7 @@ Rature, but Obsidian does not find it.
 | `gg` `G` | first, last |
 | `F2` | rename the file or folder selected; `Enter` or a click elsewhere gives the name, `Esc` leaves it |
 | `Delete` | move the file or folder selected to the trash, once confirmed |
-| right click, `+` | a new note, presentation, canvas or folder; rename, delete |
+| right click, `+` | a new note, presentation, canvas or folder; by a right click, open the folder in the file manager, rename, delete |
 | in a menu of the tree (right click, `+`, `⋯`): `Esc` | close (the keys go back where they were) |
 
 ## Config

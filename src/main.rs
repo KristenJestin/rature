@@ -28,6 +28,7 @@ mod document;
 mod dollars;
 mod drafts;
 mod embed;
+mod file_manager;
 mod files;
 mod fonts;
 mod format;
