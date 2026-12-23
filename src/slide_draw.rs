@@ -382,6 +382,7 @@ pub fn slide<H: Host>(
     let config = file.face().config(cx.global::<Config>(), cx.text_system());
     let mut ctx = Ctx::new(&theme, &config, scale, art.drawn, None, cx).telling(telling);
     ctx.boards = art.boards.of(art.spot, ix);
+    ctx.grows = true;
     let ctx = ctx;
     let layout = slide.layout();
     let (width, height) = file.size();

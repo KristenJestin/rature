@@ -105,8 +105,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
-    /// Whether images follow the zoom, as the text around them does: a canvas's. A page's keep
-    /// their size.
+    /// Whether images follow the zoom, as the text around them does: a canvas's and a slide's. A
+    /// page's keep their size.
     pub grows: bool,
     /// Whether images are drawn as tinted boxes of their size: a canvas's, seen from afar.
     pub boxes: bool,
@@ -333,9 +333,10 @@ pub struct Drawn {
     /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
     /// when written `open`.
     pub toggled: HashSet<String>,
-    /// The drawings of the SVG files that follow the zoom, by the id of their bytes: kept as GPUI
-    /// keeps what it decodes of the other images.
-    svgs: RefCell<HashMap<u64, Arc<math::Sharp>>>,
+    /// The drawings of the SVG files that follow the zoom, by the id of their bytes and, on a slide,
+    /// the room one wider than it is shrunk to ([`grown`]): kept as GPUI keeps what it decodes of
+    /// the other images.
+    svgs: RefCell<HashMap<(u64, Option<u32>), Arc<math::Sharp>>>,
     /// Another each time one of the others changes: what they are drawn in is laid out again.
     pub stamp: u64,
 }
@@ -1815,18 +1816,19 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
     }
     match &file.draw {
         Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
-        // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one
-        // without stays on its first frame. The same frames shown twice play together.
-        Draw::Frames(frames) if H::PLAYS => Ok(img(frames.clone())
-            .id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
-            .max_w_full()
-            .into_any_element()),
+        Draw::Frames(frames) if H::PLAYS => Ok(played(frames).max_w_full().into_any_element()),
         Draw::Frames(frames) => Ok(ctx
             .animations
             .and_then(|play| play(frames))
             .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
         Draw::Refused(why) => Err(why),
     }
+}
+
+/// `frames`, played by GPUI. It keeps the frame shown, and when it was, in the state of an image with
+/// an id; one without stays on its first frame. The same frames shown twice play together.
+fn played(frames: &Arc<RenderImage>) -> Stateful<Img> {
+    img(frames.clone()).id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
 }
 
 /// The image `file`, `width` by `height` at zoom 1, as large as the zoom makes it and no wider than
@@ -1853,9 +1855,13 @@ fn grown<'f, H: Host>(
             return Ok(room.bg(tint).children(noted).into_any_element());
         }
         Draw::Image(image) if image.format() == ImageFormat::Svg => {
+            // A few sizes of a drawing are kept. The slides of a list may show one file in more
+            // rooms than that at once: each has its own. Not on a canvas, whose cards are resized by
+            // the pixel.
+            let room = ctx.room.get().filter(|room| H::PLAYS && *room < width);
             let mut svgs = ctx.drawn.svgs.borrow_mut();
             let sharp = svgs
-                .entry(image.id())
+                .entry((image.id(), room.map(|room| room.round() as u32)))
                 .or_insert_with(|| Arc::new(math::Sharp::of_image()));
             let picture = Picture {
                 image: image.clone(),
@@ -1867,6 +1873,7 @@ fn grown<'f, H: Host>(
             return Ok(formula_element(&picture, ctx.zoom));
         }
         Draw::Image(image) => img(image.clone()).size_full().into_any_element(),
+        Draw::Frames(frames) if H::PLAYS => played(frames).size_full().into_any_element(),
         Draw::Frames(frames) => ctx
             .animations
             .and_then(|play| play(frames))

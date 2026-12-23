@@ -96,6 +96,8 @@ theme of yours would style them.
   `contain` or `fit`. A slide with one on a side and no class is laid out as an image and its text.
   Image filters, sizes (`w:200px`, `bg 150%`) and `vertical` are kept, not drawn. An image of the
   web is not fetched; one that is not there is said not to be found, by the name in its link.
+- An image in the text, `![](file)`, is as large as its file says, in Marp's pixels (a slide is 1280
+  wide), and no wider than the text: the same on the slide in the list, the editor and full screen.
 - Changing a slide's layout loses nothing: two columns go one under the other, and an image with no
   place of its own any more stands in the text.
 
@@ -191,4 +193,5 @@ closed, the slide goes too; the slide's screen unplugged, the presenter's view g
 - No text formatting Markdown has no form for (colours, sizes, underline): what the editor offers is
   what Marp would show.
 - A text longer than its slide is cut at its foot, as in Marp.
-- An SVG is drawn at its own size, then scaled: a small one is blurred full screen.
+- A background SVG is drawn at its own size, then scaled: a small one is blurred full screen. One in
+  the text is drawn at the size it is seen at.
