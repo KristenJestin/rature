@@ -42,7 +42,7 @@ use crate::math;
 use crate::spoken::{self, Link, NODES, Said};
 use crate::zoom_picture::{self, Line, Links, Mark, Radius};
 use crate::zoom_place::{self, Placing};
-use crate::zoom_text::{Piece, Row, ZoomLayout, ZoomText, ZoomWords, words};
+use crate::zoom_text::{Piece, Row, Texts, ZoomLayout, ZoomText, ZoomWords, words};
 use gpui_design_system::{Icon, Palette, Type, icon, layer};
 
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
@@ -124,6 +124,9 @@ pub struct Ctx<'a, 'b, H: Host> {
     /// The size of the heading being drawn, against the page's text.
     heading: Cell<Option<f32>>,
     ids: Cell<u64>,
+    /// The texts drawn, on a page's block or on one card: one's foot leaves another its place
+    /// ([`Seen`]).
+    texts: RefCell<Texts>,
     /// Whether what is drawn is told to assistive technology, and how many nodes were.
     telling: bool,
     told: Cell<usize>,
@@ -156,6 +159,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             page: false,
             heading: Cell::new(None),
             ids: Cell::new(0),
+            texts: RefCell::default(),
             telling: false,
             told: Cell::new(0),
         }
@@ -263,6 +267,11 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     /// Whether what is drawn follows its places at zoom 1: on a canvas or a slide, not on a page.
     fn follows(&self) -> bool {
         !self.page && self.room.get().is_some()
+    }
+
+    /// What follows is drawn on another card than what came before.
+    pub fn on_a_card(&self) {
+        self.texts.take();
     }
 
     /// The box `mark` as large as what it is the first child of, when it is to be noted.
@@ -1650,11 +1659,84 @@ fn address_place(
     point(left, top)
 }
 
+/// The space a page leaves under each of its blocks.
+const UNDER: f32 = 16.;
+
+/// Where the characters of a text are drawn: on its lines, and lower for those larger than their
+/// line, a heading's, whose foot goes under it, unless a character of another text is there.
+#[derive(Clone)]
+struct Seen {
+    layout: ZoomLayout,
+    among: Texts,
+}
+
+impl Seen {
+    fn new<H: Host>(ctx: &Ctx<H>, layout: ZoomLayout) -> Self {
+        let among = ctx.texts.borrow().clone();
+        Self { layout, among }
+    }
+
+    /// [`ZoomLayout::aimed`], for the character seen at `position`.
+    fn aimed(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        let at = self.layout.aimed(position)?;
+        let taken = |text: &ZoomLayout| text.index_for_position(position).is_ok();
+        (at == position || !self.among.borrow().iter().any(taken)).then_some(at)
+    }
+
+    /// The line of the character seen at `position`, or the nearest.
+    fn row_at(&self, position: Point<Pixels>) -> Row {
+        self.layout.row_at(self.aimed(position).unwrap_or(position))
+    }
+}
+
+/// A box under the one of a text, taking no room, over what the foot of its letters reaches: what
+/// hears the pointer there, out of the text's own box. On a page, no lower than the next block.
+fn beneath<H: Host>(ctx: &Ctx<H>) -> Div {
+    let size = ctx.set.get().map(|(size, _)| px(size * ctx.zoom));
+    let high = size.unwrap_or_else(|| ctx.size(1.));
+    div()
+        .absolute()
+        .left_0()
+        .top(relative(1.))
+        .w_full()
+        .h(if ctx.page { high.min(px(UNDER)) } else { high })
+}
+
+/// The box `beneath` a text with links, `to` where the one seen at a point leads: it shows the hand
+/// as the text does, and a Ctrl-click there follows the link itself, what holds the text not
+/// hearing it.
+fn links_beneath<H: Host>(
+    ctx: &Ctx<H>,
+    to: impl Fn(Point<Pixels>) -> Option<Arc<str>> + Clone + 'static,
+) -> Stateful<Div> {
+    let over = to.clone();
+    beneath(ctx)
+        .id(ctx.id("foot"))
+        .child(link_layer(move |position| over(position).is_some()))
+        .on_click(
+            ctx.cx
+                .listener(move |this: &mut H, event: &ClickEvent, window, cx| {
+                    let ClickEvent::Mouse(click) = event else {
+                        return;
+                    };
+                    let Some(link) = to(click.down.position) else {
+                        return;
+                    };
+                    if event.modifiers().secondary() && to(click.up.position) == Some(link.clone())
+                    {
+                        cx.stop_propagation();
+                        this.follow(&link, window, cx);
+                    }
+                }),
+        )
+}
+
 /// A layer the size of what holds it, laid over links, that shows below the pointer, while Ctrl
 /// is held, the address of the link that leaves Rature `under` says it is over: what a click
 /// opens then. `row` says the line of that link, which it leaves clear. As `link_layer`, it reads
 /// the pointer only while Ctrl is held, is drawn again by `modifiers_changed` when Ctrl changes,
-/// and draws the window again when a move with Ctrl held changes the address under the pointer.
+/// and draws the window again at each move with Ctrl held over such a link, to follow the pointer,
+/// or off it.
 /// The tooltip is drawn above the page, on its own text style: what holds the layer may be bold or
 /// a heading.
 fn address_layer(
@@ -1695,7 +1777,7 @@ fn address_layer(
                     .layout_as_root(AvailableSpace::min_size(), window, cx);
             // GPUI gives a line's height rounded: a pixel more is never short of it.
             let row = row(pointer);
-            let line = row.map_or(window.line_height(), |row| row.high) + px(1.);
+            let line = row.map_or(window.line_height(), |row| row.tall()) + px(1.);
             let foot = row.map_or(px(0.), address_foot);
             let room = window.viewport_size();
             let mut tip = anchored()
@@ -1706,16 +1788,17 @@ fn address_layer(
             // GPUI places what is deferred, and panics when it was not laid out.
             tip.layout_as_root(AvailableSpace::min_size(), window, cx);
             window.defer_draw(tip, Point::default(), layer::TOOLTIP, None);
-            Some(address)
+            Some((address, pointer))
         },
         move |bounds, shown, window, _| {
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 // Capture: nothing in front stops it.
-                if phase == DispatchPhase::Capture
-                    && address_under(event.modifiers, bounds.contains(&event.position), || {
-                        under(event.position)
-                    }) != shown
-                {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let at = event.position;
+                let address = address_under(event.modifiers, bounds.contains(&at), || under(at));
+                if address.map(|address| (address, at)) != shown {
                     window.refresh();
                 }
             });
@@ -2179,6 +2262,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         }
     }
     let styled = ZoomText::new(text)
+        .among(ctx.texts.borrow().clone())
         .across(ctx.room.get())
         .with_highlights(highlights)
         .with_font_family_overrides(families);
@@ -2204,14 +2288,14 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
     }
     let rooms: Vec<Range<usize>> = rooms.into_iter().map(|(room, _)| room).collect();
     let drawn = (!rooms.is_empty()).then(|| icons_layer(styled.layout().clone(), rooms, ctx.link));
-    let layout = styled.layout().clone();
+    let seen = Seen::new(ctx, styled.layout().clone());
     let row = {
-        let layout = layout.clone();
-        move |position| Some(layout.row_at(position))
+        let seen = seen.clone();
+        move |position| Some(seen.row_at(position))
     };
     // Not `InteractiveText`: it shows the hand over its links whatever the modifiers.
     let link_at = move |ranges: &[Range<usize>], position| {
-        let ix = layout.index_for_position(position).ok()?;
+        let ix = seen.layout.index_for_position(seen.aimed(position)?).ok()?;
         link_under(ranges, ix)
     };
     let over = {
@@ -2223,6 +2307,11 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         let (ranges, link_at) = (ranges.clone(), link_at.clone());
         move |position| addresses[link_at(&ranges[..], position)?].clone()
     };
+    let to = {
+        let (ranges, link_at, targets) = (ranges.clone(), link_at.clone(), targets.clone());
+        move |position| Some(targets[link_at(&ranges[..], position)?].clone())
+    };
+    let foot = leaves.then(|| beneath(ctx).child(address_layer(row.clone(), address.clone(), t)));
     div()
         .id(ctx.id("text"))
         .relative()
@@ -2230,6 +2319,8 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .children(drawn)
         .child(link_layer(over))
         .when(leaves, |d| d.child(address_layer(row, address, t)))
+        .child(links_beneath(ctx, to))
+        .children(foot)
         .on_click(move |event, _, cx| {
             // Pressed and released on the same link, as a link's click is.
             let ClickEvent::Mouse(click) = event else {
@@ -2537,7 +2628,7 @@ pub fn changed_words<H: Host>(ctx: &Ctx<H>, words: &[Word]) -> Div {
 fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: bool) -> Piece {
     let t = ctx.theme;
     let external = |link: &Arc<str>| !marks.broken && document::external(link);
-    let mut written = words(text.to_string());
+    let mut written = words(text.to_string()).among(ctx.texts.borrow().clone());
     if let (true, Some(link)) = (ctx.noting, &marks.link) {
         written = written.linked(Links {
             links: vec![(0..text.len(), link.clone(), external(link))],
@@ -2546,6 +2637,13 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
     }
     let line = written.layout().clone();
     let layout = Some(line.clone());
+    let seen = Seen::new(ctx, line.clone());
+    let foot = marks.link.clone().map(|link| {
+        let seen = seen.clone();
+        links_beneath(ctx, move |position| {
+            seen.aimed(position).map(|_| link.clone())
+        })
+    });
     // The spaces around code.
     let more = if marks.code { 2. * 4. } else { 0. };
     let hit = ctx
@@ -2594,7 +2692,8 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         })
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
         .children(noted)
-        .child(written);
+        .child(written)
+        .children(foot);
     let shown = match &marks.link {
         Some(link) => {
             let link = link.clone();
@@ -2625,6 +2724,14 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
     } else {
         ctx.link
     };
+    let foot = {
+        let (seen, row, address) = (seen.clone(), seen, address.clone());
+        beneath(ctx).child(address_layer(
+            move |position| Some(row.row_at(position)),
+            move |position| seen.aimed(position).map(|_| address.clone()),
+            t,
+        ))
+    };
     let element = div()
         .relative()
         .flex()
@@ -2637,6 +2744,7 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
             move |_| Some(address.clone()),
             t,
         ))
+        .child(foot)
         .into_any_element();
     // The icon and the space before it, as `icon_word` has them.
     let icon = if icon { ctx.em(ICON_WORD + 0.2) } else { 0. };
@@ -2746,7 +2854,8 @@ pub fn pictured<H: Host>(
         let (picture, link_at) = (picture.clone(), link_at.clone());
         move |position: Point<Pixels>| {
             let top = from().y;
-            let row = picture.row_at(link_at(position)?, (position.y - top) / zoom)?;
+            let (ix, at) = link_at(position)?;
+            let row = picture.row_at(ix, at)?;
             Some(Row {
                 high: row.high * zoom,
                 bottom: top + row.bottom * zoom,
@@ -2761,7 +2870,7 @@ pub fn pictured<H: Host>(
     let address = {
         let (picture, link_at) = (picture.clone(), link_at.clone());
         move |position| {
-            let (to, leaves) = picture.link(link_at(position)?)?;
+            let (to, leaves) = picture.link(link_at(position)?.0)?;
             leaves.then(|| to.clone())
         }
     };
@@ -2779,6 +2888,7 @@ pub fn pictured<H: Host>(
             let ClickEvent::Mouse(click) = event else {
                 return;
             };
+            let link_at = |position| link_at(position).map(|(ix, _)| ix);
             let Some(ix) = link_at(click.down.position) else {
                 return;
             };

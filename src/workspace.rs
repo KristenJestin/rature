@@ -1261,7 +1261,7 @@ mod tests {
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{App, ElementId, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
     use gpui_kit::{Bounds, Pixels, Point, point, px, size};
-    use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton};
+    use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton, TestDispatcher};
     use std::path::{Path, PathBuf};
 
     /// A folder of a README, `docs/plan.md` and `docs/tasks.md`.
@@ -3392,17 +3392,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The link of a card whose text is `text`, as a string of JSON has it, at `zoom`, the text
-    /// `font` px high at zoom 1, on a line `least` px high at least, away from the window's edges:
-    /// its address is under the link's line, and 20 px under the pointer at least, wherever the
-    /// pointer is on that line.
-    fn an_address_at_zoom(
-        name: &str,
+    /// The window on a canvas of the folder `root`, 1600 by 1000 px, of one card whose text is
+    /// `text`, as a string of JSON has it, at `zoom`, the text `font` px high at zoom 1.
+    fn card_at_zoom<'a>(
+        root: &Path,
         text: &str,
-        (font, zoom, least): (f32, f32, f32),
-        cx: &mut TestAppContext,
-    ) {
-        let root = notes(name);
+        (font, zoom): (f32, f32),
+        cx: &'a mut TestAppContext,
+    ) -> &'a mut VisualTestContext {
         let card = one_card(&format!(r#""type":"text","text":"{text}""#));
         std::fs::write(root.join("board.canvas"), card).unwrap();
         let (workspace, cx) = window(&root.join("board.canvas"), cx);
@@ -3412,8 +3409,7 @@ mod tests {
                 ..Config::default()
             });
         });
-        let room = size(px(1600.), px(1000.));
-        cx.simulate_resize(room);
+        cx.simulate_resize(size(px(1600.), px(1000.)));
         draw(cx);
         let board = board(&workspace, cx);
         cx.update(|window, cx| {
@@ -3425,7 +3421,22 @@ mod tests {
         draw(cx);
         let now = board.read_with(cx, |board, _| board.camera().unwrap().zoom);
         assert!((now - zoom).abs() < 1e-3, "{now}");
+        cx
+    }
 
+    /// The link of a card whose text is `text`, as a string of JSON has it, at `zoom`, the text
+    /// `font` px high at zoom 1, on a line `least` px high at least, away from the window's edges:
+    /// its address is under the link's line, and 20 px under the pointer at least, wherever the
+    /// pointer is on that line.
+    fn an_address_at_zoom(
+        name: &str,
+        text: &str,
+        (font, zoom, least): (f32, f32, f32),
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes(name);
+        let cx = card_at_zoom(&root, text, (font, zoom), cx);
+        let room = size(px(1600.), px(1000.));
         let at = over_link(Role::Article, cx);
         let top = last_over(at, point(px(0.), px(-1.)), cx).y;
         let bottom = last_over(at, point(px(0.), px(1.)), cx).y;
@@ -3496,6 +3507,193 @@ mod tests {
             at.y += px(1.);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A link on two lines, in a window 500 px wide or a card.
+    const LONG: &str = "[the quay at dawn, seen from the pier where the boats come in at noon]\
+        (https://harbour.example/quay)";
+
+    /// Moves the pointer to `at`, on a link, Ctrl held, and nothing else: its address is drawn at
+    /// once for that place, where it is.
+    fn moved_along(at: Point<Pixels>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.simulate_mouse_move(at, None, ctrl());
+        tip(cx).expect("the address, all along the link")
+    }
+
+    #[gpui_kit::test]
+    fn an_address_follows_the_pointer_along_a_link_of_a_note(cx: &mut TestAppContext) {
+        let root = notes("address-follow");
+        let plan = root.join("docs/plan.md");
+        std::fs::write(&plan, format!("{LONG}\n")).unwrap();
+        let (_workspace, cx) = window(&plan, cx);
+        cx.simulate_resize(size(px(500.), px(900.)));
+        let at = over_link(Role::Document, cx);
+        // Along its first line, then on its second, 25.6 px lower, and back.
+        for (x, y) in [
+            (1., 0.),
+            (11., 1.),
+            (51., 0.),
+            (51., 26.),
+            (12., 26.),
+            (0., 0.),
+        ] {
+            let at = at + point(px(x), px(y));
+            assert_eq!(moved_along(at, cx).origin, at + point(px(0.), px(20.)));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_address_follows_the_pointer_along_a_link_of_a_card(cx: &mut TestAppContext) {
+        let root = notes("address-follow-card");
+        let cx = card_at_zoom(&root, LONG, (16., MAX_ZOOM), cx);
+        let at = over_link(Role::Article, cx);
+        let line = px(16. * 1.6 * MAX_ZOOM);
+        let first = moved_along(at, cx).top();
+        for (x, y) in [
+            (1., px(0.)),
+            (60., px(0.)),
+            (60., line),
+            (12., line),
+            (0., px(0.)),
+        ] {
+            let at = at + point(px(x), y);
+            let shown = moved_along(at, cx);
+            let place = format!("{shown:?}, the pointer at {at:?}, {first:?} at first");
+            assert_eq!(shown.left(), at.x, "{place}");
+            assert!((shown.top() - first - y).abs() <= px(1.), "{place}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Runs `check` with the fonts a window has on Linux: those of the test platform have no foot.
+    fn with_real_fonts(check: impl FnOnce(&mut TestAppContext)) {
+        let platform = gpui_kit::platform::current_platform(true);
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        check(&mut cx);
+        cx.quit();
+    }
+
+    /// The first link in `role`, a heading's whose line is `line` px high: the foot of its letters,
+    /// `foot` px at least under the line, shows its address, clear of the letters, and a Ctrl-click
+    /// there opens it.
+    fn a_foot_answers(role: Role, line: f32, foot: f32, cx: &mut VisualTestContext) {
+        let at = over_link(role, cx);
+        let top = last_over(at, point(px(0.), px(-1.)), cx).y;
+        let last = last_over(at, point(px(0.), px(1.)), cx);
+        let reach = f32::from(last.y - top);
+        assert!(reach > line + foot, "{reach} px of a line of {line}");
+        // No further than letters go.
+        assert!(reach < line + 5. * foot, "{reach} px of a line of {line}");
+        cx.simulate_mouse_move(last, None, ctrl());
+        let shown = tip(cx).expect("the address");
+        assert!(shown.top() >= last.y, "{shown:?} from {last:?}");
+        assert_eq!(cx.opened_url(), None);
+        cx.simulate_click(last, ctrl());
+        assert_eq!(cx.opened_url().as_deref(), Some(QUAY));
+    }
+
+    #[test]
+    fn the_foot_of_a_headings_letters_answers_in_a_note() {
+        with_real_fonts(|cx| {
+            let root = notes("foot-note");
+            let plan = root.join("docs/plan.md");
+            std::fs::write(&plan, format!("# {LINK}\n\nText.\n")).unwrap();
+            let (_workspace, cx) = window(&plan, cx);
+            a_foot_answers(Role::Document, 25.6, 3., cx);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    /// The same of a card whose text is `text`, its text and its zoom as [`card_at_zoom`] has them.
+    fn a_foot_of_a_card_answers(name: &str, text: &str, (font, zoom): (f32, f32)) {
+        with_real_fonts(|cx| {
+            let root = notes(name);
+            let cx = card_at_zoom(&root, text, (font, zoom), cx);
+            let scale = font / 16. * zoom;
+            a_foot_answers(Role::Article, 25.6 * scale, 3. * scale, cx);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_foot_of_a_headings_letters_answers_on_a_card_zoomed_in() {
+        a_foot_of_a_card_answers("foot-card", &format!("# {LINK}"), (16., MAX_ZOOM));
+    }
+
+    #[test]
+    fn the_foot_of_a_headings_letters_answers_beside_a_formula() {
+        // Laid out word by word.
+        let text = format!("# {LINK} when $x=1$.");
+        a_foot_of_a_card_answers("foot-words", &text, (16., MAX_ZOOM));
+    }
+
+    #[test]
+    fn the_foot_of_a_headings_letters_answers_on_a_card_painted_from_its_picture() {
+        a_foot_of_a_card_answers("foot-picture", &format!("# [quay]({QUAY})"), (48., 0.45));
+        assert!(crate::zoom_picture::PAINTED.get() > 0);
+    }
+
+    const PIER: &str = "https://harbour.example/pier";
+
+    /// Down two lines that touch, the first a heading's or both, from the top of the first: how
+    /// far a Ctrl-click opens the quay, the link of the first, then the pier, that of the second.
+    /// None opens where the other does.
+    fn down_two_links(role: Role, cx: &mut VisualTestContext) -> (f32, f32) {
+        let at = over_link(role, cx);
+        let top = last_over(at, point(px(0.), px(-1.)), cx).y;
+        let mut opened: Vec<(f32, String)> = Vec::new();
+        for y in 0..300 {
+            let at = point(at.x, top + px(y as f32));
+            cx.simulate_mouse_move(at, None, ctrl());
+            if tip(cx).is_some() {
+                cx.simulate_click(at, ctrl());
+                opened.push((y as f32, cx.opened_url().expect("a link")));
+            }
+        }
+        let of = |link: &str| -> Vec<f32> {
+            let opened = opened.iter().filter(|(_, to)| to == link);
+            opened.map(|(y, _)| *y).collect()
+        };
+        let (quay, pier) = (of(QUAY), of(PIER));
+        let ends = |ys: &[f32]| (ys[0], ys[ys.len() - 1]);
+        let ((first, last), (next, end)) = (ends(&quay), ends(&pier));
+        assert!(last < next, "the quay to {last}, the pier from {next}");
+        assert_eq!(quay.len() + pier.len(), opened.len());
+        (last - first + 1., end - next + 1.)
+    }
+
+    #[test]
+    fn two_lines_of_a_heading_keep_each_its_own_link() {
+        with_real_fonts(|cx| {
+            let root = notes("foot-lines");
+            let text = format!("[quay]({QUAY})  \\n[pier]({PIER})\\n===");
+            let cx = card_at_zoom(&root, &text, (16., MAX_ZOOM), cx);
+            let (quay, pier) = down_two_links(Role::Article, cx);
+            let line = 25.6 * MAX_ZOOM;
+            assert!((quay - line).abs() < 3., "{quay} of {line}");
+            assert!(pier > line + 10., "{pier} of {line}");
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_headings_foot_leaves_the_line_under_it_its_link() {
+        with_real_fonts(|cx| {
+            let root = notes("foot-items");
+            // 4 px apart at zoom 1, less than the foot of the first.
+            let text = format!("- # [quay]({QUAY})\\n- [pier]({PIER})");
+            let cx = card_at_zoom(&root, &text, (16., MAX_ZOOM), cx);
+            let (quay, pier) = down_two_links(Role::Article, cx);
+            let line = 25.6 * MAX_ZOOM;
+            assert!(quay > line + 10., "{quay} of {line}");
+            assert!((pier - line).abs() < 3., "{pier} of {line}");
+            std::fs::remove_dir_all(root).unwrap();
+        });
     }
 
     /// A link whose end is near the right edge of a window 500 px wide, to `address`.

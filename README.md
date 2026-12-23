@@ -314,8 +314,8 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   `http`, `https` and `mailto` links open.
 - A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
   not) shows an arrow out of a box after its text, which goes to the next line with its last
-  word. With `Ctrl` held over it, a tooltip shows its address, cut in its middle when it is
-  long, and characters that would not show (controls, right-to-left marks) written as their
+  word. With `Ctrl` held over it, a tooltip that follows the pointer shows its address, cut in
+  its middle when it is long, and characters that would not show (controls, right-to-left marks) written as their
   `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
 - Obsidian's wikilinks are links: `[[note]]`, `[[note|text]]`, `[[note#Heading]]`,
   `[[note#Heading|text]]` and `[[#Heading]]` (a heading of the same note). They show their text,
