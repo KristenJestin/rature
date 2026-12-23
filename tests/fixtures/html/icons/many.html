@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Harbour board</title>
+<!-- A fictional page that rebuilds itself whole at each click, as a small app does: thirty icons of
+     six kinds and a line of text, through innerHTML. gpui-servo's headless example looks at the
+     pixels of each frame: every element is at the place written here, and the mark changes colour
+     with each rebuild, in the same change of the DOM. -->
+<style>
+  body { margin: 0; background: rgb(255, 255, 255); }
+  body > * { position: absolute; }
+  button { top: 30px; width: 80px; height: 30px; border: 0; background: rgb(220, 220, 220); }
+  #again { left: 20px; }
+  #recolour { left: 110px; }
+  #fresh { left: 200px; }
+  #mark { left: 0; top: 0; width: 20px; height: 20px; background: rgb(0, 0, 255); }
+  #mark.odd { background: rgb(255, 0, 0); }
+  #board { left: 20px; top: 70px; width: 360px; color: rgb(0, 160, 80); }
+  #board p { margin: 0; height: 30px; font: 16px/30px sans-serif; color: rgb(0, 0, 0); }
+  .cell { float: left; width: 36px; height: 36px; }
+  .cell.on { color: rgb(160, 0, 200); }
+  svg.i { display: block; width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 3; }
+</style>
+</head>
+<body>
+<div id="mark"></div>
+<button id="again" type="button"></button>
+<button id="recolour" type="button"></button>
+<button id="fresh" type="button"></button>
+<div id="board"></div>
+<script>
+  "use strict";
+  const kinds = [
+    '<path d="M4 4h16v16H4z"/>',
+    '<circle cx="12" cy="12" r="8"/>',
+    '<path d="M4 12h16"/><path d="M12 4v16"/>',
+    '<path d="M12 4l8 16H4z"/>',
+    '<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/>',
+    '<rect x="4" y="8" width="16" height="10" rx="2"/><path d="M8 8V4h8v4"/>',
+  ];
+  let builds = 0, on = false, fresh = 0;
+  function build() {
+    let html = `<p>Boats at the quay: ${builds++}</p>`;
+    for (let i = 0; i < 30; i++) {
+      // One never drawn before: its own path, told from the others by its first point.
+      const own = fresh ? `<path d="M${4 + (fresh * 30 + i) / 1e4} 4L20 20M20 4L4 20"/>` : "";
+      html += `<div class="cell${on && i % 3 === 0 ? " on" : ""}"><svg class="i" viewBox="0 0 24 24">${own || kinds[i % kinds.length]}</svg></div>`;
+    }
+    document.getElementById("board").innerHTML = html;
+    document.getElementById("mark").classList.toggle("odd");
+  }
+  build();
+  const click = (id, before) => document.getElementById(id).addEventListener("click", () => {
+    before();
+    build();
+  });
+  click("again", () => {});
+  click("recolour", () => { on = !on; });
+  click("fresh", () => { fresh++; });
+</script>
+</body>
+</html>
