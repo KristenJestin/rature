@@ -23,9 +23,13 @@ const BAR: f32 = 0.04;
 /// How many times larger than shown a formula with thin bars is drawn before each pixel is
 /// averaged: the rasterizer alone tells a quarter of a pixel's height, and can miss a bar.
 const FINER: u32 = 4;
-/// The largest a formula is drawn, in device pixels, across or down: GPUI's own bound.
+/// The largest a formula or a diagram is drawn, in device pixels, across or down: GPUI's own
+/// bound.
 const MOST: u32 = 8192;
-/// How many sizes of a formula are kept drawn.
+/// And in all, 32 MB of them: about what a 4K screen shows. A diagram zoomed in goes past it, and
+/// is drawn smaller, then stretched.
+const MOST_IN_ALL: f32 = (8 * 1024 * 1024) as f32;
+/// How many sizes of a formula or a diagram are kept drawn.
 const KEPT: usize = 4;
 
 /// Draws `source` in the colour `ink` (`#rrggbb`).
@@ -68,12 +72,12 @@ fn laid_out(source: &str, display: bool, ink: &str) -> Result<DisplayList, Strin
     Ok(to_display_list(&tree))
 }
 
-/// A formula drawn at the very size it is seen at, in device pixels. Given its SVG, GPUI draws
-/// it several times larger and has the graphics card shrink it, which looks at four pixels of
-/// the large drawing for each one shown and skips the others: the bar of a `-` could fall
-/// between those it looks at, and vanish.
+/// A formula or a diagram drawn at the very size it is seen at, in device pixels. Given its SVG,
+/// GPUI draws it several times larger and has the graphics card shrink it, which looks at four
+/// pixels of the large drawing for each one shown and skips the others: the bar of a `-`, or the
+/// line of an arrow, could fall between those it looks at, and vanish.
 pub struct Sharp {
-    /// Pixels per em at zoom 1.
+    /// Pixels per em at zoom 1; a diagram's, those that make a bar as thick as its lines.
     em: f32,
     drawings: Mutex<Drawings>,
 }
@@ -94,6 +98,11 @@ impl Sharp {
             em,
             drawings: Mutex::default(),
         }
+    }
+
+    /// Of a diagram whose thinnest lines are `line` pixels thick at zoom 1.
+    pub fn of_lines(line: f32) -> Self {
+        Self::new(line / BAR)
     }
 
     fn drawings(&self) -> MutexGuard<'_, Drawings> {
@@ -145,7 +154,7 @@ impl Drawings {
     }
 }
 
-/// Paints the formula `picture`, seen at `zoom`, in `bounds`: a pixel of its drawing for each of
+/// Paints the formula or the diagram `picture`, seen at `zoom`, in `bounds`: a pixel of its drawing for each of
 /// the screen's. The drawing is made off the main thread; one of another size stands in for it
 /// meanwhile, if any.
 pub fn paint(
@@ -200,24 +209,31 @@ pub fn paint(
     };
     // On whole device pixels, or each pixel shown would mix two of the drawing's.
     let snapped = |at: Pixels| px((f32::from(at) * scale).round() / scale);
+    let side = |side: f32| px((side * seen).round().max(1.) / scale);
     let at = Bounds::new(
         point(snapped(bounds.origin.x), snapped(bounds.origin.y)),
-        size(px(width as f32 / scale), px(height as f32 / scale)),
+        size(side(picture.width), side(picture.height)),
     );
     window
         .paint_image(at, at, Corners::default(), image, 0, false)
         .ok();
 }
 
-/// The whole device pixels a formula seen `width` by `height` of them is drawn in.
+/// The whole device pixels a formula or a diagram seen `width` by `height` of them is drawn in:
+/// as many, or fewer in the same proportions past the bounds.
 fn drawn_size(width: f32, height: f32) -> (u32, u32) {
-    let side = |side: f32| (side.round() as u32).clamp(1, MOST);
+    let most = MOST as f32;
+    let fit = (most / width.max(height))
+        .min((MOST_IN_ALL / (width * height)).sqrt())
+        .min(1.);
+    let side = |side: f32| ((side * fit).round() as u32).clamp(1, MOST);
     (side(width), side(height))
 }
 
-/// The formula `svg` drawn `width` by `height` device pixels, `em` of them to an em. A bar
-/// thinner than a pixel covers only a part of those it crosses, and would be as faint: what is
-/// partly covered is then shown stronger, the more so the thinner the bars are, as text is.
+/// The formula or the diagram `svg` drawn `width` by `height` device pixels, `em` of them to an
+/// em. A bar thinner than a pixel covers only a part of those it crosses, and would be as faint:
+/// what is partly covered is then shown stronger, the more so the thinner the bars are, as text
+/// is.
 /// Draws: call it off the main thread.
 fn rasterize(
     renderer: &SvgRenderer,
@@ -266,6 +282,53 @@ fn rasterize(
     }
     let buffer = RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
+}
+
+/// What the screen shows of `picture` seen at `seen` device pixels per pixel: its width, and its
+/// pixels from 0 to 1, blue first, the colour apart from the alpha. With no drawing of its own,
+/// it is GPUI's, shrunk as the graphics card does: the four pixels around the middle of each one
+/// shown, and no other.
+#[cfg(test)]
+pub fn on_screen(picture: &Picture, seen: f32) -> (usize, Vec<[f32; 4]>) {
+    let renderer = SvgRenderer::new(Arc::new(()));
+    let (width, height) = drawn_size(picture.width * seen, picture.height * seen);
+    let image = match &picture.sharp {
+        Some(sharp) => {
+            let em = sharp.em * seen;
+            rasterize(&renderer, picture.image.bytes(), width, height, em).unwrap()
+        }
+        None => renderer
+            .render_single_frame(picture.image.bytes(), 1.)
+            .unwrap(),
+    };
+    let (across, down) = (
+        i32::from(image.size(0).width) as usize,
+        i32::from(image.size(0).height) as usize,
+    );
+    let from = image.as_bytes(0).unwrap();
+    let near = |i: usize, to: usize, from: usize| {
+        let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).max(0.);
+        let low = (at as usize).min(from - 1);
+        (low, (low + 1).min(from - 1), at - low as f32)
+    };
+    let (width, height) = (width as usize, height as usize);
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let (top, bottom, lower) = near(y, height, down);
+        for x in 0..width {
+            let (left, right, along) = near(x, width, across);
+            pixels.push(std::array::from_fn(|part| {
+                let at = |x: usize, y: usize| f32::from(from[(y * across + x) * 4 + part]) / 255.;
+                let mix = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
+                mix(
+                    mix(at(left, top), at(right, top), along),
+                    mix(at(left, bottom), at(right, bottom), along),
+                    lower,
+                )
+            }));
+        }
+    }
+    (width, pixels)
 }
 
 #[cfg(test)]
@@ -467,6 +530,14 @@ mod tests {
         let image = rasterize(&renderer(), picture.image.bytes(), width, height, 18.).unwrap();
         let bytes = image.as_bytes(0).unwrap();
         assert!(bytes.chunks_exact(4).any(|p| p == [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_large_drawing_is_bounded_in_its_proportions() {
+        assert_eq!(drawn_size(700.4, 120.6), (700, 121));
+        assert_eq!(drawn_size(0.2, 0.2), (1, 1));
+        assert_eq!(drawn_size(16384., 200.), (8192, 100));
+        assert_eq!(drawn_size(8192., 4096.), (4096, 2048));
     }
 
     #[test]

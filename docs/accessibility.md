@@ -211,8 +211,8 @@ in it:
 | group | `Group` | its label | why its background is not drawn, when it is not |
 | edge | `Label` | `First card, leads to, Second card`; `leads to and from` with two arrows, `linked to` with none | its label |
 
-- **The text is the canvas's, not what is drawn**: it is the same at every zoom, those that draw
-  only titles or rectangles too, and it includes what is typed and not yet written. It is the
+- **The text is the canvas's, not what is drawn**: it is the same at every zoom, however small it is
+  drawn there, and it includes what is typed and not yet written. It is the
   description because AT-SPI does not read a value.
 - **Only what is in sight is told**, 2,000 cards and edges at most, then the board says so. A text
   is cut at 10,000 characters. To read a whole canvas, `rature canvas read` stays the better way.

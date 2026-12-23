@@ -3392,29 +3392,44 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The link of a card whose text is `text`, as a string of JSON has it, zoomed in as far as the
-    /// board goes, away from the window's edges: its address is under the link's line, and 20 px
-    /// under the pointer at least, wherever the pointer is on that line.
-    fn an_address_zoomed_in(name: &str, text: &str, cx: &mut TestAppContext) {
+    /// The link of a card whose text is `text`, as a string of JSON has it, at `zoom`, the text
+    /// `font` px high at zoom 1, on a line `least` px high at least, away from the window's edges:
+    /// its address is under the link's line, and 20 px under the pointer at least, wherever the
+    /// pointer is on that line.
+    fn an_address_at_zoom(
+        name: &str,
+        text: &str,
+        (font, zoom, least): (f32, f32, f32),
+        cx: &mut TestAppContext,
+    ) {
         let root = notes(name);
         let card = one_card(&format!(r#""type":"text","text":"{text}""#));
         std::fs::write(root.join("board.canvas"), card).unwrap();
         let (workspace, cx) = window(&root.join("board.canvas"), cx);
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                font_size: font,
+                ..Config::default()
+            });
+        });
         let room = size(px(1600.), px(1000.));
         cx.simulate_resize(room);
         draw(cx);
         let board = board(&workspace, cx);
         cx.update(|window, cx| {
-            board.update(cx, |board, cx| board.zoom_key(Some(1_000.), window, cx));
+            board.update(cx, |board, cx| {
+                let by = zoom / board.camera().unwrap().zoom;
+                board.zoom_key(Some(by), window, cx);
+            });
         });
         draw(cx);
-        let zoom = board.read_with(cx, |board, _| board.camera().unwrap().zoom);
-        assert_eq!(zoom, MAX_ZOOM);
+        let now = board.read_with(cx, |board, _| board.camera().unwrap().zoom);
+        assert!((now - zoom).abs() < 1e-3, "{now}");
 
         let at = over_link(Role::Article, cx);
         let top = last_over(at, point(px(0.), px(-1.)), cx).y;
         let bottom = last_over(at, point(px(0.), px(1.)), cx).y;
-        assert!(bottom - top > px(80.), "from {top:?} to {bottom:?}");
+        assert!(bottom - top > px(least), "from {top:?} to {bottom:?}");
         for y in [top, at.y, top + (bottom - top) / 2., bottom] {
             cx.simulate_mouse_move(point(at.x, y), None, ctrl());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3427,6 +3442,19 @@ mod tests {
             assert!(shown.bottom() <= room.height, "{place}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The same, zoomed in as far as the board goes.
+    fn an_address_zoomed_in(name: &str, text: &str, cx: &mut TestAppContext) {
+        an_address_at_zoom(name, text, (16., MAX_ZOOM, 80.), cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_address_on_a_card_painted_from_its_picture_is_under_the_line(cx: &mut TestAppContext) {
+        // Seen from afar, in the largest text.
+        let text = format!("[quay]({QUAY})");
+        an_address_at_zoom("address-picture", &text, (48., 0.45, 30.), cx);
+        assert!(crate::zoom_picture::PAINTED.get() > 0);
     }
 
     #[gpui_kit::test]
