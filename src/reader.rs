@@ -2620,7 +2620,10 @@ impl Reader {
             self.code = None;
             return;
         }
+        let numbers = cx.global::<Config>().line_numbers;
         if let Some(code) = &mut self.code {
+            code.field
+                .update(cx, |field, cx| field.set_line_number(numbers, window, cx));
             if code.on_disk != *text {
                 code.on_disk = text.clone();
                 code.autosave = None;
@@ -2633,13 +2636,10 @@ impl Reader {
         }
         let (lang, text) = (lang.clone(), text.clone());
         let dark = render::is_dark(cx);
-        let style = InputEditorStyle {
-            background: palette(cx).bg,
-            ..field_style(cx)
-        };
+        let style = source_style(palette(cx).bg, cx);
         let field = cx.new(|cx| {
             let mut field = EditorState::new(window, cx)
-                .line_number(false)
+                .line_number(numbers)
                 .indent_guides(false)
                 .folding(false)
                 .language(lang);
@@ -2679,7 +2679,11 @@ impl Reader {
             self.raw = None;
             return;
         };
+        // A note's raw text and a deck's have no line numbers, whatever the setting says.
+        let numbers = cx.global::<Config>().line_numbers && *lang != "md";
         if let Some(raw) = &mut self.raw {
+            raw.field
+                .update(cx, |field, cx| field.set_line_number(numbers, window, cx));
             // The same text read again is a new one only when it differs.
             if !Arc::ptr_eq(&raw.text, text) {
                 if raw.text != *text {
@@ -2695,7 +2699,7 @@ impl Reader {
             return;
         }
         let (lang, text) = (*lang, text.clone());
-        let field = read_only(lang, &text, palette(cx).bg, window, cx);
+        let field = read_only(lang, &text, numbers, palette(cx).bg, window, cx);
         self.raw = Some(RawFile {
             field,
             text,
@@ -3682,24 +3686,34 @@ impl Reader {
     }
 }
 
+/// The style of an editor of a file's source on `background`. Its line numbers are all in the muted
+/// ink: the editor draws the caret's own in `foreground`, which nothing else of it is drawn in here.
+fn source_style(background: Hsla, cx: &App) -> InputEditorStyle {
+    let muted = palette(cx).mute;
+    InputEditorStyle {
+        background,
+        foreground: muted,
+        muted_foreground: muted,
+        ..field_style(cx)
+    }
+}
+
 /// An editor that shows `text`, coloured as `lang` on `background`: selected and copied, never typed
-/// in. A file's raw view, or a deck's source.
+/// in. A file's raw view, or a deck's source; its line numbers beside it when `numbers`.
 pub(crate) fn read_only(
     lang: &'static str,
     text: &str,
+    numbers: bool,
     background: Hsla,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<EditorState> {
     let dark = render::is_dark(cx);
-    let style = InputEditorStyle {
-        background,
-        ..field_style(cx)
-    };
+    let style = source_style(background, cx);
     let text = text.to_string();
     cx.new(|cx| {
         let mut field = EditorState::new(window, cx)
-            .line_number(false)
+            .line_number(numbers)
             .indent_guides(false)
             .folding(false)
             // Its long lines wrap at its width, as a page's do.
@@ -4754,14 +4768,15 @@ mod rows_tests {
     use super::Reader;
     use crate::canvas_view::zoom_tests::{Letters, letter, scenes};
     use crate::config::Config;
+    use crate::formats::View;
     use crate::icons::Assets;
     use crate::state::State;
     use crate::workspace::Workspace;
     use gpui_kit::test::TestWindowExt as _;
     // Not the glob: gpui_kit's own `test` attribute would come with it.
     use gpui_kit::{
-        AppContext as _, Context, HeadlessAppContext, InputEvent as _, Modifiers, ScrollDelta,
-        ScrollWheelEvent, TouchPhase, Window, WindowHandle, point, px, size,
+        AppContext as _, Bounds, Context, HeadlessAppContext, Hsla, InputEvent as _, Modifiers,
+        Pixels, ScrollDelta, ScrollWheelEvent, TouchPhase, Window, WindowHandle, point, px, size,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -4794,11 +4809,54 @@ mod rows_tests {
         format!("place,plant,rows\n{rows}zinnia,rose,1\n")
     }
 
-    /// A window of Rature on a file shown in rows.
-    struct Page {
-        cx: HeadlessAppContext,
-        handle: WindowHandle<Workspace>,
+    /// A window of Rature on a file.
+    pub(super) struct Page {
+        pub(super) cx: HeadlessAppContext,
+        pub(super) handle: WindowHandle<Workspace>,
         folder: PathBuf,
+    }
+
+    /// A letter as it is painted: where its left is, and its ink.
+    pub(super) struct Glyph {
+        pub(super) x: f32,
+        pub(super) c: char,
+        pub(super) ink: Hsla,
+    }
+
+    /// The letters painted in `view`, row by row from the top down and each row from the left:
+    /// with the foot of its letters, its spaces left out.
+    pub(super) fn painted(window: &Window, view: Bounds<Pixels>) -> Vec<(f32, Vec<Glyph>)> {
+        let (top, bottom) = (f32::from(view.top()), f32::from(view.bottom()));
+        let (left, right) = (f32::from(view.left()), f32::from(view.right()));
+        let pixel = window.scale_factor();
+        let mut letters = Vec::new();
+        for scene in scenes(window.painted_scene()) {
+            let mono = scene.monochrome_sprites.iter();
+            let mono = mono.map(|s| (s.bounds, s.color));
+            let subpixel = scene.subpixel_sprites.iter();
+            let subpixel = subpixel.map(|s| (s.bounds, s.color));
+            for (bounds, ink) in mono.chain(subpixel) {
+                let (x, y) = (bounds.origin.x.0 / pixel, bounds.origin.y.0 / pixel);
+                let foot = y + bounds.size.height.0 / pixel;
+                if foot > top && y < bottom && x >= left && x < right {
+                    let c = letter(bounds.size).0;
+                    letters.push((foot, Glyph { x, c, ink }));
+                }
+            }
+        }
+        letters.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut rows: Vec<(f32, Vec<Glyph>)> = Vec::new();
+        for (foot, glyph) in letters {
+            match rows.last_mut() {
+                Some(row) if foot - row.0 < 4. => row.1.push(glyph),
+                _ => rows.push((foot, vec![glyph])),
+            }
+        }
+        for (_, row) in &mut rows {
+            row.sort_by(|a, b| a.x.total_cmp(&b.x));
+            row.retain(|glyph| !glyph.c.is_whitespace());
+        }
+        rows
     }
 
     impl Drop for Page {
@@ -4837,6 +4895,11 @@ mod rows_tests {
 
     impl Page {
         fn new(test: &str, file: &str, text: &str) -> Self {
+            Self::open(test, file, text, View::Drawn)
+        }
+
+        /// The file opened in the view it was left in.
+        pub(super) fn open(test: &str, file: &str, text: &str, view: View) -> Self {
             let folder = format!("rature-rows-{test}-{}", std::process::id());
             let folder = std::env::temp_dir().join(folder);
             let _ = std::fs::remove_dir_all(&folder);
@@ -4851,7 +4914,9 @@ mod rows_tests {
                 gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
                 cx.set_reduce_motion(true);
                 cx.set_global(Config::default());
-                cx.set_global(State::default());
+                let mut state = State::default();
+                state.set_view(&path, view);
+                cx.set_global(state);
                 crate::windows::init(cx);
             });
             let handle = cx
@@ -4871,7 +4936,7 @@ mod rows_tests {
             page
         }
 
-        fn reader<R>(
+        pub(super) fn reader<R>(
             &mut self,
             f: impl FnOnce(&mut Reader, &mut Window, &mut Context<Reader>) -> R,
         ) -> R {
@@ -4884,7 +4949,7 @@ mod rows_tests {
         }
 
         /// Draws a frame that scrolls nothing, whole.
-        fn rest(&mut self) {
+        pub(super) fn rest(&mut self) {
             self.cx.run_until_parked();
             self.cx
                 .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
@@ -4929,36 +4994,10 @@ mod rows_tests {
         fn shown(&mut self) -> Shown {
             self.reader(|reader, window, _| {
                 let view = reader.rows.0.borrow().base_handle.bounds();
-                let (top, bottom) = (f32::from(view.top()), f32::from(view.bottom()));
-                let (left, right) = (f32::from(view.left()), f32::from(view.right()));
-                let pixel = window.scale_factor();
-                let mut letters = Vec::new();
-                for scene in scenes(window.painted_scene()) {
-                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
-                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
-                    for bounds in mono.chain(subpixel) {
-                        let (x, y) = (bounds.origin.x.0 / pixel, bounds.origin.y.0 / pixel);
-                        let foot = y + bounds.size.height.0 / pixel;
-                        if foot > top && y < bottom && x >= left && x < right {
-                            letters.push((foot, x, letter(bounds.size).0));
-                        }
-                    }
-                }
-                letters.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut rows: Vec<(f32, Vec<(f32, char)>)> = Vec::new();
-                for (foot, x, c) in letters {
-                    match rows.last_mut() {
-                        Some(row) if foot - row.0 < 4. => row.1.push((x, c)),
-                        _ => rows.push((foot, vec![(x, c)])),
-                    }
-                }
-                let rows = rows.into_iter().map(|(foot, mut row)| {
-                    row.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let text = row.iter().map(|(_, c)| c);
-                    (foot, text.filter(|c| !c.is_whitespace()).collect())
-                });
+                let rows = painted(window, view).into_iter();
+                let rows = rows.map(|(foot, row)| (foot, row.iter().map(|g| g.c).collect()));
                 Shown {
-                    bottom,
+                    bottom: f32::from(view.bottom()),
                     rows: rows.collect(),
                 }
             })
@@ -5102,5 +5141,311 @@ mod rows_tests {
         assert!(folded.said().iter().any(|text| text.ends_with("3keys")));
         assert!(folded.last().1.starts_with("zinnia"));
         assert!((under(&folded) - under(&whole)).abs() <= 1.);
+    }
+}
+
+/// The line numbers beside a file's source, read from the frames a window of GPUI's test platform
+/// painted. No text here has a digit of its own: every one painted in the editor is a number's.
+#[cfg(test)]
+mod number_tests {
+    use super::rows_tests::{Page, painted};
+    use super::{Bottom, EditorState};
+    use crate::config::Config;
+    use crate::formats::View;
+    use crate::slide_editor::ToggleSource;
+    use gpui_design_system::palette;
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{Entity, Focusable as _};
+
+    /// The room the editor keeps before its text, with no number.
+    const MARGIN: f32 = 6.;
+
+    /// A row of the editor.
+    #[derive(Debug)]
+    struct Line {
+        number: Option<usize>,
+        /// Where the last digit of its number is, from the editor's left.
+        ends: f32,
+        /// Where its text starts.
+        starts: f32,
+        /// Its text, without its spaces.
+        text: String,
+    }
+
+    impl Page {
+        /// The file `file` opened as its source.
+        fn source(test: &str, file: &str, text: &str) -> Self {
+            Self::open(&format!("numbers-{test}"), file, text, View::Raw)
+        }
+
+        fn editor(&mut self) -> Entity<EditorState> {
+            self.reader(|reader, _, _| {
+                let raw = reader.raw.as_ref().map(|raw| raw.field.clone());
+                raw.or_else(|| reader.code.as_ref().map(|code| code.field.clone()))
+                    .expect("the source's editor")
+            })
+        }
+
+        /// The rows of `editor` in the frame last drawn, their numbers all in the muted ink.
+        fn lines_of(&mut self, editor: &Entity<EditorState>) -> Vec<Line> {
+            self.reader(|_, window, cx| {
+                let view = editor.read(cx).input_bounds();
+                let left = f32::from(view.left());
+                let muted = palette(cx).mute;
+                let rows = painted(window, view).into_iter();
+                let rows = rows.filter(|(_, row)| !row.is_empty());
+                rows.map(|(_, row)| {
+                    let digits = row.iter().take_while(|g| g.c.is_ascii_digit()).count();
+                    let (number, text) = row.split_at(digits);
+                    assert!(number.iter().all(|g| g.ink == muted), "in the muted ink");
+                    let digits: String = number.iter().map(|g| g.c).collect();
+                    Line {
+                        number: digits.parse().ok(),
+                        ends: number.last().map_or(0., |g| g.x - left),
+                        starts: text.first().map_or(0., |g| g.x - left),
+                        text: text.iter().map(|g| g.c).collect(),
+                    }
+                })
+                .collect()
+            })
+        }
+
+        fn lines(&mut self) -> Vec<Line> {
+            let editor = self.editor();
+            self.lines_of(&editor)
+        }
+
+        fn numbers(&mut self) -> Vec<Option<usize>> {
+            self.lines().iter().map(|line| line.number).collect()
+        }
+
+        /// The setting changed, and one frame drawn.
+        fn set_numbers(&mut self, on: bool) {
+            self.cx.update(|cx| {
+                let config = cx.global::<Config>().clone();
+                cx.set_global(Config {
+                    line_numbers: on,
+                    ..config
+                });
+            });
+            self.rest();
+        }
+
+        fn press(&mut self, key: &str) {
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| window.press(key, cx))
+                .expect("the window");
+            self.rest();
+        }
+
+        /// Gives the editor the keys, its caret at the top.
+        fn focus_editor(&mut self) {
+            let editor = self.editor();
+            self.reader(|_, window, cx| {
+                window.focus(&editor.read(cx).focus_handle(cx), cx);
+                editor.update(cx, |field, cx| field.set_selected_range(0..0, cx));
+            });
+            self.rest();
+        }
+    }
+
+    /// The numbers 1 to `last`, a row each.
+    fn up_to(last: usize) -> Vec<Option<usize>> {
+        (1..=last).map(Some).collect()
+    }
+
+    /// `line`, `count` times, no line break after the last.
+    fn repeated(line: &str, count: usize) -> String {
+        vec![line; count].join("\n")
+    }
+
+    #[test]
+    fn a_source_shows_the_numbers_of_its_lines_aligned_right() {
+        for (file, line) in [
+            ("garden.yaml", "- leek"),
+            ("garden.json", "\"leek\","),
+            ("garden.csv", "leek,rose"),
+            ("garden.svg", "<g></g>"),
+            ("garden.canvas", "\"nodes\": [],"),
+            ("garden.rs", "fn leek() {}"),
+            ("garden.toml", "leek = true"),
+            ("garden.html", "<p>leek</p>"),
+        ] {
+            let mut page = Page::source("kinds", file, &repeated(line, 12));
+            let lines = page.lines();
+            assert_eq!(page.numbers(), up_to(12), "{file}");
+            let said: String = line.split_whitespace().collect();
+            for at in &lines {
+                assert_eq!(at.text, said, "{file}");
+                assert_eq!(at.ends, lines[0].ends, "{file}: aligned right");
+                assert_eq!(at.starts, lines[0].starts, "{file}");
+                assert!(at.ends < at.starts, "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_line_after_the_last_line_break_is_numbered() {
+        let mut page = Page::source("end", "garden.yaml", "- leek\n- rose\n");
+        assert_eq!(page.numbers(), up_to(3));
+        assert_eq!(page.lines()[2].text, "");
+    }
+
+    const DECK: &str = "---\nmarp: true\n---\n\n# Beds\n\nleek\n\n---\n\n# End\n";
+
+    #[test]
+    fn a_note_s_raw_view_and_a_deck_s_source_have_no_number() {
+        for (file, text) in [
+            ("note.md", "# Beds\n\nleek\n"),
+            ("note.markdown", "# Beds\n\nleek\n"),
+            ("deck.md", DECK),
+        ] {
+            let mut page = Page::source("markdown", file, text);
+            assert!(page.cx.update(|cx| cx.global::<Config>().line_numbers));
+            let lines = page.lines();
+            assert!(lines.iter().any(|line| line.text == "#Beds"), "{file}");
+            assert!(lines.iter().all(|line| line.number.is_none()), "{file}");
+            assert!(lines[0].starts < MARGIN + 1., "{file}: no empty column");
+        }
+
+        // A deck's source beside its slides.
+        let mut page = Page::open("numbers-panel", "deck.md", DECK, View::Drawn);
+        page.reader(|reader, window, cx| {
+            let keys = reader.focus_handle().clone();
+            window.focus(&keys, cx);
+        });
+        page.rest();
+        page.cx
+            .update_window(page.handle.into(), |_, window, cx| {
+                window.dispatch_action(Box::new(ToggleSource), cx)
+            })
+            .expect("the window");
+        page.rest();
+        page.rest();
+        let panel = page.reader(|reader, _, cx| {
+            let deck = reader.deck().expect("the slides");
+            deck.read(cx).source_field().expect("the source panel")
+        });
+        let lines = page.lines_of(&panel);
+        assert!(lines.iter().any(|line| line.text == "#Beds"), "{lines:?}");
+        assert!(lines.iter().all(|line| line.number.is_none()), "{lines:?}");
+    }
+
+    #[test]
+    fn a_line_that_wraps_has_one_number_on_its_first_row() {
+        for file in ["garden.yaml", "garden.rs", "garden.html"] {
+            let text = format!("leek\n{}\nrose", repeated("compost", 60).replace('\n', " "));
+            let mut page = Page::source("wrap", file, &text);
+            let lines = page.lines();
+            let numbers = page.numbers();
+            let rows = numbers.len();
+            assert!(rows > 4, "{file}: wrapped in {rows} rows");
+            assert_eq!(numbers[..2], [Some(1), Some(2)], "{file}");
+            assert!(numbers[2..rows - 1].iter().all(Option::is_none), "{file}");
+            assert_eq!(numbers[rows - 1], Some(3), "{file}");
+            assert_eq!(lines[rows - 1].text, "rose", "{file}");
+            // The rows it goes on over start under its first one, not under its number.
+            assert_eq!(lines[2].starts, lines[1].starts, "{file}");
+        }
+    }
+
+    #[test]
+    fn the_setting_takes_the_numbers_and_their_column_away_and_back_at_once() {
+        for (file, line) in [("garden.yaml", "- leek"), ("garden.html", "<p>leek</p>")] {
+            let mut page = Page::source("setting", file, &repeated(line, 12));
+            let with = page.lines()[0].starts;
+            page.set_numbers(false);
+            assert_eq!(page.numbers(), vec![None; 12], "{file}");
+            let without = page.lines()[0].starts;
+            assert!(
+                without < MARGIN + 1.,
+                "{file}: {without} px before the text"
+            );
+            page.set_numbers(true);
+            assert_eq!(page.numbers(), up_to(12), "{file}");
+            assert_eq!(page.lines()[0].starts, with, "{file}");
+        }
+        // Off when the file opens.
+        let mut page = Page::source("setting-off", "garden.rs", "fn leek() {}");
+        page.set_numbers(false);
+        page.reader(|reader, _, cx| {
+            reader.code = None;
+            cx.notify();
+        });
+        page.rest();
+        assert_eq!(page.numbers(), [None]);
+    }
+
+    #[test]
+    fn all_selected_and_copied_is_the_file_s_text_alone() {
+        for (file, line) in [
+            ("garden.yaml", "- leek"),
+            ("garden.rs", "fn leek() {}"),
+            ("garden.html", "<p>leek</p>"),
+        ] {
+            let text = repeated(line, 12) + "\n";
+            let mut page = Page::source("copy", file, &text);
+            assert_eq!(page.numbers(), up_to(13), "{file}");
+            page.focus_editor();
+            page.press("ctrl-a");
+            page.press("ctrl-c");
+            let copied = page.cx.update(|cx| cx.read_from_clipboard());
+            let copied = copied.and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(text.as_str()), "{file}");
+        }
+    }
+
+    #[test]
+    fn lines_typed_and_deleted_in_an_html_source_keep_the_numbers_right() {
+        let mut page = Page::source("typed", "garden.html", &repeated("<p>leek</p>", 9));
+        page.focus_editor();
+        for count in 10..=12 {
+            page.press("enter");
+            assert_eq!(page.numbers(), up_to(count));
+        }
+        let texts = |page: &mut Page| -> Vec<String> {
+            page.lines().into_iter().map(|line| line.text).collect()
+        };
+        let mut typed = vec![String::new(); 3];
+        typed.extend(vec!["<p>leek</p>".to_string(); 9]);
+        assert_eq!(texts(&mut page), typed);
+        for count in [11, 10, 9] {
+            page.press("backspace");
+            assert_eq!(page.numbers(), up_to(count));
+        }
+        // Several at once.
+        let editor = page.editor();
+        page.reader(|_, window, cx| {
+            editor.update(cx, |field, cx| {
+                field.set_selected_range(0.."<p>leek</p>\n".len() * 4, cx);
+                field.replace("", window, cx);
+            });
+        });
+        page.rest();
+        assert_eq!(page.numbers(), up_to(5));
+        assert_eq!(texts(&mut page), vec!["<p>leek</p>"; 5]);
+    }
+
+    /// What a long file costs, as far as a frame tells it: only the lines in sight are drawn, their
+    /// numbers with them. No time is measured.
+    #[test]
+    fn a_very_long_file_draws_only_the_lines_in_sight_and_their_numbers() {
+        const LINES: usize = 40_000;
+        let mut page = Page::source("long", "garden.yaml", &repeated("- leek", LINES));
+        let top = page.numbers();
+        assert!((20..40).contains(&top.len()), "{} rows", top.len());
+        assert_eq!(top, up_to(top.len()));
+
+        page.reader(|reader, window, cx| reader.bottom(&Bottom, window, cx));
+        page.rest();
+        page.rest();
+        let end = page.numbers();
+        assert!(end.len() < 40, "{} rows", end.len());
+        let first = LINES + 1 - end.len();
+        assert_eq!(end, (first..=LINES).map(Some).collect::<Vec<_>>());
+        // As many rows, at the same place, without them.
+        page.set_numbers(false);
+        assert_eq!(page.numbers(), vec![None; end.len()]);
     }
 }

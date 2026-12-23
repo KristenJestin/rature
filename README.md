@@ -266,6 +266,9 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   raw view is read only, and reads the file within the same bounds. A binary image has none; code,
   TOML and plain text are shown as their text already.
 - An HTML file (`.html`, `.htm`) opens as its page: see below.
+- A file shown as its source has its line numbers on the left: a raw view, code, an HTML file's
+  source. A line that wraps has one, on its first row, and they are neither selected nor copied. A
+  Markdown file's raw text, a note's or a deck's, has none. `line_numbers = false` turns them off.
 - Text that is not valid UTF-8 is shown read only. Binary files and text files over 10 MB are not
   opened; `e` hands them to nvim.
 
@@ -663,6 +666,7 @@ code_font = "Geist Mono"
 font_size = 16
 changes = false          # true: a file or canvas read again shows what changed since
 motion = true            # false: nothing animates, everything shows in its final state at once
+line_numbers = true      # false: no line numbers beside a file's source
 canvas_grid = "dots"     # or "lines", or "none": a canvas's grid, which cards snap to
 canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 ```
@@ -813,6 +817,9 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - A raw view opens at its top and keeps no reading position of its own: an anchor or a line of
   the folder search does not scroll it, and the drawn view's position stays as it was. It shows
   no change marks; back in the drawn view, they are there again. `Ctrl-f` does not search it.
+- The column of line numbers has room for three digits at least. The empty line after a file's last
+  line break has a number too. Code that is not valid UTF-8 has no line numbers, nor has a
+  canvas's card showing a file's source.
 - An HTML page is drawn by Servo 0.8, which is not a whole browser: what it does not support yet
   is missing or drawn otherwise. Without libEGL, the page is not shown; its source is.
 - Rature's own keys do not scroll an HTML page, search it (`Ctrl-f`) or zoom it: the wheel scrolls

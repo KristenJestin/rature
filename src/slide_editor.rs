@@ -2015,7 +2015,7 @@ impl SlidesView {
                 field.clone()
             }
             none => {
-                let field = reader::read_only("md", &text, p.side, window, cx);
+                let field = reader::read_only("md", &text, false, p.side, window, cx);
                 *none = Some((field.clone(), text));
                 field
             }
@@ -2900,6 +2900,15 @@ impl Render for SlidesView {
             )
             .children(panel)
             .children(overlay)
+    }
+}
+
+#[cfg(test)]
+impl SlidesView {
+    /// The editor of the source panel, once drawn.
+    pub fn source_field(&self) -> Option<Entity<EditorState>> {
+        let (field, _) = self.source.as_ref()?.field.as_ref()?;
+        Some(field.clone())
     }
 }
 
