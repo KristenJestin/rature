@@ -25,8 +25,7 @@ pub struct Picture {
     pub height: f32,
     /// How far below its bottom edge the baseline of a formula sits: 0 for anything else.
     pub depth: f32,
-    /// A formula's drawings at the sizes it is seen at, shown instead of what GPUI would draw of
-    /// its SVG: none for anything else.
+    /// Its drawings at the sizes it is seen at, shown instead of what GPUI would draw of its SVG.
     pub sharp: Option<Arc<math::Sharp>>,
 }
 

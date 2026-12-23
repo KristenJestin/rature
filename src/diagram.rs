@@ -13,12 +13,16 @@ use merman::{
 };
 
 use crate::document::Picture;
+use crate::math::Sharp;
 use crate::render::hex;
 use gpui_design_system::Palette;
 
 /// GPUI draws an SVG at its own size: drawn this many times larger and shown at its size, it
 /// stays sharp on a scaled screen.
 pub const SCALE: f32 = 2.0;
+
+/// How thick Mermaid's thinnest lines are, in pixels: an arrow's, a box's border.
+const THINNEST: f32 = 1.0;
 
 /// The theme's colours a diagram is drawn in, as `#rrggbb`.
 #[derive(Clone)]
@@ -108,7 +112,9 @@ fn draw(source: &str, colors: &Colors) -> Result<Picture, String> {
         &format!("width=\"{}\" height=\"{}\"", width * SCALE, height * SCALE),
         1,
     );
-    Ok(picture(scaled, width, height))
+    let mut picture = picture(scaled, width, height);
+    picture.sharp = Some(Arc::new(Sharp::of_lines(THINNEST)));
+    Ok(picture)
 }
 
 thread_local! {
