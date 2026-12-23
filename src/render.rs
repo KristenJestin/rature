@@ -323,6 +323,10 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     }
 }
 
+/// An SVG file, by the id of its bytes and, on a slide, the room one wider than it is shrunk to
+/// ([`grown`]).
+type SvgKey = (u64, Option<u32>);
+
 /// What is drawn off the main thread for the blocks a view shows, by what it is drawn from.
 #[derive(Default)]
 pub struct Drawn {
@@ -333,10 +337,9 @@ pub struct Drawn {
     /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
     /// when written `open`.
     pub toggled: HashSet<String>,
-    /// The drawings of the SVG files that follow the zoom, by the id of their bytes and, on a slide,
-    /// the room one wider than it is shrunk to ([`grown`]): kept as GPUI keeps what it decodes of
-    /// the other images.
-    svgs: RefCell<HashMap<(u64, Option<u32>), Arc<math::Sharp>>>,
+    /// The drawings of the SVG files that follow the zoom: kept as GPUI keeps what it decodes of the
+    /// other images.
+    svgs: RefCell<HashMap<SvgKey, Arc<math::Sharp>>>,
     /// Another each time one of the others changes: what they are drawn in is laid out again.
     pub stamp: u64,
 }
