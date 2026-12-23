@@ -846,3 +846,8 @@ License 1.1. They are embedded through gpui-design-system, their italics by Ratu
 Servo and a few other components built into the binary are under the Mozilla Public License 2.0.
 Each release's archive names them in `LICENSE-third-party.txt`, with their versions, where their
 source is and the licence's text; `tools/notice.sh <version>` prints it from a clone.
+
+The other components are under licences of their own (MIT, Apache-2.0, BSD, ISC, Unicode...). The
+archive gives them all in `LICENSE-dependencies.txt`, each with its version, its licence and the
+text of it; `tools/notice.sh --dependencies <version>` prints it. Portions of this software are
+copyright © The FreeType Project ([freetype.org](https://www.freetype.org)), all rights reserved.
