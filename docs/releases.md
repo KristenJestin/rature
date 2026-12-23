@@ -240,6 +240,24 @@ runner comes on top.
   `prefix-key`, starts from nothing.
 - To see them: `gh cache list --limit 100`.
 
+### When apt's mirror is slow
+
+`verify`, `build` and `window` install their system packages from Ubuntu's mirrors on each run, through
+`tools/apt-install.sh`. The runner's first mirror, its cloud's own (`azure.archive.ubuntu.com` on
+Azure), is slow at times. When the download from it fails or takes more than 2 minutes, the script says so in a warning, takes that
+mirror off the runner's list and goes on from the next one (`archive.ubuntu.com`), for 5 minutes at
+most. The packages are not kept from one run to the next: each run installs the archive's current
+ones. In `window`, the checks have 20 minutes of their own, whatever the packages took.
+
+When the other mirrors fail too, the job fails with an error that names them, before anything of
+Rature is checked, and nothing is published. Then:
+
+- **on a release**, start `release.yml` again on the same commit (`gh workflow run release.yml --ref
+  dev -f commit=<full SHA>`, with `-f branch=stable/X.Y` for a line): `main` or the tag, already
+  there, does not move, and the build starts again (see "Releasing"). Give the SHA, not `dev`, which may
+  have moved on since;
+- **on any other run**, run its failed jobs again (`gh run rerun <run> --failed`).
+
 ### What CI publishes
 
 On a push to `dev`, `stable/*` or `next/*`, on `main` or a line's release tag when the `release`
