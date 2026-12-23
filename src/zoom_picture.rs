@@ -264,6 +264,19 @@ impl Thing {
         }
     }
 
+    /// Whether a character is at `at`, a point of the body at zoom 1.
+    fn is_text_at(&self, at: Point<Pixels>) -> bool {
+        match self {
+            Self::Text(text) => text.index_at(at).is_some(),
+            Self::Within(by, things) => {
+                by.left() <= at.x
+                    && at.x <= by.right()
+                    && things.iter().any(|thing| thing.is_text_at(at))
+            }
+            _ => false,
+        }
+    }
+
     fn paint(&self, corner: Point<Pixels>, zoom: f32, window: &mut Window, cx: &mut App) {
         let placed = |at: &Bounds<Pixels>| {
             Bounds::from_corners(corner + at.origin * zoom, corner + at.bottom_right() * zoom)
@@ -319,6 +332,27 @@ enum On {
     Box(Bounds<Pixels>),
 }
 
+impl Link {
+    /// Whether it is at `at`, a point of the body at zoom 1.
+    fn is_at(&self, at: Point<Pixels>) -> bool {
+        let seen = |by: &Bounds<Pixels>| by.left() <= at.x && at.x <= by.right();
+        self.within.as_ref().is_none_or(seen)
+            && match &self.on {
+                On::Box(on) => on.contains(&at),
+                On::Words(text, range) => text.index_at(at).is_some_and(|ix| range.contains(&ix)),
+            }
+    }
+
+    /// The height of its line when the foot of its letters, under that line, is at `at`.
+    fn foot_at(&self, at: Point<Pixels>) -> Option<Pixels> {
+        let On::Words(text, _) = &self.on else {
+            return None;
+        };
+        let above = text.row_at(at.y).over(at.y, text.at.y)?;
+        self.is_at(point(at.x, above)).then_some(above)
+    }
+}
+
 /// The links of a text, by the range each is on, with whether it leaves Rature; and the rooms left
 /// for the icons after them, in their colour.
 #[derive(Clone, Default)]
@@ -353,18 +387,15 @@ impl Picture {
         self.links.iter().any(|link| link.leaves)
     }
 
-    /// Which link is at `at`, a point of the body at zoom 1.
-    pub fn link_at(&self, at: Point<Pixels>) -> Option<usize> {
-        self.links.iter().position(|link| {
-            let seen = |by: &Bounds<Pixels>| by.left() <= at.x && at.x <= by.right();
-            link.within.as_ref().is_none_or(seen)
-                && match &link.on {
-                    On::Box(on) => on.contains(&at),
-                    On::Words(text, range) => {
-                        text.index_at(at).is_some_and(|ix| range.contains(&ix))
-                    }
-                }
-        })
+    /// Which link is at `at`, a point of the body at zoom 1, and the height of a point of its line:
+    /// its own, or one above it on the foot of its letters, where no other text is.
+    pub fn link_at(&self, at: Point<Pixels>) -> Option<(usize, Pixels)> {
+        if let Some(ix) = self.links.iter().position(|link| link.is_at(at)) {
+            return Some((ix, at.y));
+        }
+        let mut links = self.links.iter().enumerate();
+        let foot = links.find_map(|(ix, link)| Some((ix, link.foot_at(at)?)))?;
+        (!self.things.iter().any(|thing| thing.is_text_at(at))).then_some(foot)
     }
 
     /// Where the link `ix` leads, and whether that leaves Rature.

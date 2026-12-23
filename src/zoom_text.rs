@@ -117,6 +117,8 @@ pub struct ZoomText {
     apart: Vec<Apart>,
     /// Laid out but not seen, until the pointer is over it.
     unseen: bool,
+    /// The texts it is told to once it is placed.
+    among: Option<Texts>,
     /// What the picture of a card knows of its links.
     links: Links,
     /// GPUI's own, out of any canvas.
@@ -135,6 +137,7 @@ impl ZoomText {
             line: 0,
             apart: Vec::new(),
             unseen: false,
+            among: None,
             links: Links::default(),
             plain: None,
         }
@@ -191,10 +194,23 @@ impl ZoomText {
         self
     }
 
+    /// One of `texts`, once it is placed.
+    pub fn among(mut self, texts: Texts) -> Self {
+        self.among = Some(texts);
+        self
+    }
+
     /// With its links, for the picture of the card it is in.
     pub fn linked(mut self, links: Links) -> Self {
         self.links = links;
         self
+    }
+
+    /// Placed: told to the texts it is among.
+    fn tell(&mut self) {
+        if let Some(texts) = self.among.take() {
+            texts.borrow_mut().push(self.layout.clone());
+        }
     }
 
     /// Where its characters are, once it is placed.
@@ -468,6 +484,22 @@ impl Row {
             letters: top + (high + letters) * 0.5,
         }
     }
+
+    /// How high it is, down to the foot of its letters.
+    pub fn tall(&self) -> Pixels {
+        self.high.max(self.letters - self.bottom + self.high)
+    }
+
+    /// At `y`, on this line of a text whose first is at `top`, or under it when it is the last: the
+    /// middle of the line above `y` when the foot of its letters goes as low.
+    pub fn over(&self, y: Pixels, top: Pixels) -> Option<Pixels> {
+        let foot = match y >= self.bottom {
+            true => self.bottom,
+            false => self.bottom - self.high,
+        };
+        let (middle, under) = (foot - self.high * 0.5, self.letters - self.bottom);
+        (middle > top && y < foot + under).then_some(middle)
+    }
 }
 
 /// How high the letters of `lines` are, from the highest to the lowest a letter goes.
@@ -500,6 +532,9 @@ enum Laid {
 /// [`StyledText`]. And how wide a text of one line is at zoom 1, for [`ZoomWords`].
 #[derive(Clone, Default)]
 pub struct ZoomLayout(Rc<RefCell<Laid>>, Rc<Cell<f32>>);
+
+/// The texts drawn together, a page's block or a card, as each is placed.
+pub type Texts = Rc<RefCell<Vec<ZoomLayout>>>;
 
 /// Why a layout is asked nothing before its text is placed, as GPUI's.
 const PLACED: &str = "the text is not placed";
@@ -547,6 +582,17 @@ impl ZoomLayout {
             Laid::Plain(layout) => layout.index_for_position(position),
             Laid::Zoomed(placed) => placed.index_for_position(position),
         }
+    }
+
+    /// A point of the line of the character drawn at `position`: itself on a character's line, or
+    /// one above it where there is only the foot of a character larger than its line.
+    pub fn aimed(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        if self.index_for_position(position).is_ok() {
+            return Some(position);
+        }
+        let row = self.row_at(position);
+        let above = point(position.x, row.over(position.y, self.bounds().top())?);
+        self.index_for_position(above).is_ok().then_some(above)
     }
 
     /// Where the character at `index` is in the window.
@@ -737,6 +783,7 @@ impl Element for ZoomText {
     ) {
         if let Some(plain) = &mut self.plain {
             plain.prepaint(id, inspector, bounds, &mut (), window, cx);
+            self.tell();
             return;
         }
         let Some((shaper, line_height)) = shaped else {
@@ -767,6 +814,7 @@ impl Element for ZoomText {
             line_height: *line_height,
             bounds,
         });
+        self.tell();
     }
 
     fn paint(
