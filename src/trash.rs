@@ -130,7 +130,7 @@ fn info_text(path: &Path, date: &str) -> String {
 }
 
 /// The bytes of `path` escaped as `%XX`, but for the letters, the digits, `-_.~` and `/`.
-fn escaped(path: &OsStr) -> String {
+pub fn escaped(path: &OsStr) -> String {
     let mut text = String::new();
     for &byte in path.as_bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
