@@ -344,6 +344,8 @@ jobs:
           branch=${HEAD_REF:-$GITHUB_REF_NAME} sha=${HEAD_SHA:-$GITHUB_SHA}
           out="$RUNNER_TEMP/release"
           tools/package.sh "$VERSION" target/release/rature "$out/assets"
+          # Its third-party notice, and the libraries it needs named in the README.
+          tools/check-package.sh "$out/assets/rature-$VERSION-x86_64-linux.tar.gz"
           # The install.sh of this very commit.
           install="curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$sha/install.sh | sh -s -- --channel $CHANNEL"
           if [ "$CHANNEL" = alpha ]; then install="$install --branch '$branch'"; fi
@@ -356,7 +358,7 @@ jobs:
             echo "Rature $VERSION, $CHANNEL, built from ${sha:0:12}."
             echo
             echo "Linux x86_64. Install: \`$install\` (see docs/releases.md)."
-            echo "The window needs the system's fontconfig, freetype, xkbcommon (and xkbcommon-x11), wayland-client or libxcb, a Vulkan loader with a driver, and libEGL (Mesa) for HTML pages."
+            echo "It needs the system's glibc 2.35 or later, libstdc++, libgcc_s, libz, libfontconfig, libxkbcommon, libxkbcommon-x11 and libxcb to start, a Vulkan loader with a driver (and libwayland-client on Wayland) for its window, and libEGL (Mesa) for HTML pages."
             echo
             cat "$RUNNER_TEMP/changelog.md"
           } > "$out/notes.md"

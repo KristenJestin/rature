@@ -377,8 +377,13 @@ line a release's notes give. The same script runs from a clone as `./install.sh`
 Requirements:
 
 - Linux x86_64, with `curl`, `tar`, `sha256sum` and GNU `sort`.
-- The window's system libraries: fontconfig, freetype, xkbcommon (and xkbcommon-x11),
-  wayland-client or libxcb, and a Vulkan loader with a driver. For HTML pages, libEGL (Mesa).
+- To start at all, the C library, glibc 2.35 or later, and these: `libstdc++` and `libgcc_s` (GCC's
+  runtime), `libz` (zlib), `libfontconfig`, `libxkbcommon`, `libxkbcommon-x11` and `libxcb` (on
+  Wayland too).
+- To open its window, a Vulkan loader with a driver, and on Wayland `libwayland-client`. For HTML
+  pages, and them alone, `libEGL` (Mesa).
+- Room: about 70 MiB to download and 180 MiB once installed, over half of it Servo, the engine
+  that draws HTML pages.
 - Optional: [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) to search a folder, and
   `nvim` with `xdg-terminal-exec` for the `e` key.
 
@@ -900,3 +905,7 @@ The default fonts, Geist and Geist Mono, are by
 License 1.1. They are embedded through gpui-design-system, their italics by Rature itself
 ([assets/fonts/](assets/fonts/)); the licence text is kept in
 [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+
+Servo and a few other components built into the binary are under the Mozilla Public License 2.0.
+Each release's archive names them in `LICENSE-third-party.txt`, with their versions, where their
+source is and the licence's text; `tools/notice.sh <version>` prints it from a clone.

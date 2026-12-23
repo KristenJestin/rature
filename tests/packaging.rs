@@ -1,5 +1,6 @@
 //! The launcher's files, as the release ships them: the icons parse as SVG and are the brand's
-//! own, `tools/package.sh` puts them in the archive, and `install.sh --uninstall` removes each.
+//! own, `tools/package.sh` puts them in the archive with the licences and the third-party notice,
+//! and `install.sh --uninstall` removes each.
 //! The scripts run in temporary folders, with a fake binary and no network.
 
 use std::fs;
@@ -57,7 +58,7 @@ fn the_icons_shipped_are_the_brand_s_and_parse_as_svg() {
 }
 
 #[test]
-fn the_archive_holds_the_desktop_entry_and_the_icons() {
+fn the_archive_holds_the_licences_the_desktop_entry_and_the_icons() {
     let folder = fresh("package");
     let binary = folder.join("rature");
     fs::write(&binary, "#!/bin/sh\n").unwrap();
@@ -65,14 +66,42 @@ fn the_archive_holds_the_desktop_entry_and_the_icons() {
         .arg("1.2.3")
         .arg(&binary)
         .arg(folder.join("out")));
-    let listed = ran(Command::new("tar").arg("-tzf").arg(archive.trim_end()));
+    let archive = archive.trim_end();
+    let listed = ran(Command::new("tar").arg("-tzf").arg(archive));
     let files: Vec<&str> = listed.lines().filter(|l| !l.ends_with('/')).collect();
-    let mut expected: Vec<String> = ["LICENSE", "LICENSE-fonts.txt", "rature"]
-        .map(|file| format!("rature-1.2.3/{file}"))
-        .to_vec();
+    let mut expected: Vec<String> = [
+        "LICENSE",
+        "LICENSE-fonts.txt",
+        "LICENSE-third-party.txt",
+        "rature",
+    ]
+    .map(|file| format!("rature-1.2.3/{file}"))
+    .to_vec();
     expected.push(format!("rature-1.2.3/share/{ENTRY}"));
     expected.extend(ICONS.map(|(icon, _)| format!("rature-1.2.3/share/{icon}")));
     assert_eq!(files, expected);
+
+    let notice = ran(Command::new("tar")
+        .arg("-xzOf")
+        .arg(archive)
+        .arg("rature-1.2.3/LICENSE-third-party.txt"));
+    let lock = fs::read_to_string(root().join("Cargo.lock")).unwrap();
+    for name in ["servo", "stylo", "webrender", "mozjs_sys", "nucleo-matcher"] {
+        let version = lock
+            .split_once(&format!("name = \"{name}\"\nversion = \""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(version, _)| version)
+            .expect(name);
+        let source = format!(
+            "{name} {version} (MPL-2.0)\n  source: https://static.crates.io/crates/{name}/{name}-{version}.crate\n"
+        );
+        assert!(notice.contains(&source), "{name} {version} is not named");
+    }
+    // Ours, in the repository; one offered under other licences too, which is taken under them.
+    assert!(notice.contains("/rature/tree/v1.2.3/crates/gpui-servo\n"));
+    assert!(!notice.contains("surfman"));
+    let licence = fs::read_to_string(root().join("packaging/MPL-2.0.txt")).unwrap();
+    assert!(notice.ends_with(&licence), "the licence's text is missing");
     fs::remove_dir_all(folder).unwrap();
 }
 
