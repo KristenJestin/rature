@@ -15083,6 +15083,7 @@ pub(crate) mod zoom_tests {
             let mut walk = |down: bool| {
                 let mut lines = Vec::new();
                 for _ in 0..6 {
+                    let before = typed.written();
                     match down {
                         true => press_key(&mut typed, crate::live::Down),
                         false => press_key(&mut typed, crate::live::Up),
@@ -15093,13 +15094,12 @@ pub(crate) mod zoom_tests {
                     if !c.is_ascii_lowercase() {
                         continue;
                     }
-                    // Under the letter it left, less than a letter away: a list's marks and a
-                    // heading's, two letters, come with the caret.
-                    let seen = typed.written();
+                    // On the letter that was there as the key was pressed: the marks that come
+                    // with the caret then push it, onto the next line even.
                     let nth = text[..at].matches(c).count();
-                    let place = on_line(&seen, c, nth);
-                    let far = (place.0 - goal).abs() / seen.scale / zoom;
-                    assert!(far <= 2. * 14.8 + 1., "{c} {nth} at {zoom}: {far}");
+                    let far = (goal - before.letters[&c][nth].0) / before.scale / zoom;
+                    assert!((-1.5..=14.8 + 1.5).contains(&far), "{c} {nth}: {far}");
+                    let place = on_line(&typed.written(), c, nth);
                     assert!(draws_a_caret(&mut typed, place), "{c} {nth} at {zoom}");
                 }
                 (lines, caret(&mut typed))
