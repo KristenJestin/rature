@@ -330,12 +330,12 @@ fn pairs<'a>(
     out
 }
 
-struct Token {
-    range: Range<usize>,
-    kind: Kind,
+pub struct Token {
+    pub range: Range<usize>,
+    pub kind: Kind,
 }
 
-enum Kind {
+pub enum Kind {
     Text,
     Comment,
     Tag(Tag),
@@ -343,10 +343,10 @@ enum Kind {
     Source,
 }
 
-struct Tag {
+pub struct Tag {
     /// In lowercase.
-    name: String,
-    closes: bool,
+    pub name: String,
+    pub closes: bool,
     attributes: Vec<(String, String)>,
 }
 
@@ -363,7 +363,7 @@ impl Token {
 
 impl Tag {
     /// The value of an attribute, empty when it has none; the first one counts, as in HTML.
-    fn attribute(&self, name: &str) -> Option<&str> {
+    pub fn attribute(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()
             .find(|(found, _)| found == name)
@@ -373,7 +373,7 @@ impl Tag {
 
 /// `html` cut into its tags, its comments and the texts between them. What is not ended goes to
 /// the end: nothing is looked for twice, whatever the length.
-fn tokens(html: &str) -> Vec<Token> {
+pub fn tokens(html: &str) -> Vec<Token> {
     let lower = html.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut at = 0;
@@ -423,7 +423,7 @@ fn starts_tag(html: &str) -> bool {
 }
 
 /// The tag `html` starts with, and its length; none when it is not ended.
-fn tag(html: &str) -> Option<(usize, Tag)> {
+pub fn tag(html: &str) -> Option<(usize, Tag)> {
     let bytes = html.as_bytes();
     let count = |from: usize, of: fn(u8) -> bool| {
         bytes[from.min(bytes.len())..]
@@ -475,7 +475,7 @@ fn tag(html: &str) -> Option<(usize, Tag)> {
 
 /// `text` with its entities as their characters: those of HTML's own signs, the space that does
 /// not break, and any by its number. Another stays as written.
-fn unescape(text: &str) -> String {
+pub fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -494,7 +494,7 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn entity(name: &str) -> Option<char> {
+pub fn entity(name: &str) -> Option<char> {
     Some(match name {
         "amp" => '&',
         "lt" => '<',

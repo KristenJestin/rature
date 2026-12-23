@@ -7,7 +7,8 @@
 //! deeper than [`MOST_DEPTH`], and never one that holds it. One whose real file, symbolic links
 //! followed, is out of the vault is refused before it comes here ([`crate::wikilink::Finder`]);
 //! so is what the cards of a canvas embedded show ([`crate::wikilink::Bounds`]).
-//! What is not shown says why.
+//! What is not shown says why. A slide's canvases are read here too, each slide a page of its own
+//! ([`crate::slide_draw`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::canvas_view::CanvasFile;
-use crate::document::{self, Document, Draw, ImageFile};
+use crate::document::{self, Document, ImageFile};
 use crate::{canvas_files, formats, fsio};
 
 /// The most notes and canvases a page embeds, at every depth: past them, an embed says so. Its
@@ -111,7 +112,7 @@ pub struct Shared {
     pub watched: RefCell<Vec<PathBuf>>,
     /// The images read for the page's embeds and its own, by device and inode, and the room
     /// left: see [`document::Links`].
-    pub images: RefCell<HashMap<(u64, u64), Draw>>,
+    pub images: RefCell<HashMap<(u64, u64), ImageFile>>,
     pub room: Cell<u64>,
     /// The keys of the `<details>` sections of the page and of the notes it embeds.
     pub(crate) sections: RefCell<document::Slugs>,
@@ -161,9 +162,10 @@ impl Page {
 }
 
 /// What the note or the canvas at `path` shows embedded in the page `page` is read within, its
-/// formulas in `ink`, cut to the heading `subpath` names. Reads and parses: call it off the main
-/// thread, as the page is read.
-pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embedded {
+/// formulas in `ink`, cut to the heading `subpath` names. Why it is not shown names it as
+/// `written` in the page, never by its path: a page is shown to others, who are not told of the
+/// folders it is in. Reads and parses: call it off the main thread, as the page is read.
+pub fn read(path: &Path, written: &str, subpath: Option<&str>, ink: &str, page: &Page) -> Embedded {
     let shared = &page.shared;
     if shared.files.get() >= MOST_FILES {
         return Embedded::Broken(format!(
@@ -171,9 +173,7 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
         ));
     }
     shared.files.set(shared.files.get() + 1);
-    let canvas = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("canvas"));
+    let canvas = formats::is_canvas(path);
     if !canvas && !formats::is_markdown(path) {
         return Embedded::Broken(
             "Not shown: only a note, a canvas or an image is embedded in a page.".into(),
@@ -199,7 +199,7 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
     let bytes = match fsio::read_regular(path, left) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Embedded::Broken(format!("{} is not there.", path.display()));
+            return Embedded::Broken(format!("{written} is not there."));
         }
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return Embedded::Broken(format!(
@@ -207,11 +207,16 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
                 MOST_BYTES / (1024 * 1024)
             ));
         }
-        Err(error) => return Embedded::Broken(format!("It cannot be read: {error}.")),
+        Err(error) => {
+            // What is not a file is said by its path ("/home/ada/plan.canvas is a folder").
+            let why = error.to_string();
+            let why = why.replace(&path.display().to_string(), "it");
+            return Embedded::Broken(format!("{written} cannot be read: {why}."));
+        }
     };
     shared.bytes.set(shared.bytes.get() + bytes.len() as u64);
     if bytes[..bytes.len().min(8192)].contains(&0) {
-        return Embedded::Broken("Not shown: it is not text.".into());
+        return Embedded::Broken(format!("Not shown: {written} is not text."));
     }
     // Shown, never written back: a bad byte is shown replaced.
     let text = String::from_utf8_lossy(&bytes);
@@ -226,7 +231,9 @@ pub fn read(path: &Path, subpath: Option<&str>, ink: &str, page: &Page) -> Embed
                     board,
                 }
             }
-            None => Embedded::Broken("Not shown: it is not a canvas, its text not JSON.".into()),
+            None => Embedded::Broken(format!(
+                "Not shown: {written} is not a canvas, its text not JSON."
+            )),
         };
     }
     let mut inner = page.clone();
@@ -428,6 +435,29 @@ mod tests {
         assert!(why[2].contains("not text"), "{}", why[2]);
         assert!(why[3].contains("named pipe"), "{}", why[3]);
         assert!(why[4].contains("not found"), "{}", why[4]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_missing_or_invalid_in_a_note_is_named_as_its_link_writes_it() {
+        let folder = scratch("named");
+        std::fs::create_dir_all(folder.join("boards/dir.canvas")).unwrap();
+        std::fs::write(folder.join("boards/torn.canvas"), "{\"nodes\": [").unwrap();
+        std::fs::write(folder.join("boards/bytes.canvas"), [0, 159, 146, 150]).unwrap();
+        for name in ["gone", "torn", "bytes", "dir"] {
+            let written = format!("boards/{name}.canvas");
+            let page = format!("![]({written})\n\n![[{written}]]\n");
+            std::fs::write(folder.join("page.md"), page).unwrap();
+            let shown = embeds(&folder, "page.md");
+            assert_eq!(shown.len(), 2);
+            for embed in shown {
+                let Embedded::Broken(why) = embed.shown else {
+                    panic!("{written} is shown")
+                };
+                assert!(why.contains(&written), "{why}");
+                assert!(!why.contains(&*folder.to_string_lossy()), "{why}");
+            }
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 

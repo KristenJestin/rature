@@ -121,9 +121,10 @@ impl Said {
         Self::new(Role::Code, text).described(lang)
     }
 
-    /// An image by its alt text, by its address when it has none; its address and why when its
-    /// `file` was not found or is not drawn.
+    /// An image by its alt text, by its address when it has none, as the page writes it; its address
+    /// and why when its `file` was not found or is not drawn.
     pub fn image(url: &str, alt: &str, file: Option<&ImageFile>) -> Self {
+        let url = ImageFile::named(file, url);
         let said = Self::new(Role::Image, if alt.is_empty() { url } else { alt });
         match file.map(|file| &file.draw) {
             Some(Draw::Refused(why)) => said.described(&format!("Not shown: {url}. {why}")),
@@ -349,8 +350,10 @@ mod tests {
         let image = described("![A box](box.svg)");
         assert_eq!(image.as_deref(), Some("Not shown: box.svg"));
         let file = |draw| ImageFile {
-            path: "box.svg".into(),
+            path: "/home/ada/box.svg".into(),
+            written: "box.svg".into(),
             draw,
+            size: None,
         };
         let bytes = Image::from_bytes(ImageFormat::Svg, Vec::new());
         let drawn = file(Draw::Image(Arc::new(bytes)));
@@ -359,6 +362,13 @@ mod tests {
         assert_eq!(
             Said::image("box.svg", "", Some(&refused)).description,
             Some("Not shown: box.svg. It is empty.".into())
+        );
+        // Led to by its full path, as one of a note embedded is: told as the note writes it.
+        let told = Said::image("/home/ada/box.svg", "", Some(&refused));
+        assert_eq!(told.label, "box.svg");
+        assert_eq!(
+            told.description.as_deref(),
+            Some("Not shown: box.svg. It is empty.")
         );
     }
 

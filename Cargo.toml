@@ -48,6 +48,8 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 # GPUI's own, already built: an SVG's size, for a canvas's image cards.
 usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
+# GPUI's own, already built: the file manager asked, on the session's bus, to show a file.
+zbus = { version = "5.13", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 # GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened,
@@ -59,8 +61,10 @@ gpui-kit = { version = "=0.8.0", default-features = false, features = ["assets",
 members = ["crates/gpui-servo"]
 default-members = [".", "crates/gpui-servo"]
 
-# What Servo and gpui-fast cannot share as published: `patches/*/Cargo.toml` says why each.
+# What Servo and gpui-fast cannot share as published, and the clipboard's HTML, which gpui-fast does
+# not read: `patches/*/Cargo.toml` says why each.
 [patch.crates-io]
+gpui-fast-linux = { path = "patches/gpui-fast-linux" }
 gpui-fast-web = { path = "patches/gpui-fast-web" }
 zed-font-kit = { path = "patches/zed-font-kit" }
 

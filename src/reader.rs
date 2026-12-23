@@ -1,6 +1,7 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, and the block being edited.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,13 +32,14 @@ use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
+use crate::slide_editor::{self, SlidesView};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
 use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, timing, watch, wikilink};
+use crate::{drafts, files, format, slides, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -53,7 +55,8 @@ const OVERDRAW: f32 = 800.;
 /// How long typing rests before the block being edited is written.
 const AUTOSAVE: Duration = Duration::from_millis(800);
 /// Why a file that is not UTF-8 is not edited.
-const NOT_UTF8: &str = "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
+pub(crate) const NOT_UTF8: &str =
+    "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
 
 actions!(
     reader,
@@ -181,6 +184,16 @@ pub fn navigation(button: MouseButton) -> Option<NavigationDirection> {
         MouseButton::Navigate(direction) => Some(direction),
         _ => None,
     }
+}
+
+/// What names the file `target`, which a page of `folder` links to, when it is not opened: its path
+/// from there, as the page's own links are written; elsewhere, its name alone.
+fn name_from(folder: &Path, target: &Path) -> String {
+    let named = match target.strip_prefix(folder) {
+        Ok(path) => path.as_os_str(),
+        Err(_) => target.file_name().unwrap_or_default(),
+    };
+    named.to_string_lossy().into_owned()
 }
 
 pub enum ReaderEvent {
@@ -399,6 +412,8 @@ pub struct Reader {
     html: Option<(Entity<HtmlView>, Subscription)>,
     /// The board a canvas is drawn on, while one is shown.
     board: Option<Entity<CanvasView>>,
+    /// The slides a deck is shown and built on, while one is.
+    deck: Option<Entity<SlidesView>>,
     /// The folder shown beside the reader, the tree's: where a page's wikilinks' names are looked
     /// for.
     shown: Option<PathBuf>,
@@ -417,6 +432,8 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
+    /// How wide the page is, measured in each frame just before its blocks are laid out in it.
+    wide: Rc<Cell<Pixels>>,
     /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
@@ -522,6 +539,7 @@ impl Reader {
             raw: None,
             html: None,
             board: None,
+            deck: None,
             shown: None,
             boards: HashMap::new(),
             embedded: HashSet::new(),
@@ -531,6 +549,7 @@ impl Reader {
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
+            wide: Rc::default(),
             configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
@@ -582,7 +601,7 @@ impl Reader {
             return;
         }
         self.shown = shown;
-        if matches!(self.content, Content::Markdown(_)) {
+        if matches!(self.content, Content::Markdown(_) | Content::Slides(_)) {
             self.reload(cx);
         }
     }
@@ -753,7 +772,7 @@ impl Reader {
         let Some(new) = self.path.as_deref().and_then(|p| files::moved(p, from, to)) else {
             return;
         };
-        let (block, within) = self.position();
+        let (block, within) = self.position(cx);
         // The old path is not there any more: nothing is put down, nor kept, under it.
         self.abandon_editing(cx);
         self.path = None;
@@ -864,6 +883,7 @@ impl Reader {
             self.entrances.changed(&self.prints, &done.prints, now);
         }
         timing::time("  put in place: content set", || {
+            self.set_deck(&content, window, cx);
             self.set_content(content, done.prints, cx)
         });
         // Changed by a format on save, or by another program: what the whole note's
@@ -957,6 +977,9 @@ impl Reader {
         // Its colours too.
         self.raw = None;
         self.drawn.clear();
+        if let Some(deck) = &self.deck {
+            deck.update(cx, |deck, cx| deck.restyle(cx));
+        }
         let embedded = self.boards.values().map(|(_, board)| board);
         for board in self.board.iter().chain(embedded) {
             board.update(cx, |board, _| board.restyle());
@@ -970,7 +993,37 @@ impl Reader {
         self.reload(cx);
     }
 
+    /// The slides of a deck read, the same view kept while it is the same file; let go, what was
+    /// typed on them written, once the file is a deck no more.
+    fn set_deck(&mut self, content: &Content, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Slides(file) = content else {
+            return self.close_deck(cx);
+        };
+        let (file, shown, editable) = (file.clone(), self.shown.clone(), self.editable);
+        if let Some(deck) = &self.deck {
+            return deck.update(cx, |deck, cx| deck.set_file(file, shown, editable, cx));
+        }
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let at = cx.global::<State>().positions.get(&path).copied();
+        let (reader, page) = (cx.entity().downgrade(), self.focus.clone());
+        self.deck = Some(cx.new(|cx| {
+            let at = at.map_or(0, |(slide, _)| slide);
+            SlidesView::new(file, path, shown, editable, at, reader, page, window, cx)
+        }));
+    }
+
+    fn close_deck(&mut self, cx: &mut Context<Self>) {
+        if let Some(deck) = self.deck.take() {
+            deck.update(cx, |deck, cx| deck.put_down(cx));
+        }
+    }
+
     fn set_content(&mut self, content: Content, prints: Vec<u64>, cx: &mut Context<Self>) {
+        if !matches!(content, Content::Slides(_)) {
+            self.close_deck(cx);
+        }
         // Diagrams and code's colours, drawn in the background.
         let wanted = match &content {
             Content::Markdown(doc) => Wanted::of(&doc.blocks),
@@ -1048,6 +1101,10 @@ impl Reader {
         if let Content::Markdown(doc) = content {
             document::canvases(&doc.blocks, &mut canvases);
             watched.extend(doc.embedded.iter().cloned());
+        }
+        // A deck's boards are its slides' own: one of its canvases changed reads it again.
+        if let Content::Slides(file) = content {
+            watched.extend(file.watched());
         }
         let mut boards = HashMap::new();
         for (place, path, file) in canvases {
@@ -1227,6 +1284,7 @@ impl Reader {
                 let read = match (&self.content, &self.board) {
                     (_, Some(board)) => Some(board.read(cx).as_read()),
                     (Content::Markdown(doc), _) => Some(doc.source.clone()),
+                    (Content::Slides(file), _) => Some(file.deck.text.clone()),
                     _ => None,
                 };
                 if let (Some(path), Some(read)) = (self.path.clone(), read) {
@@ -1292,6 +1350,9 @@ impl Reader {
         };
         self.write_edit(cx);
         self.write_code(cx);
+        if let Some(deck) = &self.deck {
+            deck.update(cx, |deck, cx| deck.put_down(cx));
+        }
         // A draft keeps no position, and goes when nothing was written in it.
         if self.draft {
             if drafts::drop_if_empty(&path) {
@@ -1327,7 +1388,7 @@ impl Reader {
         // Not read yet: where it was read up to stays as it was. A raw view scrolls its editor:
         // the place kept is the drawn view's, which it leaves as it was.
         if !self.loading && !matches!(self.content, Content::Raw { .. }) {
-            let position = self.position();
+            let position = self.position(cx);
             cx.global_mut::<State>().set_position(path, position);
         }
         let camera = self.board.as_ref().and_then(|b| b.read(cx).camera());
@@ -1392,6 +1453,15 @@ impl Reader {
         if self.loading {
             self.pending_jump = Some(jump);
             return;
+        }
+        // A deck goes to its slides: opened again, it stands on the one it was left on.
+        if let Some(deck) = &self.deck {
+            let slide = match jump {
+                Jump::Top => 0,
+                Jump::Block(slide, _) => slide,
+                Jump::Restore | Jump::Anchor(_) | Jump::Line(_) => return,
+            };
+            return deck.update(cx, |deck, cx| deck.select(slide, cx));
         }
         // A raw view has no blocks nor anchors: it shows its text from the top. An HTML page
         // scrolls itself.
@@ -1493,7 +1563,10 @@ impl Reader {
     }
 
     /// Where the page is read up to: the top-level block at its top, and how far into it.
-    fn position(&self) -> (usize, f32) {
+    fn position(&self, cx: &App) -> (usize, f32) {
+        if let Some(deck) = &self.deck {
+            return (deck.read(cx).at(), 0.);
+        }
         if self.in_rows() {
             let offset = self.rows.0.borrow().base_handle.offset();
             return (0, -f32::from(offset.y));
@@ -1529,33 +1602,38 @@ impl Reader {
         let target = if file.is_empty() {
             self.path.clone()
         } else {
-            let folder = self
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .unwrap_or(Path::new("."));
-            Some(folder.join(document::decode(file)))
+            Some(self.folder().join(document::decode(file)))
         };
         let Some(target) = target else {
             return self.jump(jump, window, cx);
         };
-        self.open_linked(target, jump, window, cx);
+        let name = name_from(self.folder(), &target);
+        self.open_linked(target, &name, jump, window, cx);
+    }
+
+    /// The folder the links of the file shown lead from.
+    fn folder(&self) -> &Path {
+        let folder = self.path.as_deref().and_then(Path::parent);
+        folder.unwrap_or(Path::new("."))
     }
 
     /// Opens the file at `target`, a link's or a canvas's file card's, where `jump` says; the
-    /// back key returns to where the reading stands now (a canvas, its camera kept).
+    /// back key returns to where the reading stands now (a canvas, its camera kept). One that is
+    /// not opened is said by its `name`, as the page or the canvas names it, never by its full
+    /// path: what is read is shown to others too.
     pub(crate) fn open_linked(
         &mut self,
         target: PathBuf,
+        name: &str,
         jump: Jump,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Ok(target) = std::fs::canonicalize(&target) else {
-            return self.fail(format!("{} is not there", target.display()), cx);
+            return self.fail(format!("{name} is not there"), cx);
         };
         if target.is_dir() {
-            return self.fail(format!("{} is a folder", target.display()), cx);
+            return self.fail(format!("{name} is a folder"), cx);
         }
         self.remember(cx);
         self.forward.clear();
@@ -1566,13 +1644,13 @@ impl Reader {
         }
     }
 
-    fn here(&self) -> Option<(PathBuf, usize, f32)> {
-        let (block, within) = self.position();
+    fn here(&self, cx: &App) -> Option<(PathBuf, usize, f32)> {
+        let (block, within) = self.position(cx);
         self.path.clone().map(|p| (p, block, within))
     }
 
-    fn remember(&mut self, _: &mut Context<Self>) {
-        if let Some(here) = self.here() {
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        if let Some(here) = self.here(cx) {
             self.back.push(here);
         }
     }
@@ -1593,7 +1671,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let here = self.here();
+        let here = self.here(cx);
         let (back, forward) = (&mut self.back, &mut self.forward);
         if let Some((path, block, within)) = step(direction, back, forward, here) {
             self.open(
@@ -1690,7 +1768,7 @@ impl Reader {
         let Content::Markdown(doc) = &self.content else {
             return;
         };
-        let (top, _) = self.position();
+        let (top, _) = self.position(cx);
         let bottom = self.list.viewport_bounds().bottom();
         let in_sight = |ix: &usize| {
             let bounds = self.list.bounds_for_item(*ix);
@@ -1712,7 +1790,7 @@ impl Reader {
 
     /// A section may have folded: when the page was read from inside it, it is from its summary.
     fn section_folded(&mut self, cx: &mut Context<Self>) {
-        let (top, _) = self.position();
+        let (top, _) = self.position(cx);
         let block = self.document().and_then(|doc| doc.blocks.get(top));
         if matches!(block, Some(Block::Details { .. })) {
             self.list.scroll_to(ListOffset {
@@ -1825,7 +1903,7 @@ impl Reader {
     /// Opens the file in nvim, in the desktop's terminal.
     fn open_in_nvim(&mut self, _: &OpenInNvim, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = &self.path else { return };
-        let (block, _) = self.position();
+        let (block, _) = self.position(cx);
         let line = self
             .document()
             .and_then(|d| d.lines.get(block).copied())
@@ -1871,6 +1949,10 @@ impl Reader {
                 .filter(|(_, text)| text.contains(&self.query))
                 .map(|(ix, _)| ix)
                 .collect(),
+            // The slides that hold it, their notes too.
+            (Content::Slides(file), false) => (0..file.deck.slides.len())
+                .filter(|ix| file.deck.source(*ix).to_lowercase().contains(&self.query))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1895,7 +1977,7 @@ impl Reader {
         if stops.is_empty() {
             return self.say(none.to_string(), cx);
         }
-        let (top, within) = self.position();
+        let (top, within) = self.position(cx);
         let next = if forward {
             stops
                 .iter()
@@ -2051,7 +2133,7 @@ impl Reader {
             let focus = page.read(cx).focus_handle(cx);
             return window.focus(&focus, cx);
         }
-        let (top, within) = self.position();
+        let (top, within) = self.position(cx);
         // A block more than half gone above is not the one being read.
         let block = if within > 40. { top + 1 } else { top };
         self.edit_block(block, Caret::Start, window, cx);
@@ -2604,31 +2686,7 @@ impl Reader {
             return;
         }
         let (lang, text) = (*lang, text.clone());
-        let dark = render::is_dark(cx);
-        let style = InputEditorStyle {
-            background: palette(cx).bg,
-            ..field_style(cx)
-        };
-        let field = cx.new(|cx| {
-            let mut field = EditorState::new(window, cx)
-                .line_number(false)
-                .indent_guides(false)
-                .folding(false)
-                // Its long lines wrap at the window's width, as a page's do.
-                .soft_wrap(true)
-                .language(lang);
-            field.set_highlighter_factory(
-                Rc::new(move |lang: &str| {
-                    Some(Box::new(Highlighter::new(lang, dark)) as Box<dyn InputHighlighter>)
-                }),
-                cx,
-            );
-            field.set_editor_style(style);
-            field.set_value(text.clone(), window, cx);
-            // Selected and copied, never typed in: what it shows is the file.
-            field.set_readonly(true, cx);
-            field
-        });
+        let field = read_only(lang, &text, palette(cx).bg, window, cx);
         self.raw = Some(RawFile {
             field,
             text,
@@ -2690,7 +2748,8 @@ impl Reader {
         match to {
             Leads::File(file, anchor) => {
                 let jump = anchor.map_or(Jump::Top, Jump::Anchor);
-                self.open_linked(file, jump, window, cx);
+                let name = name_from(self.folder(), &file);
+                self.open_linked(file, &name, jump, window, cx);
             }
             Leads::Browser => cx.open_url(url),
             Leads::Hint(why) => self.say(why, cx),
@@ -2750,8 +2809,13 @@ impl Reader {
         if self.draft {
             return self.save_as(cx);
         }
+        // A deck is written, never formatted: its text is the editor's own.
+        if let Some(deck) = &self.deck {
+            return deck.update(cx, |deck, cx| deck.save(cx));
+        }
         match self.content {
             Content::Markdown(_) | Content::Code { .. } | Content::Data(_) | Content::Table(_) => {}
+            Content::Slides(_) => return,
             // A raw view is read only: its file is formatted from the view it is drawn in.
             Content::Raw { .. } => return self.say("The raw view is read only", cx),
             Content::Image(_)
@@ -2811,6 +2875,7 @@ impl Reader {
             | Content::Code { .. }
             | Content::Data(_)
             | Content::Table(_)
+            | Content::Slides(_)
             | Content::Raw { .. } => {}
             _ => return self.say("Only text is saved as another file", cx),
         }
@@ -2838,6 +2903,9 @@ impl Reader {
             let still = this.update(cx, |this, cx| {
                 this.write_edit(cx);
                 this.write_code(cx);
+                if let Some(deck) = &this.deck {
+                    deck.update(cx, |deck, cx| deck.save(cx));
+                }
                 this.path.as_deref() == Some(path.as_path())
             });
             if !matches!(still, Ok(true)) {
@@ -2884,7 +2952,7 @@ impl Reader {
         if self.path.as_deref() != Some(from.as_path()) {
             return self.say(saved, cx);
         }
-        let (block, within) = self.position();
+        let (block, within) = self.position(cx);
         if draft {
             // Its draft is gone: nothing is left to write in it.
             self.abandon_editing(cx);
@@ -2900,6 +2968,28 @@ impl Reader {
         // Its place chosen in the save dialog, as a file is in the chooser: at the top.
         self.open(target, Jump::Block(block, within), Opening::Top, window, cx);
         self.say(saved, cx);
+    }
+
+    /// Whether the file shown is a note with nothing in it.
+    fn is_blank(&self) -> bool {
+        self.editable
+            && !self.loading
+            && self
+                .document()
+                .is_some_and(|doc| doc.source.trim().is_empty())
+    }
+
+    /// Makes the empty note shown a deck, unless something was written in it meanwhile.
+    fn make_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_editing(window, cx);
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        match fsio::update(&path, |now| now.trim().is_empty().then(slides::blank)) {
+            Ok(Update::Written { .. }) => self.reload(cx),
+            Ok(_) => self.say("The note is not empty any more", cx),
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
     }
 
     /// The bar over the page: where the file is, what changed, and the search.
@@ -3115,6 +3205,15 @@ impl Reader {
             .child(div().flex_1())
             .child(status)
             .children(draft_actions)
+            // An empty note may be a deck: built on slides then, never typed as one.
+            .when(self.is_blank(), |d| {
+                d.child(act(
+                    "make-deck",
+                    icons::NEW_DECK,
+                    "Make it a presentation",
+                    |this, window, cx| this.make_deck(window, cx),
+                ))
+            })
             .when(self.has_two_views(), |d| {
                 let html = self.path.as_deref().is_some_and(formats::is_html);
                 let (glyph, tip) = match (self.view, html) {
@@ -3166,7 +3265,8 @@ impl Reader {
         let count = self.items_count();
         let element = {
             let mut ctx = Ctx::new(&t, &config, self.zoom, &self.drawn, query.as_deref(), cx)
-                .telling(window.is_a11y_active() || cfg!(test));
+                .telling(window.is_a11y_active() || cfg!(test))
+                .on_page(self.wide.get().min(px(config.column)) - window.rem_size() * 4.);
             ctx.boards = Some(&self.boards);
             self.item_element(&ctx, ix, rises, cx)
         };
@@ -3196,6 +3296,7 @@ impl Reader {
         // The whole note selected: every block under the ink of a selection within one.
         let (whole, ink) = (self.whole.is_some(), t.run.opacity(0.28));
         let wrap = |element: AnyElement| -> AnyElement {
+            // What is left inside is the room of its formulas, told in `item`.
             div()
                 .w_full()
                 .max_w(px(column))
@@ -3296,10 +3397,12 @@ impl Reader {
             Content::Code { lang, text, why } => {
                 wrap(render::code_file(ctx, lang, text, why.as_deref()))
             }
-            // Shown as rows, by `rows_view`, on the board, by Servo, or in the raw view's editor.
+            // Shown as rows, by `rows_view`, on the board, as slides, by Servo, or in the raw view's
+            // editor.
             Content::Data(_)
             | Content::Table(_)
             | Content::Canvas(_)
+            | Content::Slides(_)
             | Content::Html
             | Content::Raw { .. } => div().into_any_element(),
             Content::Image(file) => wrap(render::image_file(ctx, file)),
@@ -3565,6 +3668,42 @@ impl Reader {
     }
 }
 
+/// An editor that shows `text`, coloured as `lang` on `background`: selected and copied, never typed
+/// in. A file's raw view, or a deck's source.
+pub(crate) fn read_only(
+    lang: &'static str,
+    text: &str,
+    background: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<EditorState> {
+    let dark = render::is_dark(cx);
+    let style = InputEditorStyle {
+        background,
+        ..field_style(cx)
+    };
+    let text = text.to_string();
+    cx.new(|cx| {
+        let mut field = EditorState::new(window, cx)
+            .line_number(false)
+            .indent_guides(false)
+            .folding(false)
+            // Its long lines wrap at its width, as a page's do.
+            .soft_wrap(true)
+            .language(lang);
+        field.set_highlighter_factory(
+            Rc::new(move |lang: &str| {
+                Some(Box::new(Highlighter::new(lang, dark)) as Box<dyn InputHighlighter>)
+            }),
+            cx,
+        );
+        field.set_editor_style(style);
+        field.set_value(text, window, cx);
+        field.set_readonly(true, cx);
+        field
+    })
+}
+
 /// Where a draft's save dialog opens: the folder of what was read last, else the home folder.
 fn save_folder(cx: &App) -> PathBuf {
     cx.global::<State>()
@@ -3721,6 +3860,10 @@ impl Render for Reader {
                 .is_some_and(|field| field.read(cx).focus_handle(cx).contains_focused(window, cx))
             // A canvas card's text typed: the board's keys and the reader's keep off it too.
             || self.board.as_ref().is_some_and(|board| board.read(cx).typing())
+            || self
+                .deck
+                .as_ref()
+                .is_some_and(|deck| deck.read(cx).holds_keys(window, cx))
             || self.page_has_keys(window, cx);
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
@@ -3731,8 +3874,11 @@ impl Render for Reader {
         // `Esc` leaves a tool of the board's bar (the pen...) for the selection, rather than
         // clearing the search, while one is chosen.
         let tool = board.as_ref().is_some_and(|board| board.read(cx).tool_on());
+        let deck = self.deck.clone();
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
+        } else if let Some(deck) = &deck {
+            deck.clone().into_any_element()
         } else if let Some((page, _)) = &self.html {
             page.clone().into_any_element()
         } else if self.in_rows() {
@@ -3768,9 +3914,11 @@ impl Render for Reader {
                         d.key_context(match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
                             (Some(_), false) => "Reader Canvas",
+                            (None, _) if deck.is_some() => "Reader Slides",
                             (None, _) => "Reader",
                         })
                     })
+                    .when_some(deck.clone(), |d, deck| slide_editor::on_keys(d, &deck))
                     .when_some(board, |d, board| {
                         let d = canvas_view::on_keys(d, &board);
                         let (pressed, released) = (board.clone(), board);
@@ -3882,8 +4030,17 @@ impl Render for Reader {
                                 .line_height(render::line_height(1.5, config.font_size, self.zoom))
                                 .child(Editor::new(&field)),
                         ),
-                        // The page scrolls its list, or its rows, itself.
-                        (None, None) => d.child(page),
+                        // The page scrolls its list, or its rows, itself. Its width is measured
+                        // before it, in the same frame: a resize lays its formulas out at once.
+                        (None, None) => {
+                            let wide = self.wide.clone();
+                            let measure =
+                                move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+                                    wide.set(bounds.size.width)
+                                };
+                            d.child(canvas(measure, |_, _, _, _| ()).absolute().size_full())
+                                .child(page)
+                        }
                     })
                     .test_support(),
             )
@@ -3892,6 +4049,11 @@ impl Render for Reader {
 
 #[cfg(test)]
 impl Reader {
+    /// The slides of the deck shown.
+    pub fn deck(&self) -> Option<Entity<SlidesView>> {
+        self.deck.clone()
+    }
+
     /// The board of the canvas shown.
     pub fn board(&self) -> Option<Entity<CanvasView>> {
         self.board.clone()
@@ -3901,9 +4063,9 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{Visit, navigation, step};
+    use super::{Visit, name_from, navigation, step};
     use gpui_kit::{MouseButton, NavigationDirection};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const BACK: MouseButton = MouseButton::Navigate(NavigationDirection::Back);
     const FORWARD: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
@@ -3926,6 +4088,21 @@ mod tests {
         here: Visit,
     ) -> Option<Visit> {
         step(navigation(button)?, back, forward, Some(here))
+    }
+
+    #[test]
+    fn a_file_linked_to_is_never_named_by_its_full_path() {
+        for (target, name) in [
+            ("/home/ada/garden/gone.md", "gone.md"),
+            ("/home/ada/garden/beds/gone.md", "beds/gone.md"),
+            ("/home/ada/garden/../seeds/gone.md", "../seeds/gone.md"),
+            ("/home/ada/seeds/gone.md", "gone.md"),
+        ] {
+            assert_eq!(
+                name_from(Path::new("/home/ada/garden"), Path::new(target)),
+                name
+            );
+        }
     }
 
     #[test]
@@ -3983,5 +4160,575 @@ mod tests {
         let left = MouseButton::Left;
         assert_eq!(press(left, &mut back, &mut forward, here), None);
         assert_eq!(back.len(), 1);
+    }
+}
+
+/// A note's inline formulas, wider than its text or not, measured from the frames a window of GPUI's
+/// test platform painted.
+#[cfg(test)]
+mod formula_tests {
+    use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, sum};
+    use crate::config::Config;
+    use crate::document::{Block, Inline, Picture, parse};
+    use crate::icons::Assets;
+    use crate::render::cell_tests::{self, BESIDE, Middle, Row, SHORT, Set, TALL, misplaced};
+    use crate::render::heading_scale;
+    use crate::state::State;
+    use crate::workspace::{ToggleTree, Workspace};
+    use gpui_kit::test::TestWindowExt as _;
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{AppContext as _, HeadlessAppContext, WindowHandle, px, size};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// The page's text, and how wide each letter of [`Letters`] is against it.
+    const TEXT: f32 = 16.;
+    const LETTER: f32 = 0.5;
+    /// The room either side of the page's text.
+    const SIDE: f32 = 32.;
+
+    /// A window of Rature on a folder whose note is read, its tree hidden.
+    struct Note {
+        cx: HeadlessAppContext,
+        handle: WindowHandle<Workspace>,
+        folder: PathBuf,
+    }
+
+    impl Drop for Note {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// A formula as it is painted, in the window's pixels.
+    #[derive(Clone, Copy, Debug)]
+    struct Painted {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    }
+
+    impl Painted {
+        fn right(&self) -> f32 {
+            self.left + self.width
+        }
+
+        /// How far above `foot`, the foot of the letters beside it, its baseline is.
+        fn above(&self, picture: &Picture, foot: f32) -> f32 {
+            let depth = picture.depth * self.width / picture.width;
+            foot - (self.top + self.height - depth)
+        }
+    }
+
+    impl Note {
+        /// The note `text`, beside the note `other`.
+        fn new(name: &str, text: &str, other: &str) -> Self {
+            let folder = format!("rature-formula-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = folder.canonicalize().unwrap();
+            std::fs::write(folder.join("README.md"), text).unwrap();
+            std::fs::write(folder.join("other.md"), other).unwrap();
+            let mut cx = HeadlessAppContext::with_asset_source(Arc::new(Letters), Arc::new(Assets));
+            // The files are watched on threads of the system's.
+            cx.allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_reduce_motion(true);
+                cx.set_global(Config::default());
+                cx.set_global(State::default());
+                crate::windows::init(cx);
+            });
+            let handle = cx
+                .open_window(size(px(1000.), px(2400.)), |window, cx| {
+                    cx.new(|cx| Workspace::new(window, cx))
+                })
+                .expect("a window");
+            let mut note = Self { cx, handle, folder };
+            let folder = note.folder.clone();
+            note.handle
+                .update(&mut note.cx, |workspace, window, cx| {
+                    workspace.open(Some(folder), window, cx)
+                })
+                .expect("the folder");
+            note.frames();
+            note.toggle_tree();
+            note
+        }
+
+        /// Draws until the formulas are drawn at the size they are seen at.
+        fn frames(&mut self) {
+            for _ in 0..5 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(self.handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("the window");
+            }
+        }
+
+        /// Shows the folder's tree beside the note, or hides it.
+        fn toggle_tree(&mut self) {
+            self.handle
+                .update(&mut self.cx, |workspace, window, cx| {
+                    let page = workspace.reader().read(cx).focus_handle().clone();
+                    window.focus(&page, cx);
+                })
+                .expect("the note");
+            self.frames();
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.dispatch_action(Box::new(ToggleTree), cx)
+                })
+                .expect("the window");
+            self.frames();
+        }
+
+        fn resize(&mut self, width: f32) {
+            self.cx
+                .update_window(self.handle.into(), |_, window, cx| {
+                    window.resize(size(px(width), px(2400.)));
+                    window.bounds_changed(cx);
+                })
+                .expect("the window");
+            self.frames();
+        }
+
+        fn zoom(&mut self, zoom: f32) {
+            self.handle
+                .update(&mut self.cx, |workspace, _, cx| {
+                    workspace.reader().clone().update(cx, |reader, cx| {
+                        reader.zoom = zoom;
+                        cx.notify();
+                    });
+                })
+                .expect("the note");
+            self.frames();
+        }
+
+        /// The rows of its table, under the head.
+        fn rows(&mut self) -> Vec<Row> {
+            let rows = self.handle.update(&mut self.cx, |_, window, _| {
+                cell_tests::rows(&scenes(window.painted_scene()), window.scale_factor())
+            });
+            rows.expect("the note")
+        }
+
+        /// Its formulas from the top down, and where each letter is: its left and its foot.
+        fn painted(&mut self) -> (Vec<Painted>, Vec<(char, f32, f32)>) {
+            let painted = self.handle.update(&mut self.cx, |_, window, _| {
+                let pixel = window.scale_factor();
+                let (mut formulas, mut letters) = (Vec::new(), Vec::new());
+                for scene in scenes(window.painted_scene()) {
+                    // What a box clips is painted as an image too, of no size of its own.
+                    let images = scene.polychrome_sprites.iter();
+                    let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                    formulas.extend(images.map(|image| Painted {
+                        left: image.bounds.origin.x.0 / pixel,
+                        top: image.bounds.origin.y.0 / pixel,
+                        width: image.bounds.size.width.0 / pixel,
+                        height: image.bounds.size.height.0 / pixel,
+                    }));
+                    let mono = scene.monochrome_sprites.iter().map(|s| s.bounds);
+                    let subpixel = scene.subpixel_sprites.iter().map(|s| s.bounds);
+                    for bounds in mono.chain(subpixel) {
+                        let (c, face) = letter(bounds.size);
+                        if face <= BOLD {
+                            let foot = bounds.origin.y.0 + bounds.size.height.0;
+                            letters.push((c, bounds.origin.x.0 / pixel, foot / pixel));
+                        }
+                    }
+                }
+                formulas.sort_by(|a, b| a.top.total_cmp(&b.top));
+                (formulas, letters)
+            });
+            painted.expect("the note")
+        }
+    }
+
+    /// The formula `source`, as a note holds it.
+    fn picture(source: &str) -> Picture {
+        let doc = parse(source, "#000000", None);
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("not a paragraph")
+        };
+        let Some(Inline::Math(picture)) = inlines.first() else {
+            panic!("not a formula")
+        };
+        picture.clone()
+    }
+
+    /// The left of the note's text and how wide it is, `width` of the window left to the page after
+    /// `tree`.
+    fn text_of(width: f32, tree: f32) -> (f32, f32) {
+        let column = (width - tree).min(Config::default().column);
+        let left = tree + (width - tree - column) / 2. + SIDE;
+        (left, column - 2. * SIDE)
+    }
+
+    /// A note with a short formula, then one wider than any window here in each place a note may
+    /// hold it, a point after it.
+    fn wide_note(name: &str) -> (Note, String) {
+        let long = sum(60);
+        let blocks = [
+            "qq $x$. qq".to_string(),
+            format!("qq {long}. qq"),
+            format!("# {long}."),
+            format!("- {long}."),
+            format!("> {long}."),
+            format!("- a\n  - {long}."),
+            format!("> [!NOTE]\n> {long}."),
+            format!("| a | b |\n|---|---|\n| {long}. | b |"),
+            "![[other]]".to_string(),
+            format!("<details open>\n<summary>s</summary>\n\n{long}.\n\n</details>"),
+        ];
+        let text = blocks.join("\n\n") + "\n";
+        (Note::new(name, &text, &format!("{long}.\n")), long)
+    }
+
+    /// What is wrong with the formulas of [`wide_note`], in a window `width` wide with `tree` beside
+    /// the note, at `zoom`: each is to fill the room it has, its point after it.
+    fn wrong(note: &mut Note, long: &str, (width, tree): (f32, f32), zoom: f32) -> Vec<String> {
+        let (left, room) = text_of(width, tree);
+        let marker = 1.4 * TEXT * zoom + 8.;
+        let column = ((room - 2.) / 2.).max(crate::render::TABLE_CELL * zoom);
+        let point = LETTER * TEXT * zoom;
+        // What holds it, how far in from the text's left it is, its room, the width of its point.
+        let places = [
+            ("a paragraph", 0., room, point),
+            ("a heading", 0., room, point * heading_scale(1)),
+            ("a list", marker, room - marker, point),
+            ("a quote", 20., room - 20., point),
+            ("a list in a list", 2. * marker, room - 2. * marker, point),
+            ("an alert", 20., room - 36., point),
+            ("a table", 13., column - 24., point),
+            ("an embedded note", 17., room - 34., point),
+            ("a section", 20. * zoom, room - 20. * zoom, point),
+        ];
+        let (short, long) = (picture("$x$"), picture(long));
+        assert!(long.width * zoom > room * 1.1, "it fits");
+        let (formulas, letters) = note.painted();
+        let said = format!("{width} px wide, {tree} of tree, at {zoom}");
+        assert_eq!(formulas.len(), places.len() + 1, "{said}: {formulas:?}");
+        // The point after a formula: the nearest to its right, on its line. Those of the lines around
+        // are as far right, a line and the space between two blocks away.
+        let after = |formula: &Painted| {
+            let points = letters.iter().filter(|(c, _, foot)| {
+                *c == '.' && (foot - formula.top - formula.height).abs() < TEXT * zoom
+            });
+            let away = |x: f32| (x - formula.right()).abs();
+            let nearest = points.min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
+            nearest.map(|&(_, x, foot)| (x, foot))
+        };
+        let (_, foot) = after(&formulas[0]).expect("the short one's point");
+        let above = formulas[0].above(&short, foot);
+        let mut wrong = Vec::new();
+        for (formula, (what, inside, room, point)) in formulas[1..].iter().zip(places) {
+            let (start, end) = (left + inside, left + inside + room);
+            let mut check = |right: bool, why: &str| {
+                if !right {
+                    wrong.push(format!(
+                        "{said}: {what}: {why}: {formula:?} in {start}..{end}"
+                    ));
+                }
+            };
+            check((formula.left - start).abs() <= 1.5, "not at its start");
+            check(formula.right() <= end + 1., "out of its room");
+            let full = (room - point).max(room / 2.);
+            check(formula.width >= full - 2., "smaller than its room");
+            let high = formula.width * long.height / long.width;
+            check((formula.height - high).abs() <= 1., "out of proportion");
+            let Some((x, foot)) = after(formula) else {
+                check(false, "no point on its line");
+                continue;
+            };
+            check((x - formula.right()).abs() <= 2., "its point away from it");
+            check(x + point <= end + 1.5, "its point out of its room");
+            // A heading's letters are larger, its formulas are not.
+            if what != "a heading" {
+                let off = (formula.above(&long, foot) - above).abs();
+                check(off <= 2., &format!("{off} px off its line"));
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_stays_within_it_as_the_window_is_resized() {
+        let (mut note, long) = wide_note("resized");
+        let mut all = Vec::new();
+        for width in [1000., 500., 640., 1000.] {
+            note.resize(width);
+            all.extend(wrong(&mut note, &long, (width, 0.), 1.));
+        }
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_follows_the_tree_shown_and_hidden() {
+        let (mut note, long) = wide_note("tree");
+        note.resize(900.);
+        let mut all = wrong(&mut note, &long, (900., 0.), 1.);
+        note.toggle_tree();
+        let tree = Config::default().tree_width;
+        all.extend(wrong(&mut note, &long, (900., tree), 1.));
+        note.toggle_tree();
+        all.extend(wrong(&mut note, &long, (900., 0.), 1.));
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_wider_than_the_note_s_text_stays_within_it_at_every_zoom() {
+        let (mut note, long) = wide_note("zoom");
+        note.resize(700.);
+        let mut all = Vec::new();
+        for zoom in [0.6, 1.5, 2.5] {
+            note.zoom(zoom);
+            all.extend(wrong(&mut note, &long, (700., 0.), zoom));
+        }
+        assert!(all.is_empty(), "{} {all:#?}", all.len());
+    }
+
+    #[test]
+    fn a_formula_that_fits_the_note_s_text_keeps_its_size_and_its_place() {
+        for width in [1000., 500.] {
+            let (left, room) = text_of(width, 0.);
+            // The longest that fits, alone on its line.
+            let fits = |terms: &usize| picture(&sum(*terms)).width <= room;
+            let longest = sum((1..60).take_while(fits).last().expect("one that fits"));
+            let text = format!("qqq $x+y$ qqq\n\n{longest}\n\n# $x+y$ qq\n");
+            let mut note = Note::new(&format!("fits-{width}"), &text, "");
+            note.resize(width);
+            let (formulas, _) = note.painted();
+            assert_eq!(formulas.len(), 3, "{formulas:?}");
+            // The first after three letters and a space.
+            let expected = [
+                (picture("$x+y$"), 4. * LETTER * TEXT),
+                (picture(&longest), 0.),
+                (picture("$x+y$"), 0.),
+            ];
+            for (formula, (picture, inside)) in formulas.iter().zip(expected) {
+                let said = format!("{width} px wide: {formula:?}");
+                assert!((formula.width - picture.width).abs() <= 0.5, "{said}");
+                assert!((formula.height - picture.height).abs() <= 0.5, "{said}");
+                assert!((formula.left - left - inside).abs() <= 1., "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_diagram_in_a_note_follows_its_zoom() {
+        let text = format!("```mermaid\n{}\n```\n", crate::diagram::DOWN);
+        let mut note = Note::new("diagram", &text, "");
+        let picture = crate::diagram::down();
+        for zoom in [1., 0.6, 1.5] {
+            note.zoom(zoom);
+            // The diagram is drawn off the main thread, then at its size.
+            note.frames();
+            let (drawn, _) = note.painted();
+            let [diagram] = &drawn[..] else {
+                panic!("at {zoom}: {drawn:?}");
+            };
+            let said = format!("at {zoom}: {diagram:?}");
+            assert!((diagram.width - picture.width * zoom).abs() <= 1., "{said}");
+            assert!(
+                (diagram.height - picture.height * zoom).abs() <= 1.,
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_formula_alone_in_a_note_s_cell_is_on_the_line_of_the_text_beside_it() {
+        let long = sum(30);
+        let mut note = Note::new("cell", &cell_tests::table(&long), "");
+        let pictures = [SHORT, SHORT, SHORT, &long, TALL].map(picture);
+        let left = text_of(1000., 0.).0;
+        let mut wrong = Vec::new();
+        for zoom in [1., 0.6, 1.5] {
+            note.zoom(zoom);
+            let mut rows = note.rows();
+            rows.retain(|row| (row.left - left).abs() < 3.);
+            let (formulas, letters) = note.painted();
+            assert_eq!(
+                (rows.len(), formulas.len()),
+                (4, 5),
+                "{rows:?} {formulas:?}"
+            );
+            assert!(
+                formulas[3].width < pictures[3].width * zoom * 0.9,
+                "it fits"
+            );
+            let line = 1.6 * TEXT * zoom;
+            let set = |ix: usize| {
+                let (formula, picture) = (formulas[ix], &pictures[ix]);
+                // The head is above the first rule.
+                let (from, to) = match ix.checked_sub(1) {
+                    Some(ix) => (rows[ix].top, rows[ix].bottom),
+                    None => (rows[0].top - 2. * line, rows[0].top),
+                };
+                let here = |&&(c, _, foot): &&(char, f32, f32)| {
+                    c == BESIDE[ix] && (from..to).contains(&foot)
+                };
+                let letter = letters.iter().find(here).expect("the letter").2;
+                Set {
+                    top: formula.top,
+                    foot: formula.top + formula.height,
+                    baseline: letter - formula.above(picture, letter),
+                    letter,
+                }
+            };
+            let sets: Vec<_> = (0..5).map(set).collect();
+            let wrongs = misplaced(&rows, &sets, (TEXT * zoom, line, 4.), 1.);
+            wrong.extend(
+                wrongs
+                    .into_iter()
+                    .map(|wrong| format!("at {zoom}: {wrong}")),
+            );
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn a_formula_alone_on_its_line_is_where_it_is_after_text() {
+        // As many letters as a line holds: what follows them is on the next one.
+        let full = "q".repeat((text_of(1000., 0.).1 / (LETTER * TEXT)) as usize - 1);
+        let places = [
+            ("paragraph", String::new(), ""),
+            ("list", "- ".to_string(), ""),
+            ("heading", "# ".to_string(), ""),
+            ("quote", "> ".to_string(), ""),
+            ("cell", "| a | b |\n|---|---|\n| ".to_string(), " | c |"),
+            ("written-line", "q\\\n".to_string(), "\\\nq"),
+            ("broken-line", format!("{full} "), ""),
+        ];
+        let mut wrong = Vec::new();
+        for (name, before, after) in places {
+            let [beside, alone] = ["q ", ""].map(|text| {
+                let formula = format!("{before}{text}{SHORT}{after}");
+                place(&format!("alone-{name}"), &formula)
+            });
+            // It, and what is under it.
+            let (off, under) = (alone.0.top - beside.0.top, alone.1 - beside.1);
+            if off.abs() > 0.5 || under.abs() > 0.5 {
+                wrong.push(format!("{name}: {off} px off, {under} px under it"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the only formula of `block` is, between two paragraphs, and the foot of the one after.
+    fn place(name: &str, block: &str) -> (Painted, f32) {
+        let mut note = Note::new(name, &format!("a\n\n{block}\n\nz\n"), "");
+        let (formulas, letters) = note.painted();
+        assert_eq!(formulas.len(), 1, "{block}: {formulas:?}");
+        let after = letters.iter().find(|(c, ..)| *c == 'z');
+        (formulas[0], after.expect("the paragraph after").2)
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_and_alone_on_it_touches_no_other_line() {
+        let line = 1.6 * TEXT;
+        for (before, after) in [("", ""), ("q\\\n", "\\\nq")] {
+            // Where the line of the formula starts, and how far under it the foot of the text is.
+            let (short, foot) = place("line", &format!("{before}q {SHORT}{after}"));
+            let (small, below) = (picture(SHORT), (line - 1.362 * TEXT) / 2. + 0.293 * TEXT);
+            let start = short.top - (line - below - (small.height - small.depth));
+            let under = foot - start - line;
+            for source in [
+                TALL,
+                r"$\dfrac{a}{\dfrac{b}{c}}$",
+                r"$\dfrac{\dfrac{a}{b}}{c}$",
+                r"$\displaystyle\sum_{i=1}^{n} a_i$",
+            ] {
+                let picture = picture(source);
+                assert!(picture.height > line, "{source} is no higher than a line");
+                let (formula, foot) = place("high", &format!("{before}{source}{after}"));
+                let said = format!("{source}: {formula:?} from {start}, {foot} after");
+                assert!((formula.height - picture.height).abs() <= 1., "{said}");
+                assert!(formula.top >= start - 1., "{said}");
+                assert!(formula.top + formula.height <= foot - under + 1., "{said}");
+            }
+        }
+    }
+
+    /// The feet of the lines that hold the letter `c`, from the top down.
+    fn feet(letters: &[(char, f32, f32)], c: char) -> Vec<f32> {
+        let here = letters.iter().filter(|(letter, ..)| *letter == c);
+        let mut feet: Vec<_> = here.map(|&(.., foot)| foot).collect();
+        feet.sort_by(f32::total_cmp);
+        feet.dedup();
+        feet
+    }
+
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_of_a_note() {
+        let mut wrong = Vec::new();
+        for (width, zoom) in [
+            (1000., 1.),
+            (640., 1.),
+            (500., 1.),
+            (1000., 0.6),
+            (640., 1.5),
+        ] {
+            let letters = (text_of(width, 0.).1 / (LETTER * TEXT * zoom)) as usize - 1;
+            for middles in cell_tests::middles().chunks(4) {
+                let block = |middle: &Middle| cell_tests::wrapped(&middle.text, letters);
+                let blocks: Vec<_> = middles.iter().map(block).collect();
+                let mut note = Note::new("wrapped", &(blocks.join("\n\n") + "\n"), "");
+                note.resize(width);
+                note.zoom(zoom);
+                let (mut formulas, letters) = note.painted();
+                formulas.sort_by(|a, b| a.left.total_cmp(&b.left));
+                let (before, after) = (feet(&letters, 'q'), feet(&letters, 'z'));
+                let count = middles.len();
+                assert_eq!((before.len(), after.len()), (count, count), "{letters:?}");
+                for (middle, (before, after)) in middles.iter().zip(before.into_iter().zip(after)) {
+                    let within = |at: f32| (before + 1. ..after - 1.).contains(&at);
+                    let here = formulas.iter().filter(|f| within(f.top + f.height / 2.));
+                    let ends: Vec<_> = here.map(|f| (f.top, f.top + f.height)).collect();
+                    let beside = feet(&letters, 'j').into_iter().find(|foot| within(*foot));
+                    assert_eq!(beside.is_some(), middle.beside, "{}", middle.text);
+                    let around = (before, beside, after);
+                    let set = (TEXT * zoom, 1.6 * TEXT * zoom);
+                    let why = cell_tests::touching(&middle.pictures, &ends, around, set);
+                    let said = format!("{width} px wide at {zoom}: {}", middle.text);
+                    wrong.extend(why.map(|why| format!("{said}: {why}")));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// The window made narrower a pixel at a time, from where the formula is beside text to where
+    /// it is alone.
+    #[test]
+    fn a_formula_higher_than_a_line_touches_no_other_line_as_the_window_is_resized() {
+        let count = 50;
+        let formulas = [picture(TALL)];
+        let text = format!("{} {}", "j".repeat(count), cell_tests::wrapped(TALL, count));
+        let mut note = Note::new("narrowed", &text, "");
+        let word = (count + 1) as f32 * LETTER * TEXT;
+        let edge = (word + formulas[0].width + 2. * SIDE).round();
+        let (mut wrong, mut alone) = (Vec::new(), 0);
+        for by in -5..=5 {
+            let width = edge + by as f32;
+            note.resize(width);
+            let (painted, letters) = note.painted();
+            let ends = [(painted[0].top, painted[0].top + painted[0].height)];
+            let [above, words, after] = ['j', 'q', 'z'].map(|c| feet(&letters, c)[0]);
+            let around = match painted[0].left > text_of(width, 0.).0 + 2. {
+                true => (above, Some(words), after),
+                false => {
+                    alone += 1;
+                    (words, None, after)
+                }
+            };
+            let why = cell_tests::touching(&formulas, &ends, around, (TEXT, 1.6 * TEXT));
+            wrong.extend(why.map(|why| format!("{width} px wide: {why}")));
+        }
+        assert!((1..11).contains(&alone), "alone at {alone} widths of 11");
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 }

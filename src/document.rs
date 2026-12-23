@@ -13,7 +13,7 @@ use crate::embed::{self, Embed, Embedded, Page};
 use crate::html::{self, Element, Meaning, What};
 use crate::nesting::{self, Tree};
 use crate::wikilink::{self, Finder, Missing, Piece, Wiki};
-use crate::{animation, canvas_files, formats, math};
+use crate::{animation, canvas_files, formats, fsio, math};
 
 /// A picture drawn from source (a diagram, a formula): its SVG decoded by GPUI, and the size it
 /// takes on screen. The SVG is drawn at `diagram::SCALE` times that size, so it stays sharp on a
@@ -88,7 +88,12 @@ pub enum Block {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageFile {
     pub path: PathBuf,
+    /// Its address as the page writes it: what names it, never its full path. A page is shown to
+    /// others, who are not told of the folders it is in.
+    pub written: String,
     pub draw: Draw,
+    /// How wide and high it is drawn at zoom 1, with room for it: none when it is not drawn.
+    pub size: Option<(f32, f32)>,
 }
 
 /// How an image's file is drawn, decided from its content when the document was read. GPUI is
@@ -110,15 +115,47 @@ pub enum Draw {
 }
 
 impl ImageFile {
-    /// The image file at `path`, read and checked as GPUI will draw it. Never reads a pipe or a
-    /// device; reads a file whole, and parses an SVG: call it off the main thread.
-    pub fn check(path: PathBuf) -> Self {
-        let draw = match canvas_files::checked(&path) {
-            Ok((_, _, Some(frames))) => Draw::Frames(frames),
-            Ok((image, _, None)) => Draw::Image(Arc::new(image)),
-            Err(error) => Draw::Refused(format!("It cannot be drawn: {error}.")),
+    /// The image file at `path`, its address as `written`, read and checked as GPUI will draw it.
+    /// Never reads a pipe or a device; reads a file whole, and parses an SVG: call it off the main
+    /// thread.
+    pub fn check(path: PathBuf, written: &str) -> Self {
+        let (draw, size) = match canvas_files::checked(&path) {
+            Ok((image, picture, frames)) => {
+                let draw = frames.map_or_else(|| Draw::Image(Arc::new(image)), Draw::Frames);
+                (draw, Some((picture.width, picture.height)))
+            }
+            Err(error) => {
+                let why = format!("It cannot be drawn: {error}.");
+                (Draw::Refused(why), None)
+            }
         };
-        Self { path, draw }
+        Self {
+            path,
+            written: written.to_string(),
+            draw,
+            size,
+        }
+    }
+
+    /// The image at `path`, its address as `written`, not drawn, and `why`.
+    fn refused(path: PathBuf, written: &str, why: String) -> Self {
+        Self {
+            path,
+            written: written.to_string(),
+            draw: Draw::Refused(why),
+            size: None,
+        }
+    }
+
+    /// An image that is not at `path`, its address as `written`.
+    fn missing(path: PathBuf, written: &str) -> Self {
+        Self::refused(path, written, format!("{written} was not found."))
+    }
+
+    /// What an image is named by: its address as the page writes it, `url` when it shows no `file`.
+    /// `url` itself may lead to a full path: a click follows it from another page's folder.
+    pub fn named<'a>(file: Option<&'a Self>, url: &'a str) -> &'a str {
+        file.map_or(url, |file| &file.written)
     }
 }
 
@@ -258,6 +295,11 @@ pub fn block_spans(source: &str) -> Vec<Range<usize>> {
 /// Where the block `group` makes is in the source.
 fn span_of(group: &[html::Piece]) -> Range<usize> {
     group[0].span.start..group[group.len() - 1].span.end
+}
+
+/// `source` parsed as a page is, nothing drawn nor checked: what finds a deck's slides.
+pub(crate) fn tree(source: &str) -> Tree {
+    Tree::read(source, &options(), nesting::MOST)
 }
 
 /// Whether something in `source` is nested deeper than a page draws it.
@@ -1004,17 +1046,24 @@ fn check_links(block: &mut Block, links: &Links) {
                     Some(wiki) => match links.find(&wiki.file) {
                         Ok(path) => {
                             *url = wikilink::link_to(&path, None);
-                            *file = Some(links.image_at(path));
+                            *file = Some(links.image_at(path, &wiki.file));
                         }
                         Err(Missing::Outside) => {
                             *url = wikilink::refused(&wiki.file);
-                            *file = Some(links.image_outside(PathBuf::from(&wiki.file)));
+                            let path = PathBuf::from(&wiki.file);
+                            *file = Some(links.image_outside(path, &wiki.file));
                         }
-                        Err(Missing::Nowhere) => {}
+                        Err(Missing::Nowhere) => {
+                            let path = links.folder.join(&wiki.file);
+                            *file = Some(ImageFile::missing(path, &wiki.file));
+                        }
                     },
                     None => {
                         *file = links.image(url);
-                        if let Some(rebased) = links.rebased(url) {
+                        // Without a file, its address is all that names it.
+                        if file.is_some()
+                            && let Some(rebased) = links.rebased(url)
+                        {
                             *url = rebased;
                         }
                         if let Some(rebased) = marks.link.as_deref().and_then(|l| links.rebased(l))
@@ -1039,7 +1088,10 @@ fn check_links(block: &mut Block, links: &Links) {
             .for_each(|b| check_links(b, links)),
         Block::Image { url, file, .. } => {
             *file = links.image(url);
-            if let Some(rebased) = links.rebased(url) {
+            // Without a file, its address is all that names it.
+            if file.is_some()
+                && let Some(rebased) = links.rebased(url)
+            {
                 *url = rebased;
             }
         }
@@ -1054,15 +1106,44 @@ fn check_links(block: &mut Block, links: &Links) {
     }
 }
 
+/// Reads, within `page`, the canvases `blocks` embed, which [`parse_card`] found and only named: a
+/// slide's, where a note embedded stays its name. `seen` is told of each file before it is read;
+/// of none for one that was not found, or was refused.
+pub fn read_canvases(
+    blocks: &mut [Block],
+    ink: &str,
+    page: &Page,
+    seen: &mut dyn FnMut(Option<&Path>),
+) {
+    for block in blocks {
+        match block {
+            Block::Quote(inner)
+            | Block::Alert(_, inner)
+            | Block::Footnote { blocks: inner, .. }
+            | Block::Details { blocks: inner, .. } => read_canvases(inner, ink, page, seen),
+            Block::List { items, .. } => items
+                .iter_mut()
+                .for_each(|item| read_canvases(&mut item.blocks, ink, page, seen)),
+            Block::Embed(embed) => match &embed.path {
+                Some(path) if formats::is_canvas(path) => {
+                    seen(Some(path));
+                    embed.shown = embed::read(path, &embed.target, None, ink, page);
+                }
+                Some(_) => {}
+                None => seen(None),
+            },
+            _ => {}
+        }
+    }
+}
+
 /// Whether an image's `url` names a canvas of this disk: a lone `![](board.canvas)` embeds it.
 fn shows_canvas(url: &str) -> bool {
     if target(url) != Target::Local {
         return false;
     }
     let file = url.split(['#', '?']).next().unwrap_or_default();
-    Path::new(&decode(file))
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("canvas"))
+    formats::is_canvas(Path::new(&decode(file)))
 }
 
 /// What a document's links are checked against. Each file is looked for once, and each image
@@ -1209,17 +1290,20 @@ impl Links {
         embed.path = Some(path.clone());
         if formats::is_image(&path) {
             if !self.exists(&path) {
-                embed.shown = Embedded::Broken(format!("{} is not there.", path.display()));
+                embed.shown = Embedded::Broken(format!("{} is not there.", embed.target));
                 return;
             }
             if let Some(page) = &self.page {
                 page.watch(&path);
             }
-            embed.shown = Embedded::Image(self.image_at(path));
+            embed.shown = Embedded::Image(self.image_at(path, &embed.target));
             return;
         }
         embed.shown = match &self.page {
-            Some(page) => embed::read(&path, embed.subpath.as_deref(), &self.ink, page),
+            Some(page) => {
+                let subpath = embed.subpath.as_deref();
+                embed::read(&path, &embed.target, subpath, &self.ink, page)
+            }
             None => Embedded::Unread,
         };
     }
@@ -1242,42 +1326,48 @@ impl Links {
     }
 
     /// An image whose file is refused, out of the vault: not read.
-    fn image_outside(&self, path: PathBuf) -> ImageFile {
-        ImageFile {
-            path,
-            draw: Draw::Refused(self.finder().why_outside()),
-        }
+    fn image_outside(&self, path: PathBuf, written: &str) -> ImageFile {
+        ImageFile::refused(path, written, self.finder().why_outside())
     }
 
-    /// The file an image shows, when it is on this disk, checked; never one on the web.
+    /// The file an image shows, checked, or that it was not found; none for one that is not of this
+    /// disk, as one of the web, never fetched.
     fn image(&self, url: &str) -> Option<ImageFile> {
         if url.contains("://") {
             return None;
         }
         let file = self.folder.join(decode(url));
         if !self.exists(&file) {
-            return None;
+            // `//host/a.png` is of the web too, without its scheme.
+            let local = target(url) == Target::Local && !url.starts_with("//");
+            return local.then(|| ImageFile::missing(file, url));
         }
         if self.outside(&file) {
-            return Some(self.image_outside(file));
+            return Some(self.image_outside(file, url));
         }
-        Some(self.image_at(file))
+        Some(self.image_at(file, url))
     }
 
-    /// The image at `file`, found there: read and checked once, within the room of the images.
-    fn image_at(&self, file: PathBuf) -> ImageFile {
-        let key = std::fs::metadata(&file)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
+    /// The image at `file`, found there, its address as `written`: read and checked once, within
+    /// the room of the images.
+    fn image_at(&self, file: PathBuf, written: &str) -> ImageFile {
+        let meta = std::fs::metadata(&file).ok();
+        // Said here, by its address: the read would say it by its full path.
+        if let Some(what) = meta.as_ref().and_then(fsio::not_a_file) {
+            let why = format!("It cannot be drawn: {written} is {what}.");
+            return ImageFile::refused(file, written, why);
+        }
+        let key = meta.map(|meta| (meta.dev(), meta.ino()));
         if let Some(key) = key
-            && let Some(draw) = self.shared.images.borrow().get(&key)
+            && let Some(known) = self.shared.images.borrow().get(&key)
         {
             return ImageFile {
                 path: file,
-                draw: draw.clone(),
+                written: written.to_string(),
+                ..known.clone()
             };
         }
-        let mut checked = ImageFile::check(file);
+        let mut checked = ImageFile::check(file, written);
         let taken = match &checked.draw {
             Draw::Image(image) => Some(image.bytes.len() as u64),
             // Held decoded: they take far more than the file they come from.
@@ -1292,15 +1382,14 @@ impl Links {
                     checked.draw = Draw::Refused(format!(
                         "It is not drawn: the images of this document take more than {} MiB.",
                         IMAGES_MOST / (1024 * 1024)
-                    ))
+                    ));
+                    checked.size = None;
                 }
             }
         }
         if let Some(key) = key {
-            self.shared
-                .images
-                .borrow_mut()
-                .insert(key, checked.draw.clone());
+            let images = &self.shared.images;
+            images.borrow_mut().insert(key, checked.clone());
         }
         checked
     }
@@ -2265,7 +2354,10 @@ mod tests {
                 _ => panic!("not an image"),
             })
             .collect();
-        assert_eq!(paths, [Some(folder.join("a.png")), None]);
+        assert_eq!(
+            paths,
+            [Some(folder.join("a.png")), Some(folder.join("gone.png"))]
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -2342,8 +2434,11 @@ mod tests {
         );
         let a = ImageFile {
             path: folder.join("a.png"),
+            written: "a.png".into(),
             draw: Draw::Image(Arc::new(Image::from_bytes(ImageFormat::Png, png(2, 1)))),
+            size: Some((2., 1.)),
         };
+        let b = ImageFile::missing(folder.join("b.png"), "b.png");
         assert_eq!(
             block_images(&doc.blocks[0]),
             [
@@ -2356,7 +2451,7 @@ mod tests {
                 Shown {
                     url: "b.png",
                     alt: "Gauge",
-                    file: None,
+                    file: Some(&b),
                     link: Some("notes.md"),
                 },
             ]
@@ -2374,7 +2469,7 @@ mod tests {
         assert!(block_images(&doc.blocks[3]).is_empty());
         // Read once: the two images of `a.png` share its bytes.
         let (first, second) = (draws(&doc.blocks[0]), draws(&doc.blocks[1]));
-        let ([Some(Draw::Image(valve)), None], [Some(Draw::Image(tank))]) =
+        let ([Some(Draw::Image(valve)), Some(Draw::Refused(_))], [Some(Draw::Image(tank))]) =
             (first.as_slice(), second.as_slice())
         else {
             panic!("a.png not drawn")
@@ -2395,9 +2490,94 @@ mod tests {
             images(&doc.blocks[0]),
             [
                 ("a".into(), Some(folder.join("a.png")), None),
-                ("b".into(), None, None),
+                ("b".into(), Some(folder.join("gone.png")), None),
                 ("c".into(), None, None),
             ]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_missing_image_in_a_note_is_not_found_and_one_of_the_web_is_its_address() {
+        let folder = images_folder("missing");
+        let text = "![b](far%20away/gone.png)\n\nSee ![b](gone.png).\n\nSee ![[gone.png]].\n\n\
+                    ![c](https://x.org/c.png)\n\n![c](//x.org/c.png)\n";
+        let doc = parse(text, INK, Some(&folder));
+        let written = ["far%20away/gone.png", "gone.png", "gone.png"];
+        for (block, written) in doc.blocks.iter().zip(written) {
+            assert_eq!(refused(block), format!("{written} was not found."));
+        }
+        // Of the web, there is no message: its address alone, as before.
+        assert_eq!(draws(&doc.blocks[3]), [None]);
+        assert_eq!(draws(&doc.blocks[4]), [None]);
+        // Read without its folder, nothing was looked for, and nothing is said to be missing.
+        let unread = parse(text, INK, None);
+        assert_eq!(draws(&unread.blocks[0]), [None]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What names the one image of `block`, and why it is not drawn: neither says where `folder`
+    /// is.
+    fn named_in(folder: &Path, block: &Block) -> (String, String) {
+        let shown = &block_images(block)[0];
+        let name = ImageFile::named(shown.file, shown.url).to_string();
+        let why = refused(block);
+        for said in [&name, &why] {
+            assert!(!said.contains(&*folder.to_string_lossy()), "{said}");
+        }
+        (name, why)
+    }
+
+    #[test]
+    fn an_image_that_is_a_folder_in_a_note_is_named_as_it_is_written() {
+        let folder = images_folder("is-folder");
+        std::fs::create_dir_all(folder.join("art/my shelf.png")).unwrap();
+        // One folder written in several ways: each is named by its own.
+        let text = "![s](art/my%20shelf.png)\n\nSee ![s](./art/my%20shelf.png).\n";
+        let doc = parse_page(text, INK, &folder.join("page.md"), None);
+        let written = ["art/my%20shelf.png", "./art/my%20shelf.png"];
+        assert_eq!(doc.blocks.len(), written.len());
+        for (block, written) in doc.blocks.iter().zip(written) {
+            let why = format!("It cannot be drawn: {written} is a folder.");
+            assert_eq!(named_in(&folder, block), (written.to_string(), why));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_image_not_drawn_in_an_embedded_note_is_named_as_the_note_writes_it() {
+        let folder = images_folder("embedded-missing");
+        std::fs::create_dir_all(folder.join("notes/dir.png")).unwrap();
+        std::fs::write(folder.join("notes/empty.png"), b"").unwrap();
+        let text = "![b](art/gone.png)\n\nSee ![b](art/gone.png).\n\nSee ![[gone.png]].\n\n\
+                    ![b](dir.png)\n\n![b](empty.png)\n\nSee ![[empty.png]].\n\n\
+                    ![b](a.png?from=https://x.org)\n";
+        std::fs::write(folder.join("notes/beds.md"), text).unwrap();
+        let page = folder.join("page.md");
+        let doc = parse_page("![[notes/beds]]\n", INK, &page, None);
+        let blocks = embedded(&doc.blocks[0]);
+        let empty = "It cannot be drawn: it is empty.";
+        let expected = [
+            ("art/gone.png", "art/gone.png was not found."),
+            ("art/gone.png", "art/gone.png was not found."),
+            ("gone.png", "gone.png was not found."),
+            ("dir.png", "It cannot be drawn: dir.png is a folder."),
+            ("empty.png", empty),
+            ("empty.png", empty),
+        ];
+        assert_eq!(blocks.len(), expected.len() + 1);
+        for (block, (name, why)) in blocks.iter().zip(expected) {
+            assert_eq!(named_in(&folder, block), (name.into(), why.into()));
+        }
+        // A click still leads where the note means.
+        let missing = wikilink::link_to(&folder.join("notes/art/gone.png"), None);
+        assert_eq!(block_images(&blocks[0])[0].url, missing);
+        // Taken for one of the web, it has no file: its address stays the note's.
+        let web = &block_images(&blocks[6])[0];
+        assert_eq!(web.file, None);
+        assert_eq!(
+            ImageFile::named(web.file, web.url),
+            "a.png?from=https://x.org"
         );
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -3163,7 +3343,7 @@ mod tests {
         assert_eq!(
             images(&doc.blocks[1]),
             [
-                (String::new(), None, None),
+                (String::new(), Some(folder.join("gone.png")), None),
                 (String::new(), a, Some("b.md".into()))
             ]
         );

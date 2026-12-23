@@ -5,6 +5,7 @@
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
+//! A right click opens the file manager there too (`file_manager`).
 //!
 //! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]); let go
 //! within a few pixels of its press, on no canvas, the drag is the click it was meant to be.
@@ -26,6 +27,7 @@ use gpui_kit::*;
 use std::f32::consts::FRAC_PI_2;
 
 use crate::canvas::same_canvas;
+use crate::file_manager::{self, Desktop};
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
 use crate::icons;
@@ -54,11 +56,15 @@ actions!(
 );
 
 /// What the "+" button and a right click on a folder make, in that order.
-const NEW: [(&str, &str, Icon, Kind); 3] = [
+const NEW: [(&str, &str, Icon, Kind); 4] = [
     ("new-note", "New note", icons::NEW_NOTE, Kind::Note),
+    ("new-deck", "New presentation", icons::NEW_DECK, Kind::Deck),
     ("new-canvas", "New canvas", icons::NEW_CANVAS, Kind::Canvas),
     ("new-folder", "New folder", icons::NEW_FOLDER, Kind::Folder),
 ];
+
+/// What opens the file manager, in the menu of `⋯` and in a right click's.
+const OPEN_FOLDER: (&str, &str, Icon) = ("open-folder", "Open folder", icons::FOLDER_OPEN);
 
 /// What the dot of a changed file says to who does not see it.
 const CHANGED: &str = "Changed since it was last read";
@@ -205,6 +211,8 @@ enum Act {
     New(Kind, PathBuf),
     Rename(PathBuf),
     Delete(PathBuf),
+    /// The file manager on a folder, or on a file's folder.
+    OpenFolder(Entry),
 }
 
 impl EventEmitter<TreeEvent> for Tree {}
@@ -337,6 +345,8 @@ pub struct Tree {
     /// Where a file's row was last pressed: where a drag from it starts.
     pressed: Option<Point<Pixels>>,
     dragging: Option<Dragging>,
+    /// What opens the file manager.
+    desktop: Desktop,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -414,6 +424,7 @@ impl Tree {
             naming: None,
             pressed: None,
             dragging: None,
+            desktop: file_manager::desktop(),
             _subscriptions: subscriptions,
         };
         tree.load(&root, cx);
@@ -832,8 +843,21 @@ impl Tree {
             Act::New(kind, folder) => self.start_naming(Named::New(kind, folder), window, cx),
             Act::Rename(path) => self.start_naming(Named::Rename(path), window, cx),
             Act::Delete(path) => cx.emit(TreeEvent::Delete(path)),
+            Act::OpenFolder(on) => self.open_folder(on, cx),
         }
         cx.notify();
+    }
+
+    /// Opens the file manager on `on`, off the main thread; the window says why when it cannot.
+    fn open_folder(&self, on: Entry, cx: &mut Context<Self>) {
+        let open = file_manager::open(on.path, on.dir, self.desktop.clone());
+        let opened = cx.background_executor().spawn(open);
+        cx.spawn(async move |_, cx| {
+            if let Err(why) = opened.await {
+                cx.update(|cx| toast(Toast::failure(why), cx));
+            }
+        })
+        .detach();
     }
 
     fn rename_selected(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
@@ -1096,22 +1120,24 @@ fn with_new(mut menu: Menu, tree: WeakEntity<Tree>) -> Menu {
 /// and the settings are in it whether their buttons are in the header or not: the same menu
 /// whatever the width.
 fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -> Menu {
-    let (copied, opened) = (root.to_path_buf(), root.to_path_buf());
+    let copied = root.to_path_buf();
+    let shown = Entry {
+        path: root.to_path_buf(),
+        dir: true,
+    };
     let menu = Menu::new("tree-folder-actions", "Folder actions", cx);
-    with_new(menu, tree)
+    with_new(menu, tree.clone())
         .entry("copy-path", "Copy path", Some(Icon::Copy), move |_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(path_text(&copied)));
             toast(Toast::success("Path copied"), cx);
         })
         .entry(
-            "open-folder",
-            "Open folder",
-            Some(icons::FOLDER_OPEN),
-            move |_, cx| match not_openable(&opened) {
-                // The desktop is handed only a folder that is there: what it does with it,
-                // `xdg-open` run off the main thread, GPUI does not report.
-                None => cx.open_with_system(&opened),
-                Some(why) => toast(Toast::failure(why), cx),
+            OPEN_FOLDER.0,
+            OPEN_FOLDER.1,
+            Some(OPEN_FOLDER.2),
+            move |window, cx| {
+                let act = Act::OpenFolder(shown.clone());
+                tree.update(cx, |tree, cx| tree.act(act, window, cx)).ok();
             },
         )
         .entry(
@@ -1125,15 +1151,6 @@ fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -
 /// The folder's path as it is copied: whole, as plain text.
 fn path_text(folder: &Path) -> String {
     folder.to_string_lossy().into_owned()
-}
-
-/// Why `folder` cannot be handed to the desktop, if it cannot.
-fn not_openable(folder: &Path) -> Option<String> {
-    match std::fs::metadata(folder) {
-        Ok(meta) if meta.is_dir() => None,
-        Ok(_) => Some(format!("{} is not a folder", folder.display())),
-        Err(_) => Some(format!("{} is not there", folder.display())),
-    }
 }
 
 /// The folders a tree shows open: its root, and each open folder whose folders above are open.
@@ -1423,6 +1440,7 @@ impl Tree {
         let p = palette(cx);
         let glyph = match kind {
             Kind::Note => Icon::Text,
+            Kind::Deck => icons::NEW_DECK,
             Kind::Canvas => icons::NEW_CANVAS,
             Kind::Folder => Icon::Folder,
         };
@@ -1449,7 +1467,8 @@ impl Tree {
     }
 
     /// The menu of a right click: on a folder, what can be made in it and done with it; on a
-    /// file, what can be done with it; under the rows, what can be made in the folder shown.
+    /// file, what can be done with it; under the rows, what can be made in the folder shown. All
+    /// three open the file manager there.
     fn context_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, on) = self.context.clone()?;
         let p = palette(cx);
@@ -1491,7 +1510,25 @@ impl Tree {
                 })
             })
             .collect();
+        let line = || {
+            div()
+                .h(px(1.))
+                .mx(px(2.))
+                .my(px(4.))
+                .bg(p.line)
+                .into_any_element()
+        };
+        if !items.is_empty() {
+            items.push(line());
+        }
+        let place = on.clone().unwrap_or_else(|| Entry {
+            path: self.root.clone(),
+            dir: true,
+        });
+        let (id, label, glyph) = OPEN_FOLDER;
+        items.push(item(id, label, glyph, |e| e, Act::OpenFolder(place)));
         if let Some(entry) = &on {
+            items.push(line());
             items.push(item(
                 "rename",
                 "Rename",
@@ -1499,14 +1536,7 @@ impl Tree {
                 |e| e.note("F2"),
                 Act::Rename(entry.path.clone()),
             ));
-            items.push(
-                div()
-                    .h(px(1.))
-                    .mx(px(2.))
-                    .my(px(4.))
-                    .bg(p.line)
-                    .into_any_element(),
-            );
+            items.push(line());
             items.push(item(
                 "delete",
                 "Delete",
@@ -1920,21 +1950,24 @@ mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
         CHANGED, CLICK_SLOP, Entry, Header, Named, ROW, Tree, TreeEvent, TreeFile, list,
-        not_openable, opens_as_click, path_text, shown_folders,
+        opens_as_click, path_text, shown_folders,
     };
     use crate::canvas::Canvas;
+    use crate::file_manager::Ask;
     use crate::{canvas_changes, state};
     use gpui_design_system::motion::PANEL;
+    use gpui_design_system::toast::ToastStack;
     use gpui_kit::accesskit::Node;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AccessibleAction, ElementId, Entity, InteractiveElement as _, Point, Role, TestAppContext,
-        VisualTestContext, div, point, px,
+        AccessibleAction, AppContext as _, ElementId, Entity, InteractiveElement as _, Modifiers,
+        MouseButton, Point, Role, TestAppContext, VisualTestContext, div, point, px,
     };
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// A folder of `inside` files, `docs`, above two files.
@@ -2397,12 +2430,179 @@ mod tests {
         };
         let (name, entries) = menu(Some(entry("y.txt", false)));
         assert_eq!(name, "y.txt actions");
-        assert_eq!(entries, ["Rename", "Delete"]);
+        assert_eq!(entries, ["Open folder", "Rename", "Delete"]);
         let (name, entries) = menu(Some(entry("docs", true)));
         assert_eq!(name, "docs actions");
-        let new = ["New note", "New canvas", "New folder"];
-        assert_eq!(entries, [&new[..], &["Rename", "Delete"]].concat());
-        assert_eq!(menu(None).1, new);
+        let new = ["New note", "New presentation", "New canvas", "New folder"];
+        let done = ["Open folder", "Rename", "Delete"];
+        assert_eq!(entries, [&new[..], &done].concat());
+        assert_eq!(menu(None).1, [&new[..], &["Open folder"]].concat());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a desktop was asked.
+    type Asked = Arc<Mutex<Vec<Ask>>>;
+
+    /// Gives `tree` a desktop that opens nothing and only writes down what it is asked; what
+    /// `fails` is true of, it cannot do.
+    fn desktop(tree: &Entity<Tree>, fails: fn(&Ask) -> bool, cx: &mut VisualTestContext) -> Asked {
+        let asked = Asked::default();
+        let seen = asked.clone();
+        tree.update(cx, |tree, _| {
+            tree.desktop = Arc::new(move |ask| {
+                let answer = match fails(&ask) {
+                    true => Err("nothing answers".to_string()),
+                    false => Ok(()),
+                };
+                seen.lock().unwrap().push(ask);
+                Box::pin(async move { answer })
+            });
+        });
+        asked
+    }
+
+    /// The menu of a right click on the row of `on`, or under the rows.
+    fn right_click(on: Option<&Path>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.render_frame(cx));
+        match on {
+            Some(path) => {
+                let row = ElementId::Path(path.to_path_buf().into());
+                cx.update(|window, cx| window.right_click(row, cx));
+            }
+            None => {
+                let under = point(px(80.), px(400.));
+                cx.simulate_mouse_down(under, MouseButton::Right, Modifiers::default());
+                cx.simulate_mouse_up(under, MouseButton::Right, Modifiers::default());
+            }
+        }
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    fn pick(entry: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.click(entry, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    /// Asks for the place of `on`, or of what is under the rows, by a right click.
+    fn open_folder(on: Option<&Path>, cx: &mut VisualTestContext) {
+        right_click(on, cx);
+        pick("tree-menu-open-folder", cx);
+    }
+
+    fn toasts(cx: &mut VisualTestContext) -> Entity<ToastStack> {
+        cx.update(|_, cx| cx.new(ToastStack::new))
+    }
+
+    fn said(toasts: &Entity<ToastStack>, cx: &mut VisualTestContext) -> Vec<String> {
+        toasts.read_with(cx, |toasts, _| {
+            let titles = toasts.toasts().map(|toast| toast.title().to_string());
+            titles.collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_s_menu_opens_that_folder(cx: &mut TestAppContext) {
+        let root = notes("place-folder", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let asked = desktop(&tree, |_| false, cx);
+        let docs = root.join("docs");
+        open_folder(Some(&docs), cx);
+        assert_eq!(*asked.lock().unwrap(), [Ask::Folder(docs)]);
+        assert!(!tree.read_with(cx, |tree, cx| tree.menu_open(cx)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_s_menu_opens_its_folder_with_the_file_selected(cx: &mut TestAppContext) {
+        let root = notes("place-file", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let (asked, toasts) = (desktop(&tree, |_| false, cx), toasts(cx));
+        open_folder(Some(&root.join("y.txt")), cx);
+        let file = format!("file://{}/y.txt", root.display());
+        assert_eq!(*asked.lock().unwrap(), [Ask::Select(file)]);
+        assert!(said(&toasts, cx).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_under_the_rows_opens_the_folder_shown_as_the_header_s_does(
+        cx: &mut TestAppContext,
+    ) {
+        let root = notes("place-under", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let asked = desktop(&tree, |_| false, cx);
+        open_folder(None, cx);
+        assert_eq!(*asked.lock().unwrap(), [Ask::Folder(root.clone())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_header_s_menu_opens_the_folder_shown(cx: &mut TestAppContext) {
+        let root = notes("place-header", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let asked = desktop(&tree, |_| false, cx);
+        pick("tree-folder-actions", cx);
+        pick("open-folder-label", cx);
+        assert_eq!(*asked.lock().unwrap(), [Ask::Folder(root.clone())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_named_with_spaces_and_accents_is_asked_by_its_address(cx: &mut TestAppContext) {
+        let root = notes("place-named", 0);
+        let file = root.join("été à la mer 50%.txt");
+        std::fs::write(&file, "").unwrap();
+        let (tree, cx) = tree(&root, true, cx);
+        let asked = desktop(&tree, |_| false, cx);
+        open_folder(Some(&file), cx);
+        let name = "%C3%A9t%C3%A9%20%C3%A0%20la%20mer%2050%25.txt";
+        let file = format!("file://{}/{name}", root.display());
+        assert_eq!(*asked.lock().unwrap(), [Ask::Select(file)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_deleted_meanwhile_is_said_and_nothing_is_asked(cx: &mut TestAppContext) {
+        let root = notes("place-gone", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let (asked, toasts) = (desktop(&tree, |_| false, cx), toasts(cx));
+        let file = root.join("y.txt");
+        right_click(Some(&file), cx);
+        std::fs::remove_file(&file).unwrap();
+        pick("tree-menu-open-folder", cx);
+        assert!(asked.lock().unwrap().is_empty());
+        let gone = format!("{} is not there", file.display());
+        assert_eq!(said(&toasts, cx), [gone]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn without_a_file_manager_on_the_bus_a_file_s_folder_is_opened(cx: &mut TestAppContext) {
+        let root = notes("place-no-bus", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        let asked = desktop(&tree, |ask| matches!(ask, Ask::Select(_)), cx);
+        let toasts = toasts(cx);
+        open_folder(Some(&root.join("y.txt")), cx);
+        let file = format!("file://{}/y.txt", root.display());
+        let both = [Ask::Select(file), Ask::Folder(root.clone())];
+        assert_eq!(*asked.lock().unwrap(), both);
+        assert!(said(&toasts, cx).is_empty(), "it opened");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_file_manager_that_cannot_be_opened_is_said(cx: &mut TestAppContext) {
+        let root = notes("place-none", 0);
+        let (tree, cx) = tree(&root, true, cx);
+        desktop(&tree, |_| true, cx);
+        let toasts = toasts(cx);
+        let why = |folder: &Path| format!("{} not opened: nothing answers", folder.display());
+        let docs = root.join("docs");
+        open_folder(Some(&docs), cx);
+        assert_eq!(said(&toasts, cx), [why(&docs)]);
+        open_folder(Some(&root.join("y.txt")), cx);
+        assert_eq!(said(&toasts, cx), [why(&docs), why(&root)]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2631,24 +2831,5 @@ mod tests {
     fn the_folder_s_path_is_copied_whole() {
         let folder = PathBuf::from("/home/someone/notes/_specs été");
         assert_eq!(path_text(&folder), "/home/someone/notes/_specs été");
-    }
-
-    #[test]
-    fn only_a_folder_that_is_there_is_handed_to_the_desktop() {
-        let root = std::env::temp_dir().join(format!("rature-open-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a.md"), "# A\n").unwrap();
-        assert_eq!(not_openable(&root), None);
-        let file = root.join("a.md");
-        assert_eq!(
-            not_openable(&file),
-            Some(format!("{} is not a folder", file.display()))
-        );
-        let gone = root.join("gone");
-        assert_eq!(
-            not_openable(&gone),
-            Some(format!("{} is not there", gone.display()))
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

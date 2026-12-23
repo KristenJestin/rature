@@ -1,6 +1,7 @@
 //! The move from one file to another: the new page fades in while it rises into place, the
 //! breadcrumb fades to the new path, and the tree's highlight slides to the new row. The old
-//! page goes at once: two pages are never drawn. Free of GPUI but for its clock's `Instant`.
+//! page goes at once: two pages are never drawn. And a row added to a list of rows all as high,
+//! which opens its place there and is scrolled to. Free of GPUI but for its clock's `Instant`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -109,6 +110,90 @@ impl Sight {
     /// Whether a row at `top` is in sight, even in part.
     pub fn sees(&self, top: f32) -> bool {
         top + self.row > self.scrolled && top < self.scrolled + self.height
+    }
+
+    /// How far the rows are to be scrolled, the least from where they are, for the row at `top` to
+    /// be whole in sight.
+    pub fn nearest(&self, top: f32) -> f32 {
+        let lowest = top.min(top + self.row - self.height);
+        self.scrolled.clamp(lowest, top)
+    }
+}
+
+/// The rows just added to a list of rows all as high: each opens its place over [`SLIDE`], as a
+/// folder of the tree does, pushing those under it.
+#[derive(Clone, Debug, Default)]
+pub struct Opening {
+    /// Each one's index, and how much of its height it has.
+    rows: Vec<(usize, Motion)>,
+}
+
+impl Opening {
+    /// The row `ix` was added: those still opening go on, each on its own time.
+    pub fn add(&mut self, ix: usize, now: Instant, reduce: bool) {
+        self.rows.retain(|(_, open)| open.is_running(now));
+        for (at, _) in &mut self.rows {
+            if *at >= ix {
+                *at += 1;
+            }
+        }
+        let mut open = Motion::settled(0.);
+        open.animate(1., SLIDE, now, reduce);
+        self.rows.push((ix, open));
+    }
+
+    /// Every row has its whole height at once.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.rows.iter().any(|(_, open)| open.is_running(now))
+    }
+
+    /// How much of its height the row `ix` has at `now`, from 0 to 1.
+    pub fn open(&self, ix: usize, now: Instant) -> f32 {
+        let row = self.rows.iter().find(|(at, _)| *at == ix);
+        row.map_or(1., |(_, open)| open.value(now))
+    }
+
+    /// What the rows above the row `ix` have yet to open at `now`, in rows.
+    pub fn shut(&self, ix: usize, now: Instant) -> f32 {
+        let above = self.rows.iter().filter(|(at, _)| *at < ix);
+        above.map(|(_, open)| 1. - open.value(now)).sum()
+    }
+}
+
+/// A list scrolled smoothly over [`SLIDE`], unless something else scrolls it meanwhile.
+#[derive(Clone, Copy, Debug)]
+pub struct Glide {
+    scrolled: Motion,
+    /// Where it last put the list.
+    put: f32,
+}
+
+impl Glide {
+    pub fn new(from: f32, to: f32, now: Instant) -> Self {
+        let mut scrolled = Motion::settled(from);
+        scrolled.animate(to, SLIDE, now, false);
+        Self {
+            scrolled,
+            put: from,
+        }
+    }
+
+    /// How far the list, scrolled by `at`, is to be scrolled at `now`; none once it was moved by
+    /// more than its place on whole pixels: the user has it.
+    pub fn follow(&mut self, at: f32, now: Instant) -> Option<f32> {
+        if (at - self.put).abs() > 1. {
+            return None;
+        }
+        self.put = self.scrolled.value(now);
+        Some(self.put)
+    }
+
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.scrolled.is_running(now)
     }
 }
 
@@ -336,6 +421,68 @@ mod tests {
         let end = later + SLIDE;
         assert_eq!(highlight.top(end), (84., false));
         assert_eq!(highlight.grown(end), 1.);
+    }
+
+    #[test]
+    fn rows_added_open_each_on_its_own_time() {
+        let now = Instant::now();
+        let mut opening = Opening::default();
+        assert_eq!((opening.open(1, now), opening.shut(9, now)), (1., 0.));
+        opening.add(1, now, false);
+        assert_eq!((opening.open(1, now), opening.shut(1, now)), (0., 0.));
+        assert_eq!(opening.shut(2, now), 1.);
+        let half = now + SLIDE / 2;
+        let first = opening.open(1, half);
+        assert!(first > 0.5 && first < 1., "{first}");
+        // Another one above it: the first is the third row from then on.
+        opening.add(1, half, false);
+        assert_eq!((opening.open(1, half), opening.open(2, half)), (0., first));
+        let shut = opening.shut(3, half);
+        assert!((shut - (2. - first)).abs() < 1e-4, "{shut}");
+        assert_eq!(opening.open(2, now + SLIDE), 1.);
+        assert!(opening.is_running(now + SLIDE));
+        assert!(!opening.is_running(half + SLIDE));
+        assert_eq!(opening.shut(3, half + SLIDE), 0.);
+    }
+
+    #[test]
+    fn without_motion_a_row_added_is_open_at_once() {
+        let now = Instant::now();
+        let mut opening = Opening::default();
+        opening.add(1, now, true);
+        assert_eq!((opening.open(1, now), opening.shut(2, now)), (1., 0.));
+        assert!(!opening.is_running(now));
+    }
+
+    #[test]
+    fn the_least_scroll_shows_a_row_whole() {
+        let sight = Sight {
+            scrolled: 100.,
+            ..SIGHT
+        };
+        assert_eq!(sight.nearest(112.), 100.);
+        assert_eq!(sight.nearest(84.), 84.);
+        assert_eq!(sight.nearest(364.), 112.);
+        // A list lower than a row shows its top.
+        let low = Sight {
+            height: 20.,
+            ..sight
+        };
+        assert_eq!(low.nearest(364.), 364.);
+    }
+
+    #[test]
+    fn a_list_glides_until_it_is_scrolled_by_hand() {
+        let now = Instant::now();
+        let mut glide = Glide::new(0., 200., now);
+        assert_eq!(glide.follow(0., now), Some(0.));
+        let half = now + SLIDE / 2;
+        let at = glide.follow(0., half).unwrap();
+        assert!(at > 100. && at < 200., "{at}");
+        // On whole pixels, still where it was put.
+        assert_eq!(glide.follow(at.round(), now + SLIDE), Some(200.));
+        assert!(!glide.is_running(now + SLIDE));
+        assert_eq!(glide.follow(150., now + SLIDE), None);
     }
 
     #[test]

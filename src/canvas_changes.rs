@@ -34,9 +34,9 @@ use crate::canvas_edges::{self as edges, Line};
 use crate::canvas_ops::{Op, Report, Target};
 use crate::canvas_pen::{self, Paths};
 use crate::canvas_sketch::Style;
-use crate::canvas_text::{self, Summary};
+use crate::canvas_text;
 use crate::canvas_view::{
-    self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches,
+    self, Area, Camera, CanvasFile, Card, CardKind, CardSketch, EdgeSketch, Part, Sketches, Stands,
 };
 use crate::diff::{self, Mark};
 use crate::document::{self, Block, Document};
@@ -91,15 +91,13 @@ struct Place {
     area: Area,
 }
 
-/// A card deleted: where it was, its title (a text card's summary, at its heading's level when
-/// it is one), and a text card's Markdown; its id and its own style, which draw its outline by
-/// hand as the card's was.
+/// A card deleted: where it was, its title (a text card's summary), and a text card's Markdown;
+/// its id and its own style, which draw its outline by hand as the card's was.
 struct Gone {
     id: String,
     style: Option<Style>,
     area: Area,
     title: String,
-    level: Option<u8>,
     doc: Option<Arc<Document>>,
 }
 
@@ -316,6 +314,11 @@ impl BoardChanges {
         })
     }
 
+    /// Whether the text of the card `id` may be drawn with the marks of [`BoardChanges::blocks`].
+    pub fn marks_words(&self, id: &str) -> bool {
+        self.cards.get(id).is_some_and(|card| card.words.is_some())
+    }
+
     /// The blocks of the text card `id`, its Markdown `doc`, with the reader's marks of what
     /// changed in its text, the blocks removed struck where they were; `None` when its text did
     /// not change, or when `doc` is not the Markdown it was compared as (being edited).
@@ -365,19 +368,17 @@ impl BoardChanges {
 
     /// What is no more where it was, in the canvas's area `seen`, to go below the cards: the
     /// places cards left, dashed; the edges and cards deleted, in red, a card's text struck as
-    /// the board draws a card's ([`canvas_view::card_body`]): its Markdown when `whole`, else its
-    /// summary; no text without `ctx`, as rectangles. Each drawn by hand when its own style, or
-    /// `style` for one without, says so, from the shapes `sketches` keeps.
-    #[allow(clippy::too_many_arguments)]
+    /// the board draws a card's ([`canvas_view::card_body`]): its whole Markdown, or its title
+    /// when it is no text card. Each drawn by hand when its own style, or `style` for one
+    /// without, says so, from the shapes `sketches` keeps, and its text where `stands` has it.
     pub fn ghosts<H: Host>(
         &self,
-        ctx: Option<&Ctx<H>>,
-        whole: bool,
+        ctx: &Ctx<H>,
         camera: Camera,
         seen: &Area,
         p: &Palette,
         style: Style,
-        sketches: &Sketches,
+        (sketches, stands): (&Sketches, &Stands),
     ) -> Vec<AnyElement> {
         let zoom = camera.zoom;
         let drawn = |own: Option<Style>| own.unwrap_or(style) == Style::Draw;
@@ -490,22 +491,21 @@ impl BoardChanges {
                     None,
                 ),
             };
-            let struck = div().opacity(0.55).line_through().text_color(p.text);
-            let text = match (ctx, &gone.doc) {
-                (Some(ctx), Some(doc)) if whole => {
-                    let blocks = doc.blocks.iter().map(|block| render::block(ctx, block));
-                    let room = canvas_view::body_room(gone.area);
-                    Some((ctx, ctx.across(room, || struck.children(blocks))))
-                }
-                (Some(ctx), _) => {
-                    let area = gone.area;
-                    let words = canvas_view::summary(ctx, area, &gone.title, gone.level, p.text);
-                    Some((ctx, struck.child(words)))
-                }
-                (None, _) => None,
+            let area = gone.area;
+            let text = |ctx: &Ctx<H>| {
+                let struck = div().opacity(0.55).line_through().text_color(p.text);
+                ctx.across(canvas_view::body_room(area), || match &gone.doc {
+                    Some(doc) => {
+                        struck.children(doc.blocks.iter().map(|block| render::block(ctx, block)))
+                    }
+                    None => struck.child(div().child(ctx.words(gone.title.clone()))),
+                })
             };
-            let shown = frame
-                .children(text.map(|(ctx, text)| canvas_view::card_body(ctx, gone.area, text)));
+            let inset = if sketch.is_some() { 0. } else { width(zoom) };
+            let at = (place.x + inset, place.y + inset);
+            let content = gone.doc.as_ref().map(canvas_view::Content::text);
+            let stand = stands.stand((true, ix), at, content, area, false);
+            let shown = frame.child(canvas_view::card_body(ctx, area, stand, text));
             out.push(shown.children(outline).into_any_element());
         }
         out
@@ -576,27 +576,23 @@ fn area_of(rect: edges::Rect) -> Area {
 
 /// A deleted card as its ghost shows it, a text card's Markdown read by `parse`.
 fn gone(node: &Node, place: Area, parse: impl Fn(&Node) -> Arc<Document>) -> Gone {
-    let named = |name: &str| Summary {
-        text: name.to_string(),
-        level: None,
-    };
+    let named = |name: Option<&str>| name.unwrap_or_default().to_string();
     let (title, doc) = match node.kind() {
         Some(NodeKind::Text) => {
             let doc = parse(node);
             (canvas_text::summary(&doc), Some(doc))
         }
-        Some(NodeKind::Group) => (named(node.label().unwrap_or_default()), None),
-        Some(NodeKind::File) => (named(node.file().unwrap_or_default()), None),
-        Some(NodeKind::Link) => (named(node.url().unwrap_or_default()), None),
-        Some(NodeKind::Other(kind)) => (named(kind), None),
-        None => (Summary::default(), None),
+        Some(NodeKind::Group) => (named(node.label()), None),
+        Some(NodeKind::File) => (named(node.file()), None),
+        Some(NodeKind::Link) => (named(node.url()), None),
+        Some(NodeKind::Other(kind)) => (named(Some(kind)), None),
+        None => (String::new(), None),
     };
     Gone {
         id: node.id().unwrap_or_default().to_string(),
         style: Style::of(node.style()),
         area: place,
-        title: title.text,
-        level: title.level,
+        title,
         doc,
     }
 }
@@ -782,6 +778,11 @@ impl OnBoard {
 
     pub fn changes(&self) -> Option<&BoardChanges> {
         self.changes.as_deref()
+    }
+
+    /// The same, held.
+    pub fn held(&self) -> Option<Arc<BoardChanges>> {
+        self.changes.clone()
     }
 
     /// The canvas was read again, from `before` to `after`: the cards it did not have rise.

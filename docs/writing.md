@@ -392,7 +392,7 @@ Before ![the sky](sky.png) after.
 # The sky ![s](sky.png)
 ```
 
-Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among text; image `Far away` shown as its address; image `Not here` shown as its address; link `[s]` to `sky.png`
+Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among text; image `Far away` shown as its address; image `Not here` not drawn; link `[s]` to `sky.png`
 
 - An image alone in its paragraph is drawn centred, as wide as the column at most; among text,
   on its own line in its paragraph. In a heading or a table's cell, its alternative text in
@@ -400,8 +400,8 @@ Shows: image `A clear sky`; animated image `Sprouting`; image `the sky` among te
 - An image whose real file, symbolic links followed, is outside the vault, or without one outside
   the folder shown, is refused, and says why; so is a lone `![](board.canvas)`. In a note opened
   with neither, the address may lead anywhere. A canvas's text card follows the same rule.
-- Rature never fetches an image from the web: it shows its alternative text and address, as it
-  does for a file that is not there.
+- Rature never fetches an image from the web: it shows its alternative text and address. An image
+  whose file is not there shows them in red, and says that it was not found.
 - An image is drawn by what its file holds, not by its name: PNG, JPEG, GIF, WebP, BMP, TIFF,
   ICO, PNM or SVG. Others (QOI, OpenEXR, HDR, DDS, Farbfeld) are not.
 - It is not drawn, and says why, when it is not a regular file (a pipe, a device), when it is
@@ -473,9 +473,9 @@ Shows: group `beds` labelled `Beds`; text card `note`; in `note`: heading 1 `Sow
   root), never by a name; only an image is embedded in it, a note or a canvas showing as its
   `![[name]]`. Its text is laid out at the board's scale, on the board as in a page that embeds
   the canvas: what fits the card at 100 % fits it at every zoom, so size a card for its text at
-  100 %. From afar, the card shows its first block as it reads, without its Markdown's marks:
-  begin a card with a short heading or line that says what it holds. Too small to read, its
-  text is drawn as soft lines.
+  100 %. It is drawn whole at every zoom, smaller as the board is seen from further: begin a
+  card with a short heading, larger than its text, that says what it holds. Below 50 %, its
+  images are tinted boxes.
 - `file`: `file`, a path from the vault's root (the nearest folder up the canvas's path holding
   a `.obsidian`), else from the canvas's folder; a file not found there is looked for from the
   canvas's folder. A Markdown file shows its blocks, cut to the heading `subpath` names

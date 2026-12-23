@@ -97,15 +97,15 @@ Rature draws of each field, and the fields of its own it adds, are in the writin
   preview, follows that link (or opens the image) instead.
 - The wheel pans (sideways with `Shift`); `Ctrl` and the wheel, a pinch, or `Ctrl-=` `Ctrl--`
   zoom around the pointer, and `Ctrl-0` goes back to 100 %. A drag on empty space pans, and so
-  does one anywhere with `Space` held. Only the cards in sight are built: from afar a card is a
-  box with its first block as it reads (no Markdown marks), then a rectangle. Every text of the
-  board, a card's, a group's label, an edge's label, follows the zoom: what fits a card at
-  100 % fits it at every zoom; too small to read, a card's text is soft lines and labels are
-  hidden. A nested group's label never lies over its parent's. An edge's label its two cards
+  does one anywhere with `Space` held. Only the cards in sight are built. Every text
+  of the board, a card's, a group's label, an edge's label, a caption, follows the zoom: what
+  fits a card at 100 % fits it at every zoom, and it is drawn whole at every zoom, even too small
+  to read. A card's images follow the zoom with its text; below 50 %, they are tinted boxes. A nested group's label never lies over its parent's. An edge's label its two cards
   would hide is wrapped to the gap between them, or drawn whole above them when the gap is
   narrower than one of its words. Each file keeps its camera.
 - A double click on empty space makes a text card; `Enter` or a double click types a text card's
-  Markdown where it is read. A click selects a card, an edge or a stroke, `Shift`-click adds or
+  Markdown where it is read, its headings at their size. A click selects a card, an edge or a
+  stroke, `Shift`-click adds or
   takes one from the selection; a drag moves the cards selected (a group carries the cards
   inside it), a corner of the card selected resizes it, `Delete` deletes them, `Ctrl-d`
   duplicates them a step of the grid away, with the edges between them, and selects the copies
@@ -158,7 +158,7 @@ Images:
   red and why, and opens nothing; the group says why at its foot. A link to a file inside is
   followed. In a canvas opened with neither, a card may show any file.
 - An image card may have a caption: one line under the image, small, centred, in the card's
-  colour, cut by "…" at the card's width, shown close up. `Enter` on the image card, or a double
+  colour, cut by "…" at the card's width, at every zoom. `Enter` on the image card, or a double
   click on its caption, types it (a click on it selects the card); `Enter` or `Esc` ends it, and
   a blank caption is removed. It is the card's own field, `"rature-caption"`, which Obsidian
   keeps and does not show. Only a file card that shows an image takes one: its file named as a
@@ -217,6 +217,38 @@ A large board:
   right. The cards found are outlined, on the board and in the minimap, until `Esc`.
 - The camera moves smoothly to a card found, a change, or the cards of `--show`.
 
+**Slides**
+
+A Markdown file whose front matter says `marp: true` is a presentation: it opens as slides, built
+there without typing any syntax, and shown full screen. The file stays plain Markdown following
+[Marp](https://marp.app)'s conventions, so Marp presents it too; what Rature reads of it, and what
+it keeps as it is, are in [docs/slides.md](docs/slides.md).
+
+- "New presentation", in the tree's `+` or a right click on a folder, makes one; so does the button
+  the bar shows over an empty note.
+- The slides are listed on the left: `+` adds one after the current one, in the layout chosen (a
+  title slide, a title and text, two columns, an image and text, a full-slide image); a drag
+  reorders them, a right click duplicates, moves, deletes one or changes its layout.
+- The current slide is typed in place: a click on its title or a text, and type. `Enter` in a
+  title goes on to its text; in a text, it starts a paragraph or a list's next item. The bar gives
+  bold, italic, a headline, a list, code and a link, each unavailable, with why, where Markdown has
+  no form for it or where Marp would show no difference. A click on the picture's place, or an
+  image dropped on the slide, sets it.
+- A text pasted from a web page keeps its bold, italics, code, links, lists and headings, as
+  Markdown, where the field takes them; colours, fonts and sizes go, their text stays.
+- "Image or canvas" puts an image or a canvas of the folder on the slide. A canvas is drawn as its
+  board draws it, whole, and follows its file; it is stored as an image's link
+  (`![bg right:42%](plan.canvas)`), so elsewhere, Marp included, it is a broken image.
+- Speaker notes are typed under the slide. The theme and the font are chosen in the bar; page
+  numbers, footer and transitions (none, fade, slide, and how long), for the deck or for one slide,
+  in the source panel (`Ctrl-Shift-u`), beside the slide's Markdown and the whole file's.
+- `F5` presents from the current slide, letterboxed to the deck's ratio; the pointer hides once it
+  rests. `p`, or `Shift-F5` from the editor, shows the presenter's view: the slide, the next one,
+  the notes and the time elapsed. With a second screen, `Shift-F5` puts the slide there and the
+  presenter's view here.
+- Each change is written as it is made (typing once it rests 800 ms) and touches nothing else of the
+  file; a change made on disk meanwhile is merged slide by slide. `Ctrl-z` undoes it.
+
 **Other formats**
 
 - JSON and YAML as foldable trees, CSV as a table, images: read only.
@@ -261,13 +293,17 @@ A large board:
   ignores, and shows its README. A click on the folder's name at the top of the tree, or its
   `⋯` button, copies its path or opens it in the file manager, and has what `+` makes and the
   settings too.
-- New notes, canvases and folders from the tree: its `+` button, or a right click on a folder
+- New notes, presentations, canvases and folders from the tree: its `+` button, or a right click on a folder
   or under the rows. The name is typed in place (`.md` and `.canvas` are added); a note opens
   to be written, a canvas as an empty board. A right click on a file or a folder renames it
   (`F2`) or deletes it (`Delete`): once confirmed, it goes to the desktop's trash, whence it can
   be restored. On another file system than the trash, the dialog says it is removed for good
   instead. A renamed file stays open where you were, in every window that shows it; a deleted
   one leaves them all. Links to it are not rewritten.
+- "Open folder", in the same right click, opens the file manager: on a folder, that folder; on a
+  file, the folder that holds it, the file selected when the desktop can do it
+  (`org.freedesktop.FileManager1`); under the rows, the folder shown, as `⋯` does. When nothing
+  opens, or the file is gone, the window says so.
 - Relative links to files and anchors, back and forward, an outline of the headings. Broken links
   show in red. Clicking a heading copies its link (`file.md#slug`).
 - A plain click on a link edits it like any text; `Ctrl`-click follows it, and the pointer turns
@@ -278,8 +314,8 @@ A large board:
   `http`, `https` and `mailto` links open.
 - A link that leaves Rature (`http`, `https`, `mailto` or any other scheme, whether it opens or
   not) shows an arrow out of a box after its text, which goes to the next line with its last
-  word. With `Ctrl` held over it, a tooltip shows its address, cut in its middle when it is
-  long, and characters that would not show (controls, right-to-left marks) written as their
+  word. With `Ctrl` held over it, a tooltip that follows the pointer shows its address, cut in
+  its middle when it is long, and characters that would not show (controls, right-to-left marks) written as their
   `%XX` bytes. Links to files, anchors and canvases show none, nor does a block being edited.
 - Obsidian's wikilinks are links: `[[note]]`, `[[note|text]]`, `[[note#Heading]]`,
   `[[note#Heading|text]]` and `[[#Heading]]` (a heading of the same note). They show their text,
@@ -575,6 +611,27 @@ Rature, but Obsidian does not find it.
 | `o` | show or hide the minimap; in it, a click or a drag moves the view |
 | `Ctrl-f`, `Enter`, `n` `N`, `Esc` | find a card, frame the first one found, the next and previous, clear |
 
+**Slides**
+
+| Keys | Action |
+|---|---|
+| `j` `k`, arrows, `Space` `Shift-Space`, `PageDown` `PageUp` | next, previous slide |
+| `gg` `G`, `Home` `End` | first, last slide |
+| `Enter`, `i`, click | type the title; the text clicked |
+| `Esc`, `Ctrl-Enter` | stop typing |
+| `Ctrl-b` `Ctrl-i` `Ctrl-k` | bold, italic, a link, on what is selected or the word at the caret |
+| `Ctrl-m` | a slide after this one, its layout chosen |
+| `Ctrl-d`, `Delete` | duplicate, delete the slide |
+| `Alt-Up` `Alt-Down` | move the slide up, down |
+| `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
+| `Ctrl-Shift-u` | the source panel: the slide's settings and Markdown, or the whole file |
+| `r` | the whole file's raw text, or back to the slides |
+| `F5`, `Shift-F5` | present from this slide; with the presenter's view |
+| presenting: `Right` `Down` `Space` `PageDown` `Enter`, a click | next slide |
+| presenting: `Left` `Up` `Shift-Space` `PageUp` `Backspace` | previous slide |
+| presenting: `Home` `End` | first, last slide |
+| presenting: `p`, `Esc` | the presenter's view or the slide (on one screen); leave |
+
 **Folder tree**
 
 | Keys | Action |
@@ -587,7 +644,7 @@ Rature, but Obsidian does not find it.
 | `gg` `G` | first, last |
 | `F2` | rename the file or folder selected; `Enter` or a click elsewhere gives the name, `Esc` leaves it |
 | `Delete` | move the file or folder selected to the trash, once confirmed |
-| right click, `+` | a new note, canvas or folder; rename, delete |
+| right click, `+` | a new note, presentation, canvas or folder; by a right click, open the folder in the file manager, rename, delete |
 | in a menu of the tree (right click, `+`, `⋯`): `Esc` | close (the keys go back where they were) |
 
 ## Config
@@ -610,7 +667,8 @@ canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 ```
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
-to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
+to it. A slide added to a deck, or duplicated, opens its place in the list, which scrolls to it,
+and fades in. `motion = false` turns off these and every other animation: blocks and cards arriving,
 folders opening and closing, fades and slides. Left on, the desktop's wish for reduced motion is
 followed.
 
@@ -675,6 +733,16 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 
 ## Limits
 
+- A deck's layouts are Rature's own: elsewhere, Marp included, a slide shows its content in one
+  column. Marp's CSS themes are not drawn, and there is no export: see
+  [docs/slides.md](docs/slides.md#limits).
+- A canvas on a slide is drawn by Rature alone: elsewhere, Marp included, its link shows as a broken
+  image, or as nothing.
+- A deck's transitions are none, fade and slide. Another of Marp's is kept in the file and shown by
+  its name, but played as a fade, where Marp plays it as written.
+- The slide goes to a second screen by itself only on a Wayland compositor with layer surfaces
+  (Hyprland, Sway, KDE Plasma). On GNOME it opens where the desktop chooses, to be moved; on X11,
+  the slide and the presenter's view share one window (`p`).
 - The file finder lists the first 50,000 files of a folder and shows the 200 best matches.
 - Linux only: one process per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.
