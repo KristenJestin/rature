@@ -201,6 +201,7 @@ impl HtmlView {
         match event {
             PageEvent::Frame(frame) => self.frame(frame, cx),
             PageEvent::Loaded | PageEvent::Status(_) => {}
+            PageEvent::IconsDrawn(_) | PageEvent::IconsLate => {}
             PageEvent::Title(title) => cx.emit(HtmlViewEvent::Title(title)),
             PageEvent::Cursor(cursor) => {
                 self.cursor = cursor_style(cursor);

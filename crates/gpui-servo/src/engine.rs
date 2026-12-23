@@ -101,6 +101,10 @@ pub struct Frame {
 /// What a page tells the one that shows it.
 pub enum PageEvent {
     Frame(Frame),
+    /// The inline SVGs the page changed are drawn, Servo says: how long after the change.
+    IconsDrawn(Duration),
+    /// They were not drawn in [`hold::LONGEST`]: the frames are held no more.
+    IconsLate,
     /// The page and its resources are loaded.
     Loaded,
     /// Where the load stands, as Servo says it (`Started`, `HeadParsed`, `Complete`).
@@ -746,12 +750,15 @@ impl PageDelegate {
             // Servo takes a screenshot once every image of the page is loaded and drawn, and at
             // the end of a paint, so within `frame`: a corner is enough, only the moment counts.
             let corner = Box2D::<f32, CSSPixel>::from_size(Size2D::new(4., 4.));
-            let hold = self.hold.clone();
+            let (hold, events) = (self.hold.clone(), self.events.clone());
             webview.take_screenshot(Some(WebViewRect::from(corner)), move |_| {
-                hold.borrow_mut().settled();
+                if let Some(changed) = hold.borrow_mut().settled() {
+                    let _ = events.unbounded_send(PageEvent::IconsDrawn(changed.elapsed()));
+                }
             });
         }
         if self.hold.borrow_mut().expired(Instant::now()) {
+            self.send(PageEvent::IconsLate);
             if debug() {
                 eprintln!(
                     "gpui-servo: page {}: its icons are late, shown without",
