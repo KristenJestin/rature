@@ -29,7 +29,7 @@ const MOST: u32 = 8192;
 /// And in all, 32 MB of them: about what a 4K screen shows. A diagram zoomed in goes past it, and
 /// is drawn smaller, then stretched.
 const MOST_IN_ALL: f32 = (8 * 1024 * 1024) as f32;
-/// How many sizes of a formula or a diagram are kept drawn.
+/// How many sizes of a formula or a diagram are kept drawn, those shown now apart: all of them are.
 const KEPT: usize = 4;
 
 /// Draws `source` in the colour `ink` (`#rrggbb`).
@@ -82,14 +82,23 @@ pub struct Sharp {
     drawings: Mutex<Drawings>,
 }
 
+struct Drawing {
+    size: (u32, u32),
+    image: Arc<RenderImage>,
+    /// The views that show it, or did when last looked at ([`Drawings::begins`]).
+    shown: Vec<EntityId>,
+}
+
 #[derive(Default)]
 struct Drawings {
-    /// By their width and height, the one seen last at the end.
-    drawn: Vec<((u32, u32), Arc<RenderImage>)>,
+    /// The one seen last at the end.
+    drawn: Vec<Drawing>,
     /// Whether one is being drawn: one at a time, so that a zoom draws only what it can show.
     asked: bool,
     /// The views to draw again once it is.
     waiting: Vec<EntityId>,
+    /// The views being painted, whose drawings are looked at.
+    painted: Vec<EntityId>,
 }
 
 impl Sharp {
@@ -120,49 +129,96 @@ impl Sharp {
     /// The sizes kept drawn.
     #[cfg(test)]
     pub fn sizes(&self) -> Vec<(u32, u32)> {
-        self.drawings().drawn.iter().map(|drawn| drawn.0).collect()
+        self.drawings()
+            .drawn
+            .iter()
+            .map(|drawn| drawn.size)
+            .collect()
     }
 
     /// The size it was seen at last.
     #[cfg(test)]
     pub fn last_size(&self) -> Option<(u32, u32)> {
-        self.drawings().drawn.last().map(|(size, _)| *size)
+        self.drawings().drawn.last().map(|drawn| drawn.size)
     }
 }
 
 impl Drawings {
+    /// `view` is painted. Past [`KEPT`], the drawings it shows are told from those it no longer
+    /// does: whether [`Drawings::ended`] is to be called once its frame is painted.
+    fn begins(&mut self, view: EntityId) -> bool {
+        if self.drawn.len() <= KEPT || self.painted.contains(&view) {
+            return false;
+        }
+        for drawing in &mut self.drawn {
+            drawing.shown.retain(|shown| *shown != view);
+        }
+        self.painted.push(view);
+        true
+    }
+
+    /// The frame of `view` is painted: the drawings let go.
+    fn ended(&mut self, view: EntityId) -> Vec<Arc<RenderImage>> {
+        self.painted.retain(|painted| *painted != view);
+        self.let_go()
+    }
+
+    /// Past [`KEPT`], lets go of the drawings no view shows, those seen last kept. One still shown
+    /// would be asked again at once, and push another out: without end.
+    fn let_go(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut gone = Vec::new();
+        while self.drawn.len() > KEPT
+            && let Some(ix) = self.drawn.iter().position(|one| one.shown.is_empty())
+        {
+            gone.push(self.drawn.remove(ix).image);
+        }
+        gone
+    }
+
     /// The drawing to show `view` at `wanted`, another size's meanwhile, and whether the one
     /// wanted is to be drawn now.
     fn at(&mut self, wanted: (u32, u32), view: EntityId) -> (Option<Arc<RenderImage>>, bool) {
-        if let Some(ix) = self.drawn.iter().position(|(size, _)| *size == wanted) {
-            let found = self.drawn.remove(ix);
-            let image = found.1.clone();
-            self.drawn.push(found);
-            return (Some(image), false);
+        let found = self.drawn.iter().position(|one| one.size == wanted);
+        if let Some(ix) = found {
+            let drawing = self.drawn.remove(ix);
+            self.drawn.push(drawing);
+        }
+        let image = self.drawn.last_mut().map(|drawing| {
+            if !drawing.shown.contains(&view) {
+                drawing.shown.push(view);
+            }
+            drawing.image.clone()
+        });
+        if found.is_some() {
+            return (image, false);
         }
         if !self.waiting.contains(&view) {
             self.waiting.push(view);
         }
         let ask = !self.asked;
         self.asked = true;
-        (self.drawn.last().map(|(_, image)| image.clone()), ask)
+        (image, ask)
     }
 
-    /// What was asked is drawn, or could not be: the drawing let go for it, if any, and the
-    /// views to draw again. None are when it failed: they would ask for it again, and again.
+    /// What was asked is drawn, or could not be: the drawings let go for it, and the views to
+    /// draw again. None are when it failed: they would ask for it again, and again.
     fn done(
         &mut self,
         size: (u32, u32),
         image: Option<Arc<RenderImage>>,
-    ) -> (Option<Arc<RenderImage>>, Vec<EntityId>) {
+    ) -> (Vec<Arc<RenderImage>>, Vec<EntityId>) {
         self.asked = false;
         let waiting = std::mem::take(&mut self.waiting);
         let Some(image) = image else {
-            return (None, Vec::new());
+            return (Vec::new(), Vec::new());
         };
-        self.drawn.push((size, image));
-        let gone = (self.drawn.len() > KEPT).then(|| self.drawn.remove(0).1);
-        (gone, waiting)
+        // Shown by those that waited, until they are painted and tell.
+        self.drawn.push(Drawing {
+            size,
+            image,
+            shown: waiting.clone(),
+        });
+        (self.let_go(), waiting)
     }
 }
 
@@ -200,6 +256,15 @@ pub fn paint(
     let seen = zoom * shrunk * scale;
     let (width, height) = drawn_size(picture.width * seen, picture.height * seen);
     let view = window.current_view();
+    let begins = sharp.drawings().begins(view);
+    if begins {
+        let sharp = sharp.clone();
+        // Run once the window is drawn.
+        cx.defer(move |cx| {
+            let gone = sharp.drawings().ended(view);
+            drop_all(gone, cx);
+        });
+    }
     let (image, ask) = sharp.drawings().at((width, height), view);
     if ask {
         let (sharp, svg) = (sharp.clone(), picture.image.clone());
@@ -214,9 +279,7 @@ pub fn paint(
             MADE.set(MADE.get() + 1);
             let (gone, waiting) = sharp.drawings().done((width, height), image);
             cx.update(|cx| {
-                if let Some(gone) = gone {
-                    cx.drop_image(gone, None);
-                }
+                drop_all(gone, cx);
                 for view in waiting {
                     cx.notify(view);
                 }
@@ -237,6 +300,13 @@ pub fn paint(
     window
         .paint_image(at, at, Corners::default(), image, 0, false)
         .ok();
+}
+
+/// Lets the windows go of the drawings `gone`, their textures with them.
+fn drop_all(gone: Vec<Arc<RenderImage>>, cx: &mut App) {
+    for image in gone {
+        cx.drop_image(image, None);
+    }
 }
 
 /// The whole device pixels a formula or a diagram seen `width` by `height` of them is drawn in:
@@ -570,7 +640,7 @@ mod tests {
         let (shown, ask) = drawings.at((20, 20), two);
         assert!(shown.is_none() && !ask);
         let (gone, waiting) = drawings.done((10, 10), image());
-        assert!(gone.is_none());
+        assert!(gone.is_empty());
         assert_eq!(waiting, [one, two]);
         let (shown, ask) = drawings.at((10, 10), one);
         assert!(shown.is_some() && !ask);
@@ -587,11 +657,51 @@ mod tests {
         let view = EntityId::from(1);
         let mut drawings = Drawings::default();
         for side in 1..=KEPT as u32 {
-            assert!(drawings.done((side, side), image()).0.is_none());
+            assert!(drawings.done((side, side), image()).0.is_empty());
         }
         assert!(!drawings.at((1, 1), view).1);
-        assert!(drawings.done((9, 9), image()).0.is_some());
+        assert_eq!(drawings.done((9, 9), image()).0.len(), 1);
         assert!(!drawings.at((1, 1), view).1);
         assert!(drawings.at((2, 2), view).1);
+    }
+
+    /// Paints `view`, which shows a drawing at each of the `sides`, until all are drawn: how many
+    /// were.
+    fn painted(drawings: &mut Drawings, view: EntityId, sides: &[u32]) -> usize {
+        for made in 0..20 {
+            let (mut begins, mut asked) = (false, None);
+            for &side in sides {
+                begins |= drawings.begins(view);
+                if drawings.at((side, side), view).1 {
+                    asked = Some((side, side));
+                }
+            }
+            if begins {
+                drawings.ended(view);
+            }
+            let Some(size) = asked else {
+                return made;
+            };
+            let image = Arc::new(RenderImage::new(Vec::<Frame>::new()));
+            drawings.done(size, Some(image));
+        }
+        panic!("drawn without end")
+    }
+
+    #[test]
+    fn every_size_shown_is_kept_and_the_others_are_let_go() {
+        let (one, two) = (EntityId::from(1), EntityId::from(2));
+        let mut drawings = Drawings::default();
+        assert_eq!(painted(&mut drawings, one, &[1, 2, 3, 4, 5, 6]), 6);
+        assert_eq!(painted(&mut drawings, one, &[1, 2, 3, 4, 5, 6]), 0);
+        // Another view's are kept beside, and push none of the first's out.
+        assert_eq!(painted(&mut drawings, two, &[7, 8, 9]), 3);
+        assert_eq!(painted(&mut drawings, one, &[1, 2, 3, 4, 5, 6]), 0);
+        assert_eq!(painted(&mut drawings, two, &[7, 8, 9]), 0);
+        assert_eq!(drawings.drawn.len(), 9);
+        // No longer shown by either, they go.
+        assert_eq!(painted(&mut drawings, one, &[1]), 0);
+        assert_eq!(drawings.drawn.len(), KEPT);
+        assert_eq!(painted(&mut drawings, two, &[7, 8, 9]), 0);
     }
 }
