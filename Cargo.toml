@@ -48,6 +48,8 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 # GPUI's own, already built: an SVG's size, for a canvas's image cards.
 usvg = { version = "0.46", default-features = false }
 yaml-rust2 = "0.13.0"
+# GPUI's own, already built: the file manager asked, on the session's bus, to show a file.
+zbus = { version = "5.13", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 # GPUI's own test platform: a view laid out and its clock moved by hand, with no window opened,

@@ -8151,6 +8151,7 @@ dependencies = [
  "two-face",
  "usvg 0.46.0",
  "yaml-rust2",
+ "zbus",
 ]
 
 [[package]]
