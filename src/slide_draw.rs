@@ -382,6 +382,7 @@ pub fn slide<H: Host>(
     let config = file.face().config(cx.global::<Config>(), cx.text_system());
     let mut ctx = Ctx::new(&theme, &config, scale, art.drawn, None, cx).telling(telling);
     ctx.boards = art.boards.of(art.spot, ix);
+    ctx.grows = true;
     let ctx = ctx;
     let layout = slide.layout();
     let (width, height) = file.size();
@@ -1209,6 +1210,230 @@ mod size_tests {
             });
             formulas.expect("the slide")
         }
+    }
+
+    /// An image as it is painted: where, how many pixels wide what it is painted from is, and which
+    /// drawing that is.
+    #[derive(Debug)]
+    struct Shown {
+        at: Painted,
+        from: f32,
+        drawing: String,
+    }
+
+    /// The images of the slide drawn last, from the top down.
+    fn images(screen: &mut Slides) -> Vec<Shown> {
+        let images = screen.handle.update(&mut screen.cx, |_, window, _| {
+            let pixel = window.scale_factor();
+            let scenes = scenes(window.painted_scene());
+            let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+            let images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+            let shown = images.map(|image| Shown {
+                at: Painted {
+                    left: image.bounds.origin.x.0 / pixel,
+                    top: image.bounds.origin.y.0 / pixel,
+                    width: image.bounds.size.width.0 / pixel,
+                    height: image.bounds.size.height.0 / pixel,
+                },
+                from: image.tile.bounds.size.width.0 as f32,
+                drawing: format!("{:?}", image.tile.tile_id),
+            });
+            shown.collect::<Vec<_>>()
+        });
+        let mut images = images.expect("the slide");
+        images.sort_by(|a, b| a.at.top.total_cmp(&b.at.top));
+        images
+    }
+
+    /// A folder with the images the tests below put in a slide's text: `chip`, small, and `quay`,
+    /// wider than the slide, each a PNG and an SVG, `pump.gif`, animated, and `torn.png`, which is
+    /// no image.
+    fn pictures(name: &str) -> std::path::PathBuf {
+        use crate::animation::samples::{BLUE, RED, gif};
+        let folder = std::env::temp_dir().join(format!("rature-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for (file, (wide, high)) in [("chip", CHIP), ("quay", QUAY)] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{high}"><rect width="{wide}" height="{high}"/></svg>"#
+            );
+            std::fs::write(folder.join(format!("{file}.svg")), svg).unwrap();
+            let png = image::RgbaImage::new(wide as u32, high as u32);
+            png.save(folder.join(format!("{file}.png"))).unwrap();
+        }
+        let pump = gif(PUMP.0 as u32, PUMP.1 as u32, &[(RED, 100), (BLUE, 100)]);
+        std::fs::write(folder.join("pump.gif"), pump).unwrap();
+        std::fs::write(folder.join("torn.png"), "no image").unwrap();
+        folder
+    }
+
+    /// How wide and high the images of [`pictures`] are.
+    const CHIP: (f32, f32) = (160., 48.);
+    const QUAY: (f32, f32) = (1600., 120.);
+    const PUMP: (f32, f32) = (64., 48.);
+
+    /// Checks that on a slide whose text is `text`, in a room `room` wide, its image is `size`
+    /// times the scale at every scale, shrunk whole to its room if it is wider, or none if there
+    /// is no `size`; and that it and the letters `v` are where they are at scale 1, times the
+    /// scale: a pixel away at most.
+    fn follows_its_image(name: &str, text: &str, room: f32, size: Option<(f32, f32)>) {
+        let folder = pictures(name);
+        let deck = format!("---\nmarp: true\n---\n\n{text}\n");
+        let mut screen = Slides::new(DeckFile::read(deck, Some(&folder), None, None));
+        let one = screen.at(0, (Spot::Preview, 1.), 4);
+        let first = images(&mut screen);
+        assert_eq!(first.len(), usize::from(size.is_some()), "{first:?}");
+        assert!(!one[&'v'].is_empty(), "no text");
+        let mut far = Vec::new();
+        for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+            let places = screen.at(0, (spot, scale), 4);
+            let (now, before) = (lines(&places, 'v'), lines(&one, 'v'));
+            if now != before {
+                far.push(format!("the text at {scale}: {now:?}, not {before:?}"));
+            }
+            let letters = places.get(&'v').into_iter().flatten();
+            for (now, before) in letters.zip(&one[&'v']) {
+                let place = (before.0 * scale, before.1 * scale);
+                let away = (now.0 - place.0).abs().max((now.1 - place.1).abs());
+                if away > 1. {
+                    far.push(format!("the text at {scale}: at {now:?}, not {place:?}"));
+                    break;
+                }
+            }
+            let Some((width, height)) = size else {
+                continue;
+            };
+            let shrunk = (room / width).min(1.) * scale;
+            let shown = images(&mut screen);
+            let [Shown { at, .. }] = &shown[..] else {
+                panic!("at {scale}: {shown:?}");
+            };
+            let is = [at.left, at.top, at.width, at.height];
+            let should = [
+                first[0].at.left * scale,
+                first[0].at.top * scale,
+                width * shrunk,
+                height * shrunk,
+            ];
+            if is
+                .iter()
+                .zip(should)
+                .any(|(is, should)| (is - should).abs() > 1.)
+            {
+                far.push(format!("the image at {scale}: {is:?}, not {should:?}"));
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(far.is_empty(), "{text:?}: {far:#?}");
+    }
+
+    #[test]
+    fn a_png_in_a_slide_s_text_follows_the_slide_s_scale() {
+        follows_its_image(
+            "slide-png",
+            "![](chip.png)\n\nvvvv vvvv",
+            ACROSS,
+            Some(CHIP),
+        );
+    }
+
+    #[test]
+    fn an_svg_in_a_slide_s_text_follows_the_slide_s_scale() {
+        follows_its_image(
+            "slide-svg",
+            "![](chip.svg)\n\nvvvv vvvv",
+            ACROSS,
+            Some(CHIP),
+        );
+    }
+
+    #[test]
+    fn an_image_among_a_slide_s_text_follows_the_slide_s_scale() {
+        let text = "# yyyy\n\noooo ![](chip.png) oooo\n\nvvvv vvvv";
+        follows_its_image("slide-among", text, ACROSS, Some(CHIP));
+    }
+
+    #[test]
+    fn an_image_wider_than_a_slide_s_text_is_as_wide_as_it_at_every_scale() {
+        for file in ["quay.png", "quay.svg"] {
+            let text = format!("![]({file})\n\nvvvv vvvv");
+            follows_its_image("slide-wide", &text, ACROSS, Some(QUAY));
+            let text = format!(
+                "<!-- _class: two-columns -->\n\n![]({file})\n\nvvvv\n\n<!-- rature: column -->\n\njj"
+            );
+            follows_its_image("slide-column", &text, COLUMN, Some(QUAY));
+        }
+    }
+
+    #[test]
+    fn an_animation_in_a_slide_s_text_follows_the_slide_s_scale() {
+        follows_its_image(
+            "slide-gif",
+            "![](pump.gif)\n\nvvvv vvvv",
+            ACROSS,
+            Some(PUMP),
+        );
+    }
+
+    #[test]
+    fn an_animation_in_a_slide_s_text_plays_at_every_scale() {
+        let folder = pictures("slide-plays");
+        let deck = "---\nmarp: true\n---\n\n![](pump.gif)\n";
+        for size in SIZES {
+            let file = DeckFile::read(deck.into(), Some(&folder), None, None);
+            let mut screen = Slides::new(file);
+            screen.cx.update(|cx| cx.set_reduce_motion(false));
+            // GPUI plays nothing in a window left for another.
+            let active = screen.handle.update(&mut screen.cx, |_, window, _| {
+                window.activate_window();
+            });
+            active.expect("the window");
+            screen.at(0, size, 2);
+            let first = images(&mut screen).remove(0).drawing;
+            // GPUI tells the frame to show from the time it is.
+            let plays = (0..40).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                screen.at(0, size, 1);
+                images(&mut screen).remove(0).drawing != first
+            });
+            assert!(plays, "still on its first frame at {}", size.1);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_text_under_an_image_a_slide_cannot_open_stays_under_it_at_every_scale() {
+        for file in ["torn.png", "gone.png"] {
+            let text = format!("![]({file})\n\nvvvv vvvv");
+            follows_its_image("slide-torn", &text, ACROSS, None);
+        }
+    }
+
+    #[test]
+    fn an_svg_in_a_slide_s_text_is_drawn_in_the_pixels_it_is_seen_in() {
+        let folder = pictures("slide-sharp");
+        // The last slide shows one file at five widths at once.
+        let deck = "---\nmarp: true\n---\n\n![](chip.svg)\n\n---\n\n![](quay.svg)\n\n---\n\n![](quay.svg)\n\n> ![](quay.svg)\n>\n> > ![](quay.svg)\n> >\n> > > ![](quay.svg)\n> > >\n> > > > ![](quay.svg)\n";
+        let mut screen = Slides::new(DeckFile::read(deck.into(), Some(&folder), None, None));
+        let mut blurred = Vec::new();
+        for (ix, count) in [(0, 1), (1, 1), (2, 5)] {
+            for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+                screen.at(ix, (spot, scale), 12);
+                let shown = images(&mut screen);
+                assert_eq!(shown.len(), count, "slide {ix} at {scale}: {shown:?}");
+                for Shown { at, from, .. } in shown {
+                    // Two of the screen's pixels to one of the window's.
+                    let seen = at.width * 2.;
+                    if (seen - from).abs() > 1. {
+                        blurred.push(format!(
+                            "slide {ix} at {scale}: {seen} pixels wide, from {from}"
+                        ));
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(blurred.is_empty(), "{blurred:#?}");
     }
 
     /// The rows of the table `screen` shows, under its head.

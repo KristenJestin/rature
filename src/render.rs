@@ -105,8 +105,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub boards: Option<&'a HashMap<usize, (PathBuf, Entity<CanvasView>)>>,
     /// Where a host that does not play animations by itself ([`Host::PLAYS`]) plays them.
     pub animations: Option<Animations<'a>>,
-    /// Whether images follow the zoom, as the text around them does: a canvas's. A page's keep
-    /// their size.
+    /// Whether images follow the zoom, as the text around them does: a canvas's and a slide's. A
+    /// page's keep their size.
     pub grows: bool,
     /// Whether images are drawn as tinted boxes of their size: a canvas's, seen from afar.
     pub boxes: bool,
@@ -323,6 +323,10 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     }
 }
 
+/// An SVG file, by the id of its bytes and, on a slide, the room one wider than it is shrunk to
+/// ([`grown`]).
+type SvgKey = (u64, Option<u32>);
+
 /// What is drawn off the main thread for the blocks a view shows, by what it is drawn from.
 #[derive(Default)]
 pub struct Drawn {
@@ -333,9 +337,9 @@ pub struct Drawn {
     /// The sections (`Block::Details`) not as they are written, by their key: unfolded, or folded
     /// when written `open`.
     pub toggled: HashSet<String>,
-    /// The drawings of the SVG files that follow the zoom, by the id of their bytes: kept as GPUI
-    /// keeps what it decodes of the other images.
-    svgs: RefCell<HashMap<u64, Arc<math::Sharp>>>,
+    /// The drawings of the SVG files that follow the zoom: kept as GPUI keeps what it decodes of the
+    /// other images.
+    svgs: RefCell<HashMap<SvgKey, Arc<math::Sharp>>>,
     /// Another each time one of the others changes: what they are drawn in is laid out again.
     pub stamp: u64,
 }
@@ -1822,10 +1826,7 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
     }
     match &file.draw {
         Draw::Image(image) => Ok(img(image.clone()).max_w_full().into_any_element()),
-        // GPUI keeps the frame shown, and when it was, in the state of an image with an id; one
-        // without stays on its first frame. The same frames shown twice play together.
-        Draw::Frames(frames) if H::PLAYS => Ok(img(frames.clone())
-            .id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
+        Draw::Frames(frames) if H::PLAYS => Ok(played(img(frames.clone()), frames)
             .max_w_full()
             .into_any_element()),
         Draw::Frames(frames) => Ok(ctx
@@ -1834,6 +1835,12 @@ fn drawn_file<'f, H: Host>(ctx: &Ctx<H>, file: &'f ImageFile) -> Result<AnyEleme
             .unwrap_or_else(|| img(frames.clone()).max_w_full().into_any_element())),
         Draw::Refused(why) => Err(why),
     }
+}
+
+/// `image`, which shows `frames`, played by GPUI. It keeps the frame shown, and when it was, in the state of an image with
+/// an id; one without stays on its first frame. The same frames shown twice play together.
+fn played(image: Img, frames: &Arc<RenderImage>) -> Stateful<Img> {
+    image.id(ElementId::NamedInteger("frames".into(), frames.id.0 as u64))
 }
 
 /// The image `file`, `width` by `height` at zoom 1, as large as the zoom makes it and no wider than
@@ -1846,12 +1853,26 @@ fn grown<'f, H: Host>(
     height: f32,
 ) -> Result<AnyElement, &'f str> {
     let ratio = width / height;
+    // On a slide, what one wider than its room is shrunk to is worked out here: shrunk by the layout,
+    // its width would follow its height once rounded to a pixel, short by several for a long one.
+    let across = ctx.room.get().filter(|room| H::PLAYS && *room < width);
+    let (width, height) = match across {
+        Some(across) => (across, across / ratio),
+        None => (width, height),
+    };
     let room = div()
         .relative()
         .w(ctx.px(width))
         .h(ctx.px(height))
-        .max_w_full()
-        .when(ratio.is_normal(), |room| room.aspect_ratio(ratio));
+        .when(across.is_none(), |room| {
+            room.max_w_full()
+                .when(ratio.is_normal(), |room| room.aspect_ratio(ratio))
+        });
+    // Nor is it fitted again in its box, whose sides are rounded.
+    let fit = match H::PLAYS {
+        true => ObjectFit::Fill,
+        false => ObjectFit::Contain,
+    };
     let shown = match &file.draw {
         Draw::Refused(why) => return Err(why),
         _ if ctx.boxes => {
@@ -1860,9 +1881,12 @@ fn grown<'f, H: Host>(
             return Ok(room.bg(tint).children(noted).into_any_element());
         }
         Draw::Image(image) if image.format() == ImageFormat::Svg => {
+            // A few sizes of a drawing are kept. The slides of a list may show one file in more
+            // rooms than that at once: each has its own. Not on a canvas, whose cards are resized by
+            // the pixel.
             let mut svgs = ctx.drawn.svgs.borrow_mut();
             let sharp = svgs
-                .entry(image.id())
+                .entry((image.id(), across.map(|across| across.round() as u32)))
                 .or_insert_with(|| Arc::new(math::Sharp::of_image()));
             let picture = Picture {
                 image: image.clone(),
@@ -1873,7 +1897,13 @@ fn grown<'f, H: Host>(
             };
             return Ok(formula_element(&picture, ctx.zoom));
         }
-        Draw::Image(image) => img(image.clone()).size_full().into_any_element(),
+        Draw::Image(image) => img(image.clone())
+            .size_full()
+            .object_fit(fit)
+            .into_any_element(),
+        Draw::Frames(frames) if H::PLAYS => played(img(frames.clone()).object_fit(fit), frames)
+            .size_full()
+            .into_any_element(),
         Draw::Frames(frames) => ctx
             .animations
             .and_then(|play| play(frames))
