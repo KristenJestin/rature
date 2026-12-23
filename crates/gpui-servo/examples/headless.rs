@@ -655,8 +655,8 @@ fn look_at_icons(file: &std::path::Path) {
     );
 }
 
-/// The page that rebuilds its thirty icons whole at each click, looked at frame by frame: icons
-/// drawn once already are in the first frame of a rebuild, the same to the pixel.
+/// The page that rebuilds its thirty icons whole at each click, looked at frame by frame: they are
+/// in the first frame of each rebuild, those drawn before the same to the pixel.
 fn look_at_many(file: &std::path::Path) {
     const AGAIN: (f32, f32) = (60., 45.);
     const RECOLOUR: (f32, f32) = (150., 45.);
@@ -741,16 +741,15 @@ fn look_at_many(file: &std::path::Path) {
         same.iter().all(good),
         say(&same),
     );
-    // Not held back until the icons are drawn: the rest of the page is not made to wait.
+    // Held until Servo says that the icons are drawn, not for as long as the frames may be: it
+    // answers, so the next rebuild is held as well.
     check(
-        "a rebuild of icons drawn already is not held",
+        "a rebuild is not held to the end",
         same.iter().all(|r| r.first < Duration::from_millis(250)),
         say(&same),
     );
-    // Each colour drawn once, then again.
-    let mut turns: Vec<Rebuild> = (0..2).map(|_| rebuild(RECOLOUR)).collect();
-    println!("MEASURE icons in a new colour: {}", say(&turns));
-    turns = (0..4).map(|_| rebuild(RECOLOUR)).collect();
+    // The first in a colour never drawn.
+    let turns: Vec<Rebuild> = (0..4).map(|_| rebuild(RECOLOUR)).collect();
     check(
         "icons whose class changes their colour stay in sight",
         turns.iter().all(good),
@@ -762,56 +761,15 @@ fn look_at_many(file: &std::path::Path) {
         "two colours, in turn",
     );
     check(
-        "an icon kept is drawn as it was",
+        "an icon rebuilt is drawn as it was",
         same.iter().all(|r| r.icons == first) && turns[1].icons == first,
         "the same pixels as the first time",
     );
-    // Never drawn before: they may come late, but they come.
     let fresh: Vec<Rebuild> = (0..5).map(|_| rebuild(FRESH)).collect();
-    println!("MEASURE icons never drawn: {}", say(&fresh));
     check(
-        "icons never drawn come",
-        fresh.iter().all(|r| r.whole.is_some()),
+        "icons never drawn are in the first frame too",
+        fresh.iter().all(good),
         say(&fresh),
-    );
-
-    // What is kept is bounded: neither a large drawing, nor more than 512 (`page.js`), whose rules
-    // are the last style sheet's, after the one they share.
-    let rules = "[...document.styleSheets].at(-1).cssRules.length";
-    let before = run.eval(rules);
-    let large = "(() => { const lot = document.getElementById('lot') || \
-         document.body.appendChild(document.createElement('div')); lot.id = 'lot'; \
-         lot.innerHTML = '<svg viewBox=\"0 0 24 24\" style=\"width: 200px; height: 200px\">\
-         <path d=\"M4 4h16v16H4z\"/></svg>'; })()";
-    run.eval(large);
-    run.wait(Duration::from_secs(2));
-    run.eval(large);
-    run.wait(Duration::from_millis(500));
-    let worn = run.eval("document.querySelector('#lot svg').hasAttribute('data-gpui-servo-kept')");
-    let after = run.eval(rules);
-    check(
-        "a large drawing is not kept",
-        worn.contains("Boolean(false)") && before == after,
-        format!("worn: {worn}; rules: {before}, then {after}"),
-    );
-    run.eval(
-        "document.getElementById('lot').innerHTML = Array.from({ length: 700 }, (_, i) => \
-         `<svg class=\"i\" viewBox=\"0 0 24 24\"><path d=\"M${i / 100} 4h9\"/></svg>`).join('')",
-    );
-    let mut kept = String::new();
-    for _ in 0..20 {
-        run.wait(Duration::from_secs(1));
-        kept = run.eval(rules);
-        if kept.contains("Number(513") {
-            break;
-        }
-    }
-    run.wait(Duration::from_secs(2));
-    kept = format!("{kept}, then {}", run.eval(rules));
-    check(
-        "the drawings kept are bounded",
-        kept.matches("Number(513").count() == 2,
-        format!("rules after 700 more: {kept}"),
     );
 }
 

@@ -16,11 +16,9 @@
 // reading.
 //
 // A mutation observer runs before Servo lays the page out: no icon is drawn unstyled. But Servo
-// draws an <svg> that is new or changed a few frames late, and nothing in its place meanwhile,
-// were it the same as one just removed. So the icons drawn once are kept, as images Servo holds by
-// their address: an <svg> made again wears its own as a background, there in the very first frame,
-// and what Servo draws of it later is put out of sight (`dress`, `keep`). For one never drawn, the
-// engine is told (CHANGED), and keeps the last frame until the images are there (hold.rs).
+// draws an <svg> that is new or changed a few frames late, and nothing in its place meanwhile:
+// the engine is told of it (CHANGED), and keeps the last frame until the images are there
+// (hold.rs).
 (() => {
   "use strict";
   const SVG = "http://www.w3.org/2000/svg";
@@ -43,25 +41,6 @@
   // The page's own attributes replaced, by element: their names and what the page wrote.
   const replaced = new WeakMap();
   let serial = 0;
-
-  // Which kept drawing an <svg> wears.
-  const KEPT = "data-gpui-servo-kept";
-  // What bounds the drawings kept for as long as the page is open: how many (one per markup and
-  // size), the longest side, in CSS pixels, and the length of the markup. An <svg> past them, a
-  // chart, is drawn as Servo does.
-  const MOST = 512;
-  const LARGEST = 64;
-  const LONGEST = 8192;
-  // By markup: its number, its address, the sizes it was drawn at, whether Servo holds it.
-  const drawings = new Map();
-  let drawn = 0;
-  // The <svg>s drawn by Servo alone, whose drawing is to be kept once the page is at rest.
-  const toKeep = new Set();
-  let waiting = false;
-  let sheet = null;
-  // Taken before the page can replace it.
-  const later = setTimeout.bind(globalThis);
-  const serializer = new XMLSerializer();
 
   const channel = (c) => {
     const v = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
@@ -176,129 +155,23 @@
     return true;
   }
 
-  // What Servo draws of `svg`, painted, whatever tells it from another that looks the same; null
-  // for one not to be kept.
-  function markup(svg) {
-    if (!svg.hasAttribute("viewBox") || svg.querySelector("use, image, foreignObject")) return null;
-    const copy = svg.cloneNode(true);
-    copy.removeAttribute(KEPT);
-    copy.removeAttribute(SERIAL);
-    // Its own style sheet may look at them.
-    if (!copy.querySelector("style")) {
-      for (const { name } of Array.from(copy.attributes)) {
-        if (name === "class" || name === "id" || /^(data|aria)-/.test(name)) copy.removeAttribute(name);
-      }
-    }
-    const text = serializer.serializeToString(copy);
-    return text.length <= LONGEST ? text : null;
-  }
-
-  // `svg` given its kept drawing, if there is one; whether there is.
-  function dress(svg) {
-    const text = markup(svg);
-    const drawing = text && drawings.get(text);
-    if (drawing && drawing.ready) {
-      if (svg.getAttribute(KEPT) !== drawing.id) svg.setAttribute(KEPT, drawing.id);
-      return true;
-    }
-    svg.removeAttribute(KEPT);
-    if (text && drawn < MOST) {
-      toKeep.add(svg);
-      if (!waiting) later(keep, 150);
-      waiting = true;
-    }
-    return false;
-  }
-
-  const rule = ({ id, url }) => `svg[${KEPT}="${id}"] { background-image: url("${url}") !important; }`;
-
-  // The kept drawings' style sheet, put in the page, again if the page took it out.
-  function hang() {
-    if (!sheet) sheet = document.createElement("style");
-    const ready = Array.from(drawings.values()).filter((drawing) => drawing.ready);
-    sheet.textContent = [
-      `svg[${KEPT}] { background-position: 0 0 !important; background-size: 100% 100% !important;
-        background-repeat: no-repeat !important; background-origin: content-box !important;
-        object-position: -99999px 0 !important; }`,
-      ...ready.map(rule),
-    ].join("\n");
-    (document.head || document.documentElement).append(sheet);
-  }
-
-  // The width and height an <svg> is drawn at, in CSS pixels; null for one not to be kept: not
-  // displayed, too large, or whose background or place in its box is the page's own.
-  function drawnAt(svg) {
-    const style = getComputedStyle(svg);
-    if (style.backgroundImage !== "none" || (style.objectFit || "fill") !== "fill") return null;
-    const side = (size, ...ends) => {
-      let length = parseFloat(style[size]);
-      if (style.boxSizing === "border-box") {
-        for (const end of ends) length -= parseFloat(style["padding" + end]) + parseFloat(style["border" + end + "Width"]);
-      }
-      return length > 0 && length <= LARGEST ? length : 0;
-    };
-    const width = side("width", "Left", "Right");
-    const height = side("height", "Top", "Bottom");
-    return width && height ? [width, height] : null;
-  }
-
-  // The drawings of `toKeep` made by Servo a second time, as backgrounds nobody sees, so that it
-  // holds them at these sizes; then ready for the next <svg>s of the same markup. Run by a timer:
-  // the page is laid out already, and none of its changes waits for the observer.
-  function keep() {
-    waiting = false;
-    const added = [];
-    const boxes = [];
-    for (const svg of toKeep) {
-      const size = svg.isConnected && drawn < MOST && drawnAt(svg);
-      const text = size && markup(svg);
-      if (!text) continue;
-      let drawing = drawings.get(text);
-      if (!drawing) {
-        const url = "data:image/svg+xml," + encodeURIComponent(text);
-        drawing = { id: String(drawings.size + 1), url, sizes: new Set(), ready: false };
-        drawings.set(text, drawing);
-        added.push(drawing);
-      }
-      if (drawing.sizes.has(size.join())) continue;
-      drawing.sizes.add(size.join());
-      drawn += 1;
-      boxes.push([drawing.url, size]);
-    }
-    toKeep.clear();
-    if (!boxes.length) return;
-    const room = document.createElement("div");
-    room.style.cssText = "all: initial; position: fixed; left: 0; top: 0; width: 0; height: 0; pointer-events: none";
-    for (const [url, [width, height]] of boxes) {
-      const box = document.createElement("div");
-      box.style.cssText = `all: initial; position: absolute; left: 0; top: 0; pointer-events: none;
-        width: ${width}px; height: ${height}px; background: url("${url}") 99999px 0 / 100% 100% no-repeat`;
-      room.append(box);
-    }
-    document.documentElement.append(room);
-    observer.takeRecords();
-    const loaded = added.map((drawing) => new Promise((resolve) => {
-      const image = document.createElement("img");
-      image.onload = () => resolve(drawing);
-      image.onerror = () => resolve(null);
-      image.src = drawing.url;
-    }));
-    // Loaded, they are still to be drawn at their size: a few frames.
-    Promise.all(loaded).then((all) => later(() => {
-      room.remove();
-      for (const drawing of all) if (drawing) drawing.ready = true;
-      hang();
-      observer.takeRecords();
-    }, 100));
-  }
-
-  // The <svg>s of `svgs` given their paint, and, when Servo is to draw them again, their drawing
-  // if it is kept; the engine told when one is not. Changed here or, those of `moved`, by the
-  // page; the others are left as they are.
-  function paint(svgs, moved = new Set()) {
-    let told = false;
+  // The <svg>s of `svgs` given their paint; the engine told when one is to be drawn again, or
+  // when `moved` says that the page did what makes Servo draw one again.
+  function paint(svgs, moved) {
+    let told = moved;
     const back = Array.from(svgs, (svg) => [svg, restore(svg)]);
-    for (const [svg, restored, elements] of back.map(([svg, any]) => [svg, any, read(svg)])) {
+    // Reading a style lays the page out. Servo then starts to draw a new <svg> as it is, before it
+    // is painted; once the paint discards that drawing, Servo waits for it for ever, says no more
+    // that the page's images are there, and hold.rs holds nothing after. So a new one is no image
+    // Servo can read meanwhile: it has the same attribute twice, once serialised without prefixes.
+    const fresh = Array.from(svgs).filter((svg) => !known.has(svg));
+    for (const svg of fresh) {
+      if (!svg.hasAttribute(SERIAL)) svg.setAttribute(SERIAL, "");
+      svg.setAttributeNS(XML, "xml:" + SERIAL, "");
+    }
+    const all = back.map(([svg, any]) => [svg, any, read(svg)]);
+    for (const svg of fresh) svg.removeAttributeNS(XML, SERIAL);
+    for (const [svg, restored, elements] of all) {
       let changed = restored || !known.has(svg);
       for (const [el, values, parent] of elements) {
         if (!known.has(el)) {
@@ -311,8 +184,10 @@
         }
         for (const name of PAINT) changed = write(el, name, values, parent) || changed;
       }
-      if (changed) svg.setAttribute(SERIAL, String(++serial));
-      if ((changed || moved.has(svg)) && !dress(svg)) told = true;
+      if (changed) {
+        svg.setAttribute(SERIAL, String(++serial));
+        told = true;
+      }
     }
     // These writes are not the page's.
     observer.takeRecords();
@@ -337,16 +212,13 @@
     return Array.from(node.querySelectorAll("svg")).filter((svg) => outermost(svg) === svg);
   }
 
-  const paintAll = () => paint(document.documentElement ? within(document.documentElement) : []);
+  const paintAll = () => paint(document.documentElement ? within(document.documentElement) : [], false);
 
   function mutated(records) {
-    if (sheet && !sheet.isConnected) hang();
     let all = false;
+    let moved = false;
     const some = new Set();
-    // Those the page did to what makes Servo draw one again.
-    const moved = new Set();
     const add = (node) => within(node).forEach((svg) => some.add(svg));
-    const move = (node) => within(node).forEach((svg) => some.add(svg) && moved.add(svg));
     for (const { type, target, attributeName, addedNodes } of records) {
       if (type === "attributes") {
         if (target.namespaceURI !== SVG) {
@@ -356,16 +228,22 @@
         } else if (STYLING.has(attributeName) || target.localName === "svg") {
           // The page wrote it again: what it was before is no longer its own.
           replaced.get(target)?.delete(attributeName);
+          add(target);
           // Any attribute of an <svg> makes Servo draw it again.
-          (target.localName === "svg" ? move : add)(target);
+          moved = moved || target.localName === "svg";
         }
         continue;
       }
-      if (target.nodeType === 1 && target.namespaceURI === SVG) move(target);
+      if (target.nodeType === 1 && target.namespaceURI === SVG) {
+        add(target);
+        moved = true;
+      }
       for (const node of addedNodes) {
         if (node.nodeType !== 1 || !node.isConnected) continue;
         if (node.localName === "style" || node.localName === "link") all = true;
-        move(node);
+        const before = some.size;
+        add(node);
+        moved = moved || some.size > before;
       }
     }
     if (all) add(document.documentElement);
@@ -379,7 +257,7 @@
   function follow(node) {
     mutated(observer.takeRecords());
     const svgs = within(node);
-    if (svgs.length) paint(svgs);
+    if (svgs.length) paint(svgs, false);
   }
 
   // The pointer went from an element to another: `:hover` changed on the ones that hold only one

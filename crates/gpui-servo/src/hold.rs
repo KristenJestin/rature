@@ -1,8 +1,7 @@
 //! When a page's frames are held back: while Servo draws the inline SVGs the page just made or
-//! changed, but for those `page.js` kept the drawing of, there in the first frame. It draws them as images, a few frames after the page's change, with nothing in their
+//! changed. It draws them as images, a few frames after the page's change, with nothing in their
 //! place meanwhile: sent as they come, these frames make the icons blink. The last frame stays
-//! shown instead, until Servo says that every image of the page is there, never for long: once an
-//! SVG was changed while it was being drawn, Servo 0.8 may not say it again.
+//! shown instead, until Servo says that every image of the page is there, never for long.
 //! Nothing here knows Servo: [`crate::engine`] tells what happens, and asks what to do.
 
 use std::time::{Duration, Instant};

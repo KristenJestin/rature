@@ -120,9 +120,8 @@ Besides `src/`:
 - `crates/gpui-servo/`: a web page rendered by Servo in a GPUI window, knowing nothing of Rature: the
   engine on a thread of its own (`engine.rs`), what a page may reach (`sandbox.rs`), the view
   (`view.rs`), its keys (`keys.rs`), the script put first in each page (`page.js`: its inline SVGs
-  given the page's paint, which Servo leaves out, and the small ones drawn once kept as background
-  images, a bounded number of them, for a script that makes them again), when a page's frames are
-  held for the SVGs never drawn (`hold.rs`), and `examples/headless.rs`, which checks the engine without a window,
+  given the page's paint, which Servo leaves out), when a page's frames are held for these SVGs
+  to be drawn (`hold.rs`), and `examples/headless.rs`, which checks the engine without a window,
   in CI.
 - `patches/`: `gpui-fast-web` and `zed-font-kit`, in place of the published ones, which Servo cannot
   be built beside; each `Cargo.toml` says why.
