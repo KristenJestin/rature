@@ -1380,6 +1380,11 @@ mod size_tests {
             let file = DeckFile::read(deck.into(), Some(&folder), None, None);
             let mut screen = Slides::new(file);
             screen.cx.update(|cx| cx.set_reduce_motion(false));
+            // GPUI plays nothing in a window left for another.
+            let active = screen.handle.update(&mut screen.cx, |_, window, _| {
+                window.activate_window();
+            });
+            active.expect("the window");
             screen.at(0, size, 2);
             let first = images(&mut screen).remove(0).drawing;
             // GPUI tells the frame to show from the time it is.
