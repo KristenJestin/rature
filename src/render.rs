@@ -830,11 +830,13 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
         Block::Code { lang, text } => {
             code(ctx, lang.as_deref().unwrap_or(""), text).into_any_element()
         }
-        Block::Picture(picture) => centered(picture_element(ctx, picture)),
+        Block::Picture(picture) => centered(picture_element(ctx, picture, ctx.formula_zoom())),
         Block::Diagram(source) => match ctx.drawn.diagrams.get(source) {
             Some(Slot::Failed(error)) => broken(ctx, "", source, error).into_any_element(),
             Some(slot) if slot.shown().is_some() => {
-                centered(picture_element(ctx, slot.shown().expect("checked")))
+                // Its text is of its own size: it does not follow the one it is set in.
+                let picture = slot.shown().expect("checked");
+                centered(picture_element(ctx, picture, ctx.zoom))
             }
             _ => div()
                 .h(ctx.px(120.))
@@ -3225,8 +3227,8 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// A formula or a diagram, drawn for zoom 1, at the page's zoom.
-pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
+/// A formula or a diagram, drawn for zoom 1, at `zoom`.
+pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture, zoom: f32) -> AnyElement {
     if picture.sharp.is_none() && ctx.noting {
         let (image, ratio) = (picture.image.clone(), picture.width / picture.height);
         return div()
@@ -3246,7 +3248,7 @@ pub fn picture_element<H: Host>(ctx: &Ctx<H>, picture: &Picture) -> AnyElement {
             .max_w_full()
             .into_any_element();
     }
-    formula_element(picture, ctx.formula_zoom())
+    formula_element(picture, zoom)
 }
 
 /// A formula, or an SVG file, drawn for zoom 1, at `zoom`.

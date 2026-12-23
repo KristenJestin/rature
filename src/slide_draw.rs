@@ -1070,8 +1070,10 @@ mod tests {
 #[cfg(test)]
 mod size_tests {
     use super::{Art, BETWEEN, DeckFile, Drawn, Host, PAD, Plain, slide, themes};
+    use crate::cache::Slot;
     use crate::canvas_view::zoom_tests::{BOLD, Letters, letter, scenes, sum, words};
     use crate::config::Config;
+    use crate::diagram::{DOWN, down};
     use crate::document::{Block, Document, Inline, Picture, parse};
     use crate::icons::Assets;
     use crate::render::cell_tests::{self, BESIDE, Middle, Row, SHORT, Set, TALL, misplaced};
@@ -1588,6 +1590,42 @@ mod size_tests {
                 let off = formula.off_its_line(picture, foot, scale);
                 assert!(off <= 2., "{said}: {off} px off its line");
             }
+        }
+    }
+
+    /// A diagram's text is of its own size: it does not grow with the slide's, as a formula does.
+    #[test]
+    fn a_diagram_on_a_slide_follows_the_slide_s_zoom_alone() {
+        let text = format!("---\nmarp: true\n---\n\n# Down\n\n```mermaid\n{DOWN}\n```\n");
+        let file = DeckFile::read(text, None, None, None);
+        let high = file.size().1;
+        let picture = down();
+        let mut screen = Slides::new(file);
+        let pixel = screen.handle.update(&mut screen.cx, |screen, window, _| {
+            let done = Slot::Done(picture.clone());
+            screen.drawn.diagrams.insert(DOWN.into(), done);
+            window.scale_factor()
+        });
+        let pixel = pixel.expect("the slide");
+        for (spot, scale) in [(Spot::Preview, 1.)].into_iter().chain(SIZES) {
+            screen.at(0, (spot, scale), 3);
+            let drawn = screen.formulas();
+            let [diagram] = &drawn[..] else {
+                panic!("at {scale}: {drawn:?}");
+            };
+            let said = format!("at {scale}: {diagram:?}");
+            let (across, down) = (picture.width * scale, picture.height * scale);
+            assert!((diagram.width - across).abs() <= 1., "{said}, not {across}");
+            assert!((diagram.height - down).abs() <= 1., "{said}, not {down}");
+            assert!(diagram.top + diagram.height <= high * scale, "{said}: cut");
+            // Drawn in the very pixels it is seen in, which keeps its thin lines.
+            let side = |side: f32| (side * pixel).round() as u32;
+            let sharp = picture.sharp.as_ref().expect("its drawings");
+            assert_eq!(
+                sharp.last_size(),
+                Some((side(across), side(down))),
+                "{said}"
+            );
         }
     }
 

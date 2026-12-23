@@ -4518,6 +4518,28 @@ mod formula_tests {
     }
 
     #[test]
+    fn a_diagram_in_a_note_follows_its_zoom() {
+        let text = format!("```mermaid\n{}\n```\n", crate::diagram::DOWN);
+        let mut note = Note::new("diagram", &text, "");
+        let picture = crate::diagram::down();
+        for zoom in [1., 0.6, 1.5] {
+            note.zoom(zoom);
+            // The diagram is drawn off the main thread, then at its size.
+            note.frames();
+            let (drawn, _) = note.painted();
+            let [diagram] = &drawn[..] else {
+                panic!("at {zoom}: {drawn:?}");
+            };
+            let said = format!("at {zoom}: {diagram:?}");
+            assert!((diagram.width - picture.width * zoom).abs() <= 1., "{said}");
+            assert!(
+                (diagram.height - picture.height * zoom).abs() <= 1.,
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
     fn a_formula_alone_in_a_note_s_cell_is_on_the_line_of_the_text_beside_it() {
         let long = sum(30);
         let mut note = Note::new("cell", &cell_tests::table(&long), "");
