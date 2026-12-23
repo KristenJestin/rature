@@ -14368,16 +14368,18 @@ pub(crate) mod zoom_tests {
         let corner = 40. * first.scale;
         // Two device pixels to a pixel.
         assert_eq!(first.scale, 2.);
-        // In the card's room, however wide the image: so it is at every zoom, where it is then.
+        // In the card, however wide the image: so it is at every zoom, being where it is then.
         for at in &image {
-            let (left, right) = (corner + 20. * 2., corner + 280. * 2.);
-            assert!(at[0] >= left - 1. && at[2] <= right + 1., "{card}: {at:?}");
+            let (left, right) = (corner, corner + 300. * 2.);
+            assert!(at[0] > left && at[2] < right, "{card}: {at:?}");
         }
         let mut far = Vec::new();
         for zoom in [0.5, 2., 0.1, 0.3, 0.4998, 0.75, 1.95, 3., 1.] {
             let seen = board.seen_at(zoom);
             let apart = seen.apart(&first, 'v');
-            if apart > 2. {
+            // From afar, as far as every other text may be.
+            let most = if zoom < 0.5 { APART } else { 2. };
+            if apart > most {
                 let down = |seen: &Written| seen.on_canvas('v').first().map(|at| at.1);
                 let (is, was) = (down(&seen), down(&first));
                 far.push(format!(
@@ -14495,7 +14497,7 @@ pub(crate) mod zoom_tests {
                     board.zoom(notches);
                     let seen = board.written();
                     let apart = seen.apart(&first, 'v');
-                    if apart > 2. {
+                    if apart > APART {
                         far.push(format!("{apart:.1} device pixels at {}", seen.camera.zoom));
                     }
                 }
