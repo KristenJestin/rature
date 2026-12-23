@@ -165,6 +165,8 @@ Besides `src/`:
   - `notice.sh`, `licences.py`, `check-package.sh`: the archive's third-party notice and the licences
     of its dependencies, made from `Cargo.lock`, and the packaged archive checked in CI
     (`docs/releases.md`, "The archive");
+  - `apt-install.sh`: CI's system packages installed, another apt mirror taken when the first is slow
+    or fails (`docs/releases.md`, "When apt's mirror is slow");
   - `commit-message.sh`: the Angular convention of "Commits" checked, on a message or a range;
   - `test-install.sh`: `install.sh` run against fake releases from a local server, in temporary
     `HOME` and XDG folders.
