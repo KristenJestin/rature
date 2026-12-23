@@ -14813,12 +14813,22 @@ pub(crate) mod zoom_tests {
         text.match_indices(c).nth(nth).expect("the letter").0
     }
 
+    /// The left of the `nth` letter `c` as `seen`, and the middle of its line, in device pixels.
+    /// The foot of a letter of [`Letters`] is that far under it, whose descent is above its foot:
+    /// a heading's, the letters `a`, is under its line.
+    fn on_line(seen: &Written, c: char, nth: usize) -> (f32, f32) {
+        let (x, foot) = seen.letters[&c][nth];
+        let size = if c == 'a' { 16. * 1.85 } else { 16. };
+        let under = size * (1.025 + 0.275) / 2. * seen.camera.zoom;
+        (x, foot - under * seen.scale)
+    }
+
     /// A point of the window on the `nth` letter `c`, as `seen`.
     fn on_letter(seen: &Written, c: char, nth: usize) -> gpui_kit::Point<Pixels> {
-        let ((x, foot), zoom) = (seen.letters[&c][nth], seen.camera.zoom);
+        let (x, middle) = on_line(seen, c, nth);
         point(
-            px(x / seen.scale + 2. * zoom),
-            px(foot / seen.scale - 3. * zoom),
+            px(x / seen.scale + 2. * seen.camera.zoom),
+            px(middle / seen.scale),
         )
     }
 
@@ -14858,6 +14868,10 @@ pub(crate) mod zoom_tests {
                 .update(&mut board.cx, |view, _, cx| view.stop_typing(cx))
                 .expect("the board");
             board.cx.run_until_parked();
+            // The card stays selected, and the bar over it has an `a` of its own.
+            (board.handle)
+                .update(&mut board.cx, |view, _, _| view.edits.selected.clear())
+                .expect("the board");
             // Its size is read as the board is drawn at another zoom.
             board.seen_at(1.1);
             assert_eq!(faces_at(&mut board, zoom, 'a'), faces, "at {zoom}");
@@ -14947,14 +14961,14 @@ pub(crate) mod zoom_tests {
                 assert_eq!(selected, at..at, "{c} {nth} at {zoom}");
                 // And the caret is drawn there.
                 let seen = typed.written();
-                let (x, foot) = seen.letters[&c][nth];
-                assert!(draws_a_caret(&mut typed, x, foot), "{c} {nth} at {zoom}");
+                let place = on_line(&seen, c, nth);
+                assert!(draws_a_caret(&mut typed, place), "{c} {nth} at {zoom}");
             }
         }
     }
 
-    /// Whether a caret, two pixels wide, is painted at `x`, on the line whose foot is `foot`.
-    fn draws_a_caret(board: &mut Board, x: f32, foot: f32) -> bool {
+    /// Whether a caret, two pixels wide, is painted at `x`, on the line whose middle is `middle`.
+    fn draws_a_caret(board: &mut Board, (x, middle): (f32, f32)) -> bool {
         let drawn = board.handle.update(&mut board.cx, |_, window, _| {
             let scale = window.scale_factor();
             let scenes = scenes(window.painted_scene());
@@ -14963,7 +14977,7 @@ pub(crate) mod zoom_tests {
                 let (at, size) = (quad.bounds.origin, quad.bounds.size);
                 (size.width.0 - 2. * scale).abs() <= 0.5
                     && (at.x.0 - x).abs() <= 1.5
-                    && (at.y.0..at.y.0 + size.height.0).contains(&foot)
+                    && (at.y.0..at.y.0 + size.height.0).contains(&middle)
             })
         });
         drawn.expect("the board")
@@ -15052,10 +15066,10 @@ pub(crate) mod zoom_tests {
                     // heading's, two letters, come with the caret.
                     let seen = typed.written();
                     let nth = text[..at].matches(c).count();
-                    let (x, foot) = seen.letters[&c][nth];
-                    let far = (x - goal).abs() / seen.scale / zoom;
+                    let place = on_line(&seen, c, nth);
+                    let far = (place.0 - goal).abs() / seen.scale / zoom;
                     assert!(far <= 2. * 14.8 + 1., "{c} {nth} at {zoom}: {far}");
-                    assert!(draws_a_caret(&mut typed, x, foot), "{c} {nth} at {zoom}");
+                    assert!(draws_a_caret(&mut typed, place), "{c} {nth} at {zoom}");
                 }
                 (lines, caret(&mut typed))
             };
