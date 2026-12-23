@@ -14322,6 +14322,121 @@ pub(crate) mod zoom_tests {
         }
     }
 
+    /// A folder with the images the tests below put above a text: `chip.svg`, 12 high, `wide.svg`,
+    /// as wide as the room a card 300 wide has, `quay.svg`, wider, `pump.gif`, animated, and
+    /// `torn.png`, which is no image.
+    fn above_a_text(name: &str) -> Kinds {
+        use crate::animation::samples::{BLUE, RED, gif};
+        let kinds = Kinds::new(name);
+        for (file, wide, high) in [("chip", 100, 12), ("wide", 260, 90), ("quay", 520, 180)] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{high}"><rect width="{wide}" height="{high}"/></svg>"#
+            );
+            fs::write(kinds.folder.join(format!("{file}.svg")), svg).unwrap();
+        }
+        let pump = gif(64, 48, &[(RED, 100), (BLUE, 200)]);
+        fs::write(kinds.folder.join("pump.gif"), pump).unwrap();
+        fs::write(kinds.folder.join("torn.png"), "no image").unwrap();
+        kinds
+    }
+
+    /// Checks that in a card showing `text`, the letters `v`, and the image above them if one is
+    /// `drawn`, are at each zoom where they are at 100 %, times the zoom: a pixel away at most.
+    fn follows_its_image(name: &str, text: &str, drawn: bool) {
+        let kinds = above_a_text(name);
+        let mut board = opened_in(&kinds, &one_card(text, 300, ""));
+        without_grid(&mut board);
+        let first = board.seen_at(1.);
+        let image = images(&mut board, first.camera);
+        assert_eq!(image.len(), usize::from(drawn), "{image:?}");
+        // The canvas's corner is there at every zoom.
+        let corner = 40. * first.scale;
+        // Two device pixels to a pixel.
+        assert_eq!(first.scale, 2.);
+        let mut far = Vec::new();
+        for zoom in [0.5, 2., 0.1, 0.3, 0.4998, 0.75, 3., 1.] {
+            let seen = board.seen_at(zoom);
+            let apart = seen.apart(&first, 'v');
+            if apart > 2. {
+                let down = |seen: &Written| seen.on_canvas('v').first().map(|at| at.1);
+                let (is, was) = (down(&seen), down(&first));
+                far.push(format!(
+                    "the text at {zoom}: {apart:.1} device pixels away, its first line at {is:?} of the canvas, not {was:?}"
+                ));
+            }
+            let Some(image) = image.first() else {
+                continue;
+            };
+            let place = image.map(|at| corner + (at - corner) * zoom);
+            // From afar, a box stands for it.
+            let painted = match seen.detail {
+                Detail::Full => images(&mut board, seen.camera),
+                Detail::Light => boxes(&mut board, seen.camera),
+            };
+            let away = |at: &[f32; 4]| {
+                let away = at.iter().zip(&place).map(|(a, b)| (a - b).abs());
+                away.fold(0., f32::max)
+            };
+            if !painted.iter().any(|at| away(at) <= 2.) {
+                far.push(format!("the image at {zoom}: {painted:?}, not {place:?}"));
+            }
+        }
+        assert!(far.is_empty(), "{far:#?}");
+    }
+
+    #[test]
+    fn a_text_under_a_small_image_stays_under_it_at_every_zoom() {
+        follows_its_image("under-chip", r"![](chip.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_as_wide_as_its_card_stays_under_it_at_every_zoom() {
+        follows_its_image("under-wide", r"![](wide.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_wider_than_its_card_stays_under_it_at_every_zoom() {
+        follows_its_image("under-quay", r"![](quay.svg)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_after_an_image_among_it_stays_after_it_at_every_zoom() {
+        follows_its_image("among", r"oooo ![](chip.svg) vvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_that_cannot_be_opened_stays_under_it_at_every_zoom() {
+        follows_its_image("under-torn", r"![](torn.png)\n\nvvvv vvvv", false);
+        follows_its_image("under-gone", r"![](gone.png)\n\nvvvv vvvv", false);
+    }
+
+    #[test]
+    fn a_text_under_an_animation_stays_under_it_at_every_zoom() {
+        follows_its_image("under-pump", r"![](pump.gif)\n\nvvvv vvvv", true);
+    }
+
+    #[test]
+    fn a_text_under_an_image_stays_under_it_through_a_zoom_out_and_back() {
+        let kinds = above_a_text("under-slow");
+        for image in ["chip.svg", "wide.svg"] {
+            let text = format!(r"![]({image})\n\nvvvv vvvv");
+            let mut board = opened_in(&kinds, &one_card(&text, 300, ""));
+            let first = board.seen_at(1.);
+            let mut far = Vec::new();
+            for notches in [-1., 1.] {
+                for _ in 0..26 {
+                    board.zoom(notches);
+                    let seen = board.written();
+                    let apart = seen.apart(&first, 'v');
+                    if apart > 2. {
+                        far.push(format!("{apart:.1} device pixels at {}", seen.camera.zoom));
+                    }
+                }
+            }
+            assert!(far.is_empty(), "{image}: {far:#?}");
+        }
+    }
+
     #[test]
     fn no_text_goes_as_the_board_zooms_out_and_back() {
         let kinds = Kinds::new("far-back");
