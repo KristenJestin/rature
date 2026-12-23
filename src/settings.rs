@@ -99,7 +99,7 @@ impl Group {
         match self {
             Group::Look => "The window's colours and the text's fonts.",
             Group::Layout => "Where things stand in the window.",
-            Group::Reading => "What a file read again shows, and how the window moves.",
+            Group::Reading => "What a file shows beside its text, and how the window moves.",
             Group::Canvas => "How a canvas is drawn.",
         }
     }
@@ -117,7 +117,7 @@ impl Group {
         match self {
             Group::Look => &[Key::Theme, Key::Font, Key::CodeFont, Key::FontSize],
             Group::Layout => &[Key::Tree, Key::TreeWidth, Key::Column],
-            Group::Reading => &[Key::Changes, Key::Motion],
+            Group::Reading => &[Key::Changes, Key::Motion, Key::LineNumbers],
             Group::Canvas => &[Key::CanvasGrid, Key::CanvasStyle],
         }
     }
@@ -158,7 +158,7 @@ fn control(key: Key) -> Control {
             Control::Choice(&[("dots", "Dots"), ("lines", "Lines"), ("none", "None")])
         }
         Key::CanvasStyle => Control::Choice(&[("clean", "Clean"), ("draw", "By hand")]),
-        Key::Changes | Key::Motion => Control::Switch,
+        Key::Changes | Key::Motion | Key::LineNumbers => Control::Switch,
         Key::TreeWidth | Key::Column | Key::FontSize => Control::Number,
         Key::Font | Key::CodeFont => Control::Font,
     }
@@ -1144,6 +1144,10 @@ fn words(key: Key) -> (&'static str, String) {
              at once."
                 .into(),
         ),
+        Key::LineNumbers => (
+            "Line numbers",
+            "Beside code, raw text and an HTML file's source. Never beside Markdown.".into(),
+        ),
         Key::CanvasGrid => (
             "Grid",
             "The grid drawn on a canvas, which cards snap to. None: nothing snaps.".into(),
@@ -1634,11 +1638,14 @@ mod tests {
             Stop::Control(Key::Changes),
             Stop::Control(Key::Motion),
             Stop::Reset(Key::Motion),
+            Stop::Control(Key::LineNumbers),
             Stop::Bar,
         ] {
             press(cx, "tab");
             assert_eq!(at(cx, &settings), (Group::Reading, stop));
         }
+        press(cx, "shift-tab");
+        assert_eq!(at(cx, &settings).1, Stop::Control(Key::LineNumbers));
         press(cx, "shift-tab");
         assert_eq!(at(cx, &settings).1, Stop::Reset(Key::Motion));
         // Through a field too, whose own Tab indents.
@@ -1735,9 +1742,13 @@ mod tests {
         press(cx, "space");
         written(cx, &folder, Key::Motion, Value::Switch(true));
         cx.update(|_, cx| assert!(!cx.reduce_motion()));
+        click(cx, "settings-line-numbers-switch");
+        written(cx, &folder, Key::LineNumbers, Value::Switch(false));
 
-        let config = Config::parse(&folder.config()).unwrap();
+        // What Rature reads when it starts again.
+        let config = config::load().unwrap();
         assert_eq!((config.theme, config.tree), (Theme::Light, Side::Right));
+        assert!(!config.line_numbers);
     }
 
     fn type_number(cx: &mut VisualTestContext, key: Key, number: &str) {

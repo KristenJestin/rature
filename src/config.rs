@@ -10,6 +10,7 @@
 //! font_size = 16
 //! changes = false     # true: a file or canvas read again shows what changed since
 //! motion = true       # false: nothing animates, everything shows in its final state at once
+//! line_numbers = true # false: no line numbers beside a file's source
 //! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
 //! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
 //! ```
@@ -56,6 +57,9 @@ pub struct Config {
     /// Whether anything animates: a new page, the tree's highlight, blocks and cards arriving,
     /// fades and slides. Off, everything shows in its final state at once.
     pub motion: bool,
+    /// Whether a file shown as its source has its line numbers beside it: its raw view, code, an
+    /// HTML file's source. Never a Markdown file's, a note or a deck.
+    pub line_numbers: bool,
     /// The grid drawn on a canvas, whose step cards snap to when moved, resized and nudged.
     pub canvas_grid: Grid,
     /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
@@ -121,6 +125,7 @@ impl Default for Config {
             font_size: 16.,
             changes: false,
             motion: true,
+            line_numbers: true,
             canvas_grid: Grid::Dots,
             canvas_style: Style::Clean,
         }
@@ -183,6 +188,7 @@ impl Config {
             Key::FontSize => Value::Number(self.font_size.into()),
             Key::Changes => Value::Switch(self.changes),
             Key::Motion => Value::Switch(self.motion),
+            Key::LineNumbers => Value::Switch(self.line_numbers),
             Key::CanvasGrid => Value::Text(
                 match self.canvas_grid {
                     Grid::Dots => "dots",
@@ -237,12 +243,13 @@ pub enum Key {
     FontSize,
     Changes,
     Motion,
+    LineNumbers,
     CanvasGrid,
     CanvasStyle,
 }
 
 impl Key {
-    pub const ALL: [Key; 11] = [
+    pub const ALL: [Key; 12] = [
         Key::Theme,
         Key::Tree,
         Key::TreeWidth,
@@ -252,6 +259,7 @@ impl Key {
         Key::FontSize,
         Key::Changes,
         Key::Motion,
+        Key::LineNumbers,
         Key::CanvasGrid,
         Key::CanvasStyle,
     ];
@@ -268,6 +276,7 @@ impl Key {
             Key::FontSize => "font_size",
             Key::Changes => "changes",
             Key::Motion => "motion",
+            Key::LineNumbers => "line_numbers",
             Key::CanvasGrid => "canvas_grid",
             Key::CanvasStyle => "canvas_style",
         }
@@ -722,6 +731,16 @@ mod tests {
     }
 
     #[test]
+    fn line_numbers_are_on_unless_turned_off() {
+        assert!(Config::parse("").unwrap().line_numbers);
+        assert!(Config::default().line_numbers);
+        let config = Config::parse("line_numbers = false\n").unwrap();
+        assert!(!config.line_numbers);
+        assert!(config.motion);
+        assert!(Config::parse("line_numbers = \"no\"\n").is_err());
+    }
+
+    #[test]
     fn a_canvas_has_a_grid_of_dots_unless_set() {
         assert_eq!(Config::parse("").unwrap().canvas_grid, Grid::Dots);
         for (text, grid) in [("lines", Grid::Lines), ("none", Grid::None)] {
@@ -815,6 +834,7 @@ mod tests {
             Key::FontSize => Value::Number(18.5),
             Key::Changes => Value::Switch(true),
             Key::Motion => Value::Switch(false),
+            Key::LineNumbers => Value::Switch(false),
             Key::CanvasGrid => Value::Text("lines".into()),
             Key::CanvasStyle => Value::Text("draw".into()),
         }
