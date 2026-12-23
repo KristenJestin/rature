@@ -57,20 +57,27 @@ pub async fn open(path: PathBuf, dir: bool, desktop: Desktop) -> Result<(), Stri
     if let Some(why) = not_openable(&path, dir) {
         return Err(why);
     }
-    if !dir {
-        return desktop(Ask::Select(address(&path))).await;
-    }
-    let _ = desktop(Ask::Folder(path)).await;
-    Ok(())
+    let folder = if dir {
+        path
+    } else {
+        if desktop(Ask::Select(address(&path))).await.is_ok() {
+            return Ok(());
+        }
+        path.parent().unwrap_or(&path).to_path_buf()
+    };
+    let opened = desktop(Ask::Folder(folder.clone())).await;
+    opened.map_err(|why| format!("{} not opened: {why}", folder.display()))
 }
 
 /// Why `path`, a folder (`dir`) or a file, cannot be handed to the desktop, if it cannot.
 fn not_openable(path: &Path, dir: bool) -> Option<String> {
-    if !dir {
-        return None;
-    }
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => None,
+    // A link is shown where it is, wherever it leads.
+    let found = match dir {
+        true => std::fs::metadata(path),
+        false => std::fs::symlink_metadata(path),
+    };
+    match found {
+        Ok(meta) if !dir || meta.is_dir() => None,
         Ok(_) => Some(format!("{} is not a folder", path.display())),
         Err(_) => Some(format!("{} is not there", path.display())),
     }
@@ -78,7 +85,7 @@ fn not_openable(path: &Path, dir: bool) -> Option<String> {
 
 /// The `file://` address of `path`.
 fn address(path: &Path) -> String {
-    format!("file://{}", escaped(path.as_os_str()).replace("%20", " "))
+    format!("file://{}", escaped(path.as_os_str()))
 }
 
 /// Has the file manager on the bus show the folder of the file at `address`, the file selected.
@@ -125,7 +132,7 @@ fn run(program: &str, folder: &Path, opened: Duration) -> Result<(), String> {
         .stderr(Stdio::null())
         .status();
     match ended {
-        Ok(status) if status.success() || started.elapsed() <= opened => Ok(()),
+        Ok(status) if status.success() || started.elapsed() >= opened => Ok(()),
         Ok(status) => Err(format!("{program} failed ({status})")),
         Err(error) => Err(format!("{program}: {error}")),
     }

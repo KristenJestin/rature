@@ -5,6 +5,7 @@
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
 //! the window confirms. What is written is `files`'s; the tree shows it as its watcher sees it.
+//! A right click opens the file manager there too (`file_manager`).
 //!
 //! A file's row is dragged onto a canvas to make a card of it there ([`TreeFile`]); let go
 //! within a few pixels of its press, on no canvas, the drag is the click it was meant to be.
@@ -1466,7 +1467,8 @@ impl Tree {
     }
 
     /// The menu of a right click: on a folder, what can be made in it and done with it; on a
-    /// file, what can be done with it; under the rows, what can be made in the folder shown.
+    /// file, what can be done with it; under the rows, what can be made in the folder shown. All
+    /// three open the file manager there.
     fn context_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, on) = self.context.clone()?;
         let p = palette(cx);
@@ -1508,7 +1510,25 @@ impl Tree {
                 })
             })
             .collect();
+        let line = || {
+            div()
+                .h(px(1.))
+                .mx(px(2.))
+                .my(px(4.))
+                .bg(p.line)
+                .into_any_element()
+        };
+        if !items.is_empty() {
+            items.push(line());
+        }
+        let place = on.clone().unwrap_or_else(|| Entry {
+            path: self.root.clone(),
+            dir: true,
+        });
+        let (id, label, glyph) = OPEN_FOLDER;
+        items.push(item(id, label, glyph, |e| e, Act::OpenFolder(place)));
         if let Some(entry) = &on {
+            items.push(line());
             items.push(item(
                 "rename",
                 "Rename",
@@ -1516,14 +1536,7 @@ impl Tree {
                 |e| e.note("F2"),
                 Act::Rename(entry.path.clone()),
             ));
-            items.push(
-                div()
-                    .h(px(1.))
-                    .mx(px(2.))
-                    .my(px(4.))
-                    .bg(p.line)
-                    .into_any_element(),
-            );
+            items.push(line());
             items.push(item(
                 "delete",
                 "Delete",
