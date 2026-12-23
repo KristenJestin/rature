@@ -667,7 +667,8 @@ canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 ```
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
-to it. `motion = false` turns off these and every other animation: blocks and cards arriving,
+to it. A slide added to a deck, or duplicated, opens its place in the list, which scrolls to it,
+and fades in. `motion = false` turns off these and every other animation: blocks and cards arriving,
 folders opening and closing, fades and slides. Left on, the desktop's wish for reduced motion is
 followed.
 

@@ -8,7 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,6 +28,7 @@ use crate::slide_format::{self as format, Format, Kind};
 use crate::slide_show::{self, Show, ShowEvent, Stage};
 use crate::slide_themes::{FACES, THEMES, Theme};
 use crate::slides::{self, Layout, Paginate, Part, Play, Transition};
+use crate::transition::{Arrival, Glide, Opening, Sight};
 use crate::{canvas, formats, icons, slide_paste, state, tree};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::toast::{Toast, toast};
@@ -333,6 +334,15 @@ pub struct SlidesView {
     source: Option<Source>,
     deck_open: bool,
     thumbs: UniformListScrollHandle,
+    /// The slides just added, opening their places in the list.
+    opening: Opening,
+    /// The list on its way to one of them.
+    glide: Option<Glide>,
+    /// The slide edited fading in, once added.
+    arrival: Arrival,
+    /// When this frame is drawn, and what the list has yet to open at that time, in pixels.
+    drawn_at: Instant,
+    shut: f32,
     /// The room the slide edited has, as last laid out.
     room: Size<Pixels>,
     /// The transition to the next slide, played over the slide.
@@ -413,6 +423,11 @@ impl SlidesView {
             source: None,
             deck_open: false,
             thumbs: UniformListScrollHandle::new(),
+            opening: Opening::default(),
+            glide: None,
+            arrival: Arrival::default(),
+            drawn_at: cx.background_executor().now(),
+            shut: 0.,
             room: size(px(900.), px(760.)),
             preview: None,
             show: None,
@@ -420,7 +435,7 @@ impl SlidesView {
             _subscriptions: subscriptions,
         };
         view.refreshed(cx);
-        view.sight();
+        view.sight(cx);
         view
     }
 
@@ -505,8 +520,78 @@ impl SlidesView {
         cx.notify();
     }
 
-    fn sight(&self) {
-        self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+    /// The height of a row of the list.
+    fn row(&self) -> f32 {
+        let (width, height) = self.file.size();
+        height * THUMB / width + THUMB_ROOM
+    }
+
+    /// Brings the current slide in sight in the list: smoothly while one opens its place there,
+    /// to where the slide will be then.
+    fn sight(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.glide = None;
+        let list = self.thumbs.0.borrow().base_handle.clone();
+        let sight = Sight {
+            scrolled: -f32::from(list.offset().y),
+            // Without what it was made longer by, to draw what opening leaves in sight.
+            height: f32::from(list.bounds().size.height) - self.shut,
+            row: self.row(),
+        };
+        if !self.opening.is_running(now) || sight.height <= 0. {
+            self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+            return;
+        }
+        self.thumbs.0.borrow_mut().deferred_scroll_to_item = None;
+        let to = sight.nearest(sight.row * self.at as f32);
+        if to != sight.scrolled {
+            self.glide = Some(Glide::new(sight.scrolled, to, now));
+        }
+    }
+
+    /// `op` was done, and the slide it leaves to be seen is `at`: one added opens its place in the
+    /// list and fades in, unless a field typed keeps another slide in the editor.
+    fn play_added(&mut self, op: &Op, at: usize, cx: &mut Context<Self>) {
+        match op {
+            Op::Add(..) | Op::Duplicate(_) => {
+                let (now, reduce) = (cx.background_executor().now(), cx.reduce_motion());
+                self.opening.add(at, now, reduce);
+                if self.typing.is_none() {
+                    self.arrival.play(now, reduce);
+                }
+            }
+            // The slides are no more where they were.
+            Op::Delete(_) | Op::Move(..) | Op::Restore(..) => self.settle_motion(),
+            _ => {}
+        }
+    }
+
+    /// What an added slide plays ends at once.
+    fn settle_motion(&mut self) {
+        self.opening.clear();
+        self.arrival = Arrival::default();
+        if self.glide.take().is_some() {
+            self.thumbs.scroll_to_item(self.at, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Takes what an added slide plays to `now`; another frame is asked for only while it does.
+    fn step_motion(&mut self, now: Instant, window: &Window) {
+        self.drawn_at = now;
+        self.shut = self.opening.shut(usize::MAX, now) * self.row();
+        if let Some(glide) = &mut self.glide {
+            let list = self.thumbs.0.borrow().base_handle.clone();
+            let to = glide.follow(-f32::from(list.offset().y), now);
+            if let Some(to) = to {
+                list.set_offset(point(px(0.), px(-to)));
+            }
+            if to.is_none() || !glide.is_running(now) {
+                self.glide = None;
+            }
+        }
+        if self.opening.is_running(now) || self.arrival.is_running(now) || self.glide.is_some() {
+            window.request_animation_frame();
+        }
     }
 
     pub fn select(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -515,7 +600,8 @@ impl SlidesView {
             self.stop_typing(cx);
             self.at = at;
             self.preview = None;
-            self.sight();
+            self.arrival = Arrival::default();
+            self.sight(cx);
             cx.notify();
         }
     }
@@ -624,13 +710,14 @@ impl SlidesView {
         if file.deck.text != self.file.deck.text {
             self.keep(op);
             self.file = file;
+            self.play_added(op, at, cx);
             self.refreshed(cx);
             self.write_later(typed, cx);
         }
         // What was typed on a slide left since does not bring it back.
         if !typed && self.typing.is_none() {
             self.at = at.min(self.file.deck.slides.len() - 1);
-            self.sight();
+            self.sight(cx);
         }
         cx.notify();
     }
@@ -646,8 +733,10 @@ impl SlidesView {
             {
                 self.keep(&op);
                 self.file = self.read(text);
+                self.play_added(&op, at, cx);
                 if !matches!(op, Op::Type { .. }) {
                     self.at = at.min(self.file.deck.slides.len() - 1);
+                    self.sight(cx);
                 }
                 changed = true;
             }
@@ -733,6 +822,7 @@ impl SlidesView {
         self.file = file;
         tell_theme(&self.path, &self.file, cx);
         self.at = self.at.min(self.file.deck.slides.len() - 1);
+        self.settle_motion();
         // They would bring back a text without what the other program wrote.
         self.undos.clear();
         self.redos.clear();
@@ -1280,7 +1370,7 @@ impl SlidesView {
 
     fn finish_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle(cx);
-        self.sight();
+        self.sight(cx);
         self.start_typing(Part::Title, Caret::End, window, cx);
     }
 
@@ -1649,22 +1739,58 @@ impl SlidesView {
             .bg(p.side)
             .child(head)
             .child(
-                uniform_list(
-                    "slides",
-                    count,
-                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                        // One alone is the list measuring its rows.
-                        if range.len() > 1 {
-                            this.boards.keep(Spot::List, |ix| range.contains(&ix));
-                        }
-                        range
-                            .map(|ix| this.thumb(ix, window, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .track_scroll(&self.thumbs),
+                div().flex_1().min_h_0().relative().overflow_hidden().child(
+                    uniform_list(
+                        "slides",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                            // One alone is the list measuring its rows.
+                            if range.len() > 1 {
+                                this.boards.keep(Spot::List, |ix| range.contains(&ix));
+                            }
+                            range
+                                .map(|ix| {
+                                    let thumb = this.thumb(ix, window, cx);
+                                    this.opened(ix, thumb)
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    // The rows under a place still opening are drawn above their own: the list
+                    // is longer by as much, for those that come up at its foot, and ends its
+                    // scroll where they do.
+                    .bottom(px(-self.shut))
+                    .track_scroll(&self.thumbs),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The row `thumb` of the slide `ix` where it is while places open in the list, whose rows are
+    /// all as high: a new one cut to what it has opened, those under it that much higher.
+    fn opened(&self, ix: usize, thumb: AnyElement) -> AnyElement {
+        if self.shut == 0. {
+            return thumb;
+        }
+        let (row, now) = (self.row(), self.drawn_at);
+        let open = self.opening.open(ix, now);
+        div()
+            .relative()
+            .w_full()
+            .h(px(row))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-self.opening.shut(ix, now) * row))
+                    .left_0()
+                    .right_0()
+                    .h(px(row * open))
+                    .when(open < 1., |d| d.overflow_hidden().opacity(open))
+                    .child(thumb),
             )
             .into_any_element()
     }
@@ -1773,6 +1899,12 @@ impl SlidesView {
         let art = self.art(Spot::Stage);
         let slide = slide_draw::slide(&self.file, self.at, scale, art, &dress, true, cx);
         let (width, height) = (wide * scale, high * scale);
+        // In its frame, over its own ground: a dark deck in a light window would flash.
+        let ground = dress.p.bg;
+        let slide = div()
+            .size_full()
+            .opacity(self.arrival.look(self.drawn_at).opacity)
+            .child(slide);
         let preview = self.preview.as_ref().map(|(stage, _)| {
             let now = cx.background_executor().now();
             div().absolute().inset_0().occlude().child(stage.draw(
@@ -1794,6 +1926,7 @@ impl SlidesView {
             .overflow_hidden()
             .border_1()
             .border_color(p.line)
+            .bg(ground)
             .child(slide)
             .children(preview)
             // An image or a canvas let go on the slide.
@@ -2702,6 +2835,7 @@ impl Render for SlidesView {
         {
             window.request_animation_frame();
         }
+        self.step_motion(now, window);
         let p = palette(cx);
         let (width, height) = (f32::from(self.room.width), f32::from(self.room.height));
         let width = (width - 56.).clamp(160., WIDEST);
@@ -2773,20 +2907,25 @@ impl Render for SlidesView {
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
     use super::{Op, SlidesView, Spot, address};
+    use crate::canvas_view::zoom_tests::scenes;
     use crate::config::Config;
     use crate::instance::Ask;
+    use crate::slide_draw::DeckFile;
     use crate::slides::{self, Deck, Layout, Part};
     use crate::state::State;
     use crate::workspace::Workspace;
     use crate::{document, windows};
+    use gpui_design_system::motion::PANEL;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{
-        AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext, px, size,
+        AnyWindowHandle, DisplayId, ElementId, Entity, TestAppContext, VisualTestContext, point,
+        px, size,
     };
-    use gpui_kit::{ClipboardItem, ExternalPaths, FileDropEvent, Modifiers, Role};
+    use gpui_kit::{ClipboardItem, ExternalPaths, FileDropEvent, Modifiers, Role, ScrollDelta};
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     const DECK: &str = "---\nmarp: true\ntheme: moss\n---\n\n# Season\n\nThe plan\n\n---\n\n<!-- _transition: fade 1s -->\n\n# Beds\n\n- One\n- Two\n\n<!-- Smile -->\n\n---\n\n# End\n";
@@ -3266,6 +3405,380 @@ mod tests {
             };
             assert_eq!(now.slides[ix].layout(), layout, "slide {ix}");
         }
+    }
+
+    /// The height of a slide's row in the list.
+    const ROW: f32 = 102.;
+
+    /// A deck of `count` slides, each with a title and a table, whose rules are painted where
+    /// GPUI's test platform paints no letter.
+    fn long(count: usize) -> String {
+        let table = "| Bed | Plant |\n| --- | --- |\n| North | Moss |\n| South | Thyme |\n";
+        let slides: Vec<String> = (1..=count)
+            .map(|n| format!("# Slide {n}\n\n{table}"))
+            .collect();
+        format!("---\nmarp: true\n---\n\n{}", slides.join("\n---\n\n"))
+    }
+
+    /// A window on the deck at `path`, at rest, where what comes next is animated.
+    fn moving<'a>(
+        path: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        let (workspace, cx) = window(path, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        advance(cx, PANEL);
+        (workspace, cx)
+    }
+
+    /// Lets `by` pass, frame after frame.
+    fn advance(cx: &mut VisualTestContext, by: Duration) {
+        let step = Duration::from_millis(10);
+        let mut gone = Duration::ZERO;
+        while gone < by {
+            cx.executor().advance_clock(step);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            gone += step;
+        }
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    /// How many frames are asked for once one is drawn.
+    fn asked(cx: &mut VisualTestContext) -> usize {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+    }
+
+    /// Where the row of the slide `ix` starts, from the top of the window.
+    fn top(cx: &mut VisualTestContext, ix: usize) -> f32 {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            f32::from(window.find(("thumb", ix)).bounds().origin.y)
+        })
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1.5
+    }
+
+    /// The room the row of the slide `ix` takes above the next one.
+    fn room(cx: &mut VisualTestContext, ix: usize) -> f32 {
+        top(cx, ix + 1) - top(cx, ix)
+    }
+
+    /// How opaque the lines drawn on the slide being edited are, its own frame left out: 0 when
+    /// none is.
+    fn shown(cx: &mut VisualTestContext) -> f32 {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let (stage, frame) = (window.find("slide-stage").bounds(), px(3.));
+            let (left, top) = (stage.origin.x + frame, stage.origin.y + frame);
+            opaque(window, left, top, stage.bottom() - frame)
+        })
+    }
+
+    /// How opaque the lines of the thumbnail of the slide `ix` are, in the room it has.
+    fn thumb_shown(cx: &mut VisualTestContext, ix: usize) -> f32 {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let row = window.find(("thumb", ix)).bounds();
+            let below = window.find(("thumb", ix + 1)).bounds().origin.y;
+            opaque(window, row.origin.x, row.origin.y, below)
+        })
+    }
+
+    /// The most opaque line drawn right of `left`, from `top` to `bottom`: in the list alone when
+    /// `left` is in it.
+    fn opaque(
+        window: &gpui_kit::Window,
+        left: gpui_kit::Pixels,
+        top: gpui_kit::Pixels,
+        bottom: gpui_kit::Pixels,
+    ) -> f32 {
+        let scale = window.scale_factor();
+        let [left, top, bottom] = [left, top, bottom].map(|at| f32::from(at) * scale);
+        // The list is left of the slide.
+        let edge = f32::from(window.find("slide-stage").bounds().origin.x) * scale;
+        let right = if left < edge { edge } else { f32::MAX };
+        let mut most: f32 = 0.;
+        for scene in scenes(window.painted_scene()) {
+            for quad in &scene.quads {
+                let (at, wide) = (quad.bounds, &quad.border_widths);
+                let lined = [&wide.top, &wide.right, &wide.bottom, &wide.left];
+                let (x, y) = (at.origin.x.0, at.origin.y.0);
+                // Where it starts: a frame may be cut at its foot.
+                let inside = x >= left && x < right && y >= top && y < bottom;
+                if inside && lined.iter().any(|width| width.0 > 0.) {
+                    most = most.max(quad.border_color.a);
+                }
+            }
+        }
+        most
+    }
+
+    #[gpui_kit::test]
+    fn a_slide_added_any_way_opens_its_place_and_fades_in(cx: &mut TestAppContext) {
+        let folder = folder("added", &long(5));
+        let (workspace, cx) = moving(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        type Way = fn(&mut VisualTestContext);
+        let ways: [(&str, Way); 4] = [
+            ("its key", |cx| press(cx, "ctrl-d")),
+            ("the menu", |cx| pick(cx, 1, "duplicate-slide")),
+            ("ctrl-m", |cx| {
+                press(cx, "ctrl-m");
+                click(cx, "layout-Title and text");
+            }),
+            ("the button", |cx| {
+                click(cx, "add-slide");
+                click(cx, "layout-Title and text");
+            }),
+        ];
+        for (way, add) in ways {
+            press(cx, "home");
+            press(cx, "down");
+            advance(cx, PANEL);
+            let (at_rest, next) = (top(cx, 1), top(cx, 2));
+            assert!(near(next - at_rest, ROW));
+
+            add(cx);
+            assert_eq!(at(&slides, cx), 2, "{way}: selected at once");
+            assert!(near(top(cx, 1), at_rest), "{way}: what is above stays");
+            assert!(near(top(cx, 3), next), "{way}: nothing jumps");
+            assert_eq!(thumb_shown(cx, 2), 0., "{way}");
+            assert_eq!(shown(cx), 0., "{way}");
+
+            advance(cx, PANEL / 4);
+            let slid = top(cx, 3) - next;
+            assert!(slid > 0. && slid < ROW, "{way}: {slid} part way");
+            assert!(near(top(cx, 4) - top(cx, 3), ROW), "{way}");
+            let faded = shown(cx);
+            assert!(faded > 0., "{way}");
+
+            advance(cx, PANEL / 4);
+            let further = top(cx, 3) - next;
+            // Eased out: past half way at half time.
+            assert!(further > ROW / 2. && further < ROW, "{way}: {further}");
+            assert!(further > slid, "{way}");
+            let thumb = thumb_shown(cx, 2);
+            assert!(thumb > 0., "{way}");
+
+            advance(cx, PANEL / 2);
+            assert!(near(top(cx, 3) - next, ROW), "{way}");
+            let whole = thumb_shown(cx, 2);
+            assert!(thumb < 0.98 * whole, "{way}: {thumb} of {whole}");
+            let whole = shown(cx);
+            assert!(faded < 0.98 * whole, "{way}: {faded} of {whole}");
+            press(cx, "escape");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_slide_added_is_typed_in_while_its_place_opens(cx: &mut TestAppContext) {
+        let folder = folder("typed-at-once", &long(4));
+        let (_workspace, cx) = moving(&folder.deck(), cx);
+        press(cx, "ctrl-m");
+        click(cx, "layout-Title and text");
+        input(cx, "Boots");
+        advance(cx, PANEL / 4);
+        let before = room(cx, 1);
+        assert!(before > 0. && before < ROW, "{before}");
+        input(cx, " on");
+        let after = room(cx, 1);
+        assert!(near(before, after), "{after} from {before}: typing");
+        advance(cx, PANEL / 4);
+        let later = room(cx, 1);
+        assert!(later > after && later < ROW, "{later} from {after}");
+        advance(cx, PANEL / 2);
+        assert!(near(room(cx, 1), ROW));
+        press(cx, "escape");
+        rest(cx);
+        let deck = Deck::read(folder.text());
+        assert_eq!(
+            titles(&deck),
+            ["Slide 1", "Boots on", "Slide 2", "Slide 3", "Slide 4"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn slides_added_quickly_neither_jump_nor_wait(cx: &mut TestAppContext) {
+        let folder = folder("quickly", &long(4));
+        let (_workspace, cx) = moving(&folder.deck(), cx);
+        let start = top(cx, 1);
+        press(cx, "ctrl-d");
+        advance(cx, PANEL / 4);
+        let (first, below) = (top(cx, 1), top(cx, 2));
+        let faded = shown(cx);
+        assert!(below > start && below < start + ROW, "{below}");
+
+        press(cx, "ctrl-d");
+        // The slide under them is now the fourth.
+        assert!(near(top(cx, 1), first));
+        assert!(near(top(cx, 3), below), "{} from {below}", top(cx, 3));
+        assert!(shown(cx) >= faded - 0.01, "no blink");
+        let mut last = below;
+        for _ in 0..7 {
+            advance(cx, PANEL / 7);
+            let now = top(cx, 3);
+            assert!(now >= last - 0.5, "{now} from {last}");
+            last = now;
+        }
+        assert!(near(last, start + 2. * ROW), "both are open: {last}");
+        assert_eq!(asked(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_list_glides_to_a_slide_added_below_what_it_shows(cx: &mut TestAppContext) {
+        let folder = folder("below", &long(15));
+        let (_workspace, cx) = moving(&folder.deck(), cx);
+        press(cx, "end");
+        let foot = top(cx, 14);
+        press(cx, "ctrl-d");
+        assert!(near(top(cx, 14), foot), "nothing jumps");
+        let mut last = foot;
+        advance(cx, PANEL / 4);
+        for _ in 0..2 {
+            let now = top(cx, 14);
+            assert!(
+                now < last - 1. && now > foot - ROW + 1.,
+                "{now} from {last}"
+            );
+            last = now;
+            advance(cx, PANEL / 4);
+        }
+        advance(cx, PANEL / 4);
+        assert!(near(top(cx, 14), foot - ROW));
+        assert!(near(top(cx, 15), foot), "the new one is whole in sight");
+        assert_eq!(asked(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn the_list_glides_back_to_a_slide_added_above_what_it_shows(cx: &mut TestAppContext) {
+        let folder = folder("above", &long(25));
+        let (_workspace, cx) = moving(&folder.deck(), cx);
+        let head = top(cx, 0);
+        let wheel = |cx: &mut VisualTestContext, thumb: usize, by: f32| {
+            let by = ScrollDelta::Pixels(point(px(0.), px(by)));
+            cx.update(|window, cx| window.scroll(("thumb", thumb), by, cx));
+        };
+        wheel(cx, 2, -8. * ROW);
+        let seen = top(cx, 10);
+        assert!(near(seen, head + 2. * ROW), "{seen}");
+        press(cx, "ctrl-d");
+        assert!(near(top(cx, 11), seen), "nothing jumps");
+        advance(cx, PANEL / 4);
+        let gliding = top(cx, 11);
+        assert!(
+            gliding > seen + 1. && gliding < head + 10. * ROW,
+            "{gliding}"
+        );
+        advance(cx, PANEL);
+        assert!(near(top(cx, 1), head), "the new one is whole in sight");
+
+        // Moved by the user meanwhile, the list stays where it is put.
+        wheel(cx, 3, -8. * ROW);
+        press(cx, "ctrl-d");
+        advance(cx, PANEL / 2);
+        wheel(cx, 5, -3. * ROW);
+        let put = top(cx, 8);
+        advance(cx, PANEL);
+        // Only what was left to open above it.
+        let moved = top(cx, 8) - put;
+        assert!(moved > -1.5 && moved < ROW / 4., "{moved}");
+    }
+
+    #[gpui_kit::test]
+    fn without_motion_a_slide_added_is_there_at_once(cx: &mut TestAppContext) {
+        let folder = folder("still", &long(15));
+        let (_workspace, cx) = window(&folder.deck(), cx);
+        let next = top(cx, 1);
+        let (thumb, slide) = (thumb_shown(cx, 0), shown(cx));
+        assert!(thumb > 0. && slide > 0.);
+        press(cx, "ctrl-d");
+        assert!(near(top(cx, 2), next + ROW));
+        // As the first one was, selected.
+        assert_eq!(thumb_shown(cx, 1), thumb);
+        assert_eq!(shown(cx), slide);
+        assert_eq!(asked(cx), 0);
+        press(cx, "end");
+        let foot = top(cx, 15);
+        press(cx, "ctrl-d");
+        assert!(near(top(cx, 16), foot));
+        assert_eq!(asked(cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_deck_opened_or_changed_on_disk_plays_nothing(cx: &mut TestAppContext) {
+        let folder = folder("theirs", &long(4));
+        let (workspace, cx) = moving(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        let next = top(cx, 1);
+        let (thumb, slide) = (thumb_shown(cx, 1), shown(cx));
+        assert!(thumb > 0. && slide > 0.);
+        assert_eq!(asked(cx), 0);
+        // What the watch hands over once another program added a slide after the first.
+        let theirs = Deck::read(folder.text()).duplicate(0);
+        let file = Arc::new(DeckFile::read(theirs, Some(&folder.0), None, None));
+        slides.update(cx, |slides, cx| slides.set_file(file, None, true, cx));
+        assert!(near(top(cx, 2), next + ROW));
+        assert!(near(top(cx, 4), next + 3. * ROW));
+        assert_eq!(thumb_shown(cx, 1), thumb);
+        assert_eq!(shown(cx), slide);
+        assert_eq!(asked(cx), 0);
+
+        // Another deck opened: its page comes as any other, its slides all in their places.
+        let other = folder.0.join("other.md");
+        std::fs::write(&other, long(6)).unwrap();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.open(Some(other), window, cx));
+        });
+        settle(cx);
+        for ix in 0..5 {
+            assert!(near(room(cx, ix), ROW), "slide {ix}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_change_on_disk_ends_what_an_added_slide_plays(cx: &mut TestAppContext) {
+        let folder = folder("meanwhile", &long(15));
+        let (workspace, cx) = moving(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        press(cx, "end");
+        let (foot, slide) = (top(cx, 14), shown(cx));
+        press(cx, "ctrl-d");
+        rest_written(&folder, 16, cx);
+        let theirs = folder.text().replace("# Slide 1\n", "# First\n");
+        let file = Arc::new(DeckFile::read(theirs, Some(&folder.0), None, None));
+        slides.update(cx, |slides, cx| slides.set_file(file, None, true, cx));
+        assert!(near(top(cx, 15), foot), "in sight, its place open");
+        assert_eq!(shown(cx), slide);
+        assert_eq!(asked(cx), 0);
+    }
+
+    /// Checks that the deck's `count` slides are written, its clock barely moved.
+    fn rest_written(folder: &Folder, count: usize, cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        settle(cx);
+        assert_eq!(Deck::read(folder.text()).slides.len(), count);
+    }
+
+    #[gpui_kit::test]
+    fn no_frame_is_asked_for_once_a_slide_added_is_in_place(cx: &mut TestAppContext) {
+        let folder = folder("at-rest", &long(4));
+        let (_workspace, cx) = moving(&folder.deck(), cx);
+        assert_eq!(asked(cx), 0);
+        press(cx, "ctrl-d");
+        assert!(asked(cx) > 0);
+        advance(cx, PANEL / 2);
+        assert!(asked(cx) > 0);
+        advance(cx, PANEL / 2);
+        assert_eq!(asked(cx), 0);
+        advance(cx, PANEL);
+        assert_eq!(asked(cx), 0);
     }
 
     #[gpui_kit::test]
