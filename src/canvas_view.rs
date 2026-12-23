@@ -4229,7 +4229,8 @@ impl CanvasView {
                 Typed::Caption | Typed::Title => {
                     field.single_line().at_most(canvas_caption::LOOKED)
                 }
-                Typed::Text | Typed::Label => field,
+                Typed::Text => field.with_headings(),
+                Typed::Label => field,
             }
         });
         let events = cx.subscribe_in(
