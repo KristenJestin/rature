@@ -3508,11 +3508,9 @@ mod tests {
                 let (at, wide) = (quad.bounds, &quad.border_widths);
                 let lined = [&wide.top, &wide.right, &wide.bottom, &wide.left];
                 let (x, y) = (at.origin.x.0, at.origin.y.0);
-                let inside = x >= left && x < right && y >= top;
-                if inside
-                    && y + at.size.height.0 <= bottom
-                    && lined.iter().any(|width| width.0 > 0.)
-                {
+                // Where it starts: a frame may be cut at its foot.
+                let inside = x >= left && x < right && y >= top && y < bottom;
+                if inside && lined.iter().any(|width| width.0 > 0.) {
                     most = most.max(quad.border_color.a);
                 }
             }
