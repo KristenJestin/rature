@@ -334,7 +334,9 @@ impl ZoomLayout {
             }
             Laid::Zoomed(placed) => {
                 let lines = placed.lines.iter();
-                lines.fold(0., |most, line| most.max(letters(&line.unwrapped_layout)))
+                lines.fold(0_f32, |most, line| {
+                    most.max(letters(&line.unwrapped_layout))
+                })
             }
         };
         let (bounds, line) = (self.bounds(), f32::from(self.line_height()));
