@@ -4,8 +4,8 @@
 //!
 //! usage: headless <page.html> [frame.png]
 //! The page is `tests/fixtures/html/greenhouse/index.html`: the checks name its elements, and open
-//! `icons/index.html` beside its folder, whose every frame is looked at. It exits
-//! with 1 when the page shows no frame or a check fails, with 3 when Servo does not stop.
+//! `icons/index.html` and `icons/many.html` beside its folder, whose every frame is looked at. It
+//! exits with 1 when the page shows no frame or a check fails, with 3 when Servo does not stop.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -525,7 +525,10 @@ fn main() {
     let _ = std::fs::remove_dir_all(&folder);
 
     match file.parent().and_then(|folder| folder.parent()) {
-        Some(pages) => look_at_icons(&pages.join("icons/index.html")),
+        Some(pages) => {
+            look_at_icons(&pages.join("icons/index.html"));
+            look_at_many(&pages.join("icons/many.html"));
+        }
         None => check("icons", false, "their page was not found"),
     }
 
@@ -652,7 +655,136 @@ fn look_at_icons(file: &std::path::Path) {
     );
 }
 
-/// The pixels of a part of a frame, by colour: those of `icons/index.html`.
+/// The page that rebuilds its thirty icons whole at each click, looked at frame by frame: they are
+/// in the first frame of each rebuild, those drawn before the same to the pixel.
+fn look_at_many(file: &std::path::Path) {
+    const AGAIN: (f32, f32) = (60., 45.);
+    const RECOLOUR: (f32, f32) = (150., 45.);
+    const FRESH: (f32, f32) = (240., 45.);
+    /// Where the icons are, under the line of text.
+    const ICONS: [u32; 4] = [20, 100, 360, 108];
+    let (page, events) = Engine::get("rature").open(file, 400, 300, 1.0);
+    let mut run = Run::new(page, events);
+    let missing = |frame: &Frame| {
+        (0..30u32)
+            .filter(|i| Ink::of(frame, [20 + i % 10 * 36, 100 + i / 10 * 36, 24, 24]).any < 20)
+            .count()
+    };
+    let shown = run.until(Duration::from_secs(20), |run| {
+        run.loaded && run.last.as_ref().is_some_and(|f| missing(f) == 0)
+    });
+    // What is drawn once is drawn, and the page at rest.
+    run.wait(Duration::from_secs(2));
+    check("thirty icons are drawn", shown, format!("shown: {shown}"));
+    let first = run.last.as_ref().map_or(Vec::new(), |f| part(f, ICONS));
+
+    /// What a click's rebuild showed.
+    struct Rebuild {
+        /// The frames of the new page, and how many of them lack an icon.
+        frames: usize,
+        without: usize,
+        /// From the click: the first frame of the new page, the first with all its icons.
+        first: Duration,
+        whole: Option<Duration>,
+        icons: Vec<u8>,
+    }
+    fn mark(frame: &Frame) -> bool {
+        Ink::of(frame, [5, 5, 10, 10]).red > 0
+    }
+    let mut rebuild = |at: (f32, f32)| {
+        let before = run.last.as_ref().is_some_and(mark);
+        run.wait(Duration::from_millis(500));
+        let clicked = Instant::now();
+        let mut seen = Vec::new();
+        run.costs.clear();
+        run.click(at);
+        let mut counted = 0;
+        while clicked.elapsed() < Duration::from_secs(1) {
+            run.pump();
+            if run.costs.len() > counted {
+                counted = run.costs.len();
+                if let Some(frame) = run.last.as_ref().filter(|f| mark(f) != before) {
+                    seen.push((clicked.elapsed(), missing(frame)));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Rebuild {
+            frames: seen.len(),
+            without: seen.iter().filter(|(_, missing)| *missing > 0).count(),
+            first: seen.first().map_or(Duration::MAX, |(at, _)| *at),
+            whole: seen.iter().find(|(_, missing)| *missing == 0).map(|s| s.0),
+            icons: run.last.as_ref().map_or(Vec::new(), |f| part(f, ICONS)),
+        }
+    };
+    let say = |rebuilds: &[Rebuild]| {
+        rebuilds
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} of {} frame(s) without, new page at {} ms, whole at {}",
+                    r.without,
+                    r.frames,
+                    r.first.as_millis(),
+                    r.whole
+                        .map_or("never".into(), |at| format!("{} ms", at.as_millis())),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let good = |r: &Rebuild| r.frames > 0 && r.without == 0;
+
+    let same: Vec<Rebuild> = (0..5).map(|_| rebuild(AGAIN)).collect();
+    check(
+        "icons rebuilt the same stay in sight",
+        same.iter().all(good),
+        say(&same),
+    );
+    // Held until Servo says that the icons are drawn, not for as long as the frames may be: it
+    // answers, so the next rebuild is held as well.
+    check(
+        "a rebuild is not held to the end",
+        same.iter().all(|r| r.first < Duration::from_millis(250)),
+        say(&same),
+    );
+    // The first in a colour never drawn.
+    let turns: Vec<Rebuild> = (0..4).map(|_| rebuild(RECOLOUR)).collect();
+    check(
+        "icons whose class changes their colour stay in sight",
+        turns.iter().all(good),
+        say(&turns),
+    );
+    check(
+        "their colour is the class's",
+        turns[0].icons != turns[1].icons && turns[0].icons == turns[2].icons,
+        "two colours, in turn",
+    );
+    check(
+        "an icon rebuilt is drawn as it was",
+        same.iter().all(|r| r.icons == first) && turns[1].icons == first,
+        "the same pixels as the first time",
+    );
+    let fresh: Vec<Rebuild> = (0..5).map(|_| rebuild(FRESH)).collect();
+    check(
+        "icons never drawn are in the first frame too",
+        fresh.iter().all(good),
+        say(&fresh),
+    );
+}
+
+/// The bytes of a part of a frame.
+fn part(frame: &Frame, [x, y, w, h]: [u32; 4]) -> Vec<u8> {
+    (y..(y + h).min(frame.height))
+        .flat_map(|row| {
+            let at = ((row * frame.width + x) * 4) as usize;
+            &frame.bgra[at..at + (w * 4) as usize]
+        })
+        .copied()
+        .collect()
+}
+
+/// The pixels of a part of a frame, by colour: those of the pages of `icons/`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Ink {
     black: usize,
