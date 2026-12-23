@@ -14240,6 +14240,37 @@ pub(crate) mod zoom_tests {
     }
 
     #[test]
+    fn a_diagram_in_a_card_follows_the_board_s_zoom() {
+        let text = format!("```mermaid\n{}\n```", crate::diagram::DOWN);
+        let mut board = opened(&one_card(&text.replace('\n', r"\n"), 400, ""));
+        let picture = crate::diagram::down();
+        // From afar too, where a card is painted from its picture.
+        for zoom in [1., 1.6, 0.4] {
+            board.look(Camera {
+                x: -40.,
+                y: -40.,
+                zoom,
+            });
+            for _ in 0..4 {
+                board.frame();
+                board.cx.run_until_parked();
+            }
+            assert_eq!(board.frame().images, 1, "at {zoom}");
+            let size = board.handle.update(&mut board.cx, |_, window, _| {
+                let (scale, scenes) = (window.scale_factor(), scenes(window.painted_scene()));
+                let images = scenes.iter().flat_map(|scene| &scene.polychrome_sprites);
+                let mut images = images.filter(|image| image.tile.bounds.size.width.0 > 0);
+                let size = images.next().expect("the diagram").bounds.size;
+                (size.width.0 / scale, size.height.0 / scale)
+            });
+            let (width, height) = size.expect("the board");
+            let said = format!("at {zoom}: {width} by {height}");
+            assert!((width - picture.width * zoom).abs() <= 1., "{said}");
+            assert!((height - picture.height * zoom).abs() <= 1., "{said}");
+        }
+    }
+
+    #[test]
     fn a_file_card_kept_from_afar_is_drawn_again_when_its_file_changes() {
         let kinds = harbour("far-file-kept");
         let text = r##"{"nodes":[{"id":"a","type":"file","file":"plan.md","x":0,"y":0,"width":400,"height":400}],"edges":[]}"##;
