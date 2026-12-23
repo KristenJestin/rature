@@ -243,8 +243,8 @@ runner comes on top.
 ### When apt's mirror is slow
 
 `verify`, `build` and `window` install their system packages from Ubuntu's mirrors on each run, through
-`tools/apt-install.sh`. The runner's own mirror (`azure.archive.ubuntu.com`) is slow at times. When
-the download from it fails or takes more than 2 minutes, the script says so in a warning, takes that
+`tools/apt-install.sh`. The runner's first mirror, its cloud's own (`azure.archive.ubuntu.com` on
+Azure), is slow at times. When the download from it fails or takes more than 2 minutes, the script says so in a warning, takes that
 mirror off the runner's list and goes on from the next one (`archive.ubuntu.com`), for 5 minutes at
 most. The packages are not kept from one run to the next: each run installs the archive's current
 ones. In `window`, the checks have 20 minutes of their own, whatever the packages took.
