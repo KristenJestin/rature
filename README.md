@@ -292,8 +292,9 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
 
 **Navigation and search**
 
-- A folder opens with its tree beside the page (left or right), without what `.gitignore`
-  ignores, and shows its README. A click on the folder's name at the top of the tree, or its
+- A folder opens with its tree beside the page (left or right), and shows its README. The tree
+  has every file, dotfiles too, but those the setting `hidden` lists; what `.gitignore` ignores is
+  greyed, a folder with all it holds. A click on the folder's name at the top of the tree, or its
   `⋯` button, copies its path or opens it in the file manager, and has what `+` makes and the
   settings too.
 - New notes, presentations, canvases and folders from the tree: its `+` button, or a right click on a folder
@@ -327,7 +328,7 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   from the note's folder, then from the vault's root (the nearest folder up holding a
   `.obsidian`), each as written and then with `.md` added; else, in any case, the file of that
   name, or whose path ends with it, nearest the note in the folder shown (the tree's, inside the
-  vault; else the vault, else the note's folder), what `.gitignore` hides left out. None leads
+  vault; else the vault, else the note's folder), dotfiles and what `.gitignore` ignores left out. None leads
   out of the vault, or without one out of the folder shown (with neither, the note's folder): a
   file whose real place, symbolic links followed, is outside is refused, its wikilink in red and
   opening nothing. A symbolic link to a file inside is followed. `#^block` opens the note at its
@@ -346,8 +347,8 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
   is an image and any other embed a link. A block being edited shows its Markdown as written.
 - Search in the file (`Ctrl-f`), across the folder with ripgrep (`s`), or find a file by a few
   letters of its path (`Ctrl-k`, or `f`): `ca tes` finds `canvas/test.canvas`. It lists the files
-  the tree shows, in closed folders too, the ones read last first until you type; with a file
-  opened alone, those of its folder.
+  the tree shows, in closed folders too but not in those `.gitignore` ignores, the ones read last
+  first until you type; with a file opened alone, those of its folder.
 
 **Live reload**
 
@@ -667,6 +668,8 @@ font_size = 16
 changes = false          # true: a file or canvas read again shows what changed since
 motion = true            # false: nothing animates, everything shows in its final state at once
 line_numbers = true      # false: no line numbers beside a file's source
+# The names and patterns ("*.log") a folder's tree and the file finder leave out:
+hidden = [".git", ".hg", ".svn", "node_modules", "__pycache__", ".DS_Store", "Thumbs.db"]
 canvas_grid = "dots"     # or "lines", or "none": a canvas's grid, which cards snap to
 canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
 ```
@@ -676,6 +679,12 @@ to it. A slide added to a deck, or duplicated, opens its place in the list, whic
 and fades in. `motion = false` turns off these and every other animation: blocks and cards arriving,
 folders opening and closing, fades and slides. Left on, the desktop's wish for reduced motion is
 followed.
+
+`hidden` lists what a folder's tree and the file finder leave out, files and folders alike, in any
+folder opened: whole names, or patterns as in a `.gitignore` (`*.log`), without `/`. It replaces
+the default list: `[]` hides nothing, not even `.git`. An entry that is no pattern hides nothing,
+and the settings say it. In the settings, a field adds an entry and each has a button that removes
+it.
 
 A canvas's grid has a step of 20, a stronger line every 5; it thins out as the board zooms out.
 Cards moved, resized or nudged on the board snap to it (`Alt` held while dragging, or `Ctrl`
@@ -713,8 +722,8 @@ written through.
 A font is chosen in the list of those installed, which a search narrows by name; for the code, the
 fonts whose `i` is as wide as their `M` come first. A font installed while Rature runs is listed
 at its next start.
-A number refused says why in its card and is not written: a width or a size out of its bounds
-(tree 120 to 800 pixels, column 320 to 2400, text 8 to 48). The
+A value refused says why in its card and is not written: a width or a size out of its bounds
+(tree 120 to 800 pixels, column 320 to 2400, text 8 to 48), a hidden entry that is no pattern. The
 file edited by hand while the window is open is read again; one that does not read keeps the
 settings in use, and they say why. A file over 64 KB, or not UTF-8, is neither read nor
 written.

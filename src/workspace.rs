@@ -1239,6 +1239,11 @@ impl Workspace {
         self.settings.as_ref().map(|(settings, _)| settings)
     }
 
+    /// The tree beside the page, shown or not.
+    pub fn tree(&self) -> Option<&Entity<Tree>> {
+        self.tree.as_ref()
+    }
+
     /// What the toasts shown say.
     pub fn told(&self, cx: &App) -> Vec<String> {
         let toasts = self.toasts.read(cx).toasts();

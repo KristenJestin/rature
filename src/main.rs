@@ -34,6 +34,7 @@ mod fonts;
 mod format;
 mod formats;
 mod fsio;
+mod hidden;
 mod highlight;
 mod html;
 mod html_page;
