@@ -3128,7 +3128,7 @@ mod tests {
         let grey = write(&top.join(".gitignore"), "docs/\n");
         assert_eq!(grey, ["~docs", "~docs/b.log", ".gitignore", "~a.log"]);
         // Which is watched up to the repository's top, and no further.
-        assert_eq!(rules_above(&root), [top.clone()]);
+        assert_eq!(rules_above(&root), std::slice::from_ref(&top));
         assert!(rules_above(&top).is_empty());
         std::fs::remove_dir_all(top).unwrap();
     }
