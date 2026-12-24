@@ -2,7 +2,8 @@
 //! section's settings as compact cards: each key of `config.toml` with what it does, its default
 //! and a way back to it. A change is in use as soon as the file holds it: it is written off the
 //! main thread, as an edit of the file that keeps everything else (`config::write`). A value
-//! refused says why in its card and is not written.
+//! refused says why in its card and is not written. The names hidden are a list in their card: a
+//! field that adds one, and each with its way out.
 //!
 //! ⚙ and `Ctrl-,` open it on its first section; `Esc`, the cross and a click outside close it.
 //! The bar has the keys first: up and down go from section to section, `Tab` into the settings.
@@ -18,6 +19,7 @@ use gpui_kit::*;
 
 use crate::config::{self, Config, Key, Problem, Theme, Value};
 use crate::fonts::{self, Row};
+use crate::hidden;
 use crate::icons;
 use crate::kit::{focus_frame, focus_ring, placeholder, settings_modal, text_input};
 use gpui_design_system::appearance;
@@ -98,7 +100,7 @@ impl Group {
     fn sentence(self) -> &'static str {
         match self {
             Group::Look => "The window's colours and the text's fonts.",
-            Group::Layout => "Where things stand in the window.",
+            Group::Layout => "Where things stand in the window, and what a folder's tree shows.",
             Group::Reading => "What a file shows beside its text, and how the window moves.",
             Group::Canvas => "How a canvas is drawn.",
         }
@@ -116,7 +118,7 @@ impl Group {
     fn keys(self) -> &'static [Key] {
         match self {
             Group::Look => &[Key::Theme, Key::Font, Key::CodeFont, Key::FontSize],
-            Group::Layout => &[Key::Tree, Key::TreeWidth, Key::Column],
+            Group::Layout => &[Key::Tree, Key::TreeWidth, Key::Column, Key::Hidden],
             Group::Reading => &[Key::Changes, Key::Motion, Key::LineNumbers],
             Group::Canvas => &[Key::CanvasGrid, Key::CanvasStyle],
         }
@@ -146,6 +148,8 @@ enum Control {
     Number,
     /// A font installed, chosen in a list with a search.
     Font,
+    /// Names, added in a field and taken out one by one.
+    List,
 }
 
 fn control(key: Key) -> Control {
@@ -161,6 +165,7 @@ fn control(key: Key) -> Control {
         Key::Changes | Key::Motion | Key::LineNumbers => Control::Switch,
         Key::TreeWidth | Key::Column | Key::FontSize => Control::Number,
         Key::Font | Key::CodeFont => Control::Font,
+        Key::Hidden => Control::List,
     }
 }
 
@@ -173,6 +178,8 @@ enum Stop {
     /// The bar of sections, and the modal itself.
     Bar,
     Control(Key),
+    /// What takes out the name at this place of the list of those hidden.
+    Remove(usize),
     /// The way back to the default, there only while the key is not at it.
     Reset(Key),
 }
@@ -203,6 +210,15 @@ pub struct Settings {
     /// The config the fields last showed: a field is set again when its key changes elsewhere
     /// (the file edited by hand, a reset).
     shown: Config,
+    /// The names hidden as last asked for: ahead of the config while they are being written, so
+    /// that a second change is made on the first.
+    listed: Vec<String>,
+    removes: Vec<FocusHandle>,
+    /// How many values asked for are not written yet.
+    writing: usize,
+    /// Where a name to hide is typed, and what was last asked from it.
+    entry: Entity<InputState>,
+    tried: String,
     /// Why the value asked for a key was not written, until another is.
     refused: HashMap<Key, SharedString>,
     /// The font families installed, once listed off the main thread.
@@ -265,6 +281,29 @@ impl Settings {
                 InputEvent::Focus => {}
             },
         ));
+        let entry = cx.new(|cx| {
+            let mut field =
+                InputState::new(window, cx).placeholder("A name, or a pattern such as *.log");
+            follow_theme(&mut field, cx);
+            field
+        });
+        subscriptions.push(cx.subscribe_in(
+            &entry,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.add(window, cx),
+                // The complaint goes once the name is typed again; the field says it changed
+                // after an Enter too, its text the same.
+                InputEvent::Change => {
+                    if this.entry.read(cx).value().trim() != this.tried
+                        && this.refused.remove(&Key::Hidden).is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                InputEvent::Blur | InputEvent::Focus => {}
+            },
+        ));
         let text_system = cx.text_system().clone();
         let listing = cx.spawn(async move |this, cx| {
             let fonts = cx
@@ -284,8 +323,14 @@ impl Settings {
             })
             .ok();
         });
+        let listed = config.hidden.clone();
         Self {
             focus: cx.focus_handle(),
+            removes: listed.iter().map(|_| cx.focus_handle()).collect(),
+            listed,
+            writing: 0,
+            entry,
+            tried: String::new(),
             open: true,
             group: Group::Look,
             fields,
@@ -320,12 +365,19 @@ impl Settings {
         if self.refused.remove(&key).is_some() {
             cx.notify();
         }
-        if cx.global::<Config>().holds(key, &value) {
+        if let Value::List(entries) = &value {
+            self.list(entries.clone(), cx);
+        }
+        // One being written may be of this key: the config does not hold it yet.
+        if self.writing == 0 && cx.global::<Config>().holds(key, &value) {
             return;
         }
+        self.writing += 1;
         let written = config::write_later(config::path(), key, value);
         cx.spawn(async move |this, cx| {
-            let Ok(written) = written.await else {
+            let written = written.await;
+            this.update(cx, |this, _| this.writing -= 1).ok();
+            let Ok(written) = written else {
                 return;
             };
             match written {
@@ -344,6 +396,50 @@ impl Settings {
             }
         })
         .detach();
+    }
+
+    /// Shows `entries` as the names hidden, each with its way out.
+    fn list(&mut self, entries: Vec<String>, cx: &mut Context<Self>) {
+        while self.removes.len() < entries.len() {
+            self.removes.push(cx.focus_handle());
+        }
+        self.listed = entries;
+        cx.notify();
+    }
+
+    /// The name typed hidden too, its field emptied for the next; or why it cannot be.
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.entry.read(cx).value().trim().to_string();
+        self.tried = typed.clone();
+        if typed.is_empty() {
+            return;
+        }
+        if let Err(why) = hidden::check(&typed) {
+            self.refused.insert(Key::Hidden, why.into());
+            return cx.notify();
+        }
+        self.entry
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        let mut entries = self.listed.clone();
+        if !entries.contains(&typed) {
+            entries.push(typed);
+        }
+        self.ask(Key::Hidden, Value::List(entries), cx);
+    }
+
+    /// The name at `at` hidden no more, the keys on the one that takes its place.
+    fn remove(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut entries = self.listed.clone();
+        if at >= entries.len() {
+            return;
+        }
+        entries.remove(at);
+        let next = match entries.len().checked_sub(1) {
+            Some(last) => Stop::Remove(at.min(last)),
+            None => Stop::Control(Key::Hidden),
+        };
+        self.ask(Key::Hidden, Value::List(entries), cx);
+        self.go_to(next, window, cx);
     }
 
     /// The value typed for `key` asked for, if it is new; `false` when it is refused.
@@ -425,7 +521,13 @@ impl Settings {
         let config = cx.global::<Config>();
         let settings = self.group.keys().iter().flat_map(|key| {
             let reset = (!config.is_default(*key)).then_some(Stop::Reset(*key));
-            std::iter::once(Stop::Control(*key)).chain(reset)
+            let entries = match control(*key) {
+                Control::List => self.listed.len(),
+                _ => 0,
+            };
+            std::iter::once(Stop::Control(*key))
+                .chain((0..entries).map(Stop::Remove))
+                .chain(reset)
         });
         std::iter::once(Stop::Bar).chain(settings).collect()
     }
@@ -433,6 +535,8 @@ impl Settings {
     fn handle(&self, stop: Stop, cx: &App) -> FocusHandle {
         match stop {
             Stop::Bar => self.focus.clone(),
+            Stop::Control(Key::Hidden) => self.entry.read(cx).focus_handle(cx),
+            Stop::Remove(at) => self.removes[at].clone(),
             Stop::Control(key) => match self.field(key) {
                 Some(field) => field.read(cx).focus_handle(cx),
                 None => self.controls[&key].clone(),
@@ -474,17 +578,18 @@ impl Settings {
                 self.ask(key, Value::Text(choices[at].0.into()), cx);
             }
             Control::Switch => self.ask(key, Value::Switch(forward), cx),
-            Control::Number | Control::Font => {}
+            Control::Number | Control::Font | Control::List => {}
         }
     }
 
     fn activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
         match self.stop(window, cx) {
             Stop::Reset(key) => self.reset(key, window, cx),
+            Stop::Remove(at) => self.remove(at, window, cx),
             Stop::Control(key) => match control(key) {
                 Control::Switch => self.toggle(key, cx),
                 Control::Font => self.open_list(key, window, cx),
-                Control::Choice(_) | Control::Number => {}
+                Control::Choice(_) | Control::Number | Control::List => {}
             },
             Stop::Bar => {}
         }
@@ -511,6 +616,10 @@ impl Settings {
     /// being typed in is left alone, unless what it holds is what the file now holds.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = cx.global::<Config>().clone();
+        // Changed elsewhere, or not written.
+        if self.writing == 0 && self.listed != config.hidden {
+            self.list(config.hidden.clone(), cx);
+        }
         if config == self.shown {
             return;
         }
@@ -861,11 +970,86 @@ impl Settings {
             .into_any_element()
     }
 
+    /// The names hidden, under the words of their card: the field that adds one, then each with
+    /// what takes it out.
+    fn list_control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let focused = self.entry.read(cx).focus_handle(cx).is_focused(window);
+        let frame = div()
+            .id(id(key, "field"))
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .px(space::SM)
+            .rounded(px(7.))
+            .bg(p.field);
+        let name = placeholder(&self.entry, cx);
+        let frame = text_input(frame, &self.entry, name, window, cx)
+            .aria_description(self.description(key, None));
+        let frame = focus_frame(id(key, "frame"), frame, focused, window, cx)
+            .flex()
+            .items_center()
+            .mono(13.)
+            .text_color(p.text)
+            .child(div().flex_1().min_w_0().child(Input::new(&self.entry)))
+            .test_support();
+        let this = cx.entity().downgrade();
+        let add = Button::icon(id(key, "add"), Icon::Plus, "Hide it  Enter").on_click(
+            move |_, window, cx| {
+                this.update(cx, |this, cx| this.add(window, cx)).ok();
+            },
+        );
+        let mut rows = Vec::new();
+        for (at, entry) in self.listed.iter().enumerate() {
+            let this = cx.entity().downgrade();
+            let part = format!("remove-{at}");
+            let remove = Button::icon(id(key, &part), Icon::Close, format!("Remove {entry}"))
+                .on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.remove(at, window, cx)).ok();
+                });
+            let held = id(key, &format!("{part}-held"));
+            let held = self
+                .held(held, &self.removes[at], window, cx)
+                .key_context("SettingsControl")
+                .child(remove);
+            let name = div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .mono(12.5)
+                .child(entry.clone());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .pl(space::SM)
+                    .child(name)
+                    .child(held),
+            );
+        }
+        div()
+            .mt(px(6.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(px(4.))
+                    .flex()
+                    .items_center()
+                    .child(frame)
+                    .child(add),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
     /// The control of `key`, with the ring of the keys on it; a field has its own.
     fn control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
         let element = match control(key) {
             Control::Number => return self.number_control(key, window, cx),
+            // Under the words, too tall to stand beside them.
+            Control::List => return div().into_any_element(),
             Control::Font => self.font_control(key, window, cx),
             Control::Choice(choices) => Segmented::new(
                 id(key, "choices"),
@@ -972,6 +1156,8 @@ impl Settings {
                 warning,
                 note("warning", p.wait),
             ));
+        let list = (control(key) == Control::List).then(|| self.list_control(key, window, cx));
+        let text = text.children(list);
         let control = self.control(key, window, cx);
         // Its place is kept: the controls stay in line whether it is there or not.
         let mut reset = div().flex_none().size(px(28.));
@@ -1098,7 +1284,7 @@ fn default_shown(key: Key) -> String {
             .find(|(at, _)| *at == default)
             .map_or(default, |(_, shown)| (*shown).to_string()),
         Control::Number => format!("{default} px"),
-        Control::Switch | Control::Font => default,
+        Control::Switch | Control::Font | Control::List => default,
     }
 }
 
@@ -1147,6 +1333,12 @@ fn words(key: Key) -> (&'static str, String) {
         Key::LineNumbers => (
             "Line numbers",
             "Beside code, raw text and an HTML file's source. Never beside Markdown.".into(),
+        ),
+        Key::Hidden => (
+            "Hidden files",
+            "What a folder's tree and the file finder leave out, in any folder. What git ignores is \
+             greyed in the tree, not hidden."
+                .into(),
         ),
         Key::CanvasGrid => (
             "Grid",
@@ -1350,7 +1542,7 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, Role, TestAppContext, VisualTestContext};
 
     use super::{
-        Arc, Config, Context, Control, ElementId, Entity, Group, Key, Path, Row, Settings,
+        Arc, Config, Context, Control, ElementId, Entity, Group, Key, Path, Problem, Row, Settings,
         SharedString, Stop, TYPED, Value, Window, config, control, cut, default_shown, hint, id,
         shown_path, words,
     };
@@ -1360,7 +1552,7 @@ mod tests {
     use crate::kit::set_value;
     use crate::state::State;
     use crate::windows;
-    use crate::workspace::Workspace;
+    use crate::workspace::{ToggleTree, Workspace};
 
     #[gpui_kit::test]
     fn each_setting_says_its_name_its_value_and_why_one_is_refused(cx: &mut TestAppContext) {
@@ -1448,6 +1640,7 @@ mod tests {
         assert_eq!(default_shown(Key::CanvasStyle), "Clean");
         assert_eq!(default_shown(Key::FontSize), "16 px");
         assert_eq!(default_shown(Key::Motion), "on");
+        assert!(default_shown(Key::Hidden).starts_with(".git, .hg, "));
         assert_eq!(
             id(Key::CodeFont, "reset"),
             ElementId::Name("settings-code-font-reset".into())
@@ -1756,6 +1949,109 @@ mod tests {
         press(cx, "ctrl-a");
         cx.update(|window, cx| window.input(number, cx));
         press(cx, "enter");
+    }
+
+    /// Types `entry` in the field of the names hidden and gives it.
+    fn hide(cx: &mut VisualTestContext, entry: &str) {
+        click(cx, "settings-hidden-field");
+        press(cx, "ctrl-a");
+        cx.update(|window, cx| window.input(entry, cx));
+        press(cx, "enter");
+    }
+
+    #[gpui_kit::test]
+    fn the_names_hidden_are_added_removed_and_reset_in_the_tree_open(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("hidden", cx);
+        let cx = &mut cx;
+        std::fs::create_dir(folder.0.join(".git")).unwrap();
+        std::fs::create_dir(folder.0.join("node_modules")).unwrap();
+        for file in [".env", "a.log"] {
+            std::fs::write(folder.0.join(file), "").unwrap();
+        }
+        cx.update(|window, cx| window.dispatch_action(Box::new(ToggleTree), cx));
+        cx.run_until_parked();
+        let tree = workspace
+            .read_with(cx, |workspace, _| workspace.tree().cloned())
+            .expect("a tree");
+        let listed = |cx: &mut VisualTestContext| -> Vec<String> {
+            let rows = tree.read_with(cx, |tree, _| tree.listed());
+            rows.into_iter().map(|(name, _)| name).collect()
+        };
+        let all = [".env", "a.log", "board.canvas", "config.toml"];
+        assert_eq!(listed(cx), all);
+        let mut entries = Config::default().hidden;
+        let list = |entries: &[String]| Value::List(entries.to_vec());
+
+        let settings = open(cx, &workspace);
+        click(cx, "settings-section-layout");
+        assert!(!there(cx, "settings-hidden-reset"), "at its default");
+        hide(cx, "*.log");
+        entries.push("*.log".into());
+        written(cx, &folder, Key::Hidden, list(&entries));
+        assert_eq!(listed(cx), [".env", "board.canvas", "config.toml"]);
+        let field = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let field = window.find("settings-hidden-field");
+                field.value().map(str::to_string)
+            })
+        };
+        assert_eq!(field(cx).as_deref(), Some(""), "ready for the next");
+
+        // Refused with why, and nothing else touched.
+        hide(cx, "[a");
+        assert!(there(cx, "settings-hidden-error"));
+        assert_eq!(field(cx).as_deref(), Some("[a"));
+        assert_eq!(config::load().unwrap().hidden, entries);
+
+        // Two taken out one right after the other, before the first is written: `.git`, `.hg`.
+        update(cx, &settings, |settings, window, cx| {
+            settings.remove(0, window, cx);
+            settings.remove(0, window, cx);
+        });
+        entries.drain(..2);
+        written(cx, &folder, Key::Hidden, list(&entries));
+        assert_eq!(listed(cx), [".git", ".env", "board.canvas", "config.toml"]);
+        assert!(!there(cx, "settings-hidden-error"));
+        // With the keys, then the mouse: `.svn`, `node_modules`.
+        assert_eq!(at(cx, &settings).1, Stop::Remove(0));
+        press(cx, "enter");
+        entries.remove(0);
+        written(cx, &folder, Key::Hidden, list(&entries));
+        click(cx, "settings-hidden-remove-0");
+        entries.remove(0);
+        written(cx, &folder, Key::Hidden, list(&entries));
+        assert_eq!(listed(cx)[..2], [".git", "node_modules"]);
+        // What Rature reads when it starts again.
+        assert_eq!(config::load().unwrap().hidden, entries);
+
+        click(cx, "settings-hidden-reset");
+        written(
+            cx,
+            &folder,
+            Key::Hidden,
+            Config::default().value(Key::Hidden),
+        );
+        assert_eq!(listed(cx), all);
+        assert!(!there(cx, "settings-hidden-reset"));
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_name_that_is_no_pattern_is_said_and_breaks_nothing(cx: &mut TestAppContext) {
+        let (_folder, workspace, mut cx) = window("hidden-bad", cx);
+        let cx = &mut cx;
+        open(cx, &workspace);
+        assert!(!there(cx, "settings-problem"));
+        let text = "hidden = [\"[a\", \"*.log\"]\nmotion = false\n";
+        cx.update(|_, cx| config::put_text(text, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let problem = cx.global::<Problem>().0.clone().expect("said");
+            assert!(problem.contains("[a"), "{problem}");
+            assert_eq!(cx.global::<Config>().hidden, ["[a", "*.log"]);
+        });
+        cx.update(|_, cx| config::put_text("motion = false\n", cx));
+        cx.update(|_, cx| assert!(cx.global::<Problem>().0.is_none()));
     }
 
     #[gpui_kit::test]

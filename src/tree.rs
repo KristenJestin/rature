@@ -1,6 +1,7 @@
-//! A folder's tree, beside the reader: what `.gitignore` hides is not there, it follows the
-//! folder as files come and go, and a dot marks a Markdown file or a canvas changed since it was
-//! last read.
+//! A folder's tree, beside the reader: all it holds but what the setting `hidden` leaves out, what
+//! `.gitignore` ignores greyed. It follows the folder as files come and go, and a dot marks a
+//! Markdown file or a canvas changed since it was last read. A folder is read and watched only
+//! while it is open.
 //!
 //! A note, a canvas or a folder is made from it, by its "+" button or a right click, its name
 //! typed in place; a file or a folder is renamed there too (`F2`), or deleted (`Delete`), which
@@ -17,12 +18,14 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::accesskit::ActionData;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use ignore::IncrementalIgnore;
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -30,13 +33,14 @@ use crate::canvas::same_canvas;
 use crate::file_manager::{self, Desktop};
 use crate::files::{self, Kind};
 use crate::formats::{self, is_markdown};
+use crate::hidden::Hidden;
 use crate::icons;
 use crate::kit::{placeholder, text_input, text_width};
 use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
 use crate::{canvas_changes, config::Config, fsio, state, watch};
-use gpui_design_system::color::{TEXT_CONTRAST, readable};
+use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing, Placement};
 use gpui_design_system::motion::PANEL;
@@ -44,7 +48,7 @@ use gpui_design_system::rows::turning;
 use gpui_design_system::toast::{Toast, toast};
 use gpui_design_system::typography::BODY;
 use gpui_design_system::{
-    Button, Icon, Menu, MenuItem, Type, icon, layer, palette, selectable, space,
+    Button, Icon, Menu, MenuItem, Palette, Type, icon, layer, palette, selectable, space,
 };
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 
@@ -68,6 +72,12 @@ const OPEN_FOLDER: (&str, &str, Icon) = ("open-folder", "Open folder", icons::FO
 
 /// What the dot of a changed file says to who does not see it.
 const CHANGED: &str = "Changed since it was last read";
+
+/// What the grey of an ignored file says to who does not see it.
+const IGNORED: &str = "Ignored by git";
+
+/// The contrast of an ignored row's name: fainter than any other, still made out.
+const IGNORED_CONTRAST: f32 = 3.;
 
 /// How long a canvas's check waits before it looks again whether Rature still writes it.
 const WRITING: Duration = Duration::from_millis(20);
@@ -221,6 +231,8 @@ impl EventEmitter<TreeEvent> for Tree {}
 struct Entry {
     path: PathBuf,
     dir: bool,
+    /// Ignored by git, itself or a folder it is in: greyed.
+    ignored: bool,
 }
 
 /// A file dragged from the tree: dropped onto a canvas, it makes a card there. Drawn under the
@@ -295,6 +307,10 @@ pub struct Tree {
     selected: Option<PathBuf>,
     current: Option<PathBuf>,
     changed: HashSet<PathBuf>,
+    /// What the tree leaves out: the setting's entries, and those ready to be compared.
+    hidden: (Vec<String>, Hidden),
+    /// The folders above the root whose `.gitignore` counts in it, watched too.
+    above: Vec<PathBuf>,
     /// The files being checked, each with the number of its latest check: the only one whose
     /// answer counts, as an older one may end after it.
     checking: HashMap<PathBuf, u64>,
@@ -395,7 +411,11 @@ impl Tree {
                 menu.update(cx, |menu, cx| menu.close(cx)).ok();
             }));
         }
+        subscriptions.push(cx.observe_global::<Config>(Self::configured));
+        let entries = hidden(cx);
         let mut tree = Self {
+            hidden: (entries.clone(), Hidden::new(&entries)),
+            above: rules_above(&root),
             root: root.clone(),
             children: HashMap::new(),
             open: HashSet::from([root.clone()]),
@@ -432,9 +452,29 @@ impl Tree {
         tree
     }
 
-    /// Watches the folders shown open, and those alone.
+    /// The setting changed: what it leaves out goes and what it no longer does comes, at once.
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        let entries = hidden(cx);
+        if entries == self.hidden.0 {
+            return;
+        }
+        let hidden = Hidden::new(&entries);
+        self.hidden = (entries, hidden);
+        let root = self.root.clone();
+        self.load_open(&root, cx);
+        // Nothing is made in, nor done to, a row that is no longer there.
+        if self.selected_row(&self.rows()).is_none() {
+            self.selected = None;
+        }
+        self.follow_open();
+        cx.emit(TreeEvent::Changed);
+        cx.notify();
+    }
+
+    /// Watches the folders shown open, and those alone; and those above whose rules count here.
     fn follow_open(&mut self) {
-        let wanted = shown_folders(&self.root, &self.open, &self.children);
+        let mut wanted = shown_folders(&self.root, &self.open, &self.children);
+        wanted.extend(self.above.iter().cloned());
         if let Some((folders, ..)) = &mut self.watch {
             folders.set(wanted);
         }
@@ -537,13 +577,32 @@ impl Tree {
     }
 
     fn load(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        let entries = list(folder);
-        let files: Vec<PathBuf> = entries
-            .iter()
-            .filter(|e| !e.dir && has_dot(&e.path))
-            .map(|e| e.path.clone())
-            .collect();
-        self.children.insert(folder.to_path_buf(), entries);
+        self.list_folders(folder, false, cx);
+    }
+
+    /// Lists `folder`, and the folders open inside it: what changed there while it was closed, or
+    /// the rules they are listed by, is not known otherwise.
+    fn load_open(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        self.list_folders(folder, true, cx);
+    }
+
+    fn list_folders(&mut self, folder: &Path, inside: bool, cx: &mut Context<Self>) {
+        let mut lister = Lister::new(&self.root, self.hidden.1.clone());
+        let mut files = Vec::new();
+        let mut left = vec![folder.to_path_buf()];
+        while let Some(folder) = left.pop() {
+            let entries = lister.list(&folder);
+            for entry in &entries {
+                if entry.dir {
+                    if inside && self.open.contains(&entry.path) {
+                        left.push(entry.path.clone());
+                    }
+                } else if has_dot(&entry.path) {
+                    files.push(entry.path.clone());
+                }
+            }
+            self.children.insert(folder, entries);
+        }
         self.check(files, cx);
     }
 
@@ -595,8 +654,18 @@ impl Tree {
         .detach();
     }
 
-    /// Something changed under the root: the folders that hold it are listed again.
-    fn touched(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// Something changed under the root: the folders that hold it are listed again; all those
+    /// open when it is what git ignores.
+    fn touched(&mut self, mut paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // Of the folders above, only their rules matter.
+        paths.retain(|path| path.starts_with(&self.root) || is_rules(path));
+        if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|path| is_rules(path)) {
+            let root = self.root.clone();
+            self.load_open(&root, cx);
+        }
         let mut folders = HashSet::new();
         let mut files = Vec::new();
         for path in paths {
@@ -642,7 +711,7 @@ impl Tree {
         for f in folders.into_iter().rev() {
             // Not watched while it was closed: listed again.
             if !shown.contains(&f) {
-                self.load(&f, cx);
+                self.load_open(&f, cx);
                 self.revealing = Some(None);
             }
             self.open.insert(f);
@@ -716,7 +785,7 @@ impl Tree {
         if path.is_dir() {
             if !self.open.remove(&path) {
                 // Listed again: it was not watched while it was closed.
-                self.load(&path, cx);
+                self.load_open(&path, cx);
                 self.open.insert(path);
             }
             self.follow_open();
@@ -1124,6 +1193,7 @@ fn folder_actions(root: &Path, tree: WeakEntity<Tree>, cx: &mut Context<Menu>) -
     let shown = Entry {
         path: root.to_path_buf(),
         dir: true,
+        ignored: false,
     };
     let menu = Menu::new("tree-folder-actions", "Folder actions", cx);
     with_new(menu, tree.clone())
@@ -1198,42 +1268,144 @@ fn differs(path: &Path, read: &str, now: &str) -> bool {
     }
 }
 
-/// Goes through `folder` as the tree shows it, without hidden files nor what `.gitignore` ignores:
-/// the file finder lists what the tree does by going through it too.
+/// Goes through `folder` without the files whose name starts with a dot nor what `.gitignore`
+/// ignores: where a link's file, and the images and canvases a deck can show, are looked for. The
+/// tree and the file finder leave out less.
 pub fn walker(folder: &Path) -> ignore::WalkBuilder {
     let mut walker = ignore::WalkBuilder::new(folder);
     walker.hidden(true).git_ignore(true).require_git(false);
     walker
 }
 
-/// A folder's entries, folders first, as `.gitignore` and hidden files leave them.
-fn list(folder: &Path) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = walker(folder)
-        .max_depth(Some(1))
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.depth() == 1)
-        .map(|e| Entry {
-            dir: e.file_type().is_some_and(|t| t.is_dir()),
-            path: e.into_path(),
-        })
-        .collect();
-    entries.sort_by_cached_key(|e| {
-        (
-            !e.dir,
-            e.path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default(),
-        )
+/// Goes through `folder` as the file finder does: every file but those `hidden` leaves out, ignored
+/// ones too, without going into an ignored folder, which may hold far more than all the rest.
+pub fn finder_walker(folder: &Path, hidden: Hidden) -> ignore::WalkBuilder {
+    let (root, rules) = (folder.to_path_buf(), Mutex::new(ignored_under(folder)));
+    let mut walker = ignore::WalkBuilder::new(folder);
+    walker.standard_filters(false).filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if hidden.hides(entry.file_name()) {
+            return false;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        let mut rules = rules.lock().unwrap_or_else(PoisonError::into_inner);
+        !is_ignored(rules.as_mut(), &root, entry.path(), true)
     });
-    entries
+    walker
+}
+
+/// The entries of the setting `hidden` in use.
+pub fn hidden(cx: &App) -> Vec<String> {
+    match cx.try_global::<Config>() {
+        Some(config) => config.hidden.clone(),
+        None => Config::default().hidden,
+    }
+}
+
+/// What git ignores in `root`, by the `.gitignore` of its folders and of those above it, read as
+/// they are asked for and once each. `root` itself, opened as it is, never counts as ignored.
+fn ignored_under(root: &Path) -> Option<IncrementalIgnore> {
+    let mut rules = walker(root);
+    rules.hidden(false);
+    rules.build_matchers().pop()
+}
+
+/// Whether git ignores `path`, or a folder it is in under `root`.
+fn is_ignored(rules: Option<&mut IncrementalIgnore>, root: &Path, path: &Path, dir: bool) -> bool {
+    match (rules, path.strip_prefix(root)) {
+        (Some(rules), Ok(inside)) => rules.matched(inside, dir).is_ignore(),
+        _ => false,
+    }
+}
+
+/// Whether what git ignores is said in `path`.
+fn is_rules(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == ".gitignore" || name == ".ignore")
+}
+
+/// The folders above `root` up to the top of its repository; none when it is that top, or in no
+/// repository, where nothing says how far up to go.
+fn rules_above(root: &Path) -> Vec<PathBuf> {
+    let is_top = |folder: &Path| folder.join(".git").exists();
+    if is_top(root) {
+        return Vec::new();
+    }
+    let above: Vec<PathBuf> = root.ancestors().skip(1).map(Path::to_path_buf).collect();
+    match above.iter().position(|folder| is_top(folder)) {
+        Some(top) => above[..=top].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// Lists folders of a tree, one at a time, each read alone and nothing inside it.
+struct Lister {
+    root: PathBuf,
+    hidden: Hidden,
+    ignored: Option<IncrementalIgnore>,
+}
+
+impl Lister {
+    fn new(root: &Path, hidden: Hidden) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            hidden,
+            ignored: ignored_under(root),
+        }
+    }
+
+    /// A folder's entries, folders first, without what the setting leaves out.
+    fn list(&mut self, folder: &Path) -> Vec<Entry> {
+        let Ok(read) = std::fs::read_dir(folder) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for entry in read.filter_map(Result::ok) {
+            if self.hidden.hides(&entry.file_name()) {
+                continue;
+            }
+            let (path, dir) = (entry.path(), entry.file_type().is_ok_and(|t| t.is_dir()));
+            let ignored = is_ignored(self.ignored.as_mut(), &self.root, &path, dir);
+            entries.push(Entry { path, dir, ignored });
+        }
+        entries.sort_by_cached_key(|e| {
+            (
+                !e.dir,
+                e.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default(),
+            )
+        });
+        entries
+    }
+}
+
+/// The colour of a row's name: the file being read in the link's, on the highlight; what git
+/// ignores greyed, but on the row the keys are on, where it reads as any text.
+fn ink(entry: &Entry, current: bool, selected: bool, p: &Palette) -> Hsla {
+    if current {
+        // Made to read on the selection it sits on.
+        readable(crate::kit::link(p), p.sel, TEXT_CONTRAST)
+    } else if entry.ignored && selected {
+        readable(p.faint, p.side, TEXT_CONTRAST)
+    } else if entry.ignored {
+        readable(mix(p.faint, p.side, 0.3), p.side, IGNORED_CONTRAST)
+    } else if entry.dir {
+        p.text
+    } else {
+        p.mute
+    }
 }
 
 impl Tree {
     /// `row` as assistive technology sees it: an item of the tree, its path from the folder shown,
-    /// its name, how deep it is, whether its folder is open, whether it is the file being read and
-    /// whether it changed; and what can be asked of it.
+    /// its name, how deep it is, whether its folder is open, whether it is the file being read,
+    /// whether it changed and whether git ignores it; and what can be asked of it.
     fn tree_item(
         &self,
         row: Stateful<Div>,
@@ -1243,6 +1415,12 @@ impl Tree {
     ) -> Stateful<Div> {
         let open = entry.dir && self.open.contains(&entry.path);
         let changed = self.changed.contains(&entry.path);
+        let state = match (changed, entry.ignored) {
+            (true, true) => Some(format!("{CHANGED}. {IGNORED}")),
+            (true, false) => Some(CHANGED.to_string()),
+            (false, true) => Some(IGNORED.to_string()),
+            (false, false) => None,
+        };
         // Only what would change something is offered.
         let fold = match open {
             true => AccessibleAction::Collapse,
@@ -1263,7 +1441,7 @@ impl Tree {
             .aria_level(depth + 1)
             .aria_selected(self.current.as_ref() == Some(&entry.path))
             .when(entry.dir, |d| d.aria_expanded(open))
-            .when(changed, |d| d.aria_description(CHANGED))
+            .when_some(state, |d, state| d.aria_description(state))
             // By its path: a click at its middle would miss a row scrolled out of sight.
             .on_a11y_action(AccessibleAction::Click, ask(None))
             .when(entry.dir, |d| d.on_a11y_action(fold, ask(Some(!open))))
@@ -1282,8 +1460,7 @@ impl Tree {
         let p = palette(cx);
         let selected = focused && self.selected.as_ref() == Some(&entry.path);
         let current = self.current.as_ref() == Some(&entry.path);
-        // The open file in the link colour, made to read on the selection it sits on.
-        let open_ink = readable(crate::kit::link(&p), p.sel, TEXT_CONTRAST);
+        let ink = ink(entry, current, selected, &p);
         let changed = self.changed.contains(&entry.path);
         let open = entry.dir && self.open.contains(&entry.path);
         let name = name_of(&entry.path);
@@ -1316,13 +1493,7 @@ impl Tree {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_color(if current {
-                    open_ink
-                } else if entry.dir {
-                    p.text
-                } else {
-                    p.mute
-                })
+                .text_color(ink)
                 .when(current, |d| d.medium())
                 .child(name)
                 .into_any_element(),
@@ -1352,7 +1523,10 @@ impl Tree {
                     .justify_center()
                     .children(chevron),
             )
-            .child(icon(glyph).text_color(if current { open_ink } else { p.faint }))
+            .child(icon(glyph).text_color(match current || entry.ignored {
+                true => ink,
+                false => p.faint,
+            }))
             .child(label)
             .when(changed, |d| {
                 d.child(div().flex_none().size(px(6.)).rounded_full().bg(p.wait))
@@ -1524,6 +1698,7 @@ impl Tree {
         let place = on.clone().unwrap_or_else(|| Entry {
             path: self.root.clone(),
             dir: true,
+            ignored: false,
         });
         let (id, label, glyph) = OPEN_FOLDER;
         items.push(item(id, label, glyph, |e| e, Act::OpenFolder(place)));
@@ -1930,6 +2105,14 @@ impl Tree {
         self.touched(vec![path.to_path_buf()], cx);
     }
 
+    /// The rows by their path in the folder, each with whether it is greyed.
+    pub fn listed(&self) -> Vec<(String, bool)> {
+        let inside = |path: &Path| path.strip_prefix(&self.root).unwrap().display().to_string();
+        let rows = self.rows().into_iter();
+        rows.map(|(entry, _)| (inside(&entry.path), entry.ignored))
+            .collect()
+    }
+
     /// Whether `path` has the dot of a file changed since it was last read.
     pub fn is_changed(&self, path: &Path) -> bool {
         self.changed.contains(path)
@@ -1949,13 +2132,16 @@ impl Tree {
 mod tests {
     // Not the glob: GPUI's own `test` attribute would come with it.
     use super::{
-        CHANGED, CLICK_SLOP, Entry, Header, Named, ROW, Tree, TreeEvent, TreeFile, list,
-        opens_as_click, path_text, shown_folders,
+        CHANGED, CLICK_SLOP, Entry, Header, IGNORED, IGNORED_CONTRAST, Named, ROW, Tree, TreeEvent,
+        TreeFile, ink, opens_as_click, path_text, rules_above, shown_folders,
     };
     use crate::canvas::Canvas;
+    use crate::config::Config;
     use crate::file_manager::Ask;
     use crate::{canvas_changes, state};
+    use gpui_design_system::color::{TEXT_CONTRAST, contrast};
     use gpui_design_system::motion::PANEL;
+    use gpui_design_system::palette;
     use gpui_design_system::toast::ToastStack;
     use gpui_kit::accesskit::Node;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -2427,6 +2613,7 @@ mod tests {
         let entry = |name: &str, dir| Entry {
             path: root.join(name),
             dir,
+            ignored: false,
         };
         let (name, entries) = menu(Some(entry("y.txt", false)));
         assert_eq!(name, "y.txt actions");
@@ -2762,13 +2949,14 @@ mod tests {
         let dir = |s: &str| Entry {
             path: p(s),
             dir: true,
+            ignored: false,
         };
         let children = HashMap::from([
             (p("/r"), vec![dir("/r/a"), dir("/r/b"), dir("/r/target")]),
             (p("/r/a"), vec![dir("/r/a/deep")]),
             (p("/r/b"), vec![dir("/r/b/inner")]),
         ]);
-        // `b` is closed with `inner` left open under it; `target` is ignored, never listed open.
+        // `b` is closed with `inner` left open under it; `target` is never opened.
         let open = HashSet::from([p("/r"), p("/r/a"), p("/r/a/deep"), p("/r/b/inner")]);
         let mut shown: Vec<PathBuf> = shown_folders(&p("/r"), &open, &children)
             .into_iter()
@@ -2777,19 +2965,221 @@ mod tests {
         assert_eq!(shown, [p("/r"), p("/r/a"), p("/r/a/deep")]);
     }
 
-    #[test]
-    fn a_folder_lists_its_folders_first_without_what_git_ignores() {
-        let root = std::env::temp_dir().join(format!("rature-tree-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("specs")).unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
-        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
-        std::fs::write(root.join("README.md"), "# R\n").unwrap();
-        std::fs::write(root.join("a.md"), "# A\n").unwrap();
-        let names: Vec<String> = list(&root)
-            .iter()
-            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["specs", "a.md", "README.md"]);
+    /// A folder of `files`, each empty, and those named with a `/` at the end folders.
+    fn holding(name: &str, files: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rature-tree-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in files {
+            let path = root.join(file);
+            match file.ends_with('/') {
+                true => std::fs::create_dir_all(path).unwrap(),
+                false => {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, "").unwrap();
+                }
+            }
+        }
+        root
+    }
+
+    /// The rows of `tree`, a greyed one with a `~` before it.
+    fn listed(tree: &Entity<Tree>, cx: &mut VisualTestContext) -> Vec<String> {
+        let rows = tree.read_with(cx, |tree, _| tree.listed());
+        rows.into_iter()
+            .map(|(name, grey)| if grey { format!("~{name}") } else { name })
+            .collect()
+    }
+
+    /// Opens or closes a folder of `tree`.
+    fn fold(tree: &Entity<Tree>, folder: &str, cx: &mut VisualTestContext) {
+        tree.update(cx, |tree, cx| tree.activate(tree.root.join(folder), cx));
+        cx.run_until_parked();
+    }
+
+    /// `hidden` in the config, in use.
+    fn hide(entries: &[&str], cx: &mut VisualTestContext) {
+        let hidden = entries.iter().map(|e| e.to_string()).collect();
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                hidden,
+                ..Config::default()
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn all_but_the_default_hidden_names_is_listed_folders_first(cx: &mut TestAppContext) {
+        let files = [
+            ".env",
+            ".github/ci.yml",
+            "dist/out.js",
+            "specs/.git",
+            "specs/a.md",
+            "node_modules/x.js",
+            ".git/config",
+            "README.md",
+            "b.md",
+        ];
+        let root = holding("all", &files);
+        std::fs::write(root.join(".gitignore"), ".env\ndist/\n").unwrap();
+        let (tree, cx) = tree(&root, true, cx);
+        fold(&tree, "specs", cx);
+        assert_eq!(
+            listed(&tree, cx),
+            [
+                ".github",
+                "~dist",
+                "specs",
+                // The file `.git` of a submodule is left out as the folder is.
+                "specs/a.md",
+                "~.env",
+                ".gitignore",
+                "b.md",
+                "README.md"
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn what_git_ignores_is_greyed_by_the_rules_above_and_below(cx: &mut TestAppContext) {
+        let files = [
+            ".git/config",
+            "app/.env",
+            "app/.editorconfig",
+            "app/dist/deep/a.md",
+            "app/dist/b.md",
+            "app/docs/draft.md",
+            "app/docs/plan.md",
+        ];
+        let top = holding("grey", &files);
+        std::fs::write(top.join(".gitignore"), ".env\ndist/\n").unwrap();
+        std::fs::write(top.join("app/docs/.gitignore"), "draft.md\n").unwrap();
+        let (tree, cx) = tree(&top.join("app"), true, cx);
+        for folder in ["dist", "dist/deep", "docs"] {
+            fold(&tree, folder, cx);
+        }
+        assert_eq!(
+            listed(&tree, cx),
+            [
+                "~dist",
+                "~dist/deep",
+                "~dist/deep/a.md",
+                "~dist/b.md",
+                "docs",
+                "docs/.gitignore",
+                "~docs/draft.md",
+                "docs/plan.md",
+                ".editorconfig",
+                "~.env"
+            ]
+        );
+        // Said too to who does not see the grey.
+        let rows = told(&tree, cx);
+        assert_eq!(rows[0].description(), Some(IGNORED));
+        assert_eq!(rows[4].description(), None);
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_ignored_row_is_fainter_and_reads_once_selected(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            let p = palette(cx);
+            let row = |dir, ignored| Entry {
+                path: PathBuf::from("/garden/x"),
+                dir,
+                ignored,
+            };
+            for dir in [true, false] {
+                let on_side = |ignored, selected| {
+                    contrast(ink(&row(dir, ignored), false, selected, &p), p.side)
+                };
+                assert!(on_side(true, false) < on_side(false, false));
+                assert!(on_side(true, false) >= IGNORED_CONTRAST);
+                assert!(on_side(true, true) >= TEXT_CONTRAST);
+                // The file being read, on its highlight.
+                let read = ink(&row(dir, true), true, false, &p);
+                assert!(contrast(read, p.sel) >= TEXT_CONTRAST);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_grey_follows_the_gitignore_changed(cx: &mut TestAppContext) {
+        let top = holding("rules", &[".git/config", "app/a.log", "app/docs/b.log"]);
+        let root = top.join("app");
+        let (tree, cx) = tree(&root, true, cx);
+        fold(&tree, "docs", cx);
+        assert_eq!(listed(&tree, cx), ["docs", "docs/b.log", "a.log"]);
+        // Its own, then that of a folder above it.
+        let mut write = |file: &Path, rules: &str| {
+            std::fs::write(file, rules).unwrap();
+            tree.update(cx, |tree, cx| tree.told_of(file, cx));
+            cx.run_until_parked();
+            listed(&tree, cx)
+        };
+        let own = root.join(".gitignore");
+        let grey = write(&own, "*.log\n");
+        assert_eq!(grey, ["docs", "~docs/b.log", ".gitignore", "~a.log"]);
+        let grey = write(&own, "/a.log\n");
+        assert_eq!(grey, ["docs", "docs/b.log", ".gitignore", "~a.log"]);
+        let grey = write(&top.join(".gitignore"), "docs/\n");
+        assert_eq!(grey, ["~docs", "~docs/b.log", ".gitignore", "~a.log"]);
+        // Which is watched up to the repository's top, and no further.
+        assert_eq!(rules_above(&root), [top.clone()]);
+        assert!(rules_above(&top).is_empty());
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_hidden_names_changed_are_followed_at_once(cx: &mut TestAppContext) {
+        let root = holding("hidden", &["a.log", "b.md", "docs/c.log", ".git/config"]);
+        let (tree, cx) = tree(&root, true, cx);
+        fold(&tree, "docs", cx);
+        assert_eq!(listed(&tree, cx), ["docs", "docs/c.log", "a.log", "b.md"]);
+        tree.update(cx, |tree, _| tree.selected = Some(root.join("a.log")));
+        // One that is no pattern breaks nothing.
+        hide(&["[a", "*.log"], cx);
+        assert_eq!(listed(&tree, cx), [".git", "docs", "b.md"]);
+        assert_eq!(tree.read_with(cx, |tree, _| tree.selected.clone()), None);
+        hide(&["docs"], cx);
+        assert_eq!(listed(&tree, cx), [".git", "a.log", "b.md"]);
+        hide(&[], cx);
+        assert_eq!(
+            listed(&tree, cx),
+            [".git", "docs", "docs/c.log", "a.log", "b.md"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_ignored_folder_is_neither_read_nor_watched(cx: &mut TestAppContext) {
+        let root = holding("closed", &["dist/deep/a.md", "docs/b.md"]);
+        std::fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        let (tree, cx) = tree(&root, true, cx);
+        let known = |cx: &mut VisualTestContext| {
+            tree.read_with(cx, |tree, _| {
+                let read: HashSet<PathBuf> = tree.children.keys().cloned().collect();
+                let watched = shown_folders(&tree.root, &tree.open, &tree.children);
+                (read, watched)
+            })
+        };
+        let only = |folders: &[&str]| -> HashSet<PathBuf> {
+            folders.iter().map(|folder| root.join(folder)).collect()
+        };
+        assert_eq!(known(cx), (only(&[""]), only(&[""])));
+        // Not either as the rules or the hidden names change.
+        tree.update(cx, |tree, cx| tree.told_of(&root.join(".gitignore"), cx));
+        hide(&[], cx);
+        assert_eq!(known(cx), (only(&[""]), only(&[""])));
+        // Opened, it is read alone; closed, it is watched no more.
+        fold(&tree, "dist", cx);
+        let both = only(&["", "dist"]);
+        assert_eq!(known(cx), (both.clone(), both));
+        fold(&tree, "dist", cx);
+        assert_eq!(known(cx).1, only(&[""]));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2798,6 +3188,7 @@ mod tests {
         let file = Entry {
             path: PathBuf::from("/garden/shots/wide.png"),
             dir: false,
+            ignored: false,
         };
         let dragged = TreeFile::of(&file).unwrap();
         assert_eq!(dragged.path, PathBuf::from("/garden/shots/wide.png"));
@@ -2808,6 +3199,7 @@ mod tests {
         let folder = Entry {
             path: PathBuf::from("/garden/shots"),
             dir: true,
+            ignored: false,
         };
         assert_eq!(TreeFile::of(&folder), None);
     }

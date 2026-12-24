@@ -17,6 +17,7 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 
 use crate::config::home;
 use crate::formats;
+use crate::hidden::Hidden;
 use crate::icons;
 use crate::kit::{focus_frame, list_option, placeholder, text_input};
 use crate::tree;
@@ -89,6 +90,8 @@ enum Source {
 /// The folder whose files the finder lists.
 struct Folder {
     root: PathBuf,
+    /// The names the setting hides, by which its files are listed.
+    hidden: Vec<String>,
     /// The files read last, the latest first: the first ones while nothing is typed.
     read: Arc<[PathBuf]>,
     /// Its files by path, none before they are first listed.
@@ -98,10 +101,10 @@ struct Folder {
     stale: bool,
 }
 
-/// The files the finder listed last, and their folder: shown at once by the next one there, while
-/// it lists them again.
+/// The files the finder listed last, their folder and the names hidden then: shown at once by the
+/// next one there, while it lists them again.
 #[derive(Default)]
-struct LastFiles(Option<(PathBuf, Arc<Vec<Choice>>)>);
+struct LastFiles(Option<(PathBuf, Vec<String>, Arc<Vec<Choice>>)>);
 
 impl Global for LastFiles {}
 
@@ -189,8 +192,8 @@ impl Picker {
         picker
     }
 
-    /// The files under `root`, those its tree shows, the ones read last first while the query is
-    /// empty (`read`, the latest first: `State::read_last`). They are listed off the main thread,
+    /// The files under `root` ([`list_files`]), the ones read last first while the query is empty
+    /// (`read`, the latest first: `State::read_last`). They are listed off the main thread,
     /// those the last box listed there shown meanwhile.
     pub fn files(
         root: PathBuf,
@@ -198,8 +201,9 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let hidden = tree::hidden(cx);
         let files = match &cx.default_global::<LastFiles>().0 {
-            Some((listed, files)) if *listed == root => Some(files.clone()),
+            Some((listed, by, files)) if *listed == root && *by == hidden => Some(files.clone()),
             _ => None,
         };
         let mut picker = Self::new(
@@ -208,6 +212,7 @@ impl Picker {
             "↑↓ move · Enter open · Esc close",
             Source::Files(Folder {
                 root,
+                hidden,
                 read: read.into(),
                 files,
                 listing: false,
@@ -246,10 +251,21 @@ impl Picker {
         let root = folder.root.clone();
         self.lister = Some(cx.spawn(async move |this, cx| {
             loop {
+                // The names hidden now: they may be what changed.
+                let entries = this.update(cx, |this, cx| {
+                    let entries = tree::hidden(cx);
+                    if let Source::Files(folder) = &mut this.source {
+                        folder.hidden = entries.clone();
+                    }
+                    entries
+                });
+                let Ok(entries) = entries else {
+                    return;
+                };
                 let folder = root.clone();
                 let files = cx
                     .background_executor()
-                    .spawn(async move { list_files(&folder) })
+                    .spawn(async move { list_files(&folder, &entries) })
                     .await;
                 let again = this.update(cx, |this, cx| this.listed(files, cx));
                 if !again.unwrap_or(false) {
@@ -270,8 +286,8 @@ impl Picker {
         folder.files = Some(files.clone());
         let again = std::mem::take(&mut folder.stale) && self.open;
         folder.listing = again;
-        let root = folder.root.clone();
-        cx.set_global(LastFiles(Some((root, files))));
+        let (root, hidden) = (folder.root.clone(), folder.hidden.clone());
+        cx.set_global(LastFiles(Some((root, hidden, files))));
         self.rematch(cx);
         again
     }
@@ -722,10 +738,10 @@ fn file_choice(root: &Path, path: &Path) -> Choice {
     }
 }
 
-/// What `root` holds that its tree shows, folders closed or not, and that `kept` keeps; at most
-/// [`FILES`]. It reads the whole folder: never on the main thread.
-fn walk(root: &Path, kept: impl Fn(&ignore::DirEntry) -> bool) -> Vec<PathBuf> {
-    tree::walker(root)
+/// What `walker` goes through that `kept` keeps; at most [`FILES`]. It reads a whole folder: never
+/// on the main thread.
+fn walk(walker: ignore::WalkBuilder, kept: impl Fn(&ignore::DirEntry) -> bool) -> Vec<PathBuf> {
+    walker
         .build()
         .filter_map(Result::ok)
         .filter(kept)
@@ -734,16 +750,19 @@ fn walk(root: &Path, kept: impl Fn(&ignore::DirEntry) -> bool) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The regular files under `root` that its tree shows, links left out: where a wikilink's name is
-/// looked for. Never on the main thread.
+/// The regular files under `root`, links, dotfiles and what `.gitignore` ignores left out: where a
+/// wikilink's name is looked for. Never on the main thread.
 pub fn regular_files(root: &Path) -> Vec<PathBuf> {
-    walk(root, |e| e.file_type().is_some_and(|t| t.is_file()))
+    walk(tree::walker(root), |e| {
+        e.file_type().is_some_and(|t| t.is_file())
+    })
 }
 
-/// The files under `root` that its tree shows, a link to a file among them, by path. Never on the
-/// main thread.
-fn list_files(root: &Path) -> Vec<Choice> {
-    let mut files = walk(root, |e| {
+/// The files under `root` that its tree shows, folders closed or not, but for what an ignored
+/// folder holds; a link to a file among them, by path. `hidden` is the setting's list. Never on
+/// the main thread.
+fn list_files(root: &Path, hidden: &[String]) -> Vec<Choice> {
+    let mut files = walk(tree::finder_walker(root, Hidden::new(hidden)), |e| {
         e.file_type()
             .is_some_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
     });
@@ -1220,8 +1239,9 @@ mod tests {
     use super::{
         Checked, Choice, LONGEST, Matcher, MatcherConfig, SHOWN, Search, Stopper, Target, base64,
         best_files, file_choice, grep, kept, list_files, matches, name, pieces, recent_choices,
-        shown,
+        regular_files, shown,
     };
+    use crate::hidden;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
@@ -1553,20 +1573,30 @@ mod tests {
     }
 
     #[test]
-    fn hidden_and_ignored_files_are_left_out_as_in_the_tree() {
+    fn dotfiles_and_ignored_files_are_found_but_nothing_in_an_ignored_folder() {
         let root = std::env::temp_dir().join(format!("rature-finder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for folder in ["docs/deep", "target", ".obsidian"] {
+        for folder in [
+            "docs/deep",
+            "docs/target",
+            "target",
+            ".github",
+            ".git",
+            "node_modules",
+        ] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n.env\n").unwrap();
         std::fs::write(root.join("docs/.gitignore"), "draft.md\n").unwrap();
         for file in [
             "a.md",
             "b.log",
-            ".hidden.md",
-            ".obsidian/app.json",
+            ".env",
+            ".github/ci.yml",
+            ".git/config",
+            "node_modules/x.md",
             "target/out.md",
+            "docs/target/out.md",
             "docs/b.canvas",
             "docs/draft.md",
             "docs/deep/c.png",
@@ -1575,13 +1605,40 @@ mod tests {
         }
         std::os::unix::fs::symlink(root.join("a.md"), root.join("link.md")).unwrap();
         std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling.md")).unwrap();
-        let listed = list_files(&root);
+        let default = hidden::DEFAULT.map(String::from);
+        let listed = list_files(&root, &default);
         // Read last, a file left out stays out.
-        let best = best_files(&listed, &[root.join(".hidden.md")], "");
+        let best = best_files(&listed, &[root.join("target/out.md")], "");
+        let fewer = list_files(&root, &[".git*".into(), "docs".into(), "[a".into()]);
+        // Where a link's file is looked for, neither is.
+        let mut linked = regular_files(&root);
         std::fs::remove_dir_all(&root).unwrap();
-        let shown = ["a.md", "docs/b.canvas", "docs/deep/c.png", "link.md"];
+        let shown = [
+            ".env",
+            ".github/ci.yml",
+            ".gitignore",
+            "a.md",
+            "b.log",
+            "docs/.gitignore",
+            "docs/b.canvas",
+            "docs/deep/c.png",
+            "docs/draft.md",
+            "link.md",
+        ];
         assert_eq!(inside(&listed), shown);
         assert_eq!(inside(&best), shown);
+        assert_eq!(
+            inside(&fewer),
+            [".env", "a.md", "b.log", "link.md", "node_modules/x.md"]
+        );
+        linked.sort();
+        let plain = [
+            "a.md",
+            "docs/b.canvas",
+            "docs/deep/c.png",
+            "node_modules/x.md",
+        ];
+        assert_eq!(linked, plain.map(|file| root.join(file)));
     }
 
     #[test]
@@ -1601,7 +1658,10 @@ mod tests {
             .expect("the tests' module")
             .0;
         for (word, called) in [
-            ("list_files(", ".spawn(async move { list_files(&folder) })"),
+            (
+                "list_files(",
+                ".spawn(async move { list_files(&folder, &entries) })",
+            ),
             (
                 "best_files(",
                 ".spawn(async move { best_files(&files, &read, &query) });",

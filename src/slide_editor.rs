@@ -3068,6 +3068,33 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_images_and_canvases_offered_leave_out_dotfiles_and_ignored_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = folder("offered", DECK);
+        for inside in ["shots", "dist", ".cache"] {
+            std::fs::create_dir(folder.0.join(inside)).unwrap();
+        }
+        std::fs::write(folder.0.join(".gitignore"), "dist/\ndraft.*\n").unwrap();
+        for name in ["shots/a", "draft", ".hidden", "dist/b", ".cache/c", "plan"] {
+            for kind in ["png", "canvas"] {
+                std::fs::write(folder.0.join(format!("{name}.{kind}")), "").unwrap();
+            }
+        }
+        let (workspace, cx) = window(&folder.deck(), cx);
+        let slides = slides(&workspace, cx);
+        slides.update(cx, |slides, cx| slides.look_for_images(cx));
+        settle(cx);
+        slides.read_with(cx, |slides, _| {
+            for (found, kind) in [(&slides.images, "png"), (&slides.canvases, "canvas")] {
+                let mut found = found.clone();
+                found.sort();
+                assert_eq!(found, [format!("plan.{kind}"), format!("shots/a.{kind}")]);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_note_with_rulers_stays_a_note(cx: &mut TestAppContext) {
         let folder = folder("note", "# One\n\n---\n\n# Two\n");
         let (workspace, cx) = window(&folder.deck(), cx);

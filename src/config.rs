@@ -11,6 +11,8 @@
 //! changes = false     # true: a file or canvas read again shows what changed since
 //! motion = true       # false: nothing animates, everything shows in its final state at once
 //! line_numbers = true # false: no line numbers beside a file's source
+//! # The names and patterns ("*.log") a folder's tree and the file finder leave out:
+//! hidden = [".git", ".hg", ".svn", "node_modules", "__pycache__", ".DS_Store", "Thumbs.db"]
 //! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
 //! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
 //! ```
@@ -35,7 +37,7 @@ use serde::Deserialize;
 
 use crate::canvas_sketch::Style;
 use crate::fsio::{self, Update};
-use crate::watch;
+use crate::{hidden, watch};
 
 /// The most of `config.toml` that is read or edited: a settings file holds a few hundred bytes.
 pub const MOST: u64 = 64 * 1024;
@@ -60,6 +62,9 @@ pub struct Config {
     /// Whether a file shown as its source has its line numbers beside it: its raw view, code, an
     /// HTML file's source. Never a Markdown file's, a note or a deck.
     pub line_numbers: bool,
+    /// The names and patterns of the files and folders that a folder's tree and the file finder
+    /// leave out ([`crate::hidden`]).
+    pub hidden: Vec<String>,
     /// The grid drawn on a canvas, whose step cards snap to when moved, resized and nudged.
     pub canvas_grid: Grid,
     /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
@@ -126,6 +131,7 @@ impl Default for Config {
             changes: false,
             motion: true,
             line_numbers: true,
+            hidden: hidden::DEFAULT.map(String::from).to_vec(),
             canvas_grid: Grid::Dots,
             canvas_style: Style::Clean,
         }
@@ -134,7 +140,8 @@ impl Default for Config {
 
 impl Global for Config {}
 
-/// Why `config.toml` was last not read whole, if it was not: the settings say it.
+/// Why `config.toml` was last not read whole, or which of its hidden names hide nothing, if any:
+/// the settings say it.
 #[derive(Default)]
 pub struct Problem(pub Option<SharedString>);
 
@@ -189,6 +196,7 @@ impl Config {
             Key::Changes => Value::Switch(self.changes),
             Key::Motion => Value::Switch(self.motion),
             Key::LineNumbers => Value::Switch(self.line_numbers),
+            Key::Hidden => Value::List(self.hidden.clone()),
             Key::CanvasGrid => Value::Text(
                 match self.canvas_grid {
                     Grid::Dots => "dots",
@@ -227,6 +235,8 @@ impl Config {
             Value::Number(number) => format!("{}", number as f32),
             Value::Switch(true) => "on".into(),
             Value::Switch(false) => "off".into(),
+            Value::List(entries) if entries.is_empty() => "nothing".into(),
+            Value::List(entries) => entries.join(", "),
         }
     }
 }
@@ -244,12 +254,13 @@ pub enum Key {
     Changes,
     Motion,
     LineNumbers,
+    Hidden,
     CanvasGrid,
     CanvasStyle,
 }
 
 impl Key {
-    pub const ALL: [Key; 12] = [
+    pub const ALL: [Key; 13] = [
         Key::Theme,
         Key::Tree,
         Key::TreeWidth,
@@ -260,6 +271,7 @@ impl Key {
         Key::Changes,
         Key::Motion,
         Key::LineNumbers,
+        Key::Hidden,
         Key::CanvasGrid,
         Key::CanvasStyle,
     ];
@@ -277,6 +289,7 @@ impl Key {
             Key::Changes => "changes",
             Key::Motion => "motion",
             Key::LineNumbers => "line_numbers",
+            Key::Hidden => "hidden",
             Key::CanvasGrid => "canvas_grid",
             Key::CanvasStyle => "canvas_style",
         }
@@ -300,6 +313,7 @@ pub enum Value {
     Text(String),
     Number(f64),
     Switch(bool),
+    List(Vec<String>),
 }
 
 impl Value {
@@ -312,6 +326,11 @@ impl Value {
             }
             Value::Number(number) => (*number).into(),
             Value::Switch(on) => (*on).into(),
+            Value::List(entries) => entries
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>()
+                .into(),
         }
     }
 }
@@ -346,6 +365,11 @@ pub fn edit(text: &str, key: Key, value: &Value) -> Result<String, String> {
     let new = value.toml();
     match doc.get_mut(key.name()) {
         Some(toml_edit::Item::Value(old)) => {
+            if let (toml_edit::Value::Array(array), Value::List(entries)) = (&mut *old, value)
+                && edit_list(array, entries)
+            {
+                return Ok(doc.to_string());
+            }
             let decor = old.decor().clone();
             *old = new;
             *old.decor_mut() = decor;
@@ -361,6 +385,34 @@ pub fn edit(text: &str, key: Key, value: &Value) -> Result<String, String> {
         }
     }
     Ok(doc.to_string())
+}
+
+/// `array` with the entries not in `entries` taken out and the new ones at its end, the others left
+/// as they are written, with their comments. `false`, and nothing changed, when that does not give
+/// `entries` in their order.
+fn edit_list(array: &mut toml_edit::Array, entries: &[String]) -> bool {
+    let mut edited = array.clone();
+    edited.retain(|value| {
+        value
+            .as_str()
+            .is_some_and(|text| entries.iter().any(|entry| entry == text))
+    });
+    for entry in entries {
+        if !edited
+            .iter()
+            .any(|value| value.as_str() == Some(entry.as_str()))
+        {
+            edited.push(entry.as_str());
+        }
+    }
+    let same = edited
+        .iter()
+        .map(|value| value.as_str())
+        .eq(entries.iter().map(|entry| Some(entry.as_str())));
+    if same {
+        *array = edited;
+    }
+    same
 }
 
 /// Why a text does not read: its parser's message and the line it stopped at.
@@ -542,7 +594,13 @@ fn later(job: impl FnOnce() + Send + 'static) {
 /// file from then on. A file that does not read gives the defaults, and the page says why.
 pub fn start(loaded: Result<Config, String>, cx: &mut App) {
     let (config, problem) = match loaded {
-        Ok(config) => (config, None),
+        Ok(config) => {
+            let problem = hidden::problem(&config.hidden);
+            if let Some(why) = &problem {
+                eprintln!("rature: {why}");
+            }
+            (config, problem.map(SharedString::from))
+        }
         Err(why) => {
             eprintln!("rature: {}: {why}", path().display());
             (Config::default(), Some(SharedString::from(why)))
@@ -583,8 +641,9 @@ pub fn set(config: Config, cx: &mut App) {
 pub fn put(read: Result<Config, String>, cx: &mut App) {
     let problem = match read {
         Ok(config) => {
+            let problem = hidden::problem(&config.hidden).map(SharedString::from);
             set(config, cx);
-            None
+            problem
         }
         Err(why) => Some(SharedString::from(why)),
     };
@@ -741,6 +800,35 @@ mod tests {
     }
 
     #[test]
+    fn the_hidden_names_are_the_defaults_unless_listed() {
+        let default = Config::parse("").unwrap().hidden;
+        assert_eq!(default, hidden::DEFAULT);
+        let listed = |text: &str| Config::parse(text).unwrap().hidden;
+        assert_eq!(listed("hidden = [\"*.log\"]\n"), ["*.log"]);
+        assert!(listed("hidden = []\n").is_empty());
+        // One that is no pattern is kept, for the settings to show it, and said.
+        let config = Config::parse("hidden = [\"[a\", \".git\"]\n").unwrap();
+        assert_eq!(config.hidden, ["[a", ".git"]);
+        assert!(hidden::problem(&config.hidden).is_some());
+        assert!(Config::parse("hidden = \".git\"\n").is_err());
+    }
+
+    #[test]
+    fn a_list_changed_keeps_the_comments_of_the_entries_left() {
+        let text = "hidden = [\n    \".git\",\n    # Too many.\n    \"*.log\",\n    \"dist\",\n]\n";
+        let list = |entries: &[&str]| Value::List(entries.iter().map(|e| e.to_string()).collect());
+        let after = edit(text, Key::Hidden, &list(&[".git", "*.log", "target"])).unwrap();
+        assert!(after.contains("    # Too many.\n    \"*.log\""), "{after}");
+        let hidden = Config::parse(&after).unwrap().hidden;
+        assert_eq!(hidden, [".git", "*.log", "target"]);
+        // Another order, or nothing left: written as asked.
+        for entries in [&["dist", ".git"][..], &[]] {
+            let after = edit(text, Key::Hidden, &list(entries)).unwrap();
+            assert_eq!(Config::parse(&after).unwrap().hidden, entries, "{after}");
+        }
+    }
+
+    #[test]
     fn a_canvas_has_a_grid_of_dots_unless_set() {
         assert_eq!(Config::parse("").unwrap().canvas_grid, Grid::Dots);
         for (text, grid) in [("lines", Grid::Lines), ("none", Grid::None)] {
@@ -835,6 +923,7 @@ mod tests {
             Key::Changes => Value::Switch(true),
             Key::Motion => Value::Switch(false),
             Key::LineNumbers => Value::Switch(false),
+            Key::Hidden => Value::List(vec![".git".into(), "*.log".into()]),
             Key::CanvasGrid => Value::Text("lines".into()),
             Key::CanvasStyle => Value::Text("draw".into()),
         }
