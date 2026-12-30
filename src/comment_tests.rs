@@ -1,7 +1,7 @@
 //! The comments beside a note, in a window of GPUI's test platform: written, answered, sent,
 //! resolved and deleted as the user does, each test with a note and comments of its own.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -49,6 +49,7 @@ struct Note {
     root: PathBuf,
     path: PathBuf,
     store: Store,
+    workspace: Entity<Workspace>,
     reader: Entity<Reader>,
     view: Entity<CommentView>,
 }
@@ -142,6 +143,7 @@ impl Note {
             root,
             path,
             store,
+            workspace,
             reader,
             view,
         };
@@ -625,6 +627,163 @@ fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) 
     note.waits("found there", cx, |view| {
         view.listed_parts()[0] == ["leaves the harbour at a quarter to midnight".to_string()]
     });
+}
+
+/// The words of `other.md` and of `elsewhere/kept.md` the comments left without a file are on.
+const LOST: &str = "leaves the harbour at a quarter to midnight";
+
+impl Note {
+    /// A window as [`Note::open`]'s, its note commented; `elsewhere/kept.md` is beside its folder.
+    fn commented<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Self, PathBuf, &'a mut VisualTestContext) {
+        let (note, cx) = Note::open(name, cx);
+        note.written_outside(LOST, "How much?");
+        let kept = note.root.join("elsewhere/kept.md");
+        std::fs::create_dir(note.root.join("elsewhere")).unwrap();
+        std::fs::write(&kept, format!("# Kept\n\nThe last crossing {LOST}.\n")).unwrap();
+        (note, kept, cx)
+    }
+
+    fn show(&self, path: PathBuf, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.open(Some(path), window, cx));
+        });
+        self.draw(cx);
+    }
+
+    /// Shows a blank note never saved: its path.
+    fn show_draft(&self, cx: &mut VisualTestContext) -> PathBuf {
+        cx.update(|window, cx| {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.new_note(window, cx));
+        });
+        until(cx, "the draft is shown", |_, cx| {
+            self.reader.read(cx).is_draft() && self.view.read(cx).is_on()
+        });
+        self.reader
+            .read_with(cx, |reader, _| reader.path().unwrap().to_path_buf())
+    }
+
+    /// Presses "Attach to a file…" for the one note that is no more there.
+    fn attach(&self, cx: &mut VisualTestContext) {
+        if cx.update(|window, _| window.try_find("comments-list").is_none()) {
+            self.view.update(cx, |view, cx| view.toggle_list(cx));
+        }
+        let desk = cx.update(|_, cx| comment_desk::desk(cx).unwrap());
+        until(cx, "without a file", |_, cx| {
+            desk.read(cx).gone().len() == 1
+        });
+        click(cx, "comments-gone");
+        click(cx, ("attach-gone", 0usize));
+        self.draw(cx);
+    }
+
+    /// Chooses in the picker the note found by `typed`, which is `to`, and waits for the comments
+    /// to be there.
+    fn pick(&self, typed: &str, to: &Path, cx: &mut VisualTestContext) {
+        assert!(!cx.did_prompt_for_paths(), "no file chooser");
+        cx.simulate_input(typed);
+        self.draw(cx);
+        cx.simulate_keystrokes("enter");
+        self.attached(to, cx);
+    }
+
+    fn attached(&self, to: &Path, cx: &mut VisualTestContext) {
+        let desk = cx.update(|_, cx| comment_desk::desk(cx).unwrap());
+        until(cx, "attached", |_, cx| {
+            let desk = desk.read(cx);
+            desk.gone().is_empty() && desk.of(to).is_some_and(|c| c.threads.len() == 1)
+        });
+        let there = self.store.read(to).unwrap();
+        assert_eq!(there.threads[0].messages[0].text, "How much?");
+    }
+
+    fn told(&self, cx: &mut VisualTestContext) -> Vec<String> {
+        self.workspace
+            .read_with(cx, |workspace, cx| workspace.told(cx))
+    }
+}
+
+#[gpui_kit::test]
+fn from_a_blank_note_the_folder_of_the_note_gone_is_listed(cx: &mut TestAppContext) {
+    let (note, _, cx) = Note::commented("gone-draft", cx);
+    let draft = note.show_draft(cx);
+    std::fs::remove_file(&note.path).unwrap();
+    note.attach(cx);
+    note.pick("other", &note.root.join("notes/other.md"), cx);
+    let _ = std::fs::remove_file(draft);
+}
+
+#[gpui_kit::test]
+fn from_a_blank_note_with_that_folder_gone_any_note_is_chosen(cx: &mut TestAppContext) {
+    let (note, kept, cx) = Note::commented("gone-folder", cx);
+    let picture = note.root.join("elsewhere/quay.png");
+    std::fs::write(&picture, "a picture").unwrap();
+    let draft = note.show_draft(cx);
+    std::fs::remove_dir_all(note.root.join("notes")).unwrap();
+    let before = note.threads();
+
+    // Nothing chosen: nothing changes, and nothing is said.
+    note.attach(cx);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    note.draw(cx);
+    assert_eq!(note.threads(), before);
+    assert_eq!(note.told(cx), Vec::<String>::new());
+
+    note.attach(cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![picture.clone()]));
+    note.draw(cx);
+    assert_eq!(
+        note.told(cx),
+        ["Not attached: quay.png is not a Markdown note"]
+    );
+    assert_eq!(note.threads(), before);
+    assert!(note.store.read(&picture).unwrap().threads.is_empty());
+
+    note.attach(cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![kept.clone()]));
+    note.attached(&kept, cx);
+    let _ = std::fs::remove_file(draft);
+}
+
+#[gpui_kit::test]
+fn from_a_blank_note_the_drafts_folder_is_not_listed(cx: &mut TestAppContext) {
+    let (note, kept, cx) = Note::commented("gone-lost-draft", cx);
+    let draft = note.show_draft(cx);
+    // The comments of a draft no more there, in place of the note's.
+    let lost = draft.with_file_name("Lost ferry.md");
+    std::fs::write(&lost, NOTE).unwrap();
+    note.store.attach(&note.path, &lost).unwrap();
+    std::fs::remove_file(&lost).unwrap();
+    note.attach(cx);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![kept.clone()]));
+    note.attached(&kept, cx);
+    let _ = std::fs::remove_file(draft);
+}
+
+#[gpui_kit::test]
+fn with_a_folder_open_its_own_notes_are_listed(cx: &mut TestAppContext) {
+    let (note, kept, cx) = Note::commented("gone-in-folder", cx);
+    note.show(note.root.join("elsewhere"), cx);
+    let draft = note.show_draft(cx);
+    std::fs::remove_file(&note.path).unwrap();
+    note.attach(cx);
+    note.pick("kept", &kept, cx);
+    let _ = std::fs::remove_file(draft);
+}
+
+#[gpui_kit::test]
+fn with_a_saved_note_shown_its_folder_is_listed(cx: &mut TestAppContext) {
+    let (note, kept, cx) = Note::commented("gone-saved", cx);
+    note.show(kept.clone(), cx);
+    std::fs::remove_file(&note.path).unwrap();
+    note.attach(cx);
+    note.pick("kept", &kept, cx);
 }
 
 #[gpui_kit::test]

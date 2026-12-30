@@ -736,11 +736,69 @@ impl Workspace {
         );
     }
 
-    /// Asks which note of the folder the comments of `from`, no more there, are given to.
+    /// Asks which note the comments of `from`, no more there, are given to: one of the folder;
+    /// with no folder, of the one `from` was in, else any, in the desktop's file chooser.
     fn choose_note(&mut self, from: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.root(cx) else {
-            return;
-        };
+        if let Some(root) = self.root(cx) {
+            return self.choose_note_in(root, from, window, cx);
+        }
+        let lost = from.clone();
+        // The folder can be on a slow disk: the window never waits for it.
+        let folder = cx.background_executor().spawn(async move {
+            let folder = lost.parent().filter(|folder| folder.is_dir())?;
+            // The drafts' own is no folder of the user's.
+            (!drafts::is_draft(&lost)).then(|| folder.to_path_buf())
+        });
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let folder = folder.await;
+            cx.update_window(handle, |_, window, cx| {
+                this.update(cx, |this, cx| match folder {
+                    Some(folder) => this.choose_note_in(folder, from, window, cx),
+                    None => this.choose_note_anywhere(from, cx),
+                })
+            })
+        })
+        .detach();
+    }
+
+    /// The desktop's file chooser (the XDG portal), which offers any file: one that is no note is
+    /// refused.
+    fn choose_note_anywhere(&mut self, from: PathBuf, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = match chosen.await {
+                Ok(Ok(paths)) => paths.into_iter().flatten().next().ok_or(None),
+                Ok(Err(error)) => Err(Some(format!("The file chooser did not open: {error}"))),
+                Err(_) => Err(None),
+            };
+            this.update(cx, |this, cx| match chosen {
+                Ok(to) if is_markdown(&to) => this.attach(from, to, cx),
+                Ok(to) => {
+                    let name = shown_name(&to);
+                    let why = format!("Not attached: {name} is not a Markdown note");
+                    toast(Toast::failure(why), cx);
+                }
+                Err(Some(why)) => toast(Toast::failure(why), cx),
+                Err(None) => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_note_in(
+        &mut self,
+        root: PathBuf,
+        from: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let read = cx.global::<State>().read_last();
         self.show_picker(
             |window, cx| Picker::notes(root, read, window, cx),
