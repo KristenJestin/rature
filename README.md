@@ -82,7 +82,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   square. It is new until its thread was open for three seconds; new ones on another note show in the
   tree. One that comes in the thread you are answering waits under what you type.
 - The passage is found again when the note changes. The comments of a note renamed or deleted outside
-  Rature are in the list's second tab, **Without a file**, from where they are attached to another.
+  Rature are in the list's second tab, **Without a file**, from where they are attached to another:
+  one of the folder open, or, on a blank note with none, of the folder they were in, else the one
+  you choose in the desktop's file chooser.
 
 **Editing in place**
 
