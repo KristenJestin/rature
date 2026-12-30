@@ -612,6 +612,27 @@ fn all_is_done_by_the_keys_and_told(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_comment_written_on_what_is_in_sight_scrolls_nothing(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("still", cx);
+    cx.simulate_resize(size(px(1500.), px(500.)));
+    note.draw(cx);
+    for (from, to) in [
+        ("The boat", "only way"),
+        ("port side", "for the light"),
+        ("Book", "cabin"),
+    ] {
+        note.select(from, to, cx);
+        let before = note.bounds(from, cx);
+        note.press("c", cx);
+        assert_eq!(note.typed(cx).as_deref(), Some(""), "{from}");
+        assert_eq!(note.bounds(from, cx), before, "{from}");
+        note.press("escape", cx);
+        note.press("escape", cx);
+    }
+    assert!(note.threads().is_empty(), "nothing typed, nothing kept");
+}
+
+#[gpui_kit::test]
 fn the_thread_is_beside_the_text_or_under_its_block(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("narrow", cx);
     let thread = note.written_outside("lighthouse", "Which one?");

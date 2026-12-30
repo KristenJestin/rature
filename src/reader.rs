@@ -752,9 +752,10 @@ impl Reader {
         let Some(passage) = self.passage().cloned() else {
             return;
         };
-        self.end_selecting(cx);
+        // Before the selection goes: the comment takes the place it had.
         self.comments
             .update(cx, |comments, cx| comments.comment(&passage, window, cx));
+        self.end_selecting(cx);
     }
 
     fn next_thread(&mut self, forward: bool, cx: &mut Context<Self>) {

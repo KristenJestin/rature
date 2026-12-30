@@ -767,6 +767,7 @@ impl CommentView {
             window,
             cx,
         );
+        self.stands.rename(SELECTED, NEW);
         self.bring(NEW, cx);
     }
 
@@ -1563,7 +1564,7 @@ impl CommentView {
                         .aria_label("Resolved threads")
                         .aria_expanded(!folded)
                         .cursor_pointer()
-                        .child(icon(glyph).size(px(12.)))
+                        .child(icon(glyph).size(px(12.)).text_color(p.faint))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.resolved_shown = !this.resolved_shown;
                             cx.notify();
@@ -1845,7 +1846,7 @@ impl CommentView {
                     .gap(space::SM)
                     .text_size(px(13.))
                     .text_color(p.mute)
-                    .child(icon(Icon::Check))
+                    .child(icon(Icon::Check).text_color(p.mute))
                     .child(div().flex_1().min_w_0().child(format!("Resolved by {by}")))
                     .child(Button::secondary("reopen-thread", "Open again").on_click(
                         cx.listener(move |this, _, _, cx| this.resolve(&again, false, cx)),
@@ -2086,7 +2087,9 @@ impl CommentView {
         let Some(said) = self.looked.said.get(text) else {
             return div().child(text.to_string()).into_any_element();
         };
-        let (p, mut config) = (palette(cx), cx.global::<Config>().clone());
+        let (mut p, mut config) = (palette(cx), cx.global::<Config>().clone());
+        // On a card already, its code is on the page's own ground.
+        p.card = p.bg;
         config.font_size = TEXT;
         let ctx = Ctx::new(&p, &config, 1., &self.drawn, None, cx).telling(true);
         div()
@@ -2141,7 +2144,7 @@ impl CommentView {
                     .text_color(p.mute)
                     .child(by.name),
             )
-            .child(icon(Icon::Settings).size(px(12.)))
+            .child(icon(Icon::Settings).size(px(12.)).text_color(p.faint))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CommentEvent::Settings)))
             .test_support();
         let hint = if answers { "Answer…" } else { "Comment…" };
@@ -2202,7 +2205,7 @@ impl CommentView {
                         .text_size(px(12.5))
                         .medium()
                         .cursor_pointer()
-                        .child(icon(icons::COMMENTS))
+                        .child(icon(icons::COMMENTS).text_color(p.run))
                         .child(div().flex_1().child(plural(waiting, "new answer")))
                         .child("Show")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2410,7 +2413,10 @@ fn offer(
     cx: &mut Context<CommentView>,
 ) -> Over {
     let p = palette(cx);
-    let part = |id: &'static str, name: &'static str, glyph: Icon, act: fn() -> Box<dyn Action>| {
+    let part = |id: &'static str,
+                (name, key): (&'static str, Option<&'static str>),
+                glyph: Icon,
+                act: fn() -> Box<dyn Action>| {
         let element = div()
             .id(id)
             .role(Role::Button)
@@ -2423,8 +2429,11 @@ fn offer(
             .rounded(px(6.))
             .cursor_pointer()
             .text_color(p.text)
-            .child(icon(glyph))
+            .child(icon(glyph).text_color(p.text))
             .when(whole, |d| d.child(name))
+            .when_some(key.filter(|_| whole), |d, key| {
+                d.child(div().mono(11.).text_color(p.faint).child(key))
+            })
             .on_click(move |_: &ClickEvent, window, cx| window.dispatch_action(act(), cx));
         hoverable(element, move |d, hover| d.bg(p.hover.opacity(hover)))
     };
@@ -2442,13 +2451,13 @@ fn offer(
         .text_size(px(13.))
         .child(part(
             "comment-selection",
-            "Comment",
+            ("Comment", Some("c")),
             icons::ADD_COMMENT,
             || Box::new(Comment),
         ))
         .when(whole, |d| {
             d.child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2))
-                .child(part("copy-selection", "Copy", Icon::Copy, || {
+                .child(part("copy-selection", ("Copy", None), Icon::Copy, || {
                     Box::new(crate::reader::CopySelection)
                 }))
         });
