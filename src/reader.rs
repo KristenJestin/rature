@@ -2236,8 +2236,11 @@ impl Reader {
             });
             (Field::List(list), events)
         } else {
-            let text =
-                cx.new(|cx| LiveBlock::new(original.clone(), caret, links, window, cx).in_note());
+            let text = cx.new(|cx| {
+                LiveBlock::new(original.clone(), caret, links, window, cx)
+                    .in_note()
+                    .keeping_breaks()
+            });
             let events = cx.subscribe_in(&text, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
             });
