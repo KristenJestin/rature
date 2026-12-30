@@ -1265,7 +1265,7 @@ impl Settings {
             ));
         let list = (control(key) == Control::List).then(|| self.list_control(key, window, cx));
         let text = text.children(list);
-        let control = self.control(key, window, cx);
+        let controls = self.control(key, window, cx);
         // Its place is kept: the controls stay in line whether it is there or not.
         let mut reset = div().flex_none().size(px(28.));
         if !cx.global::<Config>().is_default(key) {
@@ -1300,7 +1300,7 @@ impl Settings {
             .gap(space::MD)
             .when(!first, |d| d.border_t_1().border_color(p.line))
             .child(text)
-            .child(control)
+            .child(controls)
             .child(reset)
             .test_support()
             .into_any_element()
