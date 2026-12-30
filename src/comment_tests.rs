@@ -39,7 +39,7 @@ Sit on the port side for the lighthouse.
 season: winter
 ```
 
-The pier is unlit.
+The pier is unlit. Follow the white stones to the road.
 ";
 
 /// A note open in a window, beside `other.md`, and the comments kept in a folder of their own.
@@ -105,7 +105,11 @@ impl Note {
         let root = root.canonicalize().unwrap();
         let path = root.join("notes/ferry.md");
         std::fs::write(&path, NOTE).unwrap();
-        std::fs::write(root.join("notes/other.md"), "# Other\n\nCarry cash.\n").unwrap();
+        std::fs::write(
+            root.join("notes/other.md"),
+            "# Other\n\nThe last crossing leaves the harbour at a quarter to midnight.\n",
+        )
+        .unwrap();
         let store = Store::at(root.join("state/comments"));
         // The watchers' events come from threads of their own.
         cx.executor().allow_parking();
@@ -366,7 +370,7 @@ fn drafts_are_kept_changed_deleted_and_sent_alone_or_together(cx: &mut TestAppCo
     });
     assert_eq!(note.threads()[0].messages.len(), 1);
     let (second, _) = note.comment("Carry", "cash", "How much?", cx);
-    let (third, _) = note.comment("unlit", ".\n", "Since when?", cx);
+    let (third, _) = note.comment("unlit", ". Follow", "Since when?", cx);
     // After a restart: nothing but the disk tells them.
     let again = Store::at(note.root.join("state/comments"));
     assert_eq!(again.read(&note.path).unwrap().threads, note.threads());
@@ -406,7 +410,7 @@ fn a_thread_is_resolved_and_opened_again_with_drafts_unsent(cx: &mut TestAppCont
     let (note, cx) = Note::open("resolved", cx);
     let sent = note.written_outside("Carry cash", "How much?");
     note.waits("it comes", cx, |view| view.found_at(&sent).is_some());
-    note.comment("unlit", ".\n", "Since when?", cx);
+    note.comment("unlit", ". Follow", "Since when?", cx);
     note.view.update(cx, |view, cx| view.go_to(&sent, cx));
     note.draw(cx);
     note.press("x", cx);
@@ -465,7 +469,7 @@ fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("gone", cx);
-    note.written_outside("Carry cash", "How much?");
+    note.written_outside("leaves the harbour at a quarter to midnight", "How much?");
     let other = note.root.join("notes/other.md");
     std::fs::remove_file(&note.path).unwrap();
     cx.update(|window, cx| {
@@ -500,7 +504,7 @@ fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) 
     let there = note.store.read(&other).unwrap();
     assert_eq!(there.threads[0].messages[0].text, "How much?");
     note.waits("found there", cx, |view| {
-        view.listed_parts()[0] == ["Carry cash".to_string()]
+        view.listed_parts()[0] == ["leaves the harbour at a quarter to midnight".to_string()]
     });
 }
 
@@ -508,7 +512,7 @@ fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) 
 fn the_name_of_the_settings_signs_the_next_messages(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("name", cx);
     let (first, _) = note.comment("Book", "the cabin", "How early?", cx);
-    note.comment("unlit", ".\n", "Since when?", cx);
+    note.comment("unlit", ". Follow", "Since when?", cx);
     note.view.update(cx, |view, cx| view.go_to(&first, cx));
     note.draw(cx);
     let draft = note.threads()[0].messages[0].id.clone();

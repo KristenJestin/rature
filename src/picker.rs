@@ -232,7 +232,9 @@ impl Picker {
     ) -> Self {
         let hidden = tree::hidden(cx);
         let files = match &cx.default_global::<LastFiles>().0 {
-            Some((listed, by, files)) if *listed == root && *by == hidden => Some(files.clone()),
+            Some((listed, by, files)) if *listed == root && *by == hidden && !notes => {
+                Some(files.clone())
+            }
             _ => None,
         };
         let mut picker = Self::new(
@@ -278,7 +280,7 @@ impl Picker {
             return;
         }
         folder.listing = true;
-        let root = folder.root.clone();
+        let (root, notes) = (folder.root.clone(), folder.notes);
         self.lister = Some(cx.spawn(async move |this, cx| {
             loop {
                 // The names hidden now: they may be what changed.
@@ -297,6 +299,13 @@ impl Picker {
                     .background_executor()
                     .spawn(async move { list_files(&folder, &entries) })
                     .await;
+                let files = match notes {
+                    true => {
+                        let kept = cx.background_executor();
+                        kept.spawn(async move { only_notes(files) }).await
+                    }
+                    false => files,
+                };
                 let again = this.update(cx, |this, cx| this.listed(files, cx));
                 if !again.unwrap_or(false) {
                     return;
@@ -316,8 +325,10 @@ impl Picker {
         folder.files = Some(files.clone());
         let again = std::mem::take(&mut folder.stale) && self.open;
         folder.listing = again;
-        let (root, hidden) = (folder.root.clone(), folder.hidden.clone());
-        cx.set_global(LastFiles(Some((root, hidden, files))));
+        if !folder.notes {
+            let (root, hidden) = (folder.root.clone(), folder.hidden.clone());
+            cx.set_global(LastFiles(Some((root, hidden, files))));
+        }
         self.rematch(cx);
         again
     }
@@ -331,19 +342,11 @@ impl Picker {
         let Some(files) = folder.files.clone() else {
             return;
         };
-        let (read, notes) = (folder.read.clone(), folder.notes);
+        let read = folder.read.clone();
         let query = self.field.read(cx).value().to_string();
-        let matched = cx.background_executor().spawn(async move {
-            if !notes {
-                return best_files(&files, &read, &query);
-            }
-            let is_note = |choice: &&Choice| match &choice.target {
-                Target::File(path) => formats::is_markdown(path),
-                _ => false,
-            };
-            let notes: Vec<Choice> = files.iter().filter(is_note).cloned().collect();
-            best_files(&notes, &read, &query)
-        });
+        let matched = cx
+            .background_executor()
+            .spawn(async move { best_files(&files, &read, &query) });
         self.matching = true;
         self.running = Some(cx.spawn(async move |this, cx| {
             let best = matched.await;
@@ -806,6 +809,15 @@ fn list_files(root: &Path, hidden: &[String]) -> Vec<Choice> {
     });
     files.sort();
     files.iter().map(|path| file_choice(root, path)).collect()
+}
+
+/// The Markdown notes of `files`.
+fn only_notes(mut files: Vec<Choice>) -> Vec<Choice> {
+    files.retain(|choice| match &choice.target {
+        Target::File(path) => formats::is_markdown(path),
+        _ => false,
+    });
+    files
 }
 
 /// The first [`SHOWN`] of `files` for `query`, matched letter by letter with their path in the
