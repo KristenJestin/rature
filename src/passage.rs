@@ -167,6 +167,30 @@ fn overlapping(words: &[Range<usize>], within: &Range<usize>) -> Range<usize> {
     first..last
 }
 
+/// `text`, each run of its blank space being one space, and where each byte left of it was.
+fn flat(text: &str) -> (String, Vec<usize>) {
+    let (mut flat, mut from) = (String::new(), Vec::new());
+    for (at, c) in text.char_indices() {
+        if !c.is_whitespace() {
+            flat.push(c);
+            from.extend(at..at + c.len_utf8());
+        } else if !flat.ends_with(' ') {
+            flat.push(' ');
+            from.push(at);
+        }
+    }
+    (flat, from)
+}
+
+/// Where `quote`, flat and with no blank space around it, is in `text`, whatever the blank space
+/// between its words.
+fn occurrences(text: &str, quote: &str) -> Vec<Range<usize>> {
+    let (flat, from) = flat(text);
+    flat.match_indices(quote)
+        .map(|(at, _)| from[at]..from[at + quote.len() - 1] + 1)
+        .collect()
+}
+
 /// How many words `a`, 64 at most, and `b` have in common in the same order (Hyyrö's way, a bit
 /// for each word of `a`).
 fn common(a: &[u32], b: &[u32]) -> usize {
@@ -445,6 +469,45 @@ impl Reading {
         passage.twin = likeliest(&twins);
         passage.rival = likeliest(&self.some_words(&sought, std::slice::from_ref(&own)));
         Some(passage)
+    }
+
+    /// Each place where `quote` is, as it is written in `source`, the note read here: its words as
+    /// they are read, or as they are written with their marks, whatever the blank space between
+    /// them. Inside longer words only when it is nowhere on its own.
+    pub fn places(&self, source: &str, quote: &str) -> Vec<Range<usize>> {
+        let (quote, _) = flat(quote.trim());
+        if quote.is_empty() {
+            return Vec::new();
+        }
+        let mut places = occurrences(&self.text, &quote);
+        for written in occurrences(source, &quote) {
+            let Some(read) = self.read_at(&written) else {
+                continue;
+            };
+            let shown = &self.text[read.clone()];
+            let start = read.end - shown.trim_start().len();
+            let read = start..start + shown.trim().len();
+            if read.is_empty() {
+                continue;
+            }
+            // A part of an entity is not what the entity reads as.
+            let whole = self.written(read.clone());
+            if written.start <= whole.start && whole.end <= written.end {
+                places.push(read);
+            }
+        }
+        places.sort_unstable_by_key(|read| (read.start, read.end));
+        places.dedup();
+        let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !stands_alone(c));
+        let cuts_a_word = |at: usize| {
+            let (before, after) = self.text.split_at(at);
+            joins(before.chars().next_back()) && joins(after.chars().next())
+        };
+        let on_its_own = |read: &Range<usize>| !cuts_a_word(read.start) && !cuts_a_word(read.end);
+        if places.iter().any(on_its_own) {
+            places.retain(on_its_own);
+        }
+        places.into_iter().map(|read| self.written(read)).collect()
     }
 
     /// Where `passage` is now, as it is written in the source. None when it is no more there, or
@@ -903,6 +966,37 @@ A cover is put on the pipes once the night falls below two degrees.
         let start = note.find("**").unwrap();
         assert_eq!(Reading::of(note).passage(start..start + 2), None);
         assert_eq!(Reading::of("").passage(0..0), None);
+    }
+
+    #[test]
+    fn a_quote_is_found_as_it_is_read_or_as_it_is_written() {
+        let note = "The **old shed** and [the pump](pump.md) stay\nshut.\n\n\
+                    Fish &amp; chips, not raincoats: rain.\n\n\
+                    > It leaks\n> at night.\n\nThe pump again.\n";
+        let places = |quote: &str| -> Vec<&str> {
+            let places = Reading::of(note).places(note, quote);
+            places.into_iter().map(|at| &note[at]).collect()
+        };
+        // Read or written, one place is one place.
+        assert_eq!(places("old shed"), ["old shed"]);
+        assert_eq!(places("**old shed**"), ["old shed"]);
+        assert_eq!(places("The old shed and"), ["The **old shed** and"]);
+        assert_eq!(places("The **old shed** and"), ["The **old shed** and"]);
+        assert_eq!(places("& chips"), ["&amp; chips"]);
+        assert_eq!(places("&amp; chips"), ["&amp; chips"]);
+        // Whatever the blank space, over a line and over two blocks.
+        assert_eq!(places("  stay   shut. "), ["stay\nshut."]);
+        assert_eq!(places("leaks at night"), ["leaks\n> at night"]);
+        assert_eq!(places("shut. Fish"), ["shut.\n\nFish"]);
+        // Each place, in order.
+        assert_eq!(places("pump"), ["pump", "pump"]);
+        // Inside a longer word only when it is nowhere else.
+        assert_eq!(places("rain"), ["rain"]);
+        assert_eq!(places("coat"), ["coat"]);
+        // What is not read is not there: a link's address, marks, a part of an entity.
+        for nothing in ["pump.md", "**", "amp", "barn", " ", ""] {
+            assert!(places(nothing).is_empty(), "{nothing:?}");
+        }
     }
 
     #[test]
