@@ -69,10 +69,12 @@ impl Said {
                 ..Self::new(Role::Heading, &text(inlines))
             },
             Block::Paragraph(inlines) => Self::new(Role::Paragraph, &text(inlines)),
-            Block::Code { lang, text } => Self::code(lang.as_deref().unwrap_or(""), text),
+            Block::Code { lang, text, .. } => Self::code(lang.as_deref().unwrap_or(""), text),
             Block::Picture(_) => Self::new(Role::Math, "Formula"),
-            Block::Diagram(source) => Self::new(Role::Image, "Mermaid diagram").described(source),
-            Block::Broken { source, error } => Self::code(error, source),
+            Block::Diagram(source, _) => {
+                Self::new(Role::Image, "Mermaid diagram").described(source)
+            }
+            Block::Broken { source, error, .. } => Self::code(error, source),
             Block::List { .. } => Self::new(Role::List, ""),
             Block::Quote(blocks) => Self::new(Role::Blockquote, &paragraphs(blocks)),
             Block::Alert(kind, blocks) => {
@@ -101,7 +103,7 @@ impl Said {
                 let label = format!("{label}. {}", paragraphs(blocks));
                 Self::new(Role::DocFootnote, &label)
             }
-            Block::Image { url, alt, file } => Self::image(url, alt, file.as_ref()),
+            Block::Image { url, alt, file, .. } => Self::image(url, alt, file.as_ref()),
             Block::Details { summary, .. } => Self::new(Role::Details, &text(summary)),
             Block::Rule => return None,
             Block::Embed(embed) => Self::embed(embed),
@@ -258,6 +260,11 @@ pub fn links(inlines: &[Inline]) -> Vec<Link> {
         };
     }
     links
+}
+
+/// What is said of the words selected, of a block or of the whole page.
+pub fn selected(words: &str) -> String {
+    format!("Selected: {}", cut(words))
 }
 
 /// A text as it reads: its line breaks kept, those of its source only spaces, an image's alt text

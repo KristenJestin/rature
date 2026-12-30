@@ -39,6 +39,8 @@ use crate::formats::{Kind, Node, Value};
 use crate::highlight::{self, Lines};
 use crate::icons;
 use crate::math;
+use crate::picking::{self, Picks, Pieces as Picked};
+use crate::selection::Origin;
 use crate::spoken::{self, Link, NODES, Said};
 use crate::zoom_picture::{self, Line, Links, Mark, Radius};
 use crate::zoom_place::{self, Placing};
@@ -113,6 +115,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     /// Whether what is drawn is noted, to be painted again without its layout
     /// ([`zoom_picture`]): [`redrawn`] says what is noted whole.
     pub noting: bool,
+    /// What a selection is made in the texts drawn with: none where none is, out of a page read.
+    pub picks: RefCell<Option<Rc<Picks>>>,
     /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
@@ -154,6 +158,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             grows: false,
             boxes: false,
             noting: false,
+            picks: RefCell::default(),
             set: Cell::new(None),
             room: Cell::new(None),
             page: false,
@@ -170,6 +175,10 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     pub fn telling(mut self, on: bool) -> Self {
         self.telling = on;
         self
+    }
+
+    pub fn is_telling(&self) -> bool {
+        self.telling
     }
 
     /// Draws a page whose text is `wide` on screen: a formula wider than its room is scaled down to
@@ -267,6 +276,45 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
     /// Whether what is drawn follows its places at zoom 1: on a canvas or a slide, not on a page.
     fn follows(&self) -> bool {
         !self.page && self.room.get().is_some()
+    }
+
+    /// What `draw` draws, out of any selection: a block no more in the file, what is in a thing
+    /// taken whole.
+    fn unpicked<R>(&self, draw: impl FnOnce() -> R) -> R {
+        let picks = self.picks.take();
+        let drawn = draw();
+        self.picks.replace(picks);
+        drawn
+    }
+
+    /// The layer over a text laid out as `layout`, for a selection to be made in it.
+    fn over_words(
+        &self,
+        layout: &ZoomLayout,
+        pieces: impl FnOnce() -> Picked,
+    ) -> Option<AnyElement> {
+        let picks = self.picks.borrow().clone()?;
+        let over = picking::over_words(picks, layout.clone(), pieces());
+        Some(over.into_any_element())
+    }
+
+    /// The same over what is written at `at`, taken whole.
+    fn over_thing(&self, at: Option<&Range<usize>>) -> Option<AnyElement> {
+        let picks = self.picks.borrow().clone()?;
+        let at = at.filter(|at| !at.is_empty())?.clone();
+        Some(picking::over_thing(picks, at).into_any_element())
+    }
+
+    /// What `draw` draws of what is written at `at`, taken whole by a selection.
+    fn thing(&self, at: Option<&Range<usize>>, draw: impl FnOnce() -> AnyElement) -> AnyElement {
+        match self.over_thing(at) {
+            Some(over) => div()
+                .relative()
+                .child(self.unpicked(draw))
+                .child(over)
+                .into_any_element(),
+            None => draw(),
+        }
     }
 
     /// What follows is drawn on another card than what came before.
@@ -838,6 +886,18 @@ fn link_node(
 
 /// A block as it is drawn, itself not told: `tell` does.
 pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
+    let front = match (block, &*ctx.picks.borrow()) {
+        // At the top of the page, where its row says it is written.
+        (Block::FrontMatter(_), Some(picks)) => Some(picks.block.clone()),
+        _ => None,
+    };
+    match front.as_ref().or(block.whole()) {
+        Some(at) => ctx.thing(Some(at), || laid(ctx, block)),
+        None => laid(ctx, block),
+    }
+}
+
+fn laid<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let t = ctx.theme;
     match block {
         Block::Heading(level, inlines) => {
@@ -847,11 +907,11 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
             heading(ctx, *level, text).into_any_element()
         }
         Block::Paragraph(inlines) => flow(ctx, inlines).into_any_element(),
-        Block::Code { lang, text } => {
+        Block::Code { lang, text, .. } => {
             code(ctx, lang.as_deref().unwrap_or(""), text).into_any_element()
         }
         Block::Picture(picture) => centered(picture_element(ctx, picture, ctx.formula_zoom())),
-        Block::Diagram(source) => match ctx.drawn.diagrams.get(source) {
+        Block::Diagram(source, _) => match ctx.drawn.diagrams.get(source) {
             Some(Slot::Failed(error)) => broken(ctx, "", source, error).into_any_element(),
             Some(slot) if slot.shown().is_some() => {
                 // Its text is of its own size: it does not follow the one it is set in.
@@ -867,7 +927,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .child(words("Drawing the diagram…"))
                 .into_any_element(),
         },
-        Block::Broken { source, error } => broken(ctx, "", source, error).into_any_element(),
+        Block::Broken { source, error, .. } => broken(ctx, "", source, error).into_any_element(),
         Block::List {
             ordered,
             start,
@@ -1015,7 +1075,7 @@ pub fn drawn<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
                 .into_any_element()
         }
         // Found on disk when the file was read, not while it is drawn.
-        Block::Image { url, alt, file } => image(ctx, url, alt, file.as_ref(), None),
+        Block::Image { url, alt, file, .. } => image(ctx, url, alt, file.as_ref(), None),
         Block::Rule => div()
             .h(px(1.))
             .my_2()
@@ -1977,6 +2037,7 @@ fn grown<'f, H: Host>(
                 height,
                 depth: 0.,
                 sharp: Some(sharp.clone()),
+                at: None,
             };
             return Ok(formula_element(&picture, ctx.zoom));
         }
@@ -2206,7 +2267,10 @@ fn with_images<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
         };
         column = column.children(text_between(ctx, std::mem::take(&mut text)));
         let link = marks.link.as_deref();
-        column = column.child(told_image(ctx, url, alt, file.as_ref(), link));
+        let at = marks.origin.range(1);
+        column = column.child(ctx.thing(at.as_ref(), || {
+            told_image(ctx, url, alt, file.as_ref(), link)
+        }));
     }
     column.children(text_between(ctx, text))
 }
@@ -2221,8 +2285,10 @@ fn text_between<H: Host>(ctx: &Ctx<H>, mut text: Vec<Inline>) -> Option<Div> {
     while text.last().is_some_and(blank) {
         text.pop();
     }
-    if let Some(Inline::Text(first, _)) = text.first_mut() {
-        *first = first.trim_start().to_string();
+    if let Some(Inline::Text(first, marks)) = text.first_mut() {
+        let kept = first.trim_start().to_string();
+        marks.origin = marks.origin.skip(first.len() - kept.len());
+        *first = kept;
     }
     if let Some(Inline::Text(last, _)) = text.last_mut() {
         *last = last.trim_end().to_string();
@@ -2266,8 +2332,17 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .across(ctx.room.get())
         .with_highlights(highlights)
         .with_font_family_overrides(families);
+    let over = ctx.over_words(styled.layout(), || {
+        let pieces = pieces.iter();
+        let placed = pieces.map(|(range, marks)| (range.clone(), marks.origin.clone()));
+        placed.collect()
+    });
     if links.is_empty() {
-        return styled.into_any_element();
+        let Some(over) = over else {
+            return styled.into_any_element();
+        };
+        let text = div().relative().child(styled);
+        return text.child(over).into_any_element();
     }
     let styled = match ctx.noting {
         true => styled.linked(Links {
@@ -2298,7 +2373,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         let ix = seen.layout.index_for_position(seen.aimed(position)?).ok()?;
         link_under(ranges, ix)
     };
-    let over = {
+    let on_link = {
         let (ranges, link_at) = (ranges.clone(), link_at.clone());
         move |position| link_at(&ranges[..], position).is_some()
     };
@@ -2316,8 +2391,9 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .id(ctx.id("text"))
         .relative()
         .child(styled)
+        .children(over)
         .children(drawn)
-        .child(link_layer(over))
+        .child(link_layer(on_link))
         .when(leaves, |d| d.child(address_layer(row, address, t)))
         .child(links_beneath(ctx, to))
         .children(foot)
@@ -2497,7 +2573,8 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             div()
                 .relative()
                 .top(px(high - up))
-                .child(formula_element(picture, zoom)),
+                .child(formula_element(picture, zoom))
+                .children(ctx.over_thing(picture.at.as_ref())),
         );
         (drawn, (picture.depth * zoom - below).max(0.))
     };
@@ -2526,14 +2603,17 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
             Inline::Text(text, marks) if marks.code => {
                 let icon = icon_after(marks, next).is_some();
                 row.extend(formula.take().map(alone));
-                row.push(word(ctx, text, marks, Change::Same, icon));
+                row.push(word(ctx, text, (marks, 0), Change::Same, icon));
             }
             Inline::Text(text, marks) => {
                 let ends = icon_after(marks, next).is_some();
                 let mut pieces = text.split_inclusive(char::is_whitespace).peekable();
+                let mut at = 0;
                 while let Some(written) = pieces.next() {
                     let icon = ends && pieces.peek().is_none();
-                    let piece = word(ctx, &written.replace('\n', " "), marks, Change::Same, icon);
+                    let shown = written.replace('\n', " ");
+                    let piece = word(ctx, &shown, (marks, at), Change::Same, icon);
+                    at += written.len();
                     match formula.take() {
                         Some(picture) if !text.starts_with(char::is_whitespace) => {
                             let family = family_of(marks, ctx.config, ctx.cx.text_system());
@@ -2548,7 +2628,9 @@ fn word_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> Div {
                                 // No higher than the text: the word gives the line its height.
                                 true => {
                                     let moved = div().relative().top(px(down - below));
-                                    (moved.child(formula_element(picture, zoom)), 0.)
+                                    let over = ctx.over_thing(picture.at.as_ref());
+                                    let drawn = moved.child(formula_element(picture, zoom));
+                                    (drawn.children(over), 0.)
                                 }
                                 false => boxed(picture, zoom),
                             };
@@ -2618,14 +2700,20 @@ pub fn changed_words<H: Host>(ctx: &Ctx<H>, words: &[Word]) -> Div {
     let pieces = words.iter().enumerate().map(|(ix, w)| {
         let next = next_word(words, ix).map(|next| &next.marks);
         let icon = icon_after(&w.marks, next).is_some();
-        word(ctx, &w.text, &w.marks, w.change, icon)
+        word(ctx, &w.text, (&w.marks, 0), w.change, icon)
     });
     in_lines(ctx, pieces.collect())
 }
 
-/// A word, `icon` when it ends a link that leaves Rature: the icon follows it, and never goes
-/// to the next line without it.
-fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: bool) -> Piece {
+/// A word, with its marks and where it starts in the text they are of; `icon` when it ends a link
+/// that leaves Rature: the icon follows it, and never goes to the next line without it.
+fn word<H: Host>(
+    ctx: &Ctx<H>,
+    text: &str,
+    (marks, start): (&Marks, usize),
+    change: Change,
+    icon: bool,
+) -> Piece {
     let t = ctx.theme;
     let external = |link: &Arc<str>| !marks.broken && document::external(link);
     let mut written = words(text.to_string()).among(ctx.texts.borrow().clone());
@@ -2636,6 +2724,12 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         });
     }
     let line = written.layout().clone();
+    // A word deleted is no more in the file.
+    let origin = match change {
+        Change::Deleted => Origin::default(),
+        Change::Same | Change::Inserted => marks.origin.skip(start),
+    };
+    let over = ctx.over_words(&line, || vec![(0..text.len(), origin)]);
     let layout = Some(line.clone());
     let seen = Seen::new(ctx, line.clone());
     let foot = marks.link.clone().map(|link| {
@@ -2693,6 +2787,7 @@ fn word<H: Host>(ctx: &Ctx<H>, text: &str, marks: &Marks, change: Change, icon: 
         .when(hit, |d| d.bg(t.wait.opacity(0.35)))
         .children(noted)
         .child(written)
+        .when_some(over, |d, over| d.relative().child(over))
         .children(foot);
     let shown = match &marks.link {
         Some(link) => {
@@ -2802,7 +2897,7 @@ fn is_noted(blocks: &[Block], images: &mut bool) -> bool {
         },
         Block::Code { .. }
         | Block::Picture(_)
-        | Block::Diagram(_)
+        | Block::Diagram(..)
         | Block::Broken { .. }
         | Block::FrontMatter(_)
         | Block::Rule => true,
@@ -3418,7 +3513,8 @@ fn formula_element(picture: &Picture, zoom: f32) -> AnyElement {
 /// A block as it was, struck: what "what changed" shows of a removed block.
 pub fn ghost<H: Host>(ctx: &Ctx<H>, block: &Block) -> AnyElement {
     let t = ctx.theme;
-    let gone = tell(ctx, block, Some("Deleted"), drawn(ctx, block));
+    let gone = ctx.unpicked(|| drawn(ctx, block));
+    let gone = tell(ctx, block, Some("Deleted"), gone);
     marked(
         ctx,
         t.fail,

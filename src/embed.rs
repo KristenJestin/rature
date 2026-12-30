@@ -45,6 +45,8 @@ pub struct Embed {
     /// The file found, once the page is read.
     pub path: Option<PathBuf>,
     pub shown: Embedded,
+    /// Where it is written in the page's source.
+    pub at: Range<usize>,
 }
 
 impl Embed {

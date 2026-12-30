@@ -142,8 +142,13 @@ fn tokens(inlines: &[Inline]) -> Option<Vec<(String, Marks)>> {
         let Inline::Text(text, marks) = inline else {
             return None;
         };
+        let mut at = 0;
         for word in text.split_inclusive(char::is_whitespace) {
-            out.push((word.replace('\n', " "), marks.clone()));
+            let mut marks = marks.clone();
+            // Where the word is written, not the text it is of.
+            marks.origin = marks.origin.skip(at);
+            out.push((word.replace('\n', " "), marks));
+            at += word.len();
         }
     }
     Some(out)

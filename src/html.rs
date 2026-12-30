@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use markdown::mdast::{Html, Node, Text};
+use markdown::unist::Position;
 
 /// The most elements of one name read inside one another in a text: deeper ones stay their source,
 /// so that what reads or draws them never goes too deep. Sections have the bound of what nests
@@ -117,6 +118,8 @@ pub struct Piece<'a> {
     /// Where it is in the source, and its first line (from 1): right for a top-level piece.
     pub span: Range<usize>,
     pub line: usize,
+    /// Where the whole of the node it is of, or was cut from, is in the source: right for any.
+    pub node: Range<usize>,
     /// How many pieces the section it opens takes, from it to its end; 1 for any other.
     len: usize,
 }
@@ -144,6 +147,7 @@ pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>, most: usize) -> Ve
         let Node::Html(html) = node else {
             out.push(Piece {
                 what: What::Node(node),
+                node: span.clone(),
                 span,
                 line,
                 len: 1,
@@ -153,7 +157,7 @@ pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>, most: usize) -> Ve
         let text = source
             .and_then(|source| source.get(span.clone()))
             .unwrap_or(&html.value);
-        cut(text, span.start, line, &mut out);
+        cut(text, span, line, &mut out);
     }
     let tags = out.iter().map(|piece| match piece.what {
         What::Open(..) => Some(("details", false)),
@@ -169,8 +173,9 @@ pub fn pieces<'a>(nodes: &'a [Node], source: Option<&'a str>, most: usize) -> Ve
     out
 }
 
-/// The pieces of the HTML block `text`, which starts at `offset`, on the line `line`.
-fn cut<'a>(text: &'a str, offset: usize, mut line: usize, out: &mut Vec<Piece<'a>>) {
+/// The pieces of the HTML block `text`, which is at `node`, from the line `line`.
+fn cut<'a>(text: &'a str, node: Range<usize>, mut line: usize, out: &mut Vec<Piece<'a>>) {
+    let offset = node.start;
     let mut counted = 0;
     let mut push = |what: What<'a>, range: Range<usize>| {
         line += text[counted..range.start].matches('\n').count();
@@ -179,6 +184,7 @@ fn cut<'a>(text: &'a str, offset: usize, mut line: usize, out: &mut Vec<Piece<'a
             what,
             span: offset + range.start..offset + range.end,
             line,
+            node: node.clone(),
             len: 1,
         });
     };
@@ -231,9 +237,9 @@ pub fn groups<'p, 'a>(mut pieces: &'p [Piece<'a>]) -> Vec<&'p [Piece<'a>]> {
     out
 }
 
-/// The summary `html` starts with, as nodes of a text, and the HTML after it, none when it shows
-/// nothing.
-pub fn summary(html: &str) -> Option<(Vec<Node>, Option<&str>)> {
+/// The summary `html` starts with, as nodes of a text placed in it, and where the HTML after it
+/// is, none when it shows nothing.
+pub fn summary(html: &str) -> Option<(Vec<Node>, Option<Range<usize>>)> {
     let tokens = tokens(html);
     let is = |token: &Token, closes: bool| match &token.kind {
         Kind::Tag(tag) => tag.name == "summary" && tag.closes == closes,
@@ -244,17 +250,30 @@ pub fn summary(html: &str) -> Option<(Vec<Node>, Option<&str>)> {
         return None;
     }
     let close = open + tokens[open..].iter().position(|token| is(token, true))?;
-    let title = &html[tokens[open].range.end..tokens[close].range.start];
+    let title = tokens[open].range.end..tokens[close].range.start;
+    let mut nodes = nodes(&html[title.clone()]);
+    shift(&mut nodes, title.start);
     let rest = trimmed(html, tokens[close].range.end..html.len());
     let shown = tokens[close + 1..].iter().any(|token| token.shows(html));
-    Some((nodes(title), shown.then(|| &html[rest])))
+    Some((nodes, shown.then_some(rest)))
 }
 
-/// `html` as the nodes of a text, as Markdown has them, its comments left out.
+/// Places `nodes`, side by side, `by` bytes further.
+pub fn shift(nodes: &mut [Node], by: usize) {
+    for position in nodes.iter_mut().filter_map(Node::position_mut) {
+        position.start.offset += by;
+        position.end.offset += by;
+    }
+}
+
+/// `html` as the nodes of a text, as Markdown has them, its comments left out: each placed in it,
+/// by its offsets alone.
 pub fn nodes(html: &str) -> Vec<Node> {
     let mut out: Vec<Node> = Vec::new();
     for token in tokens(html) {
-        let written = &html[token.range];
+        let range = token.range;
+        let at = Some(Position::new(1, 1, range.start, 1, 1, range.end));
+        let written = &html[range];
         match token.kind {
             Kind::Comment => {}
             Kind::Text => {
@@ -265,15 +284,18 @@ pub fn nodes(html: &str) -> Vec<Node> {
                         let spaced = last.value.ends_with(' ');
                         let more = if spaced { value.trim_start() } else { &value };
                         last.value.push_str(more);
+                        if let (Some(whole), Some(at)) = (&mut last.position, at) {
+                            whole.end = at.end;
+                        }
                     }
-                    Some(_) => out.push(text(value)),
+                    Some(_) => out.push(text(value, at)),
                     None if value.trim().is_empty() => {}
-                    None => out.push(text(value.trim_start().to_string())),
+                    None => out.push(text(value.trim_start().to_string(), at)),
                 }
             }
             _ => out.push(Node::Html(Html {
                 value: written.to_string(),
-                position: None,
+                position: at,
             })),
         }
     }
@@ -283,11 +305,8 @@ pub fn nodes(html: &str) -> Vec<Node> {
     out
 }
 
-fn text(value: String) -> Node {
-    Node::Text(Text {
-        value,
-        position: None,
-    })
+fn text(value: String, position: Option<Position>) -> Node {
+    Node::Text(Text { value, position })
 }
 
 /// A text of HTML as it reads: a run of spaces and line ends is one space, and its entities are
@@ -616,7 +635,10 @@ mod tests {
         );
         assert!(matches!(pieces[0].what, What::Open(_, true)));
         assert_eq!(groups(&pieces).len(), 1);
-        let (title, rest) = summary("<summary>S</summary>\ntext").expect("a summary");
-        assert_eq!((title.len(), rest), (1, Some("text")));
+        let html = "<summary>S</summary>\ntext";
+        let (title, rest) = summary(html).expect("a summary");
+        assert_eq!((title.len(), rest.map(|at| &html[at])), (1, Some("text")));
+        let title = title[0].position().expect("its place");
+        assert_eq!(&html[title.start.offset..title.end.offset], "S");
     }
 }

@@ -88,7 +88,7 @@ fn of_block(block: &Block) -> Option<String> {
         Block::Embed(_) => document::plain(block),
         Block::Details { summary, .. } => document::plain_inlines(summary),
         Block::Picture(_)
-        | Block::Diagram(_)
+        | Block::Diagram(..)
         | Block::Broken { .. }
         | Block::FrontMatter(_)
         | Block::Rule => return None,
