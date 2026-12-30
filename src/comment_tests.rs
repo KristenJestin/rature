@@ -242,7 +242,7 @@ impl Note {
     }
 
     /// Another program writes `text` on the words `words`: the thread.
-    fn from_outside(&self, words: &str, text: &str) -> String {
+    fn written_outside(&self, words: &str, text: &str) -> String {
         let start = NOTE.find(words).unwrap();
         let passage = Reading::of(NOTE).passage(start..start + words.len());
         let made = self
@@ -404,7 +404,7 @@ fn drafts_are_kept_changed_deleted_and_sent_alone_or_together(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn a_thread_is_resolved_and_opened_again_with_drafts_unsent(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("resolved", cx);
-    let sent = note.from_outside("Carry cash", "How much?");
+    let sent = note.written_outside("Carry cash", "How much?");
     note.waits("it comes", cx, |view| view.found_at(&sent).is_some());
     note.comment("unlit", ".\n", "Since when?", cx);
     note.view.update(cx, |view, cx| view.go_to(&sent, cx));
@@ -434,7 +434,7 @@ fn a_thread_is_resolved_and_opened_again_with_drafts_unsent(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("comes", cx);
-    let thread = note.from_outside("lighthouse", "Which one?");
+    let thread = note.written_outside("lighthouse", "Which one?");
     note.waits("it comes", cx, |view| view.found_at(&thread).is_some());
     assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 1);
     note.press("] t", cx);
@@ -465,7 +465,7 @@ fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("gone", cx);
-    note.from_outside("Carry cash", "How much?");
+    note.written_outside("Carry cash", "How much?");
     let other = note.root.join("notes/other.md");
     std::fs::remove_file(&note.path).unwrap();
     cx.update(|window, cx| {
@@ -568,7 +568,7 @@ fn all_is_done_by_the_keys_and_told(cx: &mut TestAppContext) {
     note.waits("kept", cx, |view| view.kept().len() == 1);
     note.press("ctrl-shift-enter", cx);
     note.sent(cx, 1);
-    let other = note.from_outside("Carry cash", "How much?");
+    let other = note.written_outside("Carry cash", "How much?");
     note.waits("it comes", cx, |view| view.found_at(&other).is_some());
     note.press("escape", cx);
     // Round the end, both ways.
@@ -610,7 +610,7 @@ fn all_is_done_by_the_keys_and_told(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_thread_is_beside_the_text_or_under_its_block(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("narrow", cx);
-    let thread = note.from_outside("lighthouse", "Which one?");
+    let thread = note.written_outside("lighthouse", "Which one?");
     note.waits("it comes", cx, |view| view.found_at(&thread).is_some());
     let card = named("thread", &thread);
     for dark in [true, false] {
