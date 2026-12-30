@@ -194,9 +194,15 @@ fn examined(path: &Path) -> io::Result<(Vec<u8>, ImageFormat, Picture)> {
 /// from its blocks ([`animation::check`]), which [`checked`] decodes. Reads and parses: call it
 /// off the main thread.
 pub fn picture(path: &Path) -> io::Result<Picture> {
+    picture_read(path).map(|(_, picture)| picture)
+}
+
+/// [`picture`], with the bytes it was told from: what is copied is what was checked, whatever the
+/// file becomes meanwhile.
+pub fn picture_read(path: &Path) -> io::Result<(Vec<u8>, Picture)> {
     let (bytes, _, picture) = examined(path)?;
     animation::check(&bytes, (picture.width as u32, picture.height as u32))?;
-    Ok(picture)
+    Ok((bytes, picture))
 }
 
 /// The image at `path`, read once and checked as GPUI will draw it, by its content and never by

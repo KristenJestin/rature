@@ -20,6 +20,10 @@ mod canvas_sketch;
 mod canvas_text;
 mod canvas_toolbar;
 mod canvas_view;
+// Kept and found again, but shown by nothing yet: the `allow` goes with the window (#304) and the
+// command line (#305), which call it.
+#[allow(dead_code)]
+mod comments;
 mod config;
 mod delimited;
 mod diagram;
@@ -49,6 +53,9 @@ mod load;
 mod math;
 mod nesting;
 mod open_menu;
+// What `comments` keeps, made and found by the same two: this `allow` goes with #304 and #305 too.
+#[allow(dead_code)]
+mod passage;
 mod pen;
 mod picker;
 mod picking;
