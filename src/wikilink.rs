@@ -9,6 +9,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use crate::canvas;
@@ -113,6 +114,12 @@ pub enum Piece<'a> {
 /// `text` cut into its wikilinks and embeds and the text between them. A `[[` with no `]]` after
 /// it, or one that names nothing, stays text; of two `[[` before one `]]`, the second opens it.
 pub fn pieces(text: &str) -> Vec<Piece<'_>> {
+    let placed = placed_pieces(text).into_iter();
+    placed.map(|(_, piece)| piece).collect()
+}
+
+/// The same, each with where it is in `text`.
+pub fn placed_pieces(text: &str) -> Vec<(Range<usize>, Piece<'_>)> {
     let mut out = Vec::new();
     // Where the text not yet given out starts, and where the next `[[` is looked for.
     let (mut start, mut at) = (0, 0);
@@ -134,14 +141,14 @@ pub fn pieces(text: &str) -> Vec<Piece<'_>> {
         };
         let begin = if embed { open - 1 } else { open };
         if begin > start {
-            out.push(Piece::Text(&text[start..begin]));
+            out.push((start..begin, Piece::Text(&text[start..begin])));
         }
-        out.push(Piece::Wiki(wiki));
         start = inside + close + 2;
+        out.push((begin..start, Piece::Wiki(wiki)));
         at = start;
     }
     if start < text.len() {
-        out.push(Piece::Text(&text[start..]));
+        out.push((start..text.len(), Piece::Text(&text[start..])));
     }
     out
 }

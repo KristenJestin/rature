@@ -51,6 +51,16 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - In a folder, a dot in the tree marks the Markdown files and the canvases changed since you last
   read them. A canvas only laid out another way (its spaces, the order of its keys) has none.
 
+**Selecting a passage**
+
+- A drag over the text of a note selects it, from any block to any other, without editing
+  anything; a plain click still edits. Past the top or the bottom of the page, it scrolls it. A
+  block of code, a formula, a diagram, an image or an embedded file in it is taken whole.
+- By the keys: `v` selects the first word in sight, the arrows (or `h` `j` `k` `l`) then go by word
+  and by block, a list's item and a table's row being one each, and `Shift` extends. `Ctrl-c`
+  copies the words as they are read; `Esc`, a click elsewhere, another file, or the file changed
+  on disk ends the selection.
+
 **Editing in place**
 
 - Click a block, or press `i` for the block at the top, and type. The block still looks as it
@@ -546,6 +556,11 @@ Rature, but Obsidian does not find it.
 | `za` | open or close the first `<details>` section in sight |
 | `r` | the file's raw text, or back to the view it is drawn in (a canvas too); an HTML file's source, or its page |
 | on an HTML page: a click or `i`, `Esc` | give the page the keyboard, take it back |
+| a drag, `v` | in a note: select a passage; its first word in sight |
+| with a passage selected: `j` `k`, `Down` `Up` | the next block, the one before |
+| with a passage selected: `h` `l`, `Left` `Right` | the word before, the next one |
+| with a passage selected: `Shift` and one of these | extend it |
+| with a passage selected: `Ctrl-c`, `Esc` | copy its words, end the selection |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
 
@@ -768,6 +783,10 @@ last read it, which "what changed" compares to, and the drafts of the blank note
   `xdg-terminal-exec`.
 - Editing is per block. A heading or a list item shows its marks while you edit it, so its text
   shifts by their width. `Enter` splits a block only once it is saved.
+- A passage is selected in a note only, and not from its raw view, a card or a slide. It is copied as
+  it reads, without its Markdown: a list's items without their bullets, a row's cells apart by a
+  tab, a formula as its source. `Ctrl` held, a drag selects nothing. HTML in a quote or a list is
+  taken whole, and what a folded section holds is taken with it when the passage goes over it.
 - A `<details>` section is one block: edited whole, as its source, and shown old and new when
   something in it changed. Text in it with no blank line after its tags is read as HTML, not as
   Markdown. A comment, never shown, is edited in the raw file (`e`).

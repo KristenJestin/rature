@@ -1,7 +1,8 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
-//! read, the search inside it, and the block being edited.
+//! read, the search inside it, the passage selected where it is read ([`crate::selection`]), and the
+//! block being edited.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,7 +32,9 @@ use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
+use crate::picking::{self, Picks, Traces};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
+use crate::selection::{Passage, Selection, Step};
 use crate::slide_editor::{self, SlidesView};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
@@ -39,7 +42,7 @@ use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, slides, timing, watch, wikilink};
+use crate::{drafts, files, format, slides, spoken, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -54,6 +57,15 @@ const ROOM: f32 = 24.;
 const OVERDRAW: f32 = 800.;
 /// How long typing rests before the block being edited is written.
 const AUTOSAVE: Duration = Duration::from_millis(800);
+/// How far the pointer moves, pressed, before it selects: less is a click.
+const CLICK: f32 = 4.;
+/// How often the page scrolls under a selection dragged past its edge, how much of the way past
+/// it each time, and between how many pixels.
+const EDGE: Duration = Duration::from_millis(16);
+const EDGE_SHARE: f32 = 0.2;
+const EDGE_STEP: (f32, f32) = (2., 40.);
+/// In how many frames the end of a selection moved out of sight is laid out, at most.
+const SHOWN_WITHIN: usize = 3;
 /// Why a file that is not UTF-8 is not edited.
 pub(crate) const NOT_UTF8: &str =
     "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
@@ -92,6 +104,17 @@ actions!(
         ZoomOut,
         ZoomReset,
         ToggleView,
+        StartSelection,
+        EndSelection,
+        CopySelection,
+        SelectNextBlock,
+        SelectPreviousBlock,
+        SelectNextWord,
+        SelectPreviousWord,
+        ExtendToNextBlock,
+        ExtendToPreviousBlock,
+        ExtendToNextWord,
+        ExtendToPreviousWord,
     ]
 );
 
@@ -102,6 +125,8 @@ pub fn bind_keys(cx: &mut App) {
 /// The reader's keys, in its `Reader` context and those inside it.
 pub fn keys() -> Vec<KeyBinding> {
     let at = Some("Reader");
+    // After the reader's own, which they take the place of while a passage is selected.
+    let selecting = Some("Reader && Selecting");
     vec![
         KeyBinding::new("j", LineDown, at),
         // On a canvas, the arrows move the cards selected (`canvas_view::bind_keys`).
@@ -146,6 +171,25 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-0", ZoomReset, at),
         // On a canvas too: its board's keys leave `r` free.
         KeyBinding::new("r", ToggleView, at),
+        KeyBinding::new("v", StartSelection, Some("Reader && !Canvas && !Slides")),
+        KeyBinding::new("escape", EndSelection, selecting),
+        KeyBinding::new("ctrl-c", CopySelection, selecting),
+        KeyBinding::new("j", SelectNextBlock, selecting),
+        KeyBinding::new("down", SelectNextBlock, selecting),
+        KeyBinding::new("k", SelectPreviousBlock, selecting),
+        KeyBinding::new("up", SelectPreviousBlock, selecting),
+        KeyBinding::new("l", SelectNextWord, selecting),
+        KeyBinding::new("right", SelectNextWord, selecting),
+        KeyBinding::new("h", SelectPreviousWord, selecting),
+        KeyBinding::new("left", SelectPreviousWord, selecting),
+        KeyBinding::new("shift-j", ExtendToNextBlock, selecting),
+        KeyBinding::new("shift-down", ExtendToNextBlock, selecting),
+        KeyBinding::new("shift-k", ExtendToPreviousBlock, selecting),
+        KeyBinding::new("shift-up", ExtendToPreviousBlock, selecting),
+        KeyBinding::new("shift-l", ExtendToNextWord, selecting),
+        KeyBinding::new("shift-right", ExtendToNextWord, selecting),
+        KeyBinding::new("shift-h", ExtendToPreviousWord, selecting),
+        KeyBinding::new("shift-left", ExtendToPreviousWord, selecting),
         KeyBinding::new("escape", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-enter", StopEditing, Some("Editing")),
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
@@ -322,6 +366,23 @@ struct Editing {
     _events: Subscription,
 }
 
+/// A passage selected where it is read.
+struct Selected {
+    places: Selection,
+    passage: Passage,
+}
+
+/// The left button held on the page.
+struct Press {
+    /// Where it was pressed, and what is there of the page as it reads.
+    from: Point<Pixels>,
+    anchor: std::ops::Range<usize>,
+    /// Where the pointer is now.
+    now: Point<Pixels>,
+    /// It moved further than a click does: it selects.
+    selects: bool,
+}
+
 /// What a button of the bar does to the reader.
 type Run = fn(&mut Reader, &mut Window, &mut Context<Reader>);
 
@@ -407,6 +468,15 @@ pub struct Reader {
     searching: bool,
     query: String,
     editing: Option<Editing>,
+    /// The passage selected where the note is read, and where its texts are drawn, for the
+    /// pointer to find them.
+    selected: Option<Selected>,
+    traces: Traces,
+    press: Option<Press>,
+    /// The page scrolling under a selection dragged past its edge.
+    edge: Option<Task<()>>,
+    /// The button was just let go of a selection: the click it makes is none.
+    dragged: bool,
     /// The whole note selected by Ctrl-a in the block being edited.
     whole: Option<Whole>,
     /// The whole note last replaced, which one undo writes back, and the note as it was last
@@ -541,6 +611,11 @@ impl Reader {
             searching: false,
             query: String::new(),
             editing: None,
+            selected: None,
+            traces: Traces::default(),
+            press: None,
+            edge: None,
+            dragged: false,
             whole: None,
             replaced: None,
             code: None,
@@ -1094,6 +1169,15 @@ impl Reader {
         // Made again from the next raw view's text, when one comes (`sync_raw`).
         if !matches!(content, Content::Raw { .. }) {
             self.raw = None;
+        }
+        // Another text: a selection would cover other words.
+        let same = match (&self.content, &content) {
+            (Content::Markdown(was), Content::Markdown(now)) => was.source == now.source,
+            _ => false,
+        };
+        if !same {
+            self.end_selecting(cx);
+            self.traces.clear();
         }
         self.content = content;
         self.prints = prints;
@@ -2131,6 +2215,274 @@ impl Reader {
         self.zoom_by(None, window, cx);
     }
 
+    /// The passage selected where the note is read: where it is written in the file's source, and
+    /// its words.
+    pub fn passage(&self) -> Option<&Passage> {
+        self.selected.as_ref().map(|selected| &selected.passage)
+    }
+
+    /// Selects `places` of the page as it reads; nothing is selected when they hold nothing.
+    fn select(&mut self, places: Selection, cx: &mut Context<Self>) {
+        if self.selected.as_ref().is_some_and(|s| s.places == places) {
+            return;
+        }
+        let page = self.document().map(|doc| &doc.passages);
+        let passage = page.and_then(|page| page.passage(&places));
+        self.selected = passage.map(|passage| Selected { places, passage });
+        cx.notify();
+    }
+
+    /// Nothing is selected any more, nor being so.
+    fn end_selecting(&mut self, cx: &mut Context<Self>) {
+        self.press = None;
+        self.edge = None;
+        if self.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// `page`, which holds the keys, as assistive technology sees it: the note `name`, and what is
+    /// selected of it, read out as it changes. Copied only for a client that reads it (`told`).
+    fn saying_page(&self, page: Stateful<Div>, name: Option<String>, told: bool) -> Stateful<Div> {
+        let selected = self.passage().filter(|_| told);
+        let selected = selected.map(|passage| spoken::selected(&passage.words));
+        page.when_some(name, |d, name| d.role(Role::Document).aria_label(name))
+            .when_some(selected, |d, words| d.aria_description(words))
+    }
+
+    /// What assistive technology is told of the block `ix` beside its text: what changed, then
+    /// what of it is selected. Copied only for a client that reads it (`told`).
+    fn notes(&self, doc: &Document, ix: usize, mark: Option<&Mark>, told: bool) -> Option<String> {
+        let change = match mark {
+            Some(Mark::Added) => Some("Added"),
+            Some(Mark::Changed(_)) => Some("Changed"),
+            _ => None,
+        };
+        let selected = self.selected.as_ref().filter(|_| told);
+        let selected = selected.and_then(|s| doc.passages.part(&s.places, ix));
+        let notes = [change.map(str::to_string), selected.map(spoken::selected)];
+        let notes: Vec<String> = notes.into_iter().flatten().collect();
+        (!notes.is_empty()).then(|| notes.join(". "))
+    }
+
+    /// What of the page as it reads is at `position` in the window, or the nearest to it.
+    fn place_at(&self, position: Point<Pixels>) -> Option<std::ops::Range<usize>> {
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        let spot = self.traces.at(position, top)?;
+        self.document()?.passages.place(&spot)
+    }
+
+    /// The left button pressed on the page: what was selected is no more, and a drag from here
+    /// selects. Not with Ctrl, which follows links, nor in the block being edited, which selects
+    /// by itself.
+    fn press(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.dragged = false;
+        if self.document().is_none() || event.modifiers.secondary() {
+            return;
+        }
+        let edited = self.editing.as_ref().map(|editing| editing.block);
+        let edited = edited.and_then(|block| self.list.bounds_for_item(block));
+        if edited.is_some_and(|bounds| bounds.contains(&event.position)) {
+            return;
+        }
+        self.end_selecting(cx);
+        self.press = self.place_at(event.position).map(|anchor| Press {
+            from: event.position,
+            anchor,
+            now: event.position,
+            selects: false,
+        });
+    }
+
+    /// The pointer moved, wherever it is in the window.
+    fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(press) = &mut self.press else {
+            return;
+        };
+        // Let go out of the window.
+        if !event.dragging() {
+            return self.release(cx);
+        }
+        press.now = event.position;
+        let moved = event.position - press.from;
+        if f32::from(moved.x).hypot(f32::from(moved.y)) > CLICK {
+            press.selects = true;
+        }
+        if press.selects {
+            self.select_to_pointer(cx);
+            self.scroll_at_edge(cx);
+        }
+    }
+
+    /// The left button let go, wherever the pointer is.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        self.edge = None;
+        let Some(press) = self.press.take() else {
+            return;
+        };
+        if !press.selects || self.selected.is_none() {
+            return;
+        }
+        // The click this makes on what is under it comes next, in the same event.
+        self.dragged = true;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |this, _| this.dragged = false).ok();
+        });
+    }
+
+    /// Selects from where the button was pressed to the pointer, or to the edge of the page it is
+    /// past.
+    fn select_to_pointer(&mut self, cx: &mut Context<Self>) {
+        let Some(press) = &self.press else {
+            return;
+        };
+        let view = self.list.viewport_bounds();
+        let y = press.now.y.max(view.top()).min(view.bottom());
+        let anchor = press.anchor.clone();
+        if let Some(head) = self.place_at(point(press.now.x, y)) {
+            self.select(Selection::between(anchor, head), cx);
+        }
+    }
+
+    /// How far the page scrolls at once under the pointer that selects, past its top or its
+    /// bottom: none in it.
+    fn past_edge(&self) -> Option<Pixels> {
+        let y = self.press.as_ref().filter(|press| press.selects)?.now.y;
+        let view = self.list.viewport_bounds();
+        let (above, below) = (f32::from(view.top() - y), f32::from(y - view.bottom()));
+        let (least, most) = EDGE_STEP;
+        let step = |past: f32| (past * EDGE_SHARE).clamp(least, most);
+        if above > 0. {
+            Some(px(-step(above)))
+        } else {
+            (below > 0.).then(|| px(step(below)))
+        }
+    }
+
+    /// Scrolls the page for as long as the pointer that selects is past its edge.
+    fn scroll_at_edge(&mut self, cx: &mut Context<Self>) {
+        if self.past_edge().is_none() {
+            self.edge = None;
+            return;
+        }
+        if self.edge.is_some() {
+            return;
+        }
+        self.edge = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EDGE).await;
+                let scrolled = this.update(cx, |this, cx| {
+                    let step = this.past_edge()?;
+                    this.list.scroll_by(step);
+                    this.select_to_pointer(cx);
+                    cx.notify();
+                    Some(())
+                });
+                if !matches!(scrolled, Ok(Some(()))) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Selects the first word in sight, for the keys to go on from.
+    fn start_selection(&mut self, _: &StartSelection, _: &mut Window, cx: &mut Context<Self>) {
+        let view = self.list.viewport_bounds();
+        let first = self.place_at(point(view.left(), view.top() + px(ROOM)));
+        let page = self.document().map(|doc| &doc.passages);
+        let word = first.and_then(|first| page?.word_at(first.start));
+        if let Some(word) = word {
+            self.select(Selection::of(word), cx);
+        }
+    }
+
+    fn end_selection(&mut self, _: &EndSelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.end_selecting(cx);
+    }
+
+    fn copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(passage) = self.passage() {
+            cx.write_to_clipboard(ClipboardItem::new_string(passage.words.clone()));
+        }
+    }
+
+    /// Moves the selection by `step`, or its end alone when it `extends`.
+    fn step(&mut self, step: Step, extends: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(doc), Some(selected)) = (self.document(), &self.selected) else {
+            return;
+        };
+        if let Some(places) = doc.passages.step(&selected.places, step, extends) {
+            self.select(places, cx);
+            self.show_head(SHOWN_WITHIN, window, cx);
+        }
+    }
+
+    /// `page`, the action `A` moving its selection.
+    fn on_step<A: Action>(
+        page: Stateful<Div>,
+        step: Step,
+        extends: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        page.on_action(
+            cx.listener(move |this, _: &A, window, cx| this.step(step, extends, window, cx)),
+        )
+    }
+
+    /// `page` hearing the keys that move its selection.
+    fn on_steps(page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        use Step::{NextBlock, NextWord, PreviousBlock, PreviousWord};
+        let page = Self::on_step::<SelectNextBlock>(page, NextBlock, false, cx);
+        let page = Self::on_step::<SelectPreviousBlock>(page, PreviousBlock, false, cx);
+        let page = Self::on_step::<SelectNextWord>(page, NextWord, false, cx);
+        let page = Self::on_step::<SelectPreviousWord>(page, PreviousWord, false, cx);
+        let page = Self::on_step::<ExtendToNextBlock>(page, NextBlock, true, cx);
+        let page = Self::on_step::<ExtendToPreviousBlock>(page, PreviousBlock, true, cx);
+        let page = Self::on_step::<ExtendToNextWord>(page, NextWord, true, cx);
+        Self::on_step::<ExtendToPreviousWord>(page, PreviousWord, true, cx)
+    }
+
+    /// Scrolls to where the selection goes to, when it is out of sight; once its block is laid
+    /// out, within `tries` frames.
+    fn show_head(&mut self, tries: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let head = match (self.document(), &self.selected) {
+            (Some(doc), Some(selected)) => doc.passages.head(&selected.places),
+            _ => None,
+        };
+        let Some(head) = head else {
+            return;
+        };
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        if let Some(at) = self.traces.place(head.source, top) {
+            let view = self.list.viewport_bounds();
+            let above = at.top() - view.top() - px(ROOM);
+            let below = at.bottom() - view.bottom() + px(ROOM);
+            // What is higher than the view shows its top.
+            let by = if above < px(0.) {
+                above
+            } else {
+                below.min(above)
+            };
+            if above < px(0.) || by > px(0.) {
+                self.list.scroll_by(by);
+                cx.notify();
+            }
+            return;
+        }
+        if tries == 0 {
+            return;
+        }
+        if head.folded {
+            self.reveal(head.block);
+        }
+        self.list.scroll_to_reveal_item(head.block);
+        cx.notify();
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.show_head(tries - 1, window, cx)
+        });
+    }
+
     /// Edits the first block of the window, in place.
     fn edit_first_block(&mut self, _: &EditBlock, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(code) = &self.code {
@@ -2170,6 +2522,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.finish_editing(window, cx);
+        self.end_selecting(cx);
         if !self.editable && matches!(self.content, Content::Markdown(_) | Content::Code { .. }) {
             return self.say(NOT_UTF8, cx);
         }
@@ -3284,6 +3637,18 @@ impl Reader {
                 .telling(window.is_a11y_active() || cfg!(test))
                 .on_page(self.wide.get().min(px(config.column)) - window.rem_size() * 4.);
             ctx.boards = Some(&self.boards);
+            if let Content::Markdown(doc) = &self.content
+                && let Some(block) = doc.spans.get(ix)
+            {
+                ctx.picks = RefCell::new(Some(Rc::new(Picks {
+                    traces: self.traces.clone(),
+                    row: ix,
+                    block: block.clone(),
+                    selected: self.passage().map(|passage| passage.source.clone()),
+                    // The ink of a selection within a block edited.
+                    ink: t.run.opacity(0.28),
+                })));
+            }
             self.item_element(&ctx, ix, rises, cx)
         };
         // The page's own margins: above its first item, below its last. Its id keeps apart those
@@ -3296,6 +3661,7 @@ impl Reader {
             .items_center()
             .when(ix == 0, |d| d.pt(space::XXXL))
             .when(ix + 1 == count, |d| d.pb(px(160.)))
+            .child(picking::begins(self.traces.clone(), ix))
             .child(element)
             .into_any_element()
     }
@@ -3372,7 +3738,7 @@ impl Reader {
                             let frame = match block {
                                 Block::Heading(level, _) => render::heading(ctx, *level, frame),
                                 Block::Code { .. }
-                                | Block::Diagram(_)
+                                | Block::Diagram(..)
                                 | Block::Broken { .. }
                                 | Block::FrontMatter(_) => frame
                                     .font_family(cx.global::<Config>().code_font.clone())
@@ -3609,12 +3975,8 @@ impl Reader {
             }
             _ => render::drawn(ctx, block),
         };
-        let change = match mark {
-            Some(Mark::Added) => Some("Added"),
-            Some(Mark::Changed(_)) => Some("Changed"),
-            _ => None,
-        };
-        let inner = render::tell(ctx, block, change, inner);
+        let notes = self.notes(doc, ix, mark, ctx.is_telling());
+        let inner = render::tell(ctx, block, notes.as_deref(), inner);
         let inner = match mark {
             Some(Mark::Added) => render::marked(ctx, t.ok, t.ok_bg, inner),
             Some(Mark::Changed(_)) => render::marked(ctx, t.wait, t.wait_bg, inner),
@@ -3641,6 +4003,10 @@ impl Reader {
                 let link = this.clicked_link.take();
                 let image = std::mem::take(&mut this.clicked_image);
                 let open = this.clicked_open.take();
+                // A passage was just selected: that was no click.
+                if this.dragged {
+                    return;
+                }
                 let secondary = event.modifiers().secondary();
                 match render::click_in_page(open, link, image, secondary) {
                     Click::Follow(link) => this.follow(&link, window, cx),
@@ -3779,6 +4145,9 @@ impl Host for Reader {
 
     fn summary_clicked(&mut self, key: &str, cx: &mut Context<Self>) {
         self.clicked_link = None;
+        if self.dragged {
+            return;
+        }
         self.drawn.toggle(key);
         cx.notify();
     }
@@ -3848,6 +4217,22 @@ fn notice(
             }),
     )
     .into_any_element()
+}
+
+/// Tells `reader` of the pointer's moves and of its left button let go, wherever it is in the
+/// window: a selection goes on past the page's edge. Heard before what is under the pointer.
+fn hear_drags(reader: WeakEntity<Reader>, window: &mut Window) {
+    let moved = reader.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            moved.update(cx, |reader, cx| reader.drag(event, cx)).ok();
+        }
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+            reader.update(cx, |reader, cx| reader.release(cx)).ok();
+        }
+    });
 }
 
 /// The animations `content` plays: a page's, or an image's opened on its own.
@@ -3927,6 +4312,7 @@ impl Render for Reader {
         if self.page.is_running(now) || self.crumbs.is_running(now) {
             window.request_animation_frame();
         }
+        let told = window.is_a11y_active();
         let bar = self.bar(window, cx);
         // A canvas is no document: its board tells its own cards.
         let named = self.path.as_deref().filter(|_| board.is_none());
@@ -3940,12 +4326,13 @@ impl Render for Reader {
             .child(
                 div()
                     .id("page")
-                    .when_some(named, |d, name| d.role(Role::Document).aria_label(name))
+                    .map(|d| self.saying_page(d, named, told))
                     .when(!editing, |d| {
                         d.key_context(match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
                             (Some(_), false) => "Reader Canvas",
                             (None, _) if deck.is_some() => "Reader Slides",
+                            (None, _) if self.selected.is_some() => "Reader Selecting",
                             (None, _) => "Reader",
                         })
                     })
@@ -4003,6 +4390,11 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::zoom_out))
                     .on_action(cx.listener(Self::zoom_reset))
                     .on_action(cx.listener(Self::toggle_view))
+                    .on_action(cx.listener(Self::start_selection))
+                    .on_action(cx.listener(Self::end_selection))
+                    .on_action(cx.listener(Self::copy_selection))
+                    .map(|d| Self::on_steps(d, cx))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -4069,8 +4461,10 @@ impl Render for Reader {
                                 move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
                                     wide.set(bounds.size.width)
                                 };
-                            d.child(canvas(measure, |_, _, _, _| ()).absolute().size_full())
-                                .child(page)
+                            let reader = cx.entity().downgrade();
+                            let heard =
+                                canvas(measure, move |_, _, window, _| hear_drags(reader, window));
+                            d.child(heard.absolute().size_full()).child(page)
                         }
                     })
                     .test_support(),
@@ -5467,5 +5861,608 @@ mod number_tests {
         // As many rows, at the same place, without them.
         page.set_numbers(false);
         assert_eq!(page.numbers(), vec![None; end.len()]);
+    }
+}
+
+/// A passage selected in a note read, by the pointer and by the keys, in a window of GPUI's test
+/// platform.
+#[cfg(test)]
+mod selection_tests {
+    use super::{EDGE, Field, Reader};
+    use crate::config::Config;
+    use crate::diff::Mark;
+    use crate::render::saying;
+    use crate::spoken::Said;
+    use crate::state::State;
+    use crate::workspace::Workspace;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    // Not the glob: gpui_kit's own `test` attribute would come with it.
+    use gpui_kit::{
+        Bounds, Entity, InteractiveElement as _, Modifiers, MouseButton, MouseDownEvent,
+        MouseUpEvent, Pixels, Point, Role, ScrollDelta, ScrollWheelEvent, TestAppContext,
+        TouchPhase, VisualTestContext, div, point, px,
+    };
+    use std::path::PathBuf;
+
+    /// The size of `beds.png`.
+    const BEDS: (u32, u32) = (200, 120);
+
+    /// The note's blocks: a heading, a paragraph, a list, a table, a paragraph.
+    const NOTE: &str = "# The beds\n\nSow **beans** [early](tasks.md) now.\n\n- one\n- two\n\n\
+                        | a | b |\n|---|---|\n| c | d |\n\nLast words.\n";
+
+    /// A note opened in a window, in a folder of its own, beside `tasks.md` and `beds.png`.
+    struct Note {
+        root: PathBuf,
+        text: String,
+        reader: Entity<Reader>,
+    }
+
+    impl Drop for Note {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Note {
+        fn open<'a>(
+            name: &str,
+            text: &str,
+            cx: &'a mut TestAppContext,
+        ) -> (Self, &'a mut VisualTestContext) {
+            let root = format!("rature-selection-{name}-{}", std::process::id());
+            let root = std::env::temp_dir().join(root);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            std::fs::write(root.join("tasks.md"), "# Tasks\n").unwrap();
+            std::fs::write(root.join("beds.png"), beds()).unwrap();
+            let path = root.join("plan.md");
+            std::fs::write(&path, text).unwrap();
+            // The watchers' events come from threads of their own.
+            cx.executor().allow_parking();
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_reduce_motion(true);
+                cx.set_global(Config::default());
+                cx.set_global(State::default());
+                crate::windows::init(cx);
+                super::bind_keys(cx);
+                crate::live::bind_keys(cx);
+            });
+            let (workspace, cx) = cx.add_window_view(Workspace::new);
+            cx.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open(Some(path), window, cx));
+            });
+            let reader = workspace.read_with(cx, |workspace, _| workspace.reader().clone());
+            let note = Self {
+                root,
+                text: text.to_string(),
+                reader,
+            };
+            note.draw(cx);
+            cx.update(|window, cx| {
+                let focus = note.reader.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+            });
+            note.draw(cx);
+            (note, cx)
+        }
+
+        fn draw(&self, cx: &mut VisualTestContext) {
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+            }
+        }
+
+        /// Where the first character of `written`, or what is taken whole there, is drawn.
+        fn bounds(&self, written: &str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+            let source = self.text.find(written).expect("written in the note");
+            let bounds = self.reader.read_with(cx, |reader, _| {
+                let top = |row| reader.list.bounds_for_item(row).map(|row| row.top());
+                reader.traces.place(source, top)
+            });
+            bounds.unwrap_or_else(|| panic!("{written:?} is not drawn"))
+        }
+
+        /// On the first character of `written`, where it is drawn.
+        fn at(&self, written: &str, cx: &mut VisualTestContext) -> Point<Pixels> {
+            let bounds = self.bounds(written, cx);
+            bounds.origin + point(px(1.), bounds.size.height * 0.5)
+        }
+
+        /// Clicked at `position` as many `times` in a row, as a double or a triple click is.
+        fn click(&self, position: Point<Pixels>, times: usize, cx: &mut VisualTestContext) {
+            let modifiers = Modifiers::default();
+            for click_count in 1..=times {
+                cx.simulate_event(MouseDownEvent {
+                    position,
+                    modifiers,
+                    button: MouseButton::Left,
+                    click_count,
+                    first_mouse: false,
+                });
+                cx.simulate_event(MouseUpEvent {
+                    position,
+                    modifiers,
+                    button: MouseButton::Left,
+                    click_count,
+                });
+                self.draw(cx);
+            }
+        }
+
+        /// What is selected in the block `ix`, being edited.
+        fn selected_in(&self, ix: usize, cx: &mut VisualTestContext) -> String {
+            self.reader.read_with(cx, |reader, cx| {
+                let Some(Field::Text(field)) = reader.live_field(ix) else {
+                    panic!("not a text")
+                };
+                let field = field.read(cx);
+                field.value()[field.selection()].to_string()
+            })
+        }
+
+        /// The wheel turned at `position`, the page going `by` pixels further down.
+        fn wheel(&self, position: Point<Pixels>, by: f32, cx: &mut VisualTestContext) {
+            cx.simulate_event(ScrollWheelEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            self.draw(cx);
+        }
+
+        /// The left button pressed at `from`, and the pointer moved to `to`.
+        fn pull(&self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+            let none = Modifiers::default();
+            cx.simulate_mouse_move(from, None, none);
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            self.draw(cx);
+            cx.simulate_mouse_move(to, MouseButton::Left, none);
+            self.draw(cx);
+        }
+
+        fn drag(&self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+            self.pull(from, to, cx);
+            self.drag_on(to, cx);
+        }
+
+        /// The pointer, its button held, moved to `to` and let go there.
+        fn drag_on(&self, to: Point<Pixels>, cx: &mut VisualTestContext) {
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            self.draw(cx);
+        }
+
+        /// Drags from the first character of `from` to that of `to`, which is left out going
+        /// down: the words selected, and what is written there.
+        fn dragged(&self, from: &str, to: &str, cx: &mut VisualTestContext) -> (String, String) {
+            let (from, to) = (self.at(from, cx), self.at(to, cx));
+            self.drag(from, to, cx);
+            assert_eq!(self.edited(cx), None, "no click");
+            self.selected(cx).expect("a passage")
+        }
+
+        /// The words selected, and what is written there.
+        fn selected(&self, cx: &mut VisualTestContext) -> Option<(String, String)> {
+            self.reader.read_with(cx, |reader, _| {
+                let passage = reader.passage()?;
+                let written = self.text[passage.source.clone()].to_string();
+                Some((passage.words.clone(), written))
+            })
+        }
+
+        fn words(&self, cx: &mut VisualTestContext) -> Option<String> {
+            self.selected(cx).map(|(words, _)| words)
+        }
+
+        /// The words selected once `keys` are pressed.
+        fn press(&self, keys: &str, cx: &mut VisualTestContext) -> Option<String> {
+            cx.simulate_keystrokes(keys);
+            self.draw(cx);
+            self.words(cx)
+        }
+
+        /// The block being edited.
+        fn edited(&self, cx: &mut VisualTestContext) -> Option<usize> {
+            self.reader.read_with(cx, |reader, _| {
+                reader.editing.as_ref().map(|editing| editing.block)
+            })
+        }
+
+        /// How far down the page is scrolled: its first block in sight, and how far into it.
+        fn scrolled(&self, cx: &mut VisualTestContext) -> (usize, f32) {
+            self.reader.read_with(cx, |reader, _| {
+                let top = reader.list.logical_scroll_top();
+                (top.item_ix, f32::from(top.offset_in_item))
+            })
+        }
+    }
+
+    fn pair(words: &str, written: &str) -> (String, String) {
+        (words.to_string(), written.to_string())
+    }
+
+    /// `beds.png`, all grey.
+    fn beds() -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let (width, height) = BEDS;
+        let mut encoded = Vec::new();
+        let pixels = vec![128u8; (width * height) as usize];
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, image::ExtendedColorType::L8)
+            .unwrap();
+        encoded
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_selects_inside_a_paragraph_and_over_blocks(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("drag", NOTE, cx);
+        assert_eq!(
+            note.dragged("beans", "now", cx),
+            pair("beans early ", "beans** [early](tasks.md) ")
+        );
+        // Three blocks.
+        assert_eq!(
+            note.dragged("beds", "two", cx),
+            pair(
+                "beds\n\nSow beans early now.\n\none",
+                "beds\n\nSow **beans** [early](tasks.md) now.\n\n- one"
+            )
+        );
+        // From a list's item to a table's cell.
+        assert_eq!(
+            note.dragged("two", "d |", cx),
+            pair("two\n\na\tb\nc", "two\n\n| a | b |\n|---|---|\n| c")
+        );
+        // Upward.
+        assert_eq!(
+            note.dragged("now", "beds", cx),
+            pair(
+                "beds\n\nSow beans early ",
+                "beds\n\nSow **beans** [early](tasks.md) "
+            )
+        );
+        let file = std::fs::read_to_string(note.root.join("plan.md")).unwrap();
+        assert_eq!(file, NOTE, "the file untouched");
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_selects_beside_a_formula(cx: &mut TestAppContext) {
+        // Laid out word by word.
+        let (note, cx) = Note::open("words", "Let $x$ be **two** then.\n", cx);
+        assert_eq!(
+            note.dragged("be", "then", cx),
+            pair("be two ", "be **two** ")
+        );
+        assert_eq!(
+            note.dragged("Let", "two", cx),
+            pair("Let $x$ be ", "Let $x$ be ")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_click_and_a_small_movement_still_edit(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("click", NOTE, cx);
+        let none = Modifiers::default();
+        let at = note.at("beans", cx);
+        for moved in [px(0.), px(3.)] {
+            note.drag(at, at + point(moved, px(0.)), cx);
+            assert_eq!(note.edited(cx), Some(1), "moved by {moved:?}");
+            assert_eq!(note.selected(cx), None);
+            cx.update(|window, cx| {
+                let reader = note.reader.clone();
+                reader.update(cx, |reader, cx| reader.finish_editing(window, cx));
+            });
+            note.draw(cx);
+        }
+        // A click elsewhere ends the selection, and edits what it is on.
+        note.dragged("beds", "beans", cx);
+        let elsewhere = note.at("Last", cx);
+        cx.simulate_click(elsewhere, none);
+        note.draw(cx);
+        assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(4)));
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_still_selects_a_word_of_the_block_it_edits(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("double", NOTE, cx);
+        let position = note.at("words", cx);
+        note.click(position, 2, cx);
+        assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(4)));
+        assert_eq!(note.selected_in(4, cx), "words.");
+    }
+
+    #[gpui_kit::test]
+    fn a_triple_click_still_selects_a_line_of_the_block_it_edits(cx: &mut TestAppContext) {
+        let text = "# The beds\n\nSow **beans**,\nthen water.\n";
+        let (note, cx) = Note::open("triple", text, cx);
+        let position = note.at("Sow", cx);
+        note.click(position, 3, cx);
+        assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(1)));
+        assert_eq!(note.selected_in(1, cx), "Sow **beans**,");
+    }
+
+    #[gpui_kit::test]
+    fn a_ctrl_click_still_follows_a_link(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("link", NOTE, cx);
+        let at = note.at("early", cx);
+        cx.simulate_click(at, Modifiers::secondary_key());
+        note.draw(cx);
+        let path = note
+            .reader
+            .read_with(cx, |reader, _| reader.path().map(PathBuf::from));
+        assert_eq!(path, Some(note.root.join("tasks.md")));
+        assert_eq!(note.selected(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn what_has_no_words_is_taken_whole(cx: &mut TestAppContext) {
+        let things = [
+            "```rust\nlet a;\nlet b;\n```",
+            "$$\nx+1\n$$",
+            "```mermaid\nflowchart LR\n A --> B\n```",
+            "![A box](box.svg)",
+        ];
+        let text = format!("Before.\n\n{}\n\nAfter.\n", things.join("\n\n"));
+        let (note, cx) = Note::open("things", &text, cx);
+        for thing in things {
+            let at = note.at(thing, cx);
+            note.drag(at, at + point(px(12.), px(0.)), cx);
+            let (_, written) = note.selected(cx).expect("a passage");
+            assert_eq!(written, thing);
+        }
+        // From a text into one, and over them all.
+        let code = format!("Before.\n\n{}", things[0]);
+        assert_eq!(note.dragged("Before", things[0], cx).1, code);
+        let (_, all) = note.dragged("Before", "After", cx);
+        assert_eq!(all, text.split("\n\nAfter").next().unwrap());
+    }
+
+    #[gpui_kit::test]
+    fn an_image_drawn_is_taken_whole(cx: &mut TestAppContext) {
+        // On its own, then among text.
+        let (alone, among) = ("![Beds](beds.png)", "![Plan](./beds.png)");
+        let text = format!("Before.\n\n{alone}\n\nBeside {among} it.\n\nAfter.\n");
+        let (note, cx) = Note::open("image", &text, cx);
+        for image in [alone, among] {
+            let bounds = note.bounds(image, cx);
+            let high = f32::from(bounds.size.height);
+            assert!(high >= BEDS.1 as f32, "{image} is drawn, not named: {high}");
+            // Over a little of it, at its middle.
+            let from = bounds.center();
+            note.drag(from, from + point(px(12.), px(6.)), cx);
+            assert_eq!(note.selected(cx).expect("a passage").1, image);
+            assert_eq!(note.edited(cx), None);
+        }
+        // From the text before one into it, and over both.
+        let (from, to) = (note.at("Before", cx), note.bounds(alone, cx).center());
+        note.drag(from, to, cx);
+        let into = pair("Before.\n\nBeds", &format!("Before.\n\n{alone}"));
+        assert_eq!(note.selected(cx), Some(into));
+        let (_, all) = note.dragged("Before", "After", cx);
+        assert_eq!(all, text.split("\n\nAfter").next().unwrap());
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_over_a_section_s_summary_does_not_open_it(cx: &mut TestAppContext) {
+        let text = "<details>\n<summary>Original notes</summary>\n\nInside.\n\n</details>\n";
+        let (note, cx) = Note::open("section", text, cx);
+        let (words, _) = note.dragged("Original", "notes", cx);
+        assert_eq!(words, "Original ");
+        let open = cx.update(|window, _| {
+            let sections = window.find_all_by_role(Role::Details);
+            sections[0].expanded()
+        });
+        assert_eq!(open, Some(false));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_the_words_and_escape_ends_the_selection(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("copy", NOTE, cx);
+        note.dragged("beans", "now", cx);
+        let words = Some("beans early ".to_string());
+        assert_eq!(note.press("ctrl-c", cx), words, "still selected");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied, words);
+        assert_eq!(note.press("escape", cx), None);
+        assert_eq!(note.edited(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_is_made_and_extended_by_the_keys_alone(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("keys", NOTE, cx);
+        for (keys, words) in [
+            ("v", "The"),
+            ("l", "beds"),
+            ("right", "Sow"),
+            ("shift-l", "Sow beans"),
+            ("shift-right shift-left", "Sow beans"),
+            ("shift-h", "Sow"),
+            ("h", "beds"),
+            ("j", "Sow beans early now."),
+            ("down", "one"),
+            ("shift-j", "one\ntwo"),
+            ("shift-down shift-up", "one\ntwo"),
+            ("k", "Sow beans early now."),
+            ("up", "The beds"),
+        ] {
+            assert_eq!(note.press(keys, cx).as_deref(), Some(words), "{keys}");
+        }
+        assert_eq!(note.press("escape", cx), None);
+    }
+
+    /// A note longer than its window.
+    fn long() -> String {
+        let line = |n: usize| format!("Line {n} of the log.\n\n");
+        (0..200).map(line).collect()
+    }
+
+    #[gpui_kit::test]
+    fn j_and_k_scroll_until_a_selection_takes_them(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("scroll", &long(), cx);
+        let top = note.scrolled(cx);
+        assert_eq!(note.press("j j", cx), None);
+        let down = note.scrolled(cx);
+        assert!(down > top, "{down:?}");
+        assert!(note.press("v", cx).is_some());
+        let line = note.press("j", cx).expect("a block");
+        assert!(line.starts_with("Line"), "{line}");
+        assert_eq!(note.scrolled(cx), down, "in sight already");
+        // Out of sight, what is selected is scrolled to.
+        for _ in 0..60 {
+            cx.simulate_keystrokes("j");
+        }
+        note.draw(cx);
+        assert!(note.scrolled(cx) > down);
+        assert_eq!(note.press("escape k", cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_selects_what_is_under_it_once_the_wheel_scrolled(cx: &mut TestAppContext) {
+        const BY: f32 = 97.;
+        let (note, cx) = Note::open("wheel", &long(), cx);
+        let up = point(px(0.), px(-BY));
+        // Where the lines are is worked out from before, not asked of what is tested.
+        let (from, to) = (note.at("Line 6 ", cx), note.at("Line 8 ", cx));
+        note.wheel(from, BY, cx);
+        assert_eq!(note.at("Line 6 ", cx), from + up);
+        note.drag(from + up, to + up, cx);
+        let two = "Line 6 of the log.\n\nLine 7 of the log.";
+        assert_eq!(note.selected(cx), Some(pair(two, two)));
+
+        // Turned while the button is held: from where it was pressed still.
+        note.pull(from + up, to + up, cx);
+        note.wheel(to + up, BY, cx);
+        note.drag_on(to + up + up, cx);
+        assert_eq!(note.selected(cx), Some(pair(two, two)));
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_past_an_edge_scrolls_the_page(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("edge", &long(), cx);
+        let view = note
+            .reader
+            .read_with(cx, |reader, _| reader.list.viewport_bounds());
+        let from = note.at("Line 2 ", cx);
+        let wait = |cx: &mut VisualTestContext| {
+            for _ in 0..30 {
+                cx.executor().advance_clock(EDGE);
+                note.draw(cx);
+            }
+        };
+        let below = point(from.x, view.bottom() + px(200.));
+        note.pull(from, below, cx);
+        let short = note.words(cx).expect("a passage").len();
+        wait(cx);
+        let (down, long) = (note.scrolled(cx), note.words(cx).expect("a passage"));
+        assert!(down > (2, 0.), "{down:?}");
+        assert!(long.starts_with("Line 2 ") && long.len() > short);
+
+        // Back up, past the top.
+        let above = point(from.x, view.top() - px(200.));
+        cx.simulate_mouse_move(above, MouseButton::Left, Modifiers::default());
+        wait(cx);
+        let up = note.scrolled(cx);
+        assert!(up < down, "{up:?}");
+
+        // Let go, it scrolls no more.
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::default());
+        wait(cx);
+        assert_eq!(note.scrolled(cx), up);
+        assert!(note.words(cx).is_some());
+        assert_eq!(note.edited(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_file_written_again_ends_the_selection(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("rewritten", NOTE, cx);
+        let read_again = |cx: &mut VisualTestContext| {
+            note.reader.update(cx, |reader, cx| reader.reload(cx));
+            note.draw(cx);
+        };
+        let (from, to) = (note.at("Sow", cx), note.at("Last", cx));
+        let words = note.dragged("beans", "now", cx);
+        // The same text: what is selected is still there.
+        read_again(cx);
+        assert_eq!(note.selected(cx), Some(words));
+        let other = NOTE.replace("# The beds", "# All of the beds");
+        std::fs::write(note.root.join("plan.md"), other).unwrap();
+        read_again(cx);
+        assert_eq!(note.words(cx), None);
+
+        // Written while the button is held: nothing is selected by the moves that follow.
+        note.pull(from, from, cx);
+        std::fs::write(note.root.join("plan.md"), NOTE).unwrap();
+        read_again(cx);
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        note.draw(cx);
+        assert_eq!(note.words(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn another_file_ends_the_selection(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("other", NOTE, cx);
+        note.dragged("beans", "now", cx);
+        cx.update(|window, cx| {
+            let reader = note.reader.clone();
+            reader.update(cx, |reader, cx| reader.follow_link("tasks.md", window, cx));
+        });
+        note.draw(cx);
+        assert_eq!(note.words(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn assistive_technology_is_told_the_selection(cx: &mut TestAppContext) {
+        let (note, cx) = Note::open("told", NOTE, cx);
+        // The descriptions of the page's node and of its first blocks', made as they are drawn: a
+        // window of the tests has no client of its tree, and gives no description.
+        let said = |mark: Option<&Mark>, cx: &mut VisualTestContext| {
+            note.reader.read_with(cx, |reader, _| {
+                let page = reader.saying_page(div().id("page"), Some("plan.md".into()), true);
+                let page = crate::kit::told(&page);
+                assert_eq!(
+                    (page.role(), page.label()),
+                    (Role::Document, Some("plan.md"))
+                );
+                let doc = reader.document().expect("a note");
+                let mut all = vec![page.description().map(str::to_string)];
+                for (ix, block) in doc.blocks.iter().enumerate().take(3) {
+                    let notes = reader.notes(doc, ix, mark, true);
+                    let said = Said::of(block).expect("told");
+                    let node = saying(div().id("block"), said.noted(notes.as_deref(), false));
+                    let node = crate::kit::told(&node);
+                    all.push(node.description().map(str::to_string));
+                }
+                all
+            })
+        };
+        let none = [None, None, None, None];
+        assert_eq!(said(None, cx), none);
+        note.dragged("beds", "early", cx);
+        let some = |words: &str| Some(words.to_string());
+        assert_eq!(
+            said(None, cx),
+            [
+                some("Selected: beds\n\nSow beans "),
+                some("Selected: beds"),
+                some("Selected: Sow beans "),
+                None,
+            ]
+        );
+        // After what changed.
+        assert_eq!(
+            said(Some(&Mark::Added), cx)[1..],
+            [
+                some("Added. Selected: beds"),
+                some("Added. Selected: Sow beans "),
+                some("Added"),
+            ]
+        );
+        note.press("escape", cx);
+        assert_eq!(said(None, cx), none);
     }
 }

@@ -183,6 +183,7 @@ pub fn picture(svg: String, width: f32, height: f32) -> Picture {
         height,
         depth: 0.,
         sharp: None,
+        at: None,
     }
 }
 

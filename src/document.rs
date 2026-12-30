@@ -12,6 +12,7 @@ use markdown::mdast::Node;
 use crate::embed::{self, Embed, Embedded, Page};
 use crate::html::{self, Element, Meaning, What};
 use crate::nesting::{self, Tree};
+use crate::selection::{Origin, Passages, Written};
 use crate::wikilink::{self, Finder, Missing, Piece, Wiki};
 use crate::{animation, canvas_files, formats, fsio, math};
 
@@ -27,23 +28,28 @@ pub struct Picture {
     pub depth: f32,
     /// Its drawings at the sizes it is seen at, shown instead of what GPUI would draw of its SVG.
     pub sharp: Option<Arc<math::Sharp>>,
+    /// Where a formula is written in the source of its page.
+    pub at: Option<Range<usize>>,
 }
 
+/// What is taken whole when it is selected has where it is written in the source (`at`).
 pub enum Block {
     Heading(u8, Vec<Inline>),
     Paragraph(Vec<Inline>),
     Code {
         lang: Option<String>,
         text: String,
+        at: Range<usize>,
     },
     Picture(Picture),
     /// A Mermaid diagram, by its source: drawn off the main thread, once per source.
-    Diagram(String),
+    Diagram(String, Range<usize>),
     /// Source that could not be drawn, or is nested too deep to be ([`nesting`]), shown as code
     /// with the reason.
     Broken {
         source: String,
         error: String,
+        at: Range<usize>,
     },
     List {
         ordered: bool,
@@ -67,6 +73,7 @@ pub enum Block {
         /// The file it shows, found and checked when the document was read: drawing it looks
         /// at no disk.
         file: Option<ImageFile>,
+        at: Range<usize>,
     },
     /// HTML's `<details>`: a section folded under its summary.
     Details {
@@ -82,6 +89,22 @@ pub enum Block {
     /// A file shown in the page: `![[note]]`, `![[board.canvas]]`, `![[image.png]]`, or a lone
     /// `![](board.canvas)`; read with the page ([`embed`]).
     Embed(Box<Embed>),
+}
+
+impl Block {
+    /// Where a block that is taken whole when it is selected is written: none for one whose words
+    /// are, for a rule, and for the front matter, which is a page's first block.
+    pub fn whole(&self) -> Option<&Range<usize>> {
+        match self {
+            Self::Code { at, .. }
+            | Self::Broken { at, .. }
+            | Self::Image { at, .. }
+            | Self::Diagram(_, at) => Some(at),
+            Self::Picture(picture) => picture.at.as_ref(),
+            Self::Embed(embed) => Some(&embed.at),
+            _ => None,
+        }
+    }
 }
 
 /// A file of this disk that an image of a page shows, and how it is drawn.
@@ -206,6 +229,8 @@ pub struct Marks {
     /// The wikilink the text is, or the image an embed shows among text: its file is found when
     /// the links are checked, and `link`, or the image's address, leads there from then on.
     pub wiki: Option<Arc<Wiki>>,
+    /// Where the text is written in the source, which no two marks differ by.
+    pub origin: Origin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +261,8 @@ pub struct Document {
     /// The files a page embeds, at every depth, and those their links lead to: watched while it
     /// is shown. None but for a page ([`parse_page`]).
     pub embedded: Vec<PathBuf>,
+    /// The page as it reads, which a selection is made in. Empty but for a page.
+    pub passages: Passages,
 }
 
 impl Document {
@@ -334,6 +361,7 @@ pub fn parse_page(source: &str, ink: &str, path: &Path, shown: Option<&Path>) ->
     let page = Page::new(path, shown);
     let mut doc = read(source, ink, path.parent(), shown, Some(&page));
     doc.embedded = page.watched();
+    doc.passages = Passages::of(&doc);
     doc
 }
 
@@ -379,6 +407,7 @@ fn read(
         headings: Vec::new(),
         anchors: HashMap::new(),
         embedded: Vec::new(),
+        passages: Passages::default(),
     };
     let mut slugs = Slugs::default();
     for group in html::groups(&html::pieces(nodes, Some(source), most)) {
@@ -456,7 +485,57 @@ fn collect_definitions(node: &Node, out: &mut HashMap<String, String>) {
     }
 }
 
+/// Where HTML read apart is in the source.
+struct Place {
+    at: Range<usize>,
+    /// Written there as it is read. Else it is somewhere in it: a quote or a list holds the HTML,
+    /// and its marks were left out.
+    exact: bool,
+}
+
+/// Where `node` is written.
+fn written_at(node: &Node) -> Range<usize> {
+    node.position()
+        .map_or(0..0, |p| p.start.offset..p.end.offset)
+}
+
 impl Reader<'_> {
+    /// Where `text`, HTML of `piece`, is in the source.
+    fn place(&self, piece: &html::Piece, text: &str) -> Place {
+        let exact = self.source.get(piece.span.clone()) == Some(text);
+        let at = if exact { &piece.span } else { &piece.node };
+        Place {
+            at: at.clone(),
+            exact,
+        }
+    }
+
+    /// The inlines of `nodes`, read of the HTML at `place`.
+    fn html_inlines(&self, mut nodes: Vec<Node>, place: &Place) -> Vec<Inline> {
+        match place.exact {
+            true => html::shift(&mut nodes, place.at.start),
+            false => nodes.iter_mut().for_each(|node| node.position_set(None)),
+        }
+        let around = Marks {
+            origin: Origin::whole(place.at.clone(), 1),
+            ..Marks::default()
+        };
+        self.inlines(&nodes, &around)
+    }
+
+    /// `marks` of the text `shown`, which `node` is written as: where each character is. Without
+    /// a place of its own, the node stands for all that the marks were placed at.
+    fn placed(&self, node: &Node, shown: &str, how: Written, marks: Marks) -> Marks {
+        let origin = match node.position() {
+            Some(at) => {
+                let at = at.start.offset..at.end.offset;
+                Origin::read(self.source, at, shown, how)
+            }
+            None => marks.origin.over(shown.len()),
+        };
+        Marks { origin, ..marks }
+    }
+
     /// Where the reference `identifier` leads. markdown-rs makes a reference only of a label
     /// that is defined, leaving any other as its text, so it is always found.
     fn defined(&self, identifier: &str) -> String {
@@ -481,14 +560,15 @@ impl Reader<'_> {
         blocks
     }
 
-    /// `source` as it is written, for a block nested too deep.
-    fn as_written(&self, source: &str) -> Block {
+    /// `source` as it is written `at` its place, for a block nested too deep.
+    fn as_written(&self, source: &str, at: Range<usize>) -> Block {
         Block::Broken {
             source: source.to_string(),
             error: format!(
                 "Shown as it is written: nested more than {} deep.",
                 self.most
             ),
+            at,
         }
     }
 
@@ -506,26 +586,38 @@ impl Reader<'_> {
             What::Open(_, open) if group.len() > 1 => {
                 Some(self.section(open, &group[1..group.len() - 1]))
             }
-            What::Html(text) | What::Open(text, _) | What::Close(text) => Some(self.html(text)),
+            What::Html(text) | What::Open(text, _) | What::Close(text) => {
+                Some(self.html(text, &self.place(&group[0], text)))
+            }
         }
     }
 
     /// A `<details>` that holds `inner`. Without a summary, it is named as a browser names it.
     fn section(&self, open: bool, inner: &[html::Piece]) -> Block {
-        let found = match inner.first().map(|piece| &piece.what) {
-            Some(What::Html(text)) => html::summary(text),
+        let found = inner.first().and_then(|piece| match piece.what {
+            What::Html(text) => Some((text, self.place(piece, text), html::summary(text)?)),
             _ => None,
-        };
-        let (title, first, inner) = match found {
-            Some((title, first)) => (title, first, &inner[1..]),
+        });
+        let (mut summary, first, inner) = match found {
+            Some((text, place, (title, rest))) => {
+                let first = rest.map(|rest| {
+                    let at = match place.exact {
+                        true => place.at.start + rest.start..place.at.start + rest.end,
+                        false => place.at.clone(),
+                    };
+                    let exact = place.exact;
+                    self.html(&text[rest], &Place { at, exact })
+                });
+                (self.html_inlines(title, &place), first, &inner[1..])
+            }
             None => (Vec::new(), None, inner),
         };
-        let mut summary = images_as_text(self.inlines(&title, &Marks::default()));
+        summary = images_as_text(summary);
         if plain_inlines(&summary).trim().is_empty() {
             summary = vec![Inline::Text("Details".into(), Marks::default())];
         }
         let key = self.sections.borrow_mut().next(&plain_inlines(&summary));
-        let mut blocks: Vec<Block> = first.map(|text| self.html(text)).into_iter().collect();
+        let mut blocks: Vec<Block> = first.into_iter().collect();
         self.inside.set(self.inside.get() + 1);
         blocks.extend(self.groups(inner));
         self.inside.set(self.inside.get() - 1);
@@ -537,22 +629,26 @@ impl Reader<'_> {
         }
     }
 
-    /// HTML outside a section: its text when all of it is known, else its source, whole.
-    fn html(&self, text: &str) -> Block {
+    /// HTML outside a section, at `place`: its text when all of it is known, else its source,
+    /// whole.
+    fn html(&self, text: &str, place: &Place) -> Block {
         let nodes = html::nodes(text);
         if html::meanings(&nodes).contains(&Meaning::Source) {
             return Block::Code {
                 lang: Some("html".into()),
                 text: text.to_string(),
+                at: place.at.clone(),
             };
         }
-        let inlines = self.inlines(&nodes, &Marks::default());
+        let count = nodes.len();
+        let inlines = self.html_inlines(nodes, place);
         match inlines.as_slice() {
             // Not one in a link, which three nodes make.
-            [Inline::Image { url, alt, .. }] if nodes.len() == 1 => Block::Image {
+            [Inline::Image { url, alt, .. }] if count == 1 => Block::Image {
                 url: url.clone(),
                 alt: alt.clone(),
                 file: None,
+                at: place.at.clone(),
             },
             _ => Block::Paragraph(inlines),
         }
@@ -569,11 +665,13 @@ impl Reader<'_> {
                     url: image.url.clone(),
                     alt: image.alt.clone(),
                     file: None,
+                    at: written_at(node),
                 },
                 [Node::ImageReference(image)] => Block::Image {
                     url: self.defined(&image.identifier),
                     alt: image.alt.clone(),
                     file: None,
+                    at: written_at(node),
                 },
                 children => {
                     let inlines = self.inlines(children, &Marks::default());
@@ -585,32 +683,38 @@ impl Reader<'_> {
                             wiki: true,
                             path: None,
                             shown: Embedded::Unread,
+                            at: written_at(node),
                         })),
                         None => Block::Paragraph(wikis(inlines)),
                     }
                 }
             },
-            Node::Code(c) if self.too_deep(node) => self.as_written(&c.value),
+            Node::Code(c) if self.too_deep(node) => self.as_written(&c.value, written_at(node)),
             // Within the bound of the tree, but in sections too.
             Node::List(_) | Node::Blockquote(_) | Node::FootnoteDefinition(_)
                 if self.inside.get() >= self.most =>
             {
-                let range = node.position().map(|p| p.start.offset..p.end.offset);
-                let written = range.and_then(|range| self.source.get(range));
-                self.as_written(written.unwrap_or_default())
+                let at = written_at(node);
+                let written = self.source.get(at.clone());
+                self.as_written(written.unwrap_or_default(), at)
             }
             Node::Code(c) if c.lang.as_deref() == Some("mermaid") => {
-                Block::Diagram(c.value.clone())
+                Block::Diagram(c.value.clone(), written_at(node))
             }
             Node::Code(c) => Block::Code {
                 lang: c.lang.clone(),
                 text: c.value.clone(),
+                at: written_at(node),
             },
             Node::Math(m) => match math::render(&m.value, true, self.ink) {
-                Ok(picture) => Block::Picture(picture),
+                Ok(picture) => Block::Picture(Picture {
+                    at: Some(written_at(node)),
+                    ..picture
+                }),
                 Err(error) => Block::Broken {
                     source: m.value.clone(),
                     error,
+                    at: written_at(node),
                 },
             },
             Node::List(l) => Block::List {
@@ -653,6 +757,7 @@ impl Reader<'_> {
                 Some(error) => Block::Broken {
                     source: y.value.clone(),
                     error,
+                    at: written_at(node),
                 },
                 None => Block::FrontMatter(front_matter(&y.value)),
             },
@@ -679,14 +784,23 @@ impl Reader<'_> {
                 change(&mut marks);
                 marks
             };
+            // A text of this node, and where it is written.
+            let text = |shown: &str, how, marks: Marks| {
+                Inline::Text(shown.to_string(), self.placed(node, shown, how, marks))
+            };
+            // An image is one thing, whatever stands for it.
+            let image = || self.placed(node, "!", Written::Whole, marks.clone());
             match node {
                 // The line of the source that ends after a `<br>` is no space.
                 Node::Text(t) if ix > 0 && meanings[ix - 1] == Meaning::Break => {
-                    out.push(Inline::Text(t.value.trim_start().into(), marks.clone()))
+                    let kept = t.value.trim_start();
+                    let mut marks = self.placed(node, &t.value, Written::Text, marks.clone());
+                    marks.origin = marks.origin.skip(t.value.len() - kept.len());
+                    out.push(Inline::Text(kept.into(), marks))
                 }
-                Node::Text(t) => out.push(Inline::Text(t.value.clone(), marks.clone())),
+                Node::Text(t) => out.push(text(&t.value, Written::Text, marks.clone())),
                 Node::InlineCode(c) => {
-                    out.push(Inline::Text(c.value.clone(), with(|m| m.code = true)))
+                    out.push(text(&c.value, Written::Code, with(|m| m.code = true)))
                 }
                 Node::Strong(s) => {
                     out.extend(self.inlines(&s.children, &with(|m| m.strong = true)))
@@ -711,34 +825,37 @@ impl Reader<'_> {
                     url: i.url.clone(),
                     alt: i.alt.clone(),
                     file: None,
-                    marks: marks.clone(),
+                    marks: image(),
                 }),
                 Node::ImageReference(i) => out.push(Inline::Image {
                     url: self.defined(&i.identifier),
                     alt: i.alt.clone(),
                     file: None,
-                    marks: marks.clone(),
+                    marks: image(),
                 }),
                 Node::FootnoteReference(f) => {
                     let label = f.label.clone().unwrap_or_else(|| f.identifier.clone());
                     let mut linked = marks.clone();
                     linked.sup = true;
                     linked.link = Some(format!("#fn-{label}").into());
-                    out.push(Inline::Text(label, linked));
+                    out.push(text(&label, Written::Whole, linked));
                 }
-                Node::Break(_) => out.push(Inline::Text("\n".into(), marks.clone())),
+                Node::Break(_) => out.push(text("\n", Written::Sign, marks.clone())),
                 Node::InlineMath(m) => match math::render(&m.value, false, self.ink) {
-                    Ok(picture) => out.push(Inline::Math(picture)),
-                    Err(_) => out.push(Inline::Text(m.value.clone(), with(|m| m.code = true))),
+                    Ok(picture) => out.push(Inline::Math(Picture {
+                        at: Some(written_at(node)),
+                        ..picture
+                    })),
+                    Err(_) => out.push(text(&m.value, Written::Whole, with(|m| m.code = true))),
                 },
                 Node::Html(h) => match &meanings[ix] {
                     Meaning::Hidden => {}
-                    Meaning::Break => out.push(Inline::Text("\n".into(), marks.clone())),
+                    Meaning::Break => out.push(text("\n", Written::Sign, marks.clone())),
                     Meaning::Image { url, alt } => out.push(Inline::Image {
                         url: url.clone(),
                         alt: alt.clone(),
                         file: None,
-                        marks: marks.clone(),
+                        marks: image(),
                     }),
                     Meaning::Opens(element) => {
                         open.push((ix, element));
@@ -749,7 +866,7 @@ impl Reader<'_> {
                         inside = marks_in(around, &open);
                     }
                     Meaning::Source | Meaning::Other => {
-                        out.push(Inline::Text(h.value.clone(), with(|m| m.code = true)))
+                        out.push(text(&h.value, Written::Text, with(|m| m.code = true)))
                     }
                 },
                 _ => {}
@@ -812,14 +929,22 @@ fn wiki_run(run: &mut Vec<(String, Marks)>, out: &mut Vec<Inline>) {
         out.extend(run.drain(..).map(|(text, marks)| Inline::Text(text, marks)));
         return;
     }
+    let texts = run.iter();
+    let origin = Origin::joined(texts.map(|(text, marks)| (&marks.origin, text.len())));
     run.clear();
-    for piece in wikilink::pieces(&joined) {
+    for (at, piece) in wikilink::placed_pieces(&joined) {
+        let origin = origin.skip(at.start);
         let wiki = match piece {
             Piece::Text(text) => {
-                out.push(Inline::Text(text.to_string(), marks.clone()));
+                let marks = marks.clone();
+                out.push(Inline::Text(text.to_string(), Marks { origin, ..marks }));
                 continue;
             }
             Piece::Wiki(wiki) => wiki,
+        };
+        let whole = |len| match origin.range(at.len()) {
+            Some(written) => Origin::whole(written, len),
+            None => Origin::default(),
         };
         if wiki.embed && formats::is_image(Path::new(&wiki.file)) {
             out.push(Inline::Image {
@@ -828,6 +953,7 @@ fn wiki_run(run: &mut Vec<(String, Marks)>, out: &mut Vec<Inline>) {
                 file: None,
                 marks: Marks {
                     wiki: Some(Arc::new(wiki)),
+                    origin: whole(1),
                     ..marks.clone()
                 },
             });
@@ -839,11 +965,22 @@ fn wiki_run(run: &mut Vec<(String, Marks)>, out: &mut Vec<Inline>) {
             true => format!("#{}", anchor.unwrap_or_default()),
             false => wikilink::link_to(Path::new(&wiki.file), anchor.as_deref()),
         };
+        // Its text is there as it reads, but for a heading's after ` > `.
+        let shown = wiki.text();
+        let found = match &wiki.label {
+            Some(_) => joined[at.clone()].rfind(&shown),
+            None => joined[at.clone()].find(&shown),
+        };
+        let origin = match found {
+            Some(from) => origin.skip(from),
+            None => whole(shown.len()),
+        };
         out.push(Inline::Text(
-            wiki.text(),
+            shown,
             Marks {
                 link: Some(link.into()),
                 wiki: Some(Arc::new(wiki)),
+                origin,
                 ..marks.clone()
             },
         ));
@@ -881,7 +1018,9 @@ fn images_as_text(inlines: Vec<Inline>) -> Vec<Inline> {
             } => {
                 marks.link = Some(url.as_str().into());
                 let alt = if alt.is_empty() { "image" } else { &alt };
-                Inline::Text(format!("[{alt}]"), marks)
+                let shown = format!("[{alt}]");
+                marks.origin = marks.origin.over(shown.len());
+                Inline::Text(shown, marks)
             }
             inline => inline,
         })
@@ -916,6 +1055,10 @@ fn alert(children: &[Node]) -> Option<(Alert, Vec<Node>)> {
         }
     } else if let Some(Node::Text(text)) = first.children.first_mut() {
         text.value = after.to_string();
+        // Where what is left is written: past the marker, `[!`, its name and `]`.
+        if let Some(position) = &mut text.position {
+            position.start.offset += name.len() + 3;
+        }
     }
     let mut rest: Vec<Node> = Vec::new();
     if !first.children.is_empty() {
@@ -1010,7 +1153,7 @@ fn toml_front_matter(toml: &str) -> Vec<(String, String)> {
 /// file that no heading or footnote has. Finds the file each wikilink leads to, and each image
 /// shows; reads what the page embeds, when it is a page's.
 fn check_links(block: &mut Block, links: &Links) {
-    if let Block::Image { url, alt, .. } = block
+    if let Block::Image { url, alt, at, .. } = block
         && shows_canvas(url)
     {
         *block = Block::Embed(Box::new(Embed {
@@ -1020,6 +1163,7 @@ fn check_links(block: &mut Block, links: &Links) {
             wiki: false,
             path: None,
             shown: Embedded::Unread,
+            at: at.clone(),
         }));
     }
     let check = |inlines: &mut Vec<Inline>| {
@@ -1513,7 +1657,7 @@ pub fn plain(block: &Block) -> String {
     match block {
         Block::Heading(_, inlines) | Block::Paragraph(inlines) => plain_inlines(inlines),
         Block::Code { text, .. } => text.clone(),
-        Block::Diagram(source) | Block::Broken { source, .. } => source.clone(),
+        Block::Diagram(source, _) | Block::Broken { source, .. } => source.clone(),
         Block::List { items, .. } => join(
             items
                 .iter()
@@ -1572,7 +1716,7 @@ pub struct Shown<'a> {
 /// source while it is edited. None for any other block, whose editor shows it otherwise.
 pub fn block_images(block: &Block) -> Vec<Shown<'_>> {
     match block {
-        Block::Image { url, alt, file } => vec![Shown {
+        Block::Image { url, alt, file, .. } => vec![Shown {
             url,
             alt,
             file: file.as_ref(),
@@ -1632,7 +1776,7 @@ pub fn sections<'a>(blocks: &'a [Block], out: &mut Vec<(&'a str, bool)>) {
 pub fn diagrams(blocks: &[Block], out: &mut Vec<String>) {
     for block in blocks {
         match block {
-            Block::Diagram(source) => out.push(source.clone()),
+            Block::Diagram(source, _) => out.push(source.clone()),
             Block::Quote(inner)
             | Block::Alert(_, inner)
             | Block::Footnote { blocks: inner, .. }
@@ -1697,7 +1841,7 @@ pub fn canvases(
 pub fn code_blocks(blocks: &[Block], out: &mut Vec<(String, String)>) {
     for block in blocks {
         match block {
-            Block::Code { lang, text } => {
+            Block::Code { lang, text, .. } => {
                 out.push((lang.clone().unwrap_or_default(), text.clone()))
             }
             Block::Quote(inner)
@@ -1732,7 +1876,7 @@ mod tests {
         let doc = parse(SAMPLE, INK, None);
         assert_eq!(count(&doc, |b| matches!(b, Block::Broken { .. })), 0);
         assert_eq!(count(&doc, |b| matches!(b, Block::Picture(_))), 1);
-        assert_eq!(count(&doc, |b| matches!(b, Block::Diagram(_))), 1);
+        assert_eq!(count(&doc, |b| matches!(b, Block::Diagram(..))), 1);
     }
 
     #[test]
@@ -3011,7 +3155,7 @@ mod tests {
     /// The source of the block shown as it is written somewhere in `block`, with the reason.
     fn written(block: &Block) -> Option<(&str, &str)> {
         match block {
-            Block::Broken { source, error } => Some((source.as_str(), error.as_str())),
+            Block::Broken { source, error, .. } => Some((source.as_str(), error.as_str())),
             Block::List { items, .. } => {
                 let mut inside = items.iter().flat_map(|item| &item.blocks);
                 inside.find_map(written)
@@ -3361,7 +3505,7 @@ mod tests {
         ] {
             let doc = parse(source, INK, None);
             assert_eq!(doc.blocks.len(), 1, "{source}");
-            let Block::Code { lang, text } = &doc.blocks[0] else {
+            let Block::Code { lang, text, .. } = &doc.blocks[0] else {
                 panic!("not its source: {source}")
             };
             assert_eq!((lang.as_deref(), text.as_str()), (Some("html"), source));

@@ -186,7 +186,7 @@ mod tests {
                 out.push(format!("paragraph `{}`", document::plain_inlines(inlines)));
                 inlines_shown(inlines, garden, out);
             }
-            Block::Code { lang, text } => out.push(match lang.as_deref() {
+            Block::Code { lang, text, .. } => out.push(match lang.as_deref() {
                 Some(lang) if highlight::highlight(lang, text, true).is_some() => {
                     format!("code `{lang}`, coloured")
                 }
@@ -194,7 +194,7 @@ mod tests {
                 None => "code, plain".into(),
             }),
             Block::Picture(_) => out.push("formula".into()),
-            Block::Diagram(source) => {
+            Block::Diagram(source, _) => {
                 let colors = crate::diagram::Colors::of(&gpui_design_system::Palette::base());
                 out.push(match crate::diagram::render(source, &colors) {
                     Ok(_) => "diagram".into(),

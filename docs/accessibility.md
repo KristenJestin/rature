@@ -188,6 +188,10 @@ a canvas. In a note, each block in sight is a node in it:
   by itself, only while it is open.
 - **What changed** comes first in a block's description: `Added`, `Changed`, or `Deleted` for a
   block shown struck.
+- **The passage selected is told twice** (#306): the `Document`, which holds the keys, has
+  `Selected: ` and its words as its description, and each block in sight that it takes a part of
+  has the same with its own part, after what changed. What these nodes are given is tested; they
+  were not read on a bus, nor with a screen reader.
 - **Only the blocks in sight are told**, as only they are built: an agent scrolls to read on. A text
   is cut at 10,000 characters, and one block tells 2,000 nodes at most, then says so.
 - Nothing is worked out while no program reads the tree.
