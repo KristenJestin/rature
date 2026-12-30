@@ -2284,6 +2284,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_line_break_typed_in_a_note_is_kept_once_left_and_formatted(cx: &mut TestAppContext) {
+        let root = notes("line-break");
+        let (note, blank) = (root.join("README.md"), root.join("docs/plan.md"));
+        std::fs::write(&note, "One\n").unwrap();
+        std::fs::write(&blank, "").unwrap();
+        let (workspace, cx) = window(&root, cx);
+        for (file, keys, written) in [
+            (note, "ctrl-end enter t w o", "One\\\ntwo\n"),
+            (blank, "o n e enter t w o", "one\\\ntwo\n"),
+        ] {
+            go(&file, &workspace, cx);
+            cx.simulate_keystrokes("i");
+            // The caret is placed once the block is laid out.
+            draw(cx);
+            cx.simulate_keystrokes(keys);
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "left");
+            for time in ["once", "twice"] {
+                cx.simulate_keystrokes("ctrl-s");
+                draw(cx);
+                let now = std::fs::read_to_string(&file).unwrap();
+                assert_eq!(now, written, "formatted {time}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn the_finder_keeps_the_keys_when_opened_over_a_block_being_edited(cx: &mut TestAppContext) {
         let root = notes("find-editing");
         let (workspace, cx) = window(&root, cx);

@@ -4229,7 +4229,7 @@ impl CanvasView {
                 Typed::Caption | Typed::Title => {
                     field.single_line().at_most(canvas_caption::LOOKED)
                 }
-                Typed::Text => field.with_headings(),
+                Typed::Text => field.with_headings().keeping_breaks(),
                 Typed::Label => field,
             }
         });
@@ -15312,6 +15312,37 @@ pub(crate) mod zoom_tests {
             canvas.node("a").and_then(|node| node.text()) == Some(expected.as_str())
         });
         assert!(written, "{}", fs::read_to_string(&path).unwrap());
+    }
+
+    #[test]
+    fn a_line_break_typed_in_a_card_is_written_and_read_as_one() {
+        let kinds = Kinds::new("line-break");
+        let [_, mut typed] = displayed_and_typed(&kinds, "First");
+        press_key(&mut typed, crate::live::Newline);
+        in_field(&mut typed, |field, window, cx| {
+            field.replace_text_in_range(None, "Second", window, cx)
+        });
+        (typed.handle)
+            .update(&mut typed.cx, |view, _, cx| view.stop_typing(cx))
+            .expect("the board");
+        let path = kinds.folder.join("board.canvas");
+        // Written on a thread of its own.
+        let written = (0..200).any(|_| {
+            typed.cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let canvas = crate::canvas::Canvas::read(&fs::read_to_string(&path).unwrap());
+            canvas.node("a").and_then(|node| node.text()) == Some("First\\\nSecond")
+        });
+        assert!(written, "{}", fs::read_to_string(&path).unwrap());
+        // The card is read again as its text is once written: two lines, the mark not shown.
+        let read = typed.handle.update(&mut typed.cx, |view, _, _| {
+            view.file.cards.iter().find_map(|card| match &card.kind {
+                super::CardKind::Text(doc) => Some(crate::document::plain(&doc.blocks[0])),
+                _ => None,
+            })
+        });
+        let read = read.expect("the board");
+        assert_eq!(read.as_deref(), Some("First\nSecond"));
     }
 
     #[test]

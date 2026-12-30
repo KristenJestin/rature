@@ -42,6 +42,7 @@ mod icons;
 mod image_kind;
 mod instance;
 mod kit;
+mod line_break;
 mod list;
 mod live;
 mod load;

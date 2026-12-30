@@ -56,6 +56,11 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - Click a block, or press `i` for the block at the top, and type. The block still looks as it
   reads: a Markdown mark (`##`, `**`, backticks, a link's address) shows, faint, only where the
   caret touches it.
+- `Enter` in a paragraph, in a quote too, starts a line that is still one once read, `Enter` again
+  a new paragraph; in a quote, a third one goes out of it. Markdown needs a mark to keep a line
+  break: a `\` at the end of the line, which `Backspace` at the start of the next one takes out
+  with the break. The line breaks a file already has are left as they are: one without a mark
+  still reads as a space.
 - Tables keep their grid: each cell is edited in place, `Tab` moves to the next one, and rows and
   columns are added or deleted from the toolbar over the table or with `Alt-Shift` and an arrow,
   `Backspace` or `Delete`.
@@ -576,6 +581,7 @@ Rature, but Obsidian does not find it.
 |---|---|
 | `i`, click | edit a block |
 | `Esc`, `Ctrl-Enter` | stop editing |
+| `Enter`, `Enter` twice | in a paragraph: a new line, kept once read; a new paragraph (a third time in a quote: out of it) |
 | `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
 | `Ctrl-a` | select the whole note: `Ctrl-c` `Ctrl-x` copy or cut its Markdown, typing replaces it (`Ctrl-z` undoes what was typed, then brings the note back), an arrow ends the selection |
 | `Ctrl-s` | save and format; a blank note: save it as a file, through the dialog |

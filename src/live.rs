@@ -20,6 +20,7 @@ use markdown::mdast::Node;
 use crate::config::Config;
 use crate::document::Links;
 use crate::highlight;
+use crate::line_break::{self, Edited};
 use crate::nesting::{self, Tree};
 use crate::render::{heading_scale, heading_space};
 use crate::whole::Key;
@@ -176,8 +177,8 @@ pub struct LiveBlock {
     /// A caret placed from the window's coordinates once the text is laid out.
     pending: Option<Caret>,
     selecting: bool,
-    undo: Vec<(String, Range<usize>)>,
-    redo: Vec<(String, Range<usize>)>,
+    undo: Vec<Version>,
+    redo: Vec<Version>,
     last_edit: Option<Instant>,
     /// How far the marks are shown: they fade in as the block opens, out as it closes.
     shown: Motion,
@@ -195,10 +196,19 @@ pub struct LiveBlock {
     dress: Option<(Palette, SharedString)>,
     /// What Enter does to the text and its selection, when it is more than a line break.
     enter: Option<Enter>,
+    /// A line break typed in a paragraph is still one once read ([`line_break`]).
+    keeps_breaks: bool,
+    /// The line breaks typed that wait for their mark ([`Edited::kept`]).
+    kept: Vec<usize>,
+    /// Past a `\` just typed: what comes next is escaped by it, even at the end of a line.
+    escaped: Option<usize>,
     /// What a paste makes of a text copied with its HTML; the plain text is pasted without it.
     rich: Option<Rich>,
     _blur: Subscription,
 }
+
+/// A text to go back to, its selection, and its line breaks that wait for their mark.
+type Version = (String, Range<usize>, Vec<usize>);
 
 /// The text and the selection after Enter.
 pub type Enter = fn(&str, &Range<usize>) -> (String, Range<usize>);
@@ -249,6 +259,9 @@ impl LiveBlock {
             links,
             dress: None,
             enter: None,
+            keeps_breaks: false,
+            kept: Vec::new(),
+            escaped: None,
             rich: None,
             _blur: blur,
         }
@@ -272,6 +285,12 @@ impl LiveBlock {
         self
     }
 
+    /// Enter in a paragraph writes a line break that is still one once the text is read.
+    pub fn keeping_breaks(mut self) -> Self {
+        self.keeps_breaks = true;
+        self
+    }
+
     /// A paste keeps of the HTML copied what `rich` makes of it.
     pub fn pasting(mut self, rich: Rich) -> Self {
         self.rich = Some(rich);
@@ -285,11 +304,12 @@ impl LiveBlock {
     /// The text and its selection changed at once, by a button: undone alone.
     pub fn rewrite(&mut self, text: String, selected: Range<usize>, cx: &mut Context<Self>) {
         if text != self.text {
-            self.undo.push((self.text.clone(), self.selected.clone()));
+            self.undo.push(self.version());
             self.redo.clear();
         }
         self.last_edit = None;
         self.text = text;
+        self.kept.clear();
         self.selected =
             floor_char(&self.text, selected.start)..floor_char(&self.text, selected.end);
         self.reversed = false;
@@ -395,6 +415,9 @@ impl LiveBlock {
     /// offsets where the new text has them, moved back to the start of a character they would
     /// fall inside.
     pub fn set_value(&mut self, text: String, cx: &mut Context<Self>) {
+        if text != self.text {
+            self.kept.clear();
+        }
         self.text = text;
         self.selected =
             floor_char(&self.text, self.selected.start)..floor_char(&self.text, self.selected.end);
@@ -642,6 +665,9 @@ impl LiveBlock {
         if self.single_line && self.selected == (0..0) {
             return cx.emit(LiveEvent::Join);
         }
+        if self.join(true, cx) {
+            return;
+        }
         if self.selected.is_empty() {
             let at = self.caret();
             self.selected = self.previous(at)..at;
@@ -649,8 +675,23 @@ impl LiveBlock {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    /// Joins the line of the caret to the one above (`back`) or under it, when a line break kept
+    /// parts them there: true then. Undone alone.
+    fn join(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        if !self.keeps_breaks || !self.selected.is_empty() {
+            return false;
+        }
+        let Some(range) = line_break::joining(&self.text, &self.kept, self.caret(), back) else {
+            return false;
+        };
+        self.last_edit = None;
+        self.put(line_break::typed(&self.text, &self.kept, &range, ""), cx);
+        self.last_edit = None;
+        true
+    }
+
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.whole_key(Key::Replace(String::new()), cx) {
+        if self.whole_key(Key::Replace(String::new()), cx) || self.join(false, cx) {
             return;
         }
         if self.selected.is_empty() {
@@ -687,7 +728,50 @@ impl LiveBlock {
             let (text, selected) = enter(&self.text, &self.selected);
             return self.rewrite(text, selected, cx);
         }
+        if self.keeps_breaks
+            && let Some(edited) = line_break::entered(&self.text, &self.kept, &self.selected)
+        {
+            return self.put(edited, cx);
+        }
         self.replace_text_in_range(None, "\n", window, cx);
+    }
+
+    fn version(&self) -> Version {
+        (self.text.clone(), self.selected.clone(), self.kept.clone())
+    }
+
+    /// The text becomes `edited`, undone with what was typed just before.
+    fn put(&mut self, edited: Edited, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.last_edit.is_none_or(|last| now - last > TYPING) {
+            self.undo.push(self.version());
+            self.redo.clear();
+        }
+        self.last_edit = Some(now);
+        self.text = edited.text;
+        self.kept = edited.kept;
+        self.selected = edited.caret..edited.caret;
+        self.escaped = None;
+        self.reversed = false;
+        self.marked = None;
+        self.goal = None;
+        cx.emit(LiveEvent::Change);
+        cx.notify();
+    }
+
+    /// Where `text` goes when it is typed at `range`: at the end of a line, before the mark that
+    /// keeps its line break, which would be a `\` with a text after it.
+    fn before_mark(&self, range: Range<usize>, text: &str) -> Range<usize> {
+        if !self.keeps_breaks
+            || !range.is_empty()
+            || text.is_empty()
+            || text.starts_with('\n')
+            || self.escaped == Some(range.start)
+        {
+            return range;
+        }
+        let at = line_break::before_mark(&self.text, range.start);
+        at..at
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -786,10 +870,11 @@ impl LiveBlock {
         if self.undo.is_empty() && self.in_note {
             return cx.emit(LiveEvent::NothingToUndo);
         }
-        if let Some((text, selected)) = self.undo.pop() {
-            let now = std::mem::replace(&mut self.text, text);
-            self.redo.push((now, self.selected.clone()));
+        if let Some((text, selected, kept)) = self.undo.pop() {
+            self.redo.push(self.version());
+            self.text = text;
             self.selected = selected;
+            self.kept = kept;
             self.last_edit = None;
             cx.emit(LiveEvent::Change);
             cx.notify();
@@ -798,10 +883,11 @@ impl LiveBlock {
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.whole_key(Key::Drop, cx);
-        if let Some((text, selected)) = self.redo.pop() {
-            let now = std::mem::replace(&mut self.text, text);
-            self.undo.push((now, self.selected.clone()));
+        if let Some((text, selected, kept)) = self.redo.pop() {
+            self.undo.push(self.version());
+            self.text = text;
             self.selected = selected;
+            self.kept = kept;
             self.last_edit = None;
             cx.emit(LiveEvent::Change);
             cx.notify();
@@ -974,20 +1060,13 @@ impl EntityInputHandler for LiveBlock {
             return;
         }
         let text = fitted;
-        let now = Instant::now();
-        if self.last_edit.is_none_or(|last| now - last > TYPING) {
-            self.undo.push((self.text.clone(), self.selected.clone()));
-            self.redo.clear();
-        }
-        self.last_edit = Some(now);
-        self.text.replace_range(range.clone(), text);
-        let at = range.start + text.len();
-        self.selected = at..at;
-        self.reversed = false;
-        self.marked = None;
-        self.goal = None;
-        cx.emit(LiveEvent::Change);
-        cx.notify();
+        let range = self.before_mark(range, text);
+        let edited = match self.keeps_breaks {
+            true => line_break::typed(&self.text, &self.kept, &range, text),
+            false => Edited::plain(&self.text, &range, text),
+        };
+        self.put(edited, cx);
+        self.escaped = text.ends_with('\\').then_some(self.caret());
     }
 
     fn replace_and_mark_text_in_range(
@@ -1004,6 +1083,8 @@ impl EntityInputHandler for LiveBlock {
             .or(self.marked.clone())
             .unwrap_or(self.selected.clone());
         let text = fitting(&self.text, &range, text, self.most);
+        let range = self.before_mark(range, text);
+        self.kept = line_break::shifted(&self.kept, &range, text.len());
         self.text.replace_range(range.clone(), text);
         self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
         self.selected = selected
@@ -1528,6 +1609,12 @@ fn looks(
         });
     }
     inline(root, &mut each, broken);
+    for at in line_break::marks(text) {
+        paint(&mut each, at..at + 1, |l| {
+            l.ink = Ink::Mark;
+            l.zone = Some((at, at + 1));
+        });
+    }
     let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
     for (ix, look) in each.into_iter().enumerate() {
         match runs.last_mut() {
@@ -2034,6 +2121,7 @@ mod tests {
         assert_eq!(marked("## Title"), "[## ]Title");
         assert_eq!(marked("a **b** c"), "a [**]b[**] c");
         assert_eq!(marked("- [ ] task"), "[- [ ] ]task");
+        assert_eq!(marked("a\\\nb\nc\\"), "a[\\]\nb\nc\\");
         assert_eq!(
             marked("see `x` and [it](a.md)"),
             "see [`]x[`] and [[]it[](a.md)]"
@@ -2119,5 +2207,346 @@ mod tests {
         assert_eq!(runs.last().unwrap().0.end, text.len());
         assert!(runs.windows(2).all(|w| w[0].0.end == w[1].0.start));
         assert!(runs.iter().all(|(r, _)| text.is_char_boundary(r.start)));
+    }
+}
+
+/// The line breaks typed with Enter, each key as a block hears it on GPUI's test platform, and what
+/// is read of the text once the block is left.
+#[cfg(test)]
+mod break_tests {
+    // Not the glob: GPUI's own `test` attribute would come with it.
+    use super::{Backspace, Caret, Delete, LiveBlock, Newline, Redo, Undo};
+    use crate::config::Config;
+    use crate::document::{Block, Inline, Links, parse};
+    use gpui_kit::{Entity, EntityInputHandler as _, TestAppContext, VisualTestContext};
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    /// A block being typed in.
+    struct Typing<'a> {
+        block: Entity<LiveBlock>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl<'a> Typing<'a> {
+        /// A block of a note, or of a canvas's card (`keeps`), else a field of another kind.
+        fn new(keeps: bool, cx: &'a mut TestAppContext) -> Self {
+            cx.update(|cx| {
+                gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+                cx.set_reduce_motion(true);
+                cx.set_global(Config::default());
+            });
+            let links = Rc::new(Links::new(PathBuf::new(), Vec::new()));
+            let (block, cx) = cx.add_window_view(|window, cx| {
+                let block = LiveBlock::new(String::new(), Caret::End, links, window, cx);
+                match keeps {
+                    true => block.keeping_breaks(),
+                    false => block,
+                }
+            });
+            Self { block, cx }
+        }
+
+        /// The block just opened on `text`, its caret at `¦`, or what is between `«` and `»`
+        /// selected.
+        fn open(&mut self, text: &str) -> &mut Self {
+            let start = text.find(['¦', '«']).expect("the caret");
+            let text = text.replacen(['¦', '«'], "", 1);
+            let end = text.find('»').unwrap_or(start);
+            let text = text.replacen('»', "", 1);
+            self.cx.update(|_, cx| {
+                self.block.update(cx, |block, _| {
+                    block.text = text;
+                    block.selected = start..end;
+                    block.reversed = false;
+                    block.pending = None;
+                    block.last_edit = None;
+                    block.escaped = None;
+                    block.kept.clear();
+                    block.undo.clear();
+                    block.redo.clear();
+                })
+            });
+            self
+        }
+
+        /// Presses `keys`: `⏎` Enter, `⌫` Backspace, `⌦` Delete, `↶` undo, `↷` redo, another
+        /// typed. The text then, its caret at `¦`.
+        fn press(&mut self, keys: &str) -> String {
+            self.cx.update(|window, cx| {
+                self.block.update(cx, |block, cx| {
+                    for key in keys.chars() {
+                        match key {
+                            '⏎' => block.newline(&Newline, window, cx),
+                            '⌫' => block.backspace(&Backspace, window, cx),
+                            '⌦' => block.delete(&Delete, window, cx),
+                            '↶' => block.undo(&Undo, window, cx),
+                            '↷' => block.redo(&Redo, window, cx),
+                            c => block.replace_text_in_range(None, &c.to_string(), window, cx),
+                        }
+                    }
+                    let mut text = block.value().to_string();
+                    text.insert(block.caret(), '¦');
+                    text
+                })
+            })
+        }
+    }
+
+    /// What is read of `text`, each of its paragraphs in turn, `⏎` where a line ends in one and `>`
+    /// before those of a quote.
+    fn read(text: &str) -> Vec<String> {
+        fn paragraphs(blocks: &[Block], before: &str, out: &mut Vec<String>) {
+            for block in blocks {
+                match block {
+                    Block::Paragraph(inlines) => {
+                        let said = inlines.iter().map(|inline| match inline {
+                            Inline::Text(text, _) if text == "\n" => "⏎".to_string(),
+                            Inline::Text(text, _) => text.replace('\n', " "),
+                            _ => "?".to_string(),
+                        });
+                        out.push(format!("{before}{}", said.collect::<String>()));
+                    }
+                    Block::Quote(blocks) => {
+                        out.push("quote".to_string());
+                        paragraphs(blocks, "> ", out);
+                    }
+                    _ => out.push("other".to_string()),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        paragraphs(&parse(text, "#000000", None).blocks, "", &mut out);
+        out
+    }
+
+    /// What is read of `shown`, a text with its caret, once the block is left.
+    fn left(shown: &str) -> Vec<String> {
+        read(&shown.replace('¦', ""))
+    }
+
+    #[gpui_kit::test]
+    fn enter_once_keeps_two_lines_two_lines(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        // From nothing, as a blank note and a new card are; and at the end of a paragraph.
+        for (text, keys) in [("¦", "First⏎Second"), ("First¦", "⏎Second")] {
+            let shown = typing.open(text).press(keys);
+            assert_eq!(shown, "First\\\nSecond¦");
+            assert_eq!(left(&shown), ["First⏎Second"]);
+        }
+        let shown = typing.press("⏎Third");
+        assert_eq!(shown, "First\\\nSecond\\\nThird¦");
+        assert_eq!(left(&shown), ["First⏎Second⏎Third"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_twice_starts_a_paragraph_and_leaves_no_mark(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        let shown = typing.open("First¦").press("⏎⏎Second");
+        assert_eq!(shown, "First\n\nSecond¦");
+        assert_eq!(left(&shown), ["First", "Second"]);
+        // After a line break kept, and between two lines.
+        let shown = typing.open("¦").press("One⏎two⏎⏎three");
+        assert_eq!(shown, "One\\\ntwo\n\nthree¦");
+        assert_eq!(left(&shown), ["One⏎two", "three"]);
+        let shown = typing.open("One¦\\\ntwo").press("⏎⏎");
+        assert_eq!(shown, "One\n\n¦two");
+        assert_eq!(left(&shown), ["One", "two"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_a_quote_stays_in_it(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        let shown = typing.open("> First¦").press("⏎Second");
+        assert_eq!(shown, "> First\\\n> Second¦");
+        assert_eq!(left(&shown), ["quote", "> First⏎Second"]);
+        let shown = typing.press("⏎⏎Third");
+        assert_eq!(shown, "> First\\\n> Second\n>\n> Third¦");
+        assert_eq!(left(&shown), ["quote", "> First⏎Second", "> Third"]);
+        // In the middle of a line, twice.
+        let shown = typing.open("> One¦two").press("⏎");
+        assert_eq!(shown, "> One\\\n> ¦two");
+        let shown = typing.open("> One¦\\\n> two").press("⏎⏎");
+        assert_eq!(shown, "> One\n>\n> ¦two");
+        assert_eq!(left(&shown), ["quote", "> One", "> two"]);
+        // An alert's marker is alone on its line: no mark there.
+        let shown = typing.open("> [!NOTE]¦").press("⏎Mind");
+        assert_eq!(shown, "> [!NOTE]\n> Mind¦");
+    }
+
+    #[gpui_kit::test]
+    fn enter_a_third_time_goes_out_of_a_quote_and_leaves_nothing(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        for (text, out) in [
+            ("> First¦", "> First\n\n¦"),
+            ("> > First¦", "> > First\n\n¦"),
+            ("> First¦\n\nAfter", "> First\n\n¦\n\nAfter"),
+        ] {
+            assert_eq!(typing.open(text).press("⏎⏎⏎"), out);
+        }
+        let shown = typing.open("> First¦").press("⏎⏎⏎Second");
+        assert_eq!(shown, "> First\n\nSecond¦");
+        assert_eq!(left(&shown), ["quote", "> First", "Second"]);
+        // The new paragraph once typed in, two more only start another.
+        let shown = typing.open("> One¦").press("⏎⏎two⏎⏎");
+        assert_eq!(shown, "> One\n>\n> two\n>\n> ¦");
+        // Never from between two paragraphs of the quote.
+        let shown = typing.open("> One\n>\n> ¦\n> two").press("⏎");
+        assert_eq!(shown, "> One\n>\n> \n¦\n> two");
+    }
+
+    #[gpui_kit::test]
+    fn enter_breaks_a_line_anywhere_in_it(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        for (text, now, seen) in [
+            // In the middle, over a selection, at the start.
+            ("Bean¦stalk", "Bean\\\n¦stalk", "Bean⏎stalk"),
+            ("One« big »two", "One\\\n¦two", "One⏎two"),
+            ("¦One", "\\\n¦One", "⏎One"),
+            // At the end, nothing typed under it: no mark to be read as text.
+            ("One¦", "One\n¦", "One"),
+            // Between two lines of a file wrapped by hand: the empty line seen is read as one.
+            ("One¦\ntwo", "One\\\n¦\\\ntwo", "One⏎⏎two"),
+            ("One\n¦two", "One\\\n\\\n¦two", "One⏎⏎two"),
+        ] {
+            let shown = typing.open(text).press("⏎");
+            assert_eq!(shown, now, "{text}");
+            assert_eq!(left(&shown), [seen], "{text}");
+        }
+        // Typed on that empty line, and emptied again.
+        let shown = typing.open("One¦\ntwo").press("⏎x");
+        assert_eq!(shown, "One\\\nx¦\\\ntwo");
+        assert_eq!(typing.press("⌫"), "One\\\n¦\\\ntwo");
+    }
+
+    #[gpui_kit::test]
+    fn backspace_takes_the_mark_out_with_the_line_break(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        for (text, joined) in [
+            ("First\\\n¦Second", "First¦Second"),
+            ("> First\\\n> ¦Second", "> First¦Second"),
+        ] {
+            assert_eq!(typing.open(text).press("⌫"), joined);
+            assert_eq!(typing.press("↶"), text);
+            assert_eq!(typing.press("↷"), joined);
+        }
+        // Alone, whatever was typed just before.
+        let shown = typing.open("First\\\n¦Second").press("x⌫⌫↶");
+        assert_eq!(shown, "First\\\n¦Second");
+        // Delete does the same from the line above, before the mark or after it.
+        for text in ["First¦\\\nSecond", "First\\¦\nSecond"] {
+            assert_eq!(typing.open(text).press("⌦"), "First¦Second");
+        }
+        // A line break that was not typed goes alone, as before.
+        let shown = typing.open("First\n¦second").press("⌫");
+        assert_eq!(shown, "First¦second");
+    }
+
+    #[gpui_kit::test]
+    fn a_mark_is_there_only_while_a_text_goes_on_under_it(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        // The line under emptied, then typed again.
+        assert_eq!(typing.open("First¦").press("⏎a"), "First\\\na¦");
+        assert_eq!(typing.press("⌫"), "First\n¦");
+        assert_eq!(typing.press("b"), "First\\\nb¦");
+        // A new paragraph joined back.
+        let shown = typing.open("First¦").press("⏎⏎⌫b");
+        assert_eq!(shown, "First\\\nb¦");
+        // A list or a heading under it, which a mark would not part; and what only starts as one.
+        for (keys, now) in [
+            ("⏎- milk", "First\n- milk¦"),
+            ("⏎# Plan", "First\n# Plan¦"),
+            ("⏎-5", "First\\\n-5¦"),
+        ] {
+            assert_eq!(typing.open("First¦").press(keys), now);
+        }
+        // A table is still typed by hand.
+        let shown = typing.open("| a | b |¦").press("⏎| - | - |");
+        assert_eq!(shown, "| a | b |\n| - | - |¦");
+        // An address does not take the mark.
+        let shown = typing.open("See https://example.org/a¦").press("⏎x");
+        assert_eq!(shown, "See https://example.org/a \\\nx¦");
+        assert_eq!(left(&shown).len(), 1);
+        assert!(left(&shown)[0].ends_with("⏎x"), "{:?}", left(&shown));
+    }
+
+    #[gpui_kit::test]
+    fn a_text_typed_at_the_end_of_a_line_goes_before_its_mark(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        let shown = typing.open("First\\¦\nSecond").press(", x");
+        assert_eq!(shown, "First, x¦\\\nSecond");
+        assert_eq!(left(&shown), ["First, x⏎Second"]);
+        // But after a `\` just typed there, what it escapes.
+        let shown = typing.open("One ¦\ntwo").press("\\*");
+        assert_eq!(shown, "One \\*¦\ntwo");
+        // A letter composed by an input method, then given.
+        typing.open("First\\¦\nSecond");
+        let block = typing.block.clone();
+        typing.cx.update(|window, cx| {
+            block.update(cx, |block, cx| {
+                block.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                block.replace_text_in_range(None, "é", window, cx);
+            })
+        });
+        assert_eq!(typing.press(""), "Firsté¦\\\nSecond");
+    }
+
+    #[gpui_kit::test]
+    fn the_line_breaks_of_a_file_are_left_as_they_are(cx: &mut TestAppContext) {
+        let wrapped = "The wall fa¦ces\nsouth and the  \nbeans climb it,\nas they did.";
+        assert_eq!(
+            left(wrapped),
+            ["The wall faces south and the⏎beans climb it, as they did."]
+        );
+        let mut typing = Typing::new(true, cx);
+        let edited = typing.open(wrapped).press("xy");
+        assert_eq!(edited, wrapped.replace('¦', "xy¦"));
+        assert_eq!(typing.press("⌫⌫"), wrapped);
+        // One Enter elsewhere marks its own line break alone.
+        let shown = typing.open("One\ntwo¦three\nfour").press("⏎");
+        assert_eq!(shown, "One\ntwo\\\n¦three\nfour");
+    }
+
+    #[gpui_kit::test]
+    fn the_line_breaks_of_a_windows_file_are_left_as_they_are(cx: &mut TestAppContext) {
+        let mut typing = Typing::new(true, cx);
+        let wrapped = "The wall fa¦ces\r\nsouth and the\r\nbeans climb it.";
+        let edited = typing.open(wrapped).press("xy");
+        assert_eq!(edited, wrapped.replace('¦', "xy¦"));
+        // Enter in a line, and at its end, on either side of the `\r`.
+        let shown = typing.open("One¦two\r\nthree").press("⏎");
+        assert_eq!(shown, "One\\\n¦two\r\nthree");
+        for text in ["One¦\r\ntwo", "One\r¦\ntwo"] {
+            let shown = typing.open(text).press("⏎x");
+            assert_eq!(shown, "One\\\nx¦\r\ntwo", "{text:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn enter_out_of_a_paragraph_is_a_plain_line_break(cx: &mut TestAppContext) {
+        let texts = [
+            "```\nlet a;¦\n```",
+            "$$\na¦\n$$",
+            "---\ntitle: a¦\n---",
+            "<div>\na¦\n</div>",
+            "# One¦",
+            "- One¦",
+            "> - One¦",
+            "| a | b |\n|---|---|\n| 1 | 2 |¦",
+            "[^1]: One¦",
+        ];
+        let mut typing = Typing::new(true, cx);
+        for text in texts {
+            let shown = typing.open(text).press("⏎x");
+            assert_eq!(shown, text.replace('¦', "\nx¦"), "{text}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_a_field_of_another_kind_is_a_plain_line_break(cx: &mut TestAppContext) {
+        // An edge's label, a slide's notes: asked for no line break kept.
+        let mut typing = Typing::new(false, cx);
+        assert_eq!(typing.open("One¦").press("⏎x"), "One\nx¦");
+        assert_eq!(typing.open("One\\\n¦two").press("⌫"), "One\\¦two");
     }
 }

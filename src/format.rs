@@ -38,6 +38,7 @@ fn markdown(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_break;
     use crate::nesting::samples;
 
     #[test]
@@ -54,6 +55,31 @@ mod tests {
         let list = samples::list(crate::nesting::MOST);
         let formatted = format(Path::new("a.md"), &list.replace("- ", "* "));
         assert_eq!(formatted, list);
+    }
+
+    #[test]
+    fn the_line_breaks_typed_are_kept_and_a_second_format_changes_nothing() {
+        let path = Path::new("a.md");
+        for text in [
+            "First\\\nSecond\n",
+            "First\\\nSecond\\\nThird\n\nFourth\n",
+            "> First\\\n> Second\n>\n> Third\n",
+            "First\\\n\\\nSecond\n",
+        ] {
+            assert_eq!(format(path, text), text);
+        }
+        // At the start of a paragraph, after a space, after an address: as many are left.
+        for text in [
+            "\\\nFirst\n",
+            "First \\\nSecond\n",
+            "See https://example.org/a \\\nSecond\n",
+        ] {
+            let once = format(path, text);
+            assert_eq!(line_break::marks(&once).len(), 1, "{once}");
+            assert_eq!(format(path, &once), once);
+        }
+        // Why the mark is a `\`: two spaces would be made one.
+        assert_eq!(format(path, "First  \nSecond\n"), "First\\\nSecond\n");
     }
 
     #[test]
