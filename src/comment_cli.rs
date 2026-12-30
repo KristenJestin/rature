@@ -20,7 +20,7 @@ use crate::canvas_cli::{self, Failure};
 use crate::comment_events::{self, Event};
 use crate::comments::{Author, Comments, Message, Origin, Sent, Store, Thread};
 use crate::passage::Reading;
-use crate::{formats, fsio};
+use crate::{config, formats, fsio};
 
 /// The most bytes read of a comment's text, from a file or from stdin.
 const LONGEST_TEXT: u64 = 1024 * 1024;
@@ -480,14 +480,23 @@ fn run(asked: Asked, around: &mut Around<'_>) -> Result<Value, Failure> {
     }
 }
 
-/// Who writes from the command line when it does not say: the user, by their name and the picture
-/// kept of them. The name is their computer's account's, and there is no picture, until the
-/// settings have both (#304): this is the one place to change then.
+/// Who writes from the command line when it does not say: the user, by the name and the picture of
+/// their settings, as in the window. Without a name there, or with a config that does not read, the
+/// computer's account's: its full name, else its login, else `$USER`, else "You".
 fn user() -> (String, Option<String>) {
-    let said = |name: &str| std::env::var(name).ok();
-    let account = said("USER").or_else(|| said("LOGNAME"));
-    let account = account.filter(|name| !name.trim().is_empty());
-    (account.unwrap_or_else(|| "user".into()), None)
+    config::load().unwrap_or_default().signature()
+}
+
+/// What `args`, after `comment`, do to the comments of `store`, announced to no one.
+#[cfg(test)]
+pub fn run_in(store: Store, args: &[&str]) -> Value {
+    let asked = parse(args.iter().map(OsString::from)).unwrap().unwrap();
+    let mut around = Around {
+        store,
+        announce: &|_| {},
+        input: &mut io::empty(),
+    };
+    run(asked, &mut around).unwrap()
 }
 
 /// Who signs what is written, their picture copied; one that cannot be is refused with why.
@@ -1362,6 +1371,34 @@ Oil the pump in March, then the pump house.
         assert_eq!((&by[2].name, &by[2].picture), (&user().0, &user().1));
         assert!(by.iter().all(|by| by.origin == Origin::CommandLine));
         assert!(threads.iter().all(|thread| !thread.messages[0].seen));
+    }
+
+    #[test]
+    fn the_user_is_named_as_in_the_settings_else_by_the_account() {
+        let desk = Desk::new("named");
+        let note = desk.note();
+        let write = |text: &str| fs::write(desk.path("config.toml"), text).unwrap();
+        config::use_folder(&desk.0);
+        // What signs a comment made without `--as`.
+        let signed = || {
+            let made = ["add", &note, "--quote", "old shed", "--text", "Why?"];
+            let (made, events) = desk.told(&made, "");
+            made.unwrap();
+            let mut threads = desk.store().read(Path::new(&note)).unwrap().threads;
+            let by = threads.pop().unwrap().messages.remove(0).by;
+            assert_eq!(events[0].data["as"], *by.name);
+            assert_eq!(by.origin, Origin::CommandLine);
+            (by.name, by.picture)
+        };
+        let account = crate::account::name();
+        assert_eq!(signed(), (account.clone(), None), "no config");
+        let picture = Some("00000000000000ab".to_owned());
+        write("comment_name = \"Nora Vale\"\ncomment_picture = \"00000000000000ab\"\n");
+        assert_eq!(signed(), ("Nora Vale".to_owned(), picture.clone()));
+        write("comment_picture = \"00000000000000ab\"\n");
+        assert_eq!(signed(), (account.clone(), picture), "no name");
+        write("comment_name = \n");
+        assert_eq!(signed(), (account, None), "it does not read");
     }
 
     /// Point 4.

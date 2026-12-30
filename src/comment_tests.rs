@@ -11,7 +11,9 @@ use gpui_kit::{
     VisualTestContext, Window, point, px, size,
 };
 
+use crate::comment_cli;
 use crate::comment_desk;
+use crate::comment_events::test_bus::{self, Bus};
 use crate::comment_view::CommentView;
 use crate::comments::{Author, Origin, Store, Thread};
 use crate::config::Config;
@@ -464,6 +466,123 @@ fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppCon
     assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 2);
     cx.executor().advance_clock(Duration::from_secs(4));
     note.waits("seen", cx, |view| view.unseen() == 0);
+}
+
+/// Set in the process the test below starts.
+const ANNOUNCES: &str = "RATURE_TEST_WINDOW_ANNOUNCES";
+
+/// What the user does in the window is said once done, on a bus of the test's own.
+#[gpui_kit::test]
+fn what_is_sent_resolved_and_opened_again_is_announced(cx: &mut TestAppContext) {
+    if std::env::var_os(ANNOUNCES).is_some() {
+        return announces(cx);
+    }
+    let folder = std::env::temp_dir().join(format!("rature-announced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let bus = Bus::start(&folder);
+    let test = "comment_tests::what_is_sent_resolved_and_opened_again_is_announced";
+    let window = bus.again(test).env(ANNOUNCES, "1").status();
+    assert!(window.unwrap().success());
+    let heard = bus.heard();
+    let names: Vec<&str> = heard.iter().map(|(name, _)| name.as_str()).collect();
+    // Drafts kept, and a thread resolved that was already, are no event.
+    assert_eq!(
+        names,
+        ["CommentsSent", "CommentResolved", "CommentReopened"]
+    );
+    let [sent, resolved, reopened] = [&heard[0].1, &heard[1].1, &heard[2].1];
+    assert_eq!(sent["count"], 2);
+    let first = &sent["comments"][0]["thread"];
+    assert!(first.is_string());
+    assert_eq!((&resolved["thread"], &reopened["thread"]), (first, first));
+    for said in [sent, resolved, reopened] {
+        let (file, folder) = (said["file"].as_str(), said["folder"].as_str());
+        let (file, folder) = (file.unwrap(), folder.unwrap());
+        // The folder open in the window, not the note's own.
+        assert_eq!(file.strip_prefix(folder), Some("/notes/ferry.md"));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn announces(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("announces", cx);
+    note.reader.update(cx, |reader, cx| {
+        reader.set_folder(Some(note.root.clone()), cx);
+    });
+    note.draw(cx);
+    let (first, _) = note.comment("Book", "the cabin", "How early?", cx);
+    note.comment("unlit", ". Follow", "Since when?", cx);
+    note.press("ctrl-shift-enter", cx);
+    test_bus::flush();
+    note.sent(cx, 2);
+    note.view.update(cx, |view, cx| view.go_to(&first, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    test_bus::flush();
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    // Again, as a window that did not see it yet would.
+    cx.update(|_, cx| {
+        let place = comment_desk::Place {
+            note: note.path.clone(),
+            folder: None,
+        };
+        let desk = comment_desk::desk(cx).unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.resolve(place, first.clone(), true, proofreader(), cx)
+                .detach();
+        });
+    });
+    test_bus::flush();
+    note.view.update(cx, |view, cx| view.go_to(&first, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    test_bus::flush();
+    note.waits("open again", cx, |view| !view.kept()[0].is_resolved());
+    test_bus::flush();
+}
+
+#[gpui_kit::test]
+fn what_the_command_line_writes_shows_at_once(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("command", cx);
+    let file = note.path.to_str().unwrap().to_string();
+    // As a process of its own does: the window is told by the folder alone.
+    let command = |args: &[&str]| {
+        let store = Store::at(note.root.join("state/comments"));
+        comment_cli::run_in(store, args)
+    };
+    note.select("Book", "the cabin", cx);
+    note.press("c", cx);
+    note.write("How early", cx);
+    let made = command(&[
+        "add",
+        &file,
+        "--quote",
+        "lighthouse",
+        "--text",
+        "Which one?",
+        "--as",
+        "Robin",
+    ]);
+    let thread = made["thread"].as_str().unwrap();
+    note.waits("added", cx, |view| view.found_at(thread).is_some());
+    assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 1);
+    command(&["reply", thread, "--text", "The old one.", "--as", "Kit"]);
+    note.waits("answered", cx, |view| view.unseen() == 2);
+    command(&["resolve", thread, "--as", "Kit"]);
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    command(&["reopen", thread, "--as", "Kit"]);
+    note.waits("open again", cx, |view| !view.kept()[0].is_resolved());
+    // All the while, what was being typed is there, and the keys still go to it.
+    assert_eq!(note.typed(cx).as_deref(), Some("How early"));
+    cx.simulate_input("er");
+    note.draw(cx);
+    assert_eq!(note.typed(cx).as_deref(), Some("How earlyer"));
+    note.press("escape", cx);
+    note.waits("kept", cx, |view| view.drafts() == 1);
+    let threads = note.threads();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[1].messages[0].text, "How earlyer");
 }
 
 #[gpui_kit::test]

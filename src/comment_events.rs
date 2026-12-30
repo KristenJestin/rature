@@ -113,11 +113,8 @@ fn later(
     });
 }
 
-// The window's three: these `allow` go with #304, which calls them.
-
 /// The user sent `sent` from the window, in one go: what `comments::Store::send` gave. `folder` is
 /// the folder open in the window, if one is.
-#[allow(dead_code)]
 pub fn sent(file: &Path, folder: Option<&Path>, sent: Vec<Sent>) {
     later(file, folder, move |file, folder| {
         sent_event(file, folder, &sent)
@@ -125,7 +122,6 @@ pub fn sent(file: &Path, folder: Option<&Path>, sent: Vec<Sent>) {
 }
 
 /// The user resolved `thread` from the window.
-#[allow(dead_code)]
 pub fn resolved(file: &Path, folder: Option<&Path>, thread: &str) {
     let thread = thread.to_owned();
     later(file, folder, move |file, folder| {
@@ -134,7 +130,6 @@ pub fn resolved(file: &Path, folder: Option<&Path>, thread: &str) {
 }
 
 /// The user opened `thread` again from the window.
-#[allow(dead_code)]
 pub fn reopened(file: &Path, folder: Option<&Path>, thread: &str) {
     let thread = thread.to_owned();
     later(file, folder, move |file, folder| {

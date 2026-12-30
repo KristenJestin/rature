@@ -241,6 +241,16 @@ impl Config {
         self.holds(key, &Config::default().value(key))
     }
 
+    /// The user's name and picture, that sign their comments: without a name of their own, the
+    /// computer's account's ([`account::name`]); a picture by the name its copy is kept under.
+    pub fn signature(&self) -> (String, Option<String>) {
+        let picture = Some(self.comment_picture.clone());
+        (
+            self.shown(Key::CommentName),
+            picture.filter(|name| !name.is_empty()),
+        )
+    }
+
     /// The value of `key` as a person reads and types it: `260`, `16.5`, `Geist`, `on`; the name in
     /// use when none is set.
     pub fn shown(&self, key: Key) -> String {
@@ -594,11 +604,13 @@ pub fn write_later(
 /// Who signs what is written in the window from now on.
 pub fn author(cx: &App) -> Author {
     let config = cx.try_global::<Config>();
+    let (name, picture) = match config {
+        Some(config) => config.signature(),
+        None => Config::default().signature(),
+    };
     Author {
-        name: config.map_or_else(account::name, |config| config.shown(Key::CommentName)),
-        picture: config
-            .map(|config| config.comment_picture.clone())
-            .filter(|name| !name.is_empty()),
+        name,
+        picture,
         origin: Origin::Window,
     }
 }
@@ -752,11 +764,16 @@ pub fn follow(cx: &mut App) {
     .detach();
 }
 
+/// Never the user's own from a test, which may ask who they are.
+#[cfg(test)]
 fn folder() -> PathBuf {
-    #[cfg(test)]
-    if let Some(folder) = TEST_FOLDER.with_borrow(Clone::clone) {
-        return folder;
-    }
+    let own = format!("rature-config-{}", std::process::id());
+    let folder = TEST_FOLDER.with_borrow(Clone::clone);
+    folder.unwrap_or_else(|| std::env::temp_dir().join(own))
+}
+
+#[cfg(not(test))]
+fn folder() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))

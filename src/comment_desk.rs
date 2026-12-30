@@ -2,8 +2,8 @@
 //! thread, on the one that writes the state, one after the other, so that a rename, a draft kept
 //! and its sending are done in the order they were asked. Followed as another program writes them.
 //!
-//! What another program may be told of, a sending ([`Desk::send`]) and a thread resolved or opened
-//! again ([`Desk::resolve`]), is done here alone.
+//! What the other programs are told of (`comment_events`), a sending ([`Desk::send`]) and a thread
+//! resolved or opened again ([`Desk::resolve`]), is done here alone.
 
 use std::collections::HashMap;
 use std::io;
@@ -19,29 +19,13 @@ use gpui_kit::*;
 
 use crate::comments::{Author, Comments, Drafts, Kept, Message, Sent, Store, Thread};
 use crate::passage::{Passage, Reading};
-use crate::{state, watch};
+use crate::{comment_events, state, watch};
 
 /// The note a window shows, and the folder its tree does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub note: PathBuf,
     pub folder: Option<PathBuf>,
-}
-
-/// What the window did that others may wait for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-// Heard by nothing yet: the `allow` goes with the command line's events (#305).
-#[allow(dead_code)]
-pub enum DeskEvent {
-    Sent {
-        place: Place,
-        sent: Vec<Sent>,
-    },
-    Turned {
-        place: Place,
-        thread: String,
-        resolved: bool,
-    },
 }
 
 /// What a new thread is on.
@@ -77,8 +61,6 @@ pub struct Desk {
     watching: Option<(watch::Folders, Task<()>, Task<()>)>,
     _work: Task<()>,
 }
-
-impl EventEmitter<DeskEvent> for Desk {}
 
 struct Shared(Entity<Desk>);
 
@@ -402,8 +384,8 @@ impl Desk {
         done
     }
 
-    /// Sends the draft `one` of the note at `place`, or all of them, signed `by` the user: what
-    /// was sent.
+    /// Sends the draft `one` of the note at `place`, or all of them, signed `by` the user, and
+    /// announces it: what was sent.
     pub fn send(
         &mut self,
         place: Place,
@@ -411,25 +393,18 @@ impl Desk {
         by: Author,
         cx: &mut Context<Self>,
     ) -> Task<io::Result<Vec<Sent>>> {
-        let edit = move |store: &Store, note: &Path| {
+        let Place { note, folder } = place;
+        let edit = move |store: &Store, note: &Path| -> io::Result<Vec<Sent>> {
             let drafts = one.as_deref().map_or(Drafts::All, Drafts::One);
-            store.send(note, drafts, &by)
-        };
-        let done = self.change(&place.note, edit, cx);
-        cx.spawn(async move |this, cx| {
-            let sent = done.await?;
-            if !sent.is_empty() {
-                let event = DeskEvent::Sent {
-                    place,
-                    sent: sent.clone(),
-                };
-                this.update(cx, |_, cx| cx.emit(event)).ok();
-            }
+            let sent = store.send(note, drafts, &by)?;
+            comment_events::sent(note, folder.as_deref(), sent.clone());
             Ok(sent)
-        })
+        };
+        self.change(&note, edit, cx)
     }
 
-    /// Resolves `thread` of the note at `place`, or opens it again: whether it changed.
+    /// Resolves `thread` of the note at `place`, or opens it again, and announces it if it changed:
+    /// whether it did.
     pub fn resolve(
         &mut self,
         place: Place,
@@ -438,20 +413,17 @@ impl Desk {
         by: Author,
         cx: &mut Context<Self>,
     ) -> Task<io::Result<bool>> {
-        let turned = thread.clone();
-        let edit = move |store: &Store, note: &Path| store.resolve(note, &thread, resolved, by);
-        let done = self.change(&place.note, edit, cx);
-        cx.spawn(async move |this, cx| {
-            let turns = done.await?;
-            if turns {
-                let event = DeskEvent::Turned {
-                    place,
-                    thread: turned,
-                    resolved,
-                };
-                this.update(cx, |_, cx| cx.emit(event)).ok();
+        let Place { note, folder } = place;
+        let edit = move |store: &Store, note: &Path| -> io::Result<bool> {
+            let turned = store.resolve(note, &thread, resolved, by)?;
+            let folder = folder.as_deref();
+            match resolved {
+                _ if !turned => {}
+                true => comment_events::resolved(note, folder, &thread),
+                false => comment_events::reopened(note, folder, &thread),
             }
-            Ok(turns)
-        })
+            Ok(turned)
+        };
+        self.change(&note, edit, cx)
     }
 }
