@@ -92,6 +92,8 @@ struct Folder {
     root: PathBuf,
     /// The names the setting hides, by which its files are listed.
     hidden: Vec<String>,
+    /// Its Markdown notes alone are found.
+    notes: bool,
     /// The files read last, the latest first: the first ones while nothing is typed.
     read: Arc<[PathBuf]>,
     /// Its files by path, none before they are first listed.
@@ -201,18 +203,46 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let texts = ("Files", "Find a file", "↑↓ move · Enter open · Esc close");
+        Self::in_folder(texts, false, root, read, window, cx)
+    }
+
+    /// The Markdown notes under `root`, one of which is given comments left without a file.
+    pub fn notes(
+        root: PathBuf,
+        read: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let texts = (
+            "Attach to a file",
+            "Attach the comments to a note",
+            "↑↓ move · Enter attach · Esc close",
+        );
+        Self::in_folder(texts, true, root, read, window, cx)
+    }
+
+    fn in_folder(
+        (title, placeholder, keys): (&'static str, &'static str, &'static str),
+        notes: bool,
+        root: PathBuf,
+        read: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let hidden = tree::hidden(cx);
         let files = match &cx.default_global::<LastFiles>().0 {
             Some((listed, by, files)) if *listed == root && *by == hidden => Some(files.clone()),
             _ => None,
         };
         let mut picker = Self::new(
-            "Files",
-            "Find a file",
-            "↑↓ move · Enter open · Esc close",
+            title,
+            placeholder,
+            keys,
             Source::Files(Folder {
                 root,
                 hidden,
+                notes,
                 read: read.into(),
                 files,
                 listing: false,
@@ -301,11 +331,19 @@ impl Picker {
         let Some(files) = folder.files.clone() else {
             return;
         };
-        let read = folder.read.clone();
+        let (read, notes) = (folder.read.clone(), folder.notes);
         let query = self.field.read(cx).value().to_string();
-        let matched = cx
-            .background_executor()
-            .spawn(async move { best_files(&files, &read, &query) });
+        let matched = cx.background_executor().spawn(async move {
+            if !notes {
+                return best_files(&files, &read, &query);
+            }
+            let is_note = |choice: &&Choice| match &choice.target {
+                Target::File(path) => formats::is_markdown(path),
+                _ => false,
+            };
+            let notes: Vec<Choice> = files.iter().filter(is_note).cloned().collect();
+            best_files(&notes, &read, &query)
+        });
         self.matching = true;
         self.running = Some(cx.spawn(async move |this, cx| {
             let best = matched.await;

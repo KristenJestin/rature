@@ -18,7 +18,7 @@ use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
 use crate::windows::{self, Shown};
-use crate::{comments, drafts, render, state, trash};
+use crate::{comment_desk, comment_view, comments, drafts, render, state, trash};
 use gpui_design_system::motion::{MODAL, PANEL};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
@@ -102,6 +102,8 @@ pub struct Workspace {
     picker: Option<(Entity<Picker>, Subscription)>,
     /// What held the keys before the picker, which gets them back when nothing is chosen.
     picker_back: Option<WeakFocusHandle>,
+    /// The note, no more there, whose comments go to the file the picker open chooses.
+    attaching: Option<PathBuf>,
     /// With nothing open: the recent files and the file chooser.
     start: Option<(Entity<Start>, Subscription)>,
     /// The settings, over the rest while they are open; then those left, drawn the time they fade
@@ -131,18 +133,23 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let reader = cx.new(|cx| Reader::new(window, cx));
-        let subscription = cx.subscribe(&reader, |this, _, event: &ReaderEvent, cx| match event {
-            ReaderEvent::Opened(path) => {
-                if let Some(tree) = &this.tree {
-                    tree.update(cx, |tree, cx| tree.reveal(path, cx));
+        let subscription = cx.subscribe_in(
+            &reader,
+            window,
+            |this, _, event: &ReaderEvent, window, cx| match event {
+                ReaderEvent::Opened(path) => {
+                    if let Some(tree) = &this.tree {
+                        tree.update(cx, |tree, cx| tree.reveal(path, cx));
+                    }
                 }
-            }
-            ReaderEvent::MarkedRead(path) => {
-                if let Some(tree) = &this.tree {
-                    tree.update(cx, |tree, cx| tree.recheck(path.clone(), cx));
+                ReaderEvent::MarkedRead(path) => {
+                    if let Some(tree) = &this.tree {
+                        tree.update(cx, |tree, cx| tree.recheck(path.clone(), cx));
+                    }
                 }
-            }
-        });
+                ReaderEvent::Attach(note) => this.choose_note(note.clone(), window, cx),
+            },
+        );
         let (this, edited) = (cx.entity().downgrade(), reader.downgrade());
         let page = reader.read(cx).focus_handle().clone();
         let open_menu = cx.new(|cx| {
@@ -188,6 +195,7 @@ impl Workspace {
             tree_subscription: None,
             picker: None,
             picker_back: None,
+            attaching: None,
             start: None,
             settings: None,
             settings_left: None,
@@ -644,6 +652,7 @@ impl Workspace {
                 .update(cx, |reader, cx| reader.finish_editing(window, cx));
             self.picker_back = window.focused(cx).map(|focused| focused.downgrade());
         }
+        self.attaching = None;
         // It takes the keys as it is made.
         let picker = cx.new(|cx| make(window, cx));
         let subscription = cx.subscribe_in(
@@ -677,7 +686,11 @@ impl Workspace {
                     .and_then(|back| back.upgrade())
                     .unwrap_or_else(|| this.page_focus(cx));
                 window.focus(&focus, cx);
+                let attaching = this.attaching.take();
                 match target {
+                    Some(Target::File(path)) if attaching.is_some() => {
+                        this.attach(attaching.unwrap_or_default(), path, cx)
+                    }
                     // `f` and `s` go inside the folder; `O` opens at the top.
                     Some(Target::File(path)) => {
                         // From the start page, shown over a folder still open.
@@ -715,6 +728,61 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Asks which note of the folder the comments of `from`, no more there, are given to.
+    fn choose_note(&mut self, from: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root(cx) else {
+            return;
+        };
+        let read = cx.global::<State>().read_last();
+        self.show_picker(
+            |window, cx| Picker::notes(root, read, window, cx),
+            window,
+            cx,
+        );
+        self.attaching = Some(from);
+    }
+
+    /// Gives the comments of `from` to the note `to`.
+    fn attach(&mut self, from: PathBuf, to: PathBuf, cx: &mut Context<Self>) {
+        let Some(desk) = comment_desk::desk(cx) else {
+            return;
+        };
+        let count = desk.read(cx).of(&from).map_or(0, |c| c.threads.len());
+        let done = desk.update(cx, |desk, cx| desk.attach(from, &to, cx));
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            this.update(cx, |this, cx| {
+                let name = shown_name(&to);
+                let said = match done {
+                    Ok(()) => {
+                        let threads = comment_view::plural(count, "thread");
+                        let said = Toast::success(format!("{threads} attached to {name}"));
+                        if this.reader.read(cx).path() == Some(to.as_path()) {
+                            said
+                        } else {
+                            let workspace = cx.entity().downgrade();
+                            said.action("Open", move |window, cx| {
+                                let to = to.clone();
+                                workspace
+                                    .update(cx, |this, cx| {
+                                        let at = Jump::Restore;
+                                        this.open_file(to, at, Opening::Inside, window, cx)
+                                    })
+                                    .ok();
+                            })
+                        }
+                    }
+                    Err(error) => {
+                        Toast::failure(format!("Not attached to {name}")).detail(error.to_string())
+                    }
+                };
+                toast(said, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_path(&mut self, _: &OpenPath, window: &mut Window, cx: &mut Context<Self>) {

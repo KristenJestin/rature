@@ -39,7 +39,7 @@ use crate::kit::{placeholder, text_input, text_width};
 use crate::open_menu::{OpenMenu, Settle};
 use crate::reader::settings_button;
 use crate::transition::{Highlight, Sight};
-use crate::{canvas_changes, config::Config, fsio, state, watch};
+use crate::{canvas_changes, comment_desk, config::Config, fsio, state, watch};
 use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::listing::{Item, Listing, Placement};
@@ -412,6 +412,9 @@ impl Tree {
             }));
         }
         subscriptions.push(cx.observe_global::<Config>(Self::configured));
+        if let Some(desk) = comment_desk::desk(cx) {
+            subscriptions.push(cx.observe(&desk, |_, _, cx| cx.notify()));
+        }
         let entries = hidden(cx);
         let mut tree = Self {
             hidden: (entries.clone(), Hidden::new(&entries)),
@@ -1415,12 +1418,15 @@ impl Tree {
     ) -> Stateful<Div> {
         let open = entry.dir && self.open.contains(&entry.path);
         let changed = self.changed.contains(&entry.path);
-        let state = match (changed, entry.ignored) {
-            (true, true) => Some(format!("{CHANGED}. {IGNORED}")),
-            (true, false) => Some(CHANGED.to_string()),
-            (false, true) => Some(IGNORED.to_string()),
-            (false, false) => None,
-        };
+        let new = self.new_comments(entry, cx);
+        let new = (new > 0).then(|| format!("{new} new in its comments"));
+        let states = [
+            changed.then(|| CHANGED.to_string()),
+            entry.ignored.then(|| IGNORED.to_string()),
+            new,
+        ];
+        let states: Vec<String> = states.into_iter().flatten().collect();
+        let state = (!states.is_empty()).then(|| states.join(". "));
         // Only what would change something is offered.
         let fold = match open {
             true => AccessibleAction::Collapse,
@@ -1447,6 +1453,21 @@ impl Tree {
             .when(entry.dir, |d| d.on_a11y_action(fold, ask(Some(!open))))
     }
 
+    /// How many messages not seen yet the comments of a note have, or those of the notes in a folder
+    /// that is closed. The note being read says its own.
+    fn new_comments(&self, entry: &Entry, cx: &App) -> usize {
+        let Some(desk) = comment_desk::desk(cx) else {
+            return 0;
+        };
+        let desk = desk.read(cx);
+        match entry.dir {
+            true if self.open.contains(&entry.path) => 0,
+            true => desk.unseen_in(&entry.path, self.current.as_deref()),
+            false if self.current.as_ref() == Some(&entry.path) => 0,
+            false => desk.unseen(&entry.path),
+        }
+    }
+
     /// A row, `leaving` while it folds away.
     fn row(
         &self,
@@ -1462,6 +1483,7 @@ impl Tree {
         let current = self.current.as_ref() == Some(&entry.path);
         let ink = ink(entry, current, selected, &p);
         let changed = self.changed.contains(&entry.path);
+        let new = self.new_comments(entry, cx);
         let open = entry.dir && self.open.contains(&entry.path);
         let name = name_of(&entry.path);
         let id = ElementId::Path(entry.path.clone().into());
@@ -1528,6 +1550,21 @@ impl Tree {
                 false => p.faint,
             }))
             .child(label)
+            // Apart from the dot of a file changed: another ink, and a count.
+            .when(new > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .mono(10.5)
+                        .medium()
+                        .text_color(p.run)
+                        .child(icon(icons::COMMENTS).size(px(12.)).text_color(p.run))
+                        .child(new.to_string()),
+                )
+            })
             .when(changed, |d| {
                 d.child(div().flex_none().size(px(6.)).rounded_full().bg(p.wait))
             })

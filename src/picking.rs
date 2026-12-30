@@ -1,15 +1,20 @@
 //! What a page draws of the texts a selection is made in ([`crate::selection`]): where each is, for
-//! the pointer to be found on a character of the source, and what of it is selected, drawn over it.
+//! the pointer to be found on a character of the source, and what of it is selected or commented,
+//! drawn over it.
 //!
 //! Each text leaves its place as it is painted ([`Traces`]), by the row of the page's list it is
 //! in. A row that a scroll alone moved is not painted again: where it is now is asked of the list,
 //! and how far that is from where it was painted is taken off the pointer's place.
+//!
+//! Where the passage of a thread starts is known sooner, as its text is laid out ([`Stands`]): what
+//! is drawn beside it is placed in the same frame.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui_design_system::Palette;
 use gpui_kit::*;
 
 use crate::selection::{Origin, Spot};
@@ -66,11 +71,7 @@ impl Trace {
         match self {
             Self::Thing { bounds, at } => at.contains(&source).then_some(*bounds),
             Self::Words { layout, pieces } => {
-                let mut found = pieces.iter().filter_map(|(range, origin)| {
-                    let ix = origin.find(range.len(), source)?;
-                    layout.position_for_index(range.start + ix)
-                });
-                let at = found.next()?;
+                let at = layout.position_for_index(starting(pieces, source)?)?;
                 Some(Bounds::new(at, size(px(1.), layout.line_height())))
             }
         }
@@ -169,6 +170,143 @@ fn distance(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
     )
 }
 
+/// Where a passage starts: its row, and how far down from the row's top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    pub row: usize,
+    pub down: Pixels,
+}
+
+/// What is selected stands there under this name: it is no thread's.
+pub const SELECTED: &str = "selected";
+
+/// Where the passages of the note's threads start, as last laid out, by thread.
+#[derive(Clone, Default)]
+pub struct Stands(Rc<RefCell<Standing>>);
+
+#[derive(Default)]
+struct Standing {
+    /// The tops of the rows being laid out.
+    tops: HashMap<usize, Pixels>,
+    stands: HashMap<String, Stand>,
+    /// Where the page is, and the passage kept in its place there: how far from its top.
+    page: Bounds<Pixels>,
+    held: Option<(String, Pixels)>,
+}
+
+impl Stands {
+    /// Another note is shown.
+    pub fn clear(&self) {
+        self.0.borrow_mut().stands.clear();
+    }
+
+    /// The page is laid out in `page`.
+    pub fn in_page(&self, page: Bounds<Pixels>) {
+        self.0.borrow_mut().page = page;
+    }
+
+    /// The passage of `thread` is kept `down` from the page's top, whatever the lines above it
+    /// become, until it is let go.
+    pub fn hold(&self, thread: &str, down: Pixels) {
+        self.0.borrow_mut().held = Some((thread.to_string(), down));
+    }
+
+    pub fn let_go(&self) {
+        self.0.borrow_mut().held = None;
+    }
+
+    /// Nothing is selected any more.
+    pub fn forget(&self, name: &str) {
+        self.0.borrow_mut().stands.remove(name);
+    }
+
+    /// What stood as `from` is `to` from now on.
+    pub fn rename(&self, from: &str, to: &str) {
+        let stands = &mut self.0.borrow_mut().stands;
+        if let Some(stand) = stands.remove(from) {
+            stands.insert(to.to_string(), stand);
+        }
+    }
+
+    /// Where the passage of `thread` was last laid out.
+    pub fn of(&self, thread: &str) -> Option<Stand> {
+        self.0.borrow().stands.get(thread).copied()
+    }
+
+    /// The row `row` is laid out from `top`. What stood in it is found again, unless its block is
+    /// being edited (`held`): its passages stay where they were read.
+    fn begin(&self, row: usize, top: Pixels, held: bool) {
+        let mut standing = self.0.borrow_mut();
+        standing.tops.insert(row, top);
+        if !held {
+            standing.stands.retain(|_, stand| stand.row != row);
+        }
+    }
+
+    /// The passage of `thread` starts at `y`, in the row `row`. Held elsewhere, the list is asked
+    /// to scroll by as much: it lays its rows out again within the same frame.
+    fn put(&self, thread: &str, row: usize, y: Pixels, window: &mut Window) {
+        let mut standing = self.0.borrow_mut();
+        if let Some(top) = standing.tops.get(&row).copied() {
+            let down = y - top;
+            let stand = Stand { row, down };
+            standing.stands.insert(thread.to_string(), stand);
+        }
+        if let Some((held, down)) = &standing.held
+            && held == thread
+            && let Some(asked) = shown_for(standing.page, y - standing.page.top() - *down)
+        {
+            window.request_autoscroll(asked);
+        }
+    }
+}
+
+/// What a list as large as `page` is asked to show for it to scroll by `by`: just past its foot, or
+/// just above its top. None for less than a pixel's half.
+fn shown_for(page: Bounds<Pixels>, by: Pixels) -> Option<Bounds<Pixels>> {
+    if by.abs() < px(0.5) {
+        return None;
+    }
+    let line = size(px(1.), px(1.));
+    let y = match by > px(0.) {
+        true => page.bottom() + by - line.height,
+        false => page.top() + by,
+    };
+    Some(Bounds::new(point(page.left(), y), line))
+}
+
+/// The passage of a thread, written at `at`, and whether the thread is open.
+pub struct Marked {
+    pub thread: String,
+    pub at: Range<usize>,
+    pub open: bool,
+}
+
+/// The inks of a commented passage: the text's own, never a state's colour. Its ground and the
+/// line under it, the thread closed, then open.
+#[derive(Clone, Copy)]
+pub struct Inks {
+    pub closed: (Hsla, Hsla),
+    pub open: (Hsla, Hsla),
+}
+
+impl Inks {
+    /// Quiet, apart from the marks of what changed, of a search and of a selection.
+    pub fn new(p: &Palette) -> Self {
+        Self {
+            closed: (p.text.opacity(0.07), p.text.opacity(0.28)),
+            open: (p.text.opacity(0.17), p.text),
+        }
+    }
+
+    fn of(&self, open: bool) -> (Hsla, Hsla) {
+        if open { self.open } else { self.closed }
+    }
+}
+
+/// How high the line under a commented passage is.
+const UNDER: Pixels = px(2.);
+
 /// What the texts of a page's row are drawn with, for a selection to be made in them.
 pub struct Picks {
     pub traces: Traces,
@@ -178,45 +316,106 @@ pub struct Picks {
     /// What is selected of the source, and the ink over it.
     pub selected: Option<Range<usize>>,
     pub ink: Hsla,
+    /// The commented passages of the row.
+    pub marks: Vec<Marked>,
+    pub inks: Inks,
+    pub stands: Stands,
 }
 
-/// A layer as large as the row `row`, painted before all it holds: its texts are painted anew.
-pub fn begins(traces: Traces, row: usize) -> impl IntoElement {
-    layer(move |bounds, _| traces.begin(row, bounds.top()))
+/// A layer as large as the row `row`, painted before all it holds: its texts are laid out and
+/// painted anew. `held` while its block is being edited.
+pub fn begins(traces: Traces, stands: Stands, row: usize, held: bool) -> impl IntoElement {
+    layer(
+        move |bounds, _| stands.begin(row, bounds.top(), held),
+        move |bounds, _| traces.begin(row, bounds.top()),
+    )
 }
 
 /// A layer over a text laid out as `layout`: it leaves its place, and draws what is selected of
 /// it.
 pub fn over_words(picks: Rc<Picks>, layout: ZoomLayout, pieces: Pieces) -> impl IntoElement {
-    layer(move |_, window| {
-        if let Some(source) = &picks.selected {
-            for range in selected(&pieces, source) {
-                for rect in covered(&layout, &range) {
-                    window.paint_quad(fill(rect, picks.ink));
+    let marks = picks.marks.iter();
+    let marks: Vec<_> = marks.map(|mark| selected(&pieces, &mark.at)).collect();
+    let starts = picks.marks.iter();
+    let starts: Vec<_> = starts
+        .map(|mark| starting(&pieces, mark.at.start))
+        .collect();
+    let chosen = picks.selected.as_ref();
+    let chosen = chosen.and_then(|source| starting(&pieces, source.start));
+    let (placed, places) = (picks.clone(), layout.clone());
+    layer(
+        move |_, window| {
+            let marks = placed.marks.iter().map(|mark| mark.thread.as_str());
+            for (name, start) in marks.zip(starts).chain([(SELECTED, chosen)]) {
+                if let Some(at) = start.and_then(|ix| starts_at(&places, ix)) {
+                    placed.stands.put(name, placed.row, at.y, window);
                 }
             }
-        }
-        picks
-            .traces
-            .push(picks.row, Trace::Words { layout, pieces });
-    })
+        },
+        move |_, window| {
+            for (mark, ranges) in picks.marks.iter().zip(&marks) {
+                let (ground, line) = picks.inks.of(mark.open);
+                for rect in ranges.iter().flat_map(|range| covered(&layout, range)) {
+                    window.paint_quad(fill(rect, ground));
+                    let foot = point(rect.left(), rect.bottom() - UNDER);
+                    let under = Bounds::from_corners(foot, rect.bottom_right());
+                    window.paint_quad(fill(under, line));
+                }
+            }
+            if let Some(source) = &picks.selected {
+                for range in selected(&pieces, source) {
+                    for rect in covered(&layout, &range) {
+                        window.paint_quad(fill(rect, picks.ink));
+                    }
+                }
+            }
+            picks
+                .traces
+                .push(picks.row, Trace::Words { layout, pieces });
+        },
+    )
 }
 
 /// The same over what is taken whole, written at `at`.
 pub fn over_thing(picks: Rc<Picks>, at: Range<usize>) -> impl IntoElement {
-    layer(move |bounds, window| {
-        let taken = |source: &Range<usize>| source.start < at.end && at.start < source.end;
-        if picks.selected.as_ref().is_some_and(taken) {
-            window.paint_quad(fill(bounds, picks.ink));
-        }
-        picks.traces.push(picks.row, Trace::Thing { bounds, at });
-    })
+    let taken =
+        |source: &Range<usize>, at: &Range<usize>| source.start < at.end && at.start < source.end;
+    let (placed, thing) = (picks.clone(), at.clone());
+    layer(
+        move |bounds, window| {
+            let marks = placed.marks.iter();
+            let marks = marks.map(|mark| (mark.thread.as_str(), mark.at.start));
+            let chosen = placed.selected.iter().map(|at| (SELECTED, at.start));
+            for (name, _) in marks.chain(chosen).filter(|(_, at)| thing.contains(at)) {
+                placed.stands.put(name, placed.row, bounds.top(), window);
+            }
+        },
+        move |bounds, window| {
+            for mark in picks.marks.iter().filter(|mark| taken(&mark.at, &at)) {
+                let (_, line) = picks.inks.of(mark.open);
+                let edge = outline(bounds, line, BorderStyle::Solid);
+                window.paint_quad(edge.corner_radii(px(6.)));
+            }
+            if picks
+                .selected
+                .as_ref()
+                .is_some_and(|source| taken(source, &at))
+            {
+                window.paint_quad(fill(bounds, picks.ink));
+            }
+            picks.traces.push(picks.row, Trace::Thing { bounds, at });
+        },
+    )
 }
 
-/// As large as what holds it, over it, hearing nothing of the pointer.
-fn layer(paint: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static) -> impl IntoElement {
+/// As large as what holds it, over it, hearing nothing of the pointer: `place` as it is laid out,
+/// `paint` as it is painted.
+fn layer(
+    place: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static,
+    paint: impl FnOnce(Bounds<Pixels>, &mut Window) + 'static,
+) -> impl IntoElement {
     canvas(
-        |_, _, _| {},
+        move |bounds, window, _| place(bounds, window),
         move |bounds, _, window, _| paint(bounds, window),
     )
     .absolute()
@@ -240,14 +439,25 @@ fn selected(pieces: &[(Range<usize>, Origin)], source: &Range<usize>) -> Vec<Ran
     out
 }
 
+/// Which character of a laid out text is written at `source`.
+fn starting(pieces: &[(Range<usize>, Origin)], source: usize) -> Option<usize> {
+    let mut pieces = pieces.iter();
+    pieces.find_map(|(range, origin)| Some(range.start + origin.find(range.len(), source)?))
+}
+
+/// Where the character at `index` is drawn. Where a line wraps, a place is the end of the line
+/// above: the first word below starts there.
+fn starts_at(layout: &ZoomLayout, index: usize) -> Option<Point<Pixels>> {
+    let at = layout.position_for_index(index)?;
+    layout.caret(index, Some(at.y + layout.line_height()))
+}
+
 /// The rectangles `range` of a laid out text covers, line by line.
 fn covered(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     let (bounds, high) = (layout.bounds(), layout.line_height());
-    let Some(at) = layout.position_for_index(range.start) else {
+    let Some(start) = starts_at(layout, range.start) else {
         return Vec::new();
     };
-    // Where a line wraps, a place is the end of the line above: the first word below starts there.
-    let start = layout.caret(range.start, Some(at.y + high)).unwrap_or(at);
     let Some(end) = layout.position_for_index(range.end) else {
         return Vec::new();
     };
@@ -267,7 +477,7 @@ fn covered(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude would bring its own `test` attribute.
-    use super::{distance, selected};
+    use super::{distance, selected, shown_for};
     use crate::selection::{Origin, Written};
     use gpui_kit::{Bounds, point, px, size};
     use std::ops::Range;
@@ -280,6 +490,18 @@ mod tests {
         assert_eq!(away(0., 30.), (0., 10.), "left of it");
         assert_eq!(away(115., 60.), (10., 5.), "below, right of it");
         assert!(away(400., 30.) < away(50., 51.), "its line first");
+    }
+
+    #[test]
+    fn a_list_is_asked_to_scroll_by_what_a_passage_moved() {
+        let page = Bounds::new(point(px(0.), px(44.)), size(px(800.), px(600.)));
+        assert_eq!(shown_for(page, px(0.3)), None);
+        // Past the foot: the list brings its bottom there.
+        let below = shown_for(page, px(25.)).unwrap();
+        assert_eq!(below.bottom() - page.bottom(), px(25.));
+        assert!(below.top() > page.top());
+        let above = shown_for(page, px(-25.)).unwrap();
+        assert_eq!(above.top() - page.top(), px(-25.));
     }
 
     #[test]

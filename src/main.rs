@@ -1,3 +1,4 @@
+mod account;
 mod animation;
 mod cache;
 mod canvas;
@@ -20,9 +21,11 @@ mod canvas_sketch;
 mod canvas_text;
 mod canvas_toolbar;
 mod canvas_view;
-// Kept and found again, but shown by nothing yet: the `allow` goes with the window (#304) and the
-// command line (#305), which call it.
-#[allow(dead_code)]
+mod comment_desk;
+mod comment_place;
+#[cfg(test)]
+mod comment_tests;
+mod comment_view;
 mod comments;
 mod config;
 mod delimited;
@@ -51,14 +54,14 @@ mod list;
 mod live;
 mod load;
 mod math;
+mod message;
 mod nesting;
 mod open_menu;
-// What `comments` keeps, made and found by the same two: this `allow` goes with #304 and #305 too.
-#[allow(dead_code)]
 mod passage;
 mod pen;
 mod picker;
 mod picking;
+mod pictures;
 mod reader;
 mod render;
 mod selection;
@@ -235,6 +238,8 @@ fn main() {
             let config = timing::time("config read", config::load);
             // Before any draft is open: a note just made is empty too.
             drafts::prune();
+            // Kept from then on: who signs the comments is asked for on the main thread.
+            account::name();
             (config, state::State::load())
         });
     let application = gpui_kit::application().with_assets(icons::Assets);
@@ -282,6 +287,8 @@ fn main() {
             workspace::bind_keys(cx);
         });
         windows::init(cx);
+        // Before any window: each follows the comments of the note it shows.
+        comment_desk::init(cx);
         timing::mark("open_window called");
         let opened = windows::open(ask, true, cx, |window| {
             timing::mark("window created");

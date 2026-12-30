@@ -43,6 +43,8 @@ pub const LOOK: Icon = Icon::Lucide("palette");
 pub const LAYOUT: Icon = Icon::Lucide("panel-left");
 pub const READING: Icon = Icon::Lucide("book-open");
 pub const CANVAS: Icon = Icon::Lucide("workflow");
+pub const COMMENTS: Icon = Icon::Lucide("message-square");
+pub const ADD_COMMENT: Icon = Icon::Lucide("message-square-plus");
 pub const RESET: Icon = Icon::Lucide("rotate-ccw");
 /// The slide editor's bar, and a new deck.
 pub const BOLD: Icon = Icon::Lucide("bold");
@@ -101,7 +103,9 @@ gpui_kit::assets::icon_assets!(
         LayoutTemplate,
         FileText,
         Monitor,
-        Presentation
+        Presentation,
+        MessageSquare,
+        MessageSquarePlus
     ]
 );
 
@@ -165,6 +169,8 @@ mod tests {
             LAYOUT,
             READING,
             CANVAS,
+            COMMENTS,
+            ADD_COMMENT,
             RESET,
             BOLD,
             ITALIC,
