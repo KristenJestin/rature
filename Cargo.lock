@@ -976,6 +976,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e2c71c44e5bbc64de4ecfac946e05f9bba5cc296ea7bab4d3eda242a3ffa73c"
 
 [[package]]
+name = "bugle"
+version = "0.1.0"
+source = "git+https://github.com/KristenJestin/bugle?tag=v0.1.0#7ca7799e10af9f13b764f00c0f02d3ca74f3ce97"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "zbus",
+]
+
+[[package]]
 name = "build-parallel"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8124,6 +8135,7 @@ dependencies = [
 name = "rature"
 version = "0.1.0"
 dependencies = [
+ "bugle",
  "dprint-plugin-markdown",
  "futures",
  "gpui-design-system",

@@ -21,7 +21,9 @@ mod canvas_sketch;
 mod canvas_text;
 mod canvas_toolbar;
 mod canvas_view;
+mod comment_cli;
 mod comment_desk;
+mod comment_events;
 mod comment_place;
 #[cfg(test)]
 mod comment_tests;
@@ -116,6 +118,7 @@ const USAGE: &str = "usage: rature [file or folder]
        rature FILE.canvas --show ID[,ID...]
        rature --new
        rature canvas read|edit|create FILE ...
+       rature comment list|add|reply|resolve|reopen ...
        rature --help-writing
        rature --version
 
@@ -130,6 +133,9 @@ typed, opened again at the next launch, and listed on the start page.
 
 `rature canvas` reads, changes and makes canvases (.canvas) from the command line, in JSON
 (`rature canvas --help`): no window opens. A file named `canvas` opens as `./canvas`.
+
+`rature comment` lists, makes, answers and resolves the comments on notes from the command line,
+in JSON (`rature comment --help`): no window opens. A file named `comment` opens as `./comment`.
 
 `rature --help-writing` prints the writing guide: what Rature draws of a note or a canvas
 written for it (Markdown, links and wikilinks, embeds, images, canvases' fields), and what it
@@ -146,10 +152,12 @@ fn version() -> String {
 }
 
 fn main() {
-    // A canvas read or changed: no window, no hand-over to one, the terminal kept.
+    // A canvas or the comments read or changed: no window, no hand-over to one, the terminal kept.
     let mut args = std::env::args_os();
-    if args.nth(1).is_some_and(|arg| arg == "canvas") {
-        std::process::exit(canvas_cli::main(args));
+    match args.nth(1) {
+        Some(arg) if arg == "canvas" => std::process::exit(canvas_cli::main(args)),
+        Some(arg) if arg == "comment" => std::process::exit(comment_cli::main(args)),
+        _ => {}
     }
     let started = Instant::now();
     let timed = std::env::var_os("RATURE_TIMING").is_some();
@@ -350,7 +358,7 @@ fn canonical(path: &Path) -> PathBuf {
     })
 }
 
-/// What the command line asks for, `canvas` put aside.
+/// What the command line asks for, `canvas` and `comment` put aside.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
@@ -604,7 +612,7 @@ mod tests {
             .map(|line| line.trim_start_matches("usage:").trim())
             .collect();
         assert_eq!(forms[0], "rature [file or folder]");
-        assert_eq!(forms.len(), 6, "{forms:?}");
+        assert_eq!(forms.len(), 7, "{forms:?}");
         // Each command on a line of its own.
         let block = format!("\n{block}");
         // The first is shown by examples, a file and a folder.
