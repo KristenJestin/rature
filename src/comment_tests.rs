@@ -656,6 +656,9 @@ fn the_name_of_the_settings_signs_the_next_messages(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn who_signs_is_changed_from_the_field(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("signature", cx);
+    // As one clicked in is: GPUI tells no focus lost in a window that is not active.
+    cx.update(|window, _| window.activate_window());
+    note.draw(cx);
     note.select("Book", "cabin", cx);
     note.press("c", cx);
     note.write("How early?", cx);
@@ -668,6 +671,7 @@ fn who_signs_is_changed_from_the_field(cx: &mut TestAppContext) {
     assert!(shown("settings-comment-name-line", cx));
     assert!(!shown("settings-theme-line", cx));
     note.waits("kept", cx, |view| view.drafts() == 1);
+    assert_eq!(note.threads()[0].messages[0].text, "How early?");
 }
 
 #[gpui_kit::test]
