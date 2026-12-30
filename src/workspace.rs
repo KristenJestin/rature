@@ -18,7 +18,7 @@ use crate::state::{Opening, State};
 use crate::timing;
 use crate::tree::{Tree, TreeEvent};
 use crate::windows::{self, Shown};
-use crate::{drafts, render, state, trash};
+use crate::{comments, drafts, render, state, trash};
 use gpui_design_system::motion::{MODAL, PANEL};
 use gpui_design_system::toast::Toast;
 use gpui_design_system::{Confirm, ToastStack};
@@ -830,6 +830,7 @@ impl Workspace {
             Ok(to) => {
                 let moved = cx.global_mut::<State>().moved(&from, &to);
                 state::read_moved(&moved);
+                comments::moved(&from, &to);
                 cx.global::<State>().save();
                 self.reader
                     .update(cx, |reader, cx| reader.moved(&from, &to, window, cx));
@@ -1261,7 +1262,7 @@ mod tests {
     use crate::reader::{Jump, settings_button};
     use crate::render::Host as _;
     use crate::spoken::NODES;
-    use crate::state::{Opening, State};
+    use crate::state::{self, Opening, State};
     use crate::tree::TreeEvent;
     use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{App, ElementId, Entity, Keystroke, Role, TestAppContext, VisualTestContext};
@@ -1432,6 +1433,50 @@ mod tests {
         // Another file renamed: not the one shown.
         assert_eq!(rename("docs/plan.md", "aims.md", cx), "about.md — Rature");
         assert!(root.join("docs/aims.md").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_comments_of_a_note_follow_it_renamed_in_the_tree(cx: &mut TestAppContext) {
+        use crate::comments::{Author, Origin, Store};
+        use crate::passage::Reading;
+        let root = notes("comments-rename");
+        let (workspace, cx) = window(&root, cx);
+        let rename = |from: &str, name: &str, cx: &mut VisualTestContext| {
+            let event = TreeEvent::Rename {
+                from: root.join(from),
+                name: name.into(),
+            };
+            cx.update(|_, cx| {
+                let tree = workspace.read(cx).tree.clone().unwrap();
+                tree.update(cx, |_, cx| cx.emit(event));
+            });
+            cx.run_until_parked();
+            // They follow on the thread that writes the state.
+            state::flush();
+        };
+        let store = Store::open();
+        let by = Author {
+            name: "Ada".into(),
+            picture: None,
+            origin: Origin::Window,
+        };
+        // "Text", in what `notes` writes.
+        let passage = Reading::of("# Title\n\nText.\n").passage(9..13).unwrap();
+        let plan = root.join("docs/plan.md");
+        let made = store.comment(&plan, passage, by, "Which one?", false);
+        let thread = made.unwrap().thread;
+        rename("docs/plan.md", "aims.md", cx);
+        assert!(!store.has(&plan));
+        let aims = store.read(&root.join("docs/aims.md")).unwrap();
+        assert_eq!(aims.threads[0].id, thread);
+        rename("docs", "papers", cx);
+        let aims = root.join("papers/aims.md");
+        let kept = store.read(&aims).unwrap();
+        assert_eq!(kept.threads[0].id, thread);
+        assert_eq!(kept.threads[0].passage.words, "Text");
+        assert!(!kept.is_without_note());
+        store.delete(&aims, &thread).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

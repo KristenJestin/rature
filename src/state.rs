@@ -347,9 +347,14 @@ pub(crate) fn private_folder(folder: &Path) -> std::io::Result<()> {
 }
 
 /// FNV-1a: a name for a path that stays the same from one build to the next.
-fn name(path: &Path) -> String {
+pub(crate) fn name(path: &Path) -> String {
+    name_of(path.as_os_str().as_encoded_bytes())
+}
+
+/// [`name`] of any bytes.
+pub(crate) fn name_of(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in path.as_os_str().as_encoded_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -428,7 +433,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Runs `job` on the thread that writes the state, after the jobs asked for before it; here, if
 /// that thread cannot be had.
-fn later(job: impl FnOnce() + Send + 'static) {
+pub(crate) fn later(job: impl FnOnce() + Send + 'static) {
     static WRITER: OnceLock<Option<Sender<Job>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (jobs, queue) = mpsc::channel::<Job>();

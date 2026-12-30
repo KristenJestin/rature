@@ -754,8 +754,10 @@ written.
 Rature writes nothing next to the files you read. Besides its config, it keeps its state in
 `$XDG_STATE_HOME/rature` (`~/.local/state/rature` by default): reading positions, the files left
 in their raw view, recent files and folders, the files shown last, a snapshot of each file as you
-last read it, which "what changed" compares to, and the drafts of the blank notes not saved yet
-(`drafts/`, one Markdown file each).
+last read it, which "what changed" compares to, the drafts of the blank notes not saved yet
+(`drafts/`, one Markdown file each), and the comments on your notes (`comments/`, one JSON file per
+note, and a copy of the authors' pictures). Comments are kept ahead of the window that will show
+them: nothing makes one yet.
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
@@ -765,6 +767,9 @@ last read it, which "what changed" compares to, and the drafts of the blank note
 - The files shown last are the last 200 files shown and folders opened, however you reached
   them: `f` lists them first, and a blank note's save dialog opens in the folder of the latest.
   A file or folder renamed in the tree is followed; one deleted there is forgotten.
+- Comments never go by age or number. They follow a note renamed in the tree, alone or with its
+  folder, and a blank note once it is saved; those of a note deleted, or moved by another program,
+  stay, and can be given to another note. A file of comments that cannot be read is left as it is.
 
 ## Limits
 

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::fsio::{self, Update};
-use crate::{format, state};
+use crate::{comments, format, state};
 
 /// What a draft is called, and what the save dialog proposes; numbered from the second on.
 const UNTITLED: &str = "Untitled";
@@ -63,8 +63,13 @@ pub fn create() -> io::Result<PathBuf> {
 
 fn create_in(folder: &Path) -> io::Result<PathBuf> {
     state::private_folder(folder)?;
+    let comments = comments::Store::open();
     for n in 1..=MOST {
         let path = folder.join(name(n));
+        // The comments of a draft thrown away stay: they are not this one's.
+        if comments.has(&path) {
+            continue;
+        }
         let made = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -175,9 +180,13 @@ pub fn discard(path: &Path) -> io::Result<()> {
 }
 
 /// Saves the draft at `draft`, whose text is `text`, as `target` ([`save_to`]), then lets the
-/// draft go.
+/// draft go; its comments follow it.
 pub fn save(draft: &Path, text: &str, target: &Path) -> io::Result<()> {
     save_to(text, target)?;
+    // Saved all the same without them: they are kept, as those of a note no more there.
+    if let Err(error) = comments::Store::open().attach(draft, target) {
+        eprintln!("rature: a note's comments did not follow it: {error}");
+    }
     discard(draft)
 }
 
@@ -372,5 +381,55 @@ mod tests {
         let nowhere = folder.0.join("missing").join("a.md");
         assert!(save(&draft, "kept\n", &nowhere).is_err());
         assert!(draft.exists());
+    }
+
+    #[test]
+    fn the_comments_of_a_draft_follow_it_once_saved_and_those_of_a_file_saved_as_stay() {
+        use crate::comments::{Author, Origin, Store};
+        use crate::passage::Reading;
+        let folder = Folder::new("comments");
+        let drafts = folder.0.join("drafts");
+        let text = "#  Plan\n\n* water the seeds\n";
+        let store = Store::open();
+        let comment = |note: &Path| {
+            let by = Author {
+                name: "Ada".into(),
+                picture: None,
+                origin: Origin::Window,
+            };
+            let at = text.find("the seeds").unwrap();
+            let passage = Reading::of(text).passage(at..at + 9).unwrap();
+            store.comment(note, passage, by, "Which?", true).unwrap()
+        };
+        let draft = create_in(&drafts).unwrap();
+        fsio::update(&draft, |_| Some(text.into())).unwrap();
+        let made = comment(&draft);
+        let saved = folder.0.join("plan.md");
+        save(&draft, text, &saved).unwrap();
+        assert!(!store.has(&draft));
+        let kept = store.read(&saved).unwrap();
+        assert_eq!(kept.threads[0].id, made.thread);
+        // Formatted as it was saved, its passage is found all the same.
+        let written = fs::read_to_string(&saved).unwrap();
+        assert_ne!(written, text);
+        let place = Reading::of(&written).find(&kept.threads[0].passage);
+        assert_eq!(&written[place.unwrap()], "the seeds");
+        // The file saved under another name: its comments stay with it.
+        let other = folder.0.join("other.md");
+        save_to(&written, &other).unwrap();
+        assert!(!store.has(&other));
+        assert_eq!(store.read(&saved).unwrap(), kept);
+        store.delete(&saved, &made.thread).unwrap();
+
+        // A draft thrown away leaves its comments: no new draft takes its name, nor them.
+        let draft = create_in(&drafts).unwrap();
+        let made = comment(&draft);
+        discard(&draft).unwrap();
+        assert!(store.read(&draft).unwrap().is_without_note());
+        let next = create_in(&drafts).unwrap();
+        assert_ne!(next, draft);
+        assert!(!store.has(&next));
+        store.delete(&draft, &made.thread).unwrap();
+        assert_eq!(create_in(&drafts).unwrap(), draft);
     }
 }
