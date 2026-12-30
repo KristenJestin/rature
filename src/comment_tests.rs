@@ -535,6 +535,23 @@ fn the_name_of_the_settings_signs_the_next_messages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn who_signs_is_changed_from_the_field(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("signature", cx);
+    note.select("Book", "cabin", cx);
+    note.press("c", cx);
+    note.write("How early?", cx);
+    click(cx, "comment-signature");
+    note.draw(cx);
+    // On their own section, what was typed kept.
+    let shown = |id: &'static str, cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.try_find(id).is_some())
+    };
+    assert!(shown("settings-comment-name-line", cx));
+    assert!(!shown("settings-theme-line", cx));
+    note.waits("kept", cx, |view| view.drafts() == 1);
+}
+
+#[gpui_kit::test]
 fn the_block_under_a_mark_is_edited_and_the_mark_follows(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("edited", cx);
     let (thread, words) = note.comment("port side", "for the light", "Left?", cx);

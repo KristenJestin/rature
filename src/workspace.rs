@@ -148,6 +148,12 @@ impl Workspace {
                     }
                 }
                 ReaderEvent::Attach(note) => this.choose_note(note.clone(), window, cx),
+                ReaderEvent::Signature => {
+                    this.open_settings(window, cx);
+                    if let Some((settings, _)) = &this.settings {
+                        settings.update(cx, |settings, cx| settings.show_comments(window, cx));
+                    }
+                }
             },
         );
         let (this, edited) = (cx.entity().downgrade(), reader.downgrade());

@@ -257,6 +257,8 @@ pub enum ReaderEvent {
     MarkedRead(PathBuf),
     /// A file is to be chosen for the comments of this one, no more there.
     Attach(PathBuf),
+    /// Who signs the comments is to be changed, in the settings.
+    Signature,
 }
 
 impl EventEmitter<ReaderEvent> for Reader {}
@@ -743,7 +745,7 @@ impl Reader {
                 cx.notify();
             }
             CommentEvent::Attach(note) => cx.emit(ReaderEvent::Attach(note.clone())),
-            CommentEvent::Settings => window.dispatch_action(Box::new(OpenSettings), cx),
+            CommentEvent::Settings => cx.emit(ReaderEvent::Signature),
         }
     }
 

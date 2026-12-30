@@ -536,6 +536,11 @@ impl Settings {
         self.go_to(Stop::Bar, window, cx);
     }
 
+    /// Shows who signs the comments: asked for from the field one is typed in.
+    pub fn show_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Group::Comments, window, cx);
+    }
+
     fn move_section(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         // From a setting, the keys are the setting's.
         if self.stop(window, cx) != Stop::Bar {
