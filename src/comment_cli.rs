@@ -613,6 +613,7 @@ fn chosen(
         .collect();
     let mut all: Vec<usize> = places.iter().map(|(line, _)| *line).collect();
     all.dedup();
+    let on_one_line = all.len() == 1;
     let all = match all.as_slice() {
         [] => return Err(not_there(file)),
         [one] => format!("line {one}"),
@@ -639,6 +640,10 @@ fn chosen(
             match line {
                 Some(line) => format!(
                     "These words are {count} times on line {line} of {file}: quote more of the words around them."
+                ),
+                // `--line` would not tell them apart.
+                None if on_one_line => format!(
+                    "These words are {count} times in {file}, on {all}: quote more of the words around them."
                 ),
                 None => format!(
                     "These words are {count} times in {file}, on {all}: choose with --line, or quote more of the words around them."
@@ -1381,6 +1386,16 @@ Oil the pump in March, then the pump house.
         assert_eq!(code, "ambiguous");
         assert!(
             said.contains("3 times") && said.contains("lines 3 and 7"),
+            "{said}"
+        );
+        assert!(said.contains("--line"), "{said}");
+        // Twice on the same line: its number would not choose.
+        let twice = desk.path("notes/twice.md");
+        fs::write(&twice, "A shed, then a shed.\n").unwrap();
+        let (code, said) = desk.refused(&["add", &twice, "--quote", "shed", "--text", "Why?"]);
+        assert_eq!(code, "ambiguous");
+        assert!(
+            said.contains("2 times") && said.contains("on line 1: quote more"),
             "{said}"
         );
         let (code, said) = refused("the pump", &["--line", "7"]);
