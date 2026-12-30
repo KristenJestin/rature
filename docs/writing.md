@@ -593,11 +593,69 @@ These operations, applied to the canvas above:
 
 Shows: text card `idea`; in `idea`: heading 1 `Peas`; `idea` drawn by hand; edge `then` labelled `then`; in `note`: paragraph `Broad beans, the plan.`; stroke `tick`; changed `note`; deleted `site`
 
+## Comments
+
+Comments on a note's words are kept by Rature in its own folder, never in the note.
+
+### `rature comment`: the comments without a window
+
+A program takes part in them from the command line; no window opens. It prints JSON; an error goes
+to stderr, ending with its code in brackets (`[not_found]`, `[ambiguous]`...), and the exit status
+is 1 (2 for a wrong command line).
+
+```sh
+rature comment list garden/plan.md --open              # the open threads of a note
+rature comment list --folder garden --since 2026-10-31T14:05:00Z
+rature comment add garden/plan.md --quote "Four beds" --text "Three are enough." --as Robin
+rature comment add garden/plan.md --quote "beds" --line 3 --text "Oak?" --as Robin
+rature comment reply THREAD --text-file - --as Robin < answer.md
+rature comment resolve THREAD --as Robin
+rature comment reopen THREAD --as Robin
+rature comment --help                                  # every option, every event
+```
+
+- `list` prints `file`, `there` (false when the note is no longer there) and `threads`, each with
+  `id`, `words`, `line` (where the words start now, `null` when they are no longer in the note),
+  `open`, `messages` (`id`, `author`, `origin`, `text`, `sent`) and `turns` (`resolved`, `author`,
+  `origin`, `at`: each time it was resolved or opened again). `origin` is `window` for the user,
+  `command-line` for a program. With `--folder`, it prints `folder` and `files`, one of these for
+  each note that has threads to list. What could not be read is said in `problems`.
+- `--since` keeps the threads, whole, with something sent, resolved or opened again after a time,
+  written as `list` writes one.
+- `--quote` takes words as they are read in the note, or as they are written in Markdown, whatever
+  the line breaks between them. Several places are refused with their lines: `--line` chooses, or
+  quote more words.
+- `--text` is light Markdown. `--text-file` reads it from a file, or from stdin (`-`): prefer it for
+  a text of several lines, or with quotes.
+- `--as` is the name shown, and `--picture` an image: say who you are, as without `--as` you sign as
+  the user. What is written is sent at once, and cannot be changed. The user's drafts are not shown.
+
+### The events
+
+Rature announces what happens to the comments on the session's D-Bus, as
+[bugle](https://github.com/KristenJestin/bugle) events from `app.rature`: a signal of the interface
+`app.rature`, on the path `/app/rature`, whose one string is JSON. Each has `file` and `folder`,
+absolute, links followed, and:
+
+- `CommentsSent`: the user sent comments from the window, one event a sending: `count`, and
+  `comments`, each `{"thread", "message"}`. An event holds 16 KiB at most: past that, `comments` is
+  cut and `cut` is `true`; `count` is always all of them.
+- `CommentResolved` and `CommentReopened`: the user did, from the window: `thread`.
+- `CommentAdded` and `CommentAnswered`: `rature comment` did: `thread`, `message`, `as`.
+- `CommentResolvedBy` and `CommentReopenedBy`: `rature comment` did: `thread`, `as`.
+
+The text of a comment and its words are never in an event: read them with `rature comment list`. An
+event nobody was listening for is gone. A program that starts catches up with `--since`, from a
+little before it last listed: what it has already, it knows by its ids. The window does not show
+comments yet, nor announce its three events.
+
 ## For agents
 
 - Write links Rature can check: a relative Markdown link or a wikilink that leads nowhere shows
   in red; an anchor in another file is not checked.
 - Prefer Markdown to HTML, and `mermaid` to any other diagram language.
 - To show a file in a note, put `![[file]]` alone in its paragraph.
+- To answer a comment, use `rature comment reply` with `--as` and your name, rather than writing
+  in the note.
 - To change a canvas someone has open, use `rature canvas edit` rather than writing the file: it
   merges with their changes, under the same lock as the window.

@@ -255,7 +255,8 @@ impl Store {
         Self::at(state::folder().join("comments"))
     }
 
-    fn at(folder: PathBuf) -> Self {
+    /// In a folder of the caller's own: a test's.
+    pub(crate) fn at(folder: PathBuf) -> Self {
         Self { folder }
     }
 

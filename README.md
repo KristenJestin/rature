@@ -446,6 +446,7 @@ rt notes.md                                # the same, shorter
 rature FILE.canvas --show ID[,ID...]       # a canvas, framed on those cards
 rature --new                               # a blank note (or -n)
 rature canvas read|edit|create FILE ...    # a canvas from the command line, no window
+rature comment list|add|reply|resolve|reopen ...  # the comments on notes, no window
 rature --help-writing                      # the writing guide
 rature --version                           # the version, its channel and its commit
 rature --help                              # these, in short
@@ -536,6 +537,54 @@ from the canvas's folder. The window and `rature canvas` read it so, and write a
 so. A file not found from the vault's root is looked for from
 the canvas's folder, where Rature named files before 0.2: such a card keeps showing its file in
 Rature, but Obsidian does not find it.
+
+**`rature comment`** takes part in the comments on Markdown notes from the command line, with no
+window: a program lists them, comments some words of a note, answers in a thread, resolves it or
+opens it again. The note itself is never changed. As `rature canvas`, it prints JSON; an error goes
+to stderr, ending with its code in brackets (`[not_found]`, `[ambiguous]`...), and the exit status
+is 1 (2 for a wrong command line).
+
+```sh
+rature comment list notes/plan.md --open          # the threads still open on a note
+rature comment list --folder notes --since 2026-10-31T14:05:00Z
+rature comment add notes/plan.md --quote "three weeks" --text "Two are enough." --as Robin
+rature comment reply THREAD --text-file answer.md --as Robin --picture robin.png
+rature comment resolve THREAD --as Robin
+rature comment reopen THREAD --as Robin
+rature comment --help                             # every option
+```
+
+- `list` gives each thread with its id, its words, the line they start on now (`null` when they are
+  no longer in the note), whether it is open, its messages (id, author, origin, text, when it was
+  sent), and each time it was resolved or opened again. `--folder` takes every note under a folder,
+  those deleted since included (`"there": false`); `--open` leaves out what is resolved; `--since`
+  keeps the threads, whole, with something sent, resolved or opened again after a time.
+- `add` starts a thread on the words `--quote` gives, as they are read in the note or as they are
+  written in Markdown. Not there, they are refused; there several times, they are refused with their
+  lines, and `--line` chooses.
+- `--text-file` takes the text from a file, or from stdin (`-`), in place of `--text`.
+- `--as` and `--picture` are the name and the picture shown; without them, yours: for now, your
+  computer account's name. The name is a label, not a proof: any program of yours can take any.
+- What it writes is sent at once. Your own drafts are never shown to it, nor counted, nor said to
+  be there: a thread that holds only drafts does not exist for it.
+
+**Events**: Rature announces what happens to the comments on the session's D-Bus, as `app.rature`,
+with [bugle](https://github.com/KristenJestin/bugle), for any program that listens. It knows none of
+them, and none is needed: with nobody listening, or no bus, nothing changes.
+
+| Event | When | Data, besides `file` and `folder` |
+|---|---|---|
+| `CommentsSent` | you send comments from the window: one event a sending | `count`, `comments`: `{thread, message}` each |
+| `CommentResolved`, `CommentReopened` | you resolve a thread from the window, or open it again | `thread` |
+| `CommentAdded`, `CommentAnswered` | `rature comment add`, `reply` | `thread`, `message`, `as` |
+| `CommentResolvedBy`, `CommentReopenedBy` | `rature comment resolve`, `reopen` | `thread`, `as` |
+
+`file` and `folder` are absolute, links followed; `folder` is the one open in the window, or the
+file's. Neither the text of a comment nor the words it is on are ever in an event. One holds 16 KiB
+at most: past that, `comments` is cut, `cut` is `true`, and `count` stays the whole number. An event
+nobody was listening for is gone: a program that starts catches up with `list --since`, from a little
+before it last listed; what it has already, it knows by its ids. The window announces nothing yet:
+its three events come with the comments shown in it.
 
 ## Keys
 
@@ -756,8 +805,8 @@ Rature writes nothing next to the files you read. Besides its config, it keeps i
 in their raw view, recent files and folders, the files shown last, a snapshot of each file as you
 last read it, which "what changed" compares to, the drafts of the blank notes not saved yet
 (`drafts/`, one Markdown file each), and the comments on your notes (`comments/`, one JSON file per
-note, and a copy of the authors' pictures). Comments are kept ahead of the window that will show
-them: nothing makes one yet.
+note, and a copy of the authors' pictures). The window does not show comments yet: `rature comment`
+makes and lists them.
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.

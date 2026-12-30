@@ -172,7 +172,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             return 2;
         }
     };
-    match run(asked) {
+    finish("canvas", run(asked))
+}
+
+/// Prints what `rature <command>` did, JSON alone on stdout, or its failure on stderr; the
+/// process's exit code.
+pub(crate) fn finish(command: &str, done: Result<Value, Failure>) -> i32 {
+    match done {
         Ok(output) => {
             let mut text = serde_json::to_string_pretty(&output).expect("a JSON value is written");
             text.push('\n');
@@ -183,13 +189,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             {
                 Ok(()) => 0,
                 Err(error) => {
-                    eprintln!("rature canvas: stdout cannot be written: {error}. [io]");
+                    eprintln!("rature {command}: stdout cannot be written: {error}. [io]");
                     1
                 }
             }
         }
         Err(error) => {
-            eprintln!("rature canvas: {error}");
+            eprintln!("rature {command}: {error}");
             1
         }
     }
@@ -496,7 +502,7 @@ fn not_a_file(asked: &Path, meta: &fs::Metadata) -> Failure {
 #[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) code: &'static str,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl Failure {
