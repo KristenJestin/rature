@@ -17,11 +17,13 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::comments::Store;
 use crate::config::{self, Config, Key, Problem, Theme, Value};
 use crate::fonts::{self, Row};
 use crate::hidden;
 use crate::icons;
-use crate::kit::{focus_frame, focus_ring, placeholder, settings_modal, text_input};
+use crate::kit::{avatar, focus_frame, focus_ring, placeholder, settings_modal, text_input};
+use crate::pictures;
 use gpui_design_system::appearance;
 use gpui_design_system::field::follow_theme;
 use gpui_design_system::{
@@ -83,10 +85,17 @@ enum Group {
     Layout,
     Reading,
     Canvas,
+    Comments,
 }
 
 impl Group {
-    const ALL: [Group; 4] = [Group::Look, Group::Layout, Group::Reading, Group::Canvas];
+    const ALL: [Group; 5] = [
+        Group::Look,
+        Group::Layout,
+        Group::Reading,
+        Group::Canvas,
+        Group::Comments,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -94,6 +103,7 @@ impl Group {
             Group::Layout => "Layout",
             Group::Reading => "Reading",
             Group::Canvas => "Canvas",
+            Group::Comments => "Comments",
         }
     }
 
@@ -103,6 +113,7 @@ impl Group {
             Group::Layout => "Where things stand in the window, and what a folder's tree shows.",
             Group::Reading => "What a file shows beside its text, and how the window moves.",
             Group::Canvas => "How a canvas is drawn.",
+            Group::Comments => "Who signs what you write beside a note.",
         }
     }
 
@@ -112,6 +123,7 @@ impl Group {
             Group::Layout => icons::LAYOUT,
             Group::Reading => icons::READING,
             Group::Canvas => icons::CANVAS,
+            Group::Comments => icons::COMMENTS,
         }
     }
 
@@ -121,6 +133,7 @@ impl Group {
             Group::Layout => &[Key::Tree, Key::TreeWidth, Key::Column, Key::Hidden],
             Group::Reading => &[Key::Changes, Key::Motion, Key::LineNumbers],
             Group::Canvas => &[Key::CanvasGrid, Key::CanvasStyle],
+            Group::Comments => &[Key::CommentName, Key::CommentPicture],
         }
     }
 
@@ -150,6 +163,10 @@ enum Control {
     Font,
     /// Names, added in a field and taken out one by one.
     List,
+    /// A name, typed.
+    Name,
+    /// An image, chosen with the desktop's file chooser.
+    Picture,
 }
 
 fn control(key: Key) -> Control {
@@ -166,11 +183,13 @@ fn control(key: Key) -> Control {
         Key::TreeWidth | Key::Column | Key::FontSize => Control::Number,
         Key::Font | Key::CodeFont => Control::Font,
         Key::Hidden => Control::List,
+        Key::CommentName => Control::Name,
+        Key::CommentPicture => Control::Picture,
     }
 }
 
 /// The keys typed in a field.
-const TYPED: [Key; 3] = [Key::FontSize, Key::TreeWidth, Key::Column];
+const TYPED: [Key; 4] = [Key::FontSize, Key::TreeWidth, Key::Column, Key::CommentName];
 
 /// What `Tab` goes to, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +240,8 @@ pub struct Settings {
     tried: String,
     /// Why the value asked for a key was not written, until another is.
     refused: HashMap<Key, SharedString>,
+    /// What a field held when it was last refused.
+    rejected: HashMap<Key, String>,
     /// The font families installed, once listed off the main thread.
     fonts: Option<Arc<Vec<SharedString>>>,
     list: Option<FontList>,
@@ -230,6 +251,8 @@ pub struct Settings {
     _listing: Task<()>,
     /// The fixed-width fonts being told, asked by the first list of the code's fonts.
     measuring: Option<Task<()>>,
+    /// The picture being chosen, then copied: let go when another is, or when it is taken out.
+    picking: Option<Task<()>>,
 }
 
 impl EventEmitter<SettingsEvent> for Settings {}
@@ -250,13 +273,17 @@ impl Settings {
             subscriptions.push(cx.subscribe_in(
                 &field,
                 window,
-                move |this: &mut Self, _, event: &InputEvent, _, cx| match event {
+                move |this: &mut Self, field, event: &InputEvent, _, cx| match event {
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
                         this.commit(key, cx);
                     }
-                    // The complaint folds away as the value is typed again.
+                    // The complaint folds away as the value is typed again; the field says it
+                    // changed after an Enter too, its text the same.
                     InputEvent::Change => {
-                        if this.refused.remove(&key).is_some() {
+                        let now = field.read(cx).value().to_string();
+                        if this.rejected.get(&key) != Some(&now)
+                            && this.refused.remove(&key).is_some()
+                        {
                             cx.notify();
                         }
                     }
@@ -338,6 +365,7 @@ impl Settings {
             resets: Key::ALL.map(|key| (key, cx.focus_handle())).into(),
             shown: config,
             refused: HashMap::new(),
+            rejected: HashMap::new(),
             fonts: None,
             list: None,
             search,
@@ -345,6 +373,7 @@ impl Settings {
             _subscriptions: subscriptions,
             _listing: listing,
             measuring: None,
+            picking: None,
         }
     }
 
@@ -458,6 +487,7 @@ impl Settings {
             }
             Err(why) => {
                 self.refused.insert(key, why.into());
+                self.rejected.insert(key, typed);
                 cx.notify();
                 false
             }
@@ -504,6 +534,11 @@ impl Settings {
     fn show(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.group = group;
         self.go_to(Stop::Bar, window, cx);
+    }
+
+    /// Shows who signs the comments: asked for from the field one is typed in.
+    pub fn show_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Group::Comments, window, cx);
     }
 
     fn move_section(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -578,7 +613,7 @@ impl Settings {
                 self.ask(key, Value::Text(choices[at].0.into()), cx);
             }
             Control::Switch => self.ask(key, Value::Switch(forward), cx),
-            Control::Number | Control::Font | Control::List => {}
+            Control::Number | Control::Font | Control::List | Control::Name | Control::Picture => {}
         }
     }
 
@@ -589,7 +624,8 @@ impl Settings {
             Stop::Control(key) => match control(key) {
                 Control::Switch => self.toggle(key, cx),
                 Control::Font => self.open_list(key, window, cx),
-                Control::Choice(_) | Control::Number | Control::List => {}
+                Control::Picture => self.choose(cx),
+                Control::Choice(_) | Control::Number | Control::List | Control::Name => {}
             },
             Stop::Bar => {}
         }
@@ -600,8 +636,50 @@ impl Settings {
         self.ask(key, Value::Switch(!on), cx);
     }
 
+    /// The desktop's file chooser, for the picture beside the name: the file chosen is copied off
+    /// the main thread, then the copy asked for, or the card says why it cannot be. Closed with
+    /// nothing chosen, it changes nothing.
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        let key = Key::CommentPicture;
+        if self.refused.remove(&key).is_some() {
+            cx.notify();
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self.picking = Some(cx.spawn(async move |this, cx| {
+            let kept = match chosen.await {
+                Ok(Ok(paths)) => {
+                    let Some(path) = paths.into_iter().flatten().next() else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { Store::open().keep_picture(&path) })
+                        .await
+                        .map_err(|error| format!("It cannot be your picture: {error}."))
+                }
+                Ok(Err(error)) => Err(format!("The file chooser did not open: {error}")),
+                Err(_) => return,
+            };
+            this.update(cx, |this, cx| match kept {
+                Ok(name) => this.ask(key, Value::Text(name), cx),
+                Err(why) => {
+                    this.refused.insert(key, why.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// `key` back to its default, the keys on its control: the button goes.
     fn reset(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        if key == Key::CommentPicture {
+            self.picking = None;
+        }
         let defaults = Config::default();
         if let Some(field) = self.field(key).cloned() {
             field.update(cx, |field, cx| {
@@ -921,8 +999,10 @@ impl Settings {
             .into_any_element()
     }
 
-    fn number_control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The field `key` is typed in: a number of pixels, or a name.
+    fn typed_control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
+        let pixels = control(key) == Control::Number;
         let Some(field) = self.field(key) else {
             return div().into_any_element();
         };
@@ -937,7 +1017,7 @@ impl Settings {
         let frame = div()
             .id(id(key, "field"))
             .h(px(28.))
-            .w(px(64.))
+            .w(px(if pixels { 64. } else { 180. }))
             .px(space::SM)
             .rounded(px(7.))
             .bg(p.field);
@@ -957,7 +1037,8 @@ impl Settings {
         let frame = focus_frame(id(key, "frame"), frame, focused, window, cx)
             .flex()
             .items_center()
-            .mono(13.)
+            .text_size(px(13.))
+            .when(pixels, |d| d.mono(13.))
             .text_color(p.text)
             .child(div().flex_1().min_w_0().child(Input::new(field)))
             .test_support();
@@ -966,7 +1047,37 @@ impl Settings {
             .items_center()
             .gap(px(6.))
             .child(frame)
-            .child(div().mono(12.).text_color(p.faint).child("px"))
+            .when(pixels, |d| {
+                d.child(div().mono(12.).text_color(p.faint).child("px"))
+            })
+            .into_any_element()
+    }
+
+    /// The picture in use, or the initials that stand for it, and what chooses another.
+    fn picture_control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let author = config::author(cx);
+        let kept = author.picture.as_deref();
+        let picture = kept.and_then(|name| pictures::get(name, cx));
+        let label = if kept.is_some() {
+            "Change…"
+        } else {
+            "Choose…"
+        };
+        let this = cx.entity().downgrade();
+        let choose = Button::secondary(id(key, "choose"), label).on_click(move |_, _, cx| {
+            this.update(cx, |this, cx| this.choose(cx)).ok();
+        });
+        let held = self
+            .held(id(key, "held"), &self.controls[&key], window, cx)
+            .key_context("SettingsControl")
+            .child(choose);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(space::MD)
+            .child(avatar(&author, px(40.), picture, cx))
+            .child(held)
             .into_any_element()
     }
 
@@ -1047,7 +1158,8 @@ impl Settings {
     fn control(&self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
         let element = match control(key) {
-            Control::Number => return self.number_control(key, window, cx),
+            Control::Number | Control::Name => return self.typed_control(key, window, cx),
+            Control::Picture => return self.picture_control(key, window, cx),
             // Under the words, too tall to stand beside them.
             Control::List => return div().into_any_element(),
             Control::Font => self.font_control(key, window, cx),
@@ -1158,19 +1270,19 @@ impl Settings {
             ));
         let list = (control(key) == Control::List).then(|| self.list_control(key, window, cx));
         let text = text.children(list);
-        let control = self.control(key, window, cx);
+        let controls = self.control(key, window, cx);
         // Its place is kept: the controls stay in line whether it is there or not.
         let mut reset = div().flex_none().size(px(28.));
         if !cx.global::<Config>().is_default(key) {
             let this = cx.entity().downgrade();
-            let button = Button::icon(
-                id(key, "reset"),
-                icons::RESET,
-                format!("Back to {}", default_shown(key)),
-            )
-            .on_click(move |_, window, cx| {
-                this.update(cx, |this, cx| this.reset(key, window, cx)).ok();
-            });
+            let (glyph, does) = match control(key) {
+                Control::Picture => (Icon::Close, "Take the picture out".to_string()),
+                _ => (icons::RESET, format!("Back to {}", default_shown(key))),
+            };
+            let button =
+                Button::icon(id(key, "reset"), glyph, does).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.reset(key, window, cx)).ok();
+                });
             reset = reset.child(
                 self.held(id(key, "reset-held"), &self.resets[&key], window, cx)
                     .key_context("SettingsControl")
@@ -1193,7 +1305,7 @@ impl Settings {
             .gap(space::MD)
             .when(!first, |d| d.border_t_1().border_color(p.line))
             .child(text)
-            .child(control)
+            .child(controls)
             .child(reset)
             .test_support()
             .into_any_element()
@@ -1284,7 +1396,9 @@ fn default_shown(key: Key) -> String {
             .find(|(at, _)| *at == default)
             .map_or(default, |(_, shown)| (*shown).to_string()),
         Control::Number => format!("{default} px"),
-        Control::Switch | Control::Font | Control::List => default,
+        Control::Switch | Control::Font | Control::List | Control::Name | Control::Picture => {
+            default
+        }
     }
 }
 
@@ -1348,12 +1462,26 @@ fn words(key: Key) -> (&'static str, String) {
             "Outlines",
             "How cards, groups and edges are drawn; each may choose for itself.".into(),
         ),
+        Key::CommentName => (
+            "Name",
+            "Signs what you send from this window; what is already sent keeps its name.".into(),
+        ),
+        Key::CommentPicture => (
+            "Picture",
+            "Beside your name. Without one, your initials stand there. It is copied: the original \
+             may go."
+                .into(),
+        ),
     }
 }
 
 /// The line under a key's label: what it does, and its default.
 fn hint(key: Key) -> String {
-    format!("{} Default: {}.", words(key).1, default_shown(key))
+    let whose = match key {
+        Key::CommentName => ", the name of this computer's account",
+        _ => "",
+    };
+    format!("{} Default: {}{whose}.", words(key).1, default_shown(key))
 }
 
 /// The element `settings-<key>-<part>`, the card itself without a part.
@@ -1543,11 +1671,13 @@ mod tests {
 
     use super::{
         Arc, Config, Context, Control, ElementId, Entity, Group, Key, Path, Problem, Row, Settings,
-        SharedString, Stop, TYPED, Value, Window, config, control, cut, default_shown, hint, id,
-        shown_path, words,
+        SharedString, Stop, Store, TYPED, Value, Window, config, control, cut, default_shown, hint,
+        id, pictures, shown_path, words,
     };
     use crate::canvas_sketch::Style;
+    use crate::comments::Origin;
     use crate::config::{Grid, Side, Theme};
+    use crate::image_kind::samples;
     use crate::instance::Ask;
     use crate::kit::set_value;
     use crate::state::State;
@@ -1617,7 +1747,8 @@ mod tests {
         assert_eq!(shown.len(), Key::ALL.len());
         for key in Key::ALL {
             assert_eq!(shown.iter().filter(|at| **at == key).count(), 1, "{key:?}");
-            assert_eq!(TYPED.contains(&key), control(key) == Control::Number);
+            let typed = matches!(control(key), Control::Number | Control::Name);
+            assert_eq!(TYPED.contains(&key), typed);
             let (label, line) = words(key);
             assert!(!label.is_empty() && line.ends_with('.'), "{key:?}");
             // Every choice shown is a value the file reads as itself.
@@ -1631,7 +1762,7 @@ mod tests {
         }
         assert_eq!(
             Group::ALL.map(Group::name),
-            ["Look", "Layout", "Reading", "Canvas"]
+            ["Look", "Layout", "Reading", "Canvas", "Comments"]
         );
         assert_eq!(
             words(Key::TreeWidth).1,
@@ -1641,6 +1772,9 @@ mod tests {
         assert_eq!(default_shown(Key::FontSize), "16 px");
         assert_eq!(default_shown(Key::Motion), "on");
         assert!(default_shown(Key::Hidden).starts_with(".git, .hg, "));
+        let whose = "Default: Reader, the name of this computer's account.";
+        assert!(hint(Key::CommentName).ends_with(whose));
+        assert!(hint(Key::CommentPicture).ends_with(" Default: none."));
         assert_eq!(
             id(Key::CodeFont, "reset"),
             ElementId::Name("settings-code-font-reset".into())
@@ -1819,10 +1953,23 @@ mod tests {
         let (folder, workspace, mut cx) = window("keys", cx);
         let cx = &mut cx;
         let settings = open(cx, &workspace);
-        for group in [Group::Layout, Group::Reading, Group::Canvas, Group::Canvas] {
+        for group in [
+            Group::Layout,
+            Group::Reading,
+            Group::Canvas,
+            Group::Comments,
+            Group::Comments,
+        ] {
             press(cx, "down");
             assert_eq!(at(cx, &settings), (group, Stop::Bar));
         }
+        for stop in [Key::CommentName, Key::CommentPicture].map(Stop::Control) {
+            press(cx, "tab");
+            assert_eq!(at(cx, &settings).1, stop);
+        }
+        press(cx, "tab");
+        assert_eq!(at(cx, &settings).1, Stop::Bar);
+        press(cx, "up");
         assert!(there(cx, "settings-canvas-grid"));
         press(cx, "up");
         assert_eq!(at(cx, &settings).0, Group::Reading);
@@ -1915,15 +2062,15 @@ mod tests {
             Stop::Control(Key::CodeFont),
             "the keys back on the setting"
         );
-        type_number(cx, Key::FontSize, "18.5");
+        type_value(cx, Key::FontSize, "18.5");
         written(cx, &folder, Key::FontSize, Value::Number(18.5));
 
         click(cx, "settings-section-layout");
         click(cx, "settings-tree-choices-right");
         written(cx, &folder, Key::Tree, text("right"));
-        type_number(cx, Key::TreeWidth, "300");
+        type_value(cx, Key::TreeWidth, "300");
         written(cx, &folder, Key::TreeWidth, Value::Number(300.));
-        type_number(cx, Key::Column, "900");
+        type_value(cx, Key::Column, "900");
         written(cx, &folder, Key::Column, Value::Number(900.));
 
         click(cx, "settings-section-reading");
@@ -1944,11 +2091,109 @@ mod tests {
         assert!(!config.line_numbers);
     }
 
-    fn type_number(cx: &mut VisualTestContext, key: Key, number: &str) {
+    fn type_value(cx: &mut VisualTestContext, key: Key, value: &str) {
         click(cx, id(key, "field"));
         press(cx, "ctrl-a");
-        cx.update(|window, cx| window.input(number, cx));
+        cx.update(|window, cx| window.input(value, cx));
         press(cx, "enter");
+    }
+
+    #[gpui_kit::test]
+    fn the_name_typed_signs_until_reset_brings_the_accounts_back(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("comment-name", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        let key = Key::CommentName;
+        let signed = |cx: &mut VisualTestContext| cx.update(|_, cx| config::author(cx));
+        let field = |cx: &mut VisualTestContext| {
+            update(cx, &settings, |settings, _, cx| {
+                settings.field(key).unwrap().read(cx).value().to_string()
+            })
+        };
+        assert_eq!(signed(cx).name, "Reader");
+        click(cx, "settings-section-comments");
+        assert_eq!(field(cx), "Reader");
+        assert!(!there(cx, "settings-comment-name-reset"), "at its default");
+
+        type_value(cx, key, "Ada Lune");
+        written(cx, &folder, key, Value::Text("Ada Lune".into()));
+        let author = signed(cx);
+        assert_eq!(author.name, "Ada Lune");
+        assert_eq!((author.picture, author.origin), (None, Origin::Window));
+
+        // Refused with why, and nothing written.
+        type_value(cx, key, &"a".repeat(61));
+        assert!(there(cx, "settings-comment-name-error"));
+        assert_eq!(config::load().unwrap().comment_name, "Ada Lune");
+        assert_eq!(signed(cx).name, "Ada Lune");
+
+        click(cx, "settings-comment-name-reset");
+        written(cx, &folder, key, Value::Text(String::new()));
+        assert_eq!(signed(cx).name, "Reader");
+        assert_eq!(field(cx), "Reader");
+        assert!(!there(cx, "settings-comment-name-reset"));
+        assert!(!there(cx, "settings-comment-name-error"));
+    }
+
+    /// Chooses the file at `path` for the picture, as the desktop's chooser gives it.
+    fn choose(cx: &mut VisualTestContext, path: &Path) {
+        click(cx, "settings-comment-picture-choose");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![path.to_path_buf()]));
+    }
+
+    #[gpui_kit::test]
+    fn a_picture_is_copied_and_taken_out_and_no_picture_is_refused(cx: &mut TestAppContext) {
+        let (folder, workspace, mut cx) = window("comment-picture", cx);
+        let cx = &mut cx;
+        let settings = open(cx, &workspace);
+        let key = Key::CommentPicture;
+        click(cx, "settings-section-comments");
+
+        let notes = folder.0.join("notes.png");
+        std::fs::write(&notes, "some text").unwrap();
+        choose(cx, &notes);
+        until(cx, "why it is refused", |window, _| {
+            window.try_find("settings-comment-picture-error").is_some()
+        });
+        cx.update(|_, cx| {
+            let why = &settings.read(cx).refused[&key];
+            assert!(why.contains("not an image"), "{why}");
+        });
+        assert_eq!(folder.config(), WRITTEN, "nothing is written");
+
+        let me = folder.0.join("me.png");
+        let [(_, _, png), ..] = samples::whole();
+        std::fs::write(&me, png).unwrap();
+        choose(cx, &me);
+        until(cx, "the picture is in use", |_, cx| {
+            config::author(cx).picture.is_some()
+        });
+        let name = config::load().unwrap().comment_picture;
+        written(cx, &folder, key, Value::Text(name.clone()));
+        assert!(!there(cx, "settings-comment-picture-error"));
+        // Drawn from its copy: the original may go.
+        std::fs::remove_file(&me).unwrap();
+        assert!(Store::open().picture(&name).unwrap().exists());
+        until(cx, "the picture is read", |_, cx| {
+            pictures::get(&name, cx).is_some()
+        });
+
+        // With the keys, as the mouse does.
+        update(cx, &settings, |settings, window, cx| {
+            settings.go_to(Stop::Reset(key), window, cx)
+        });
+        press(cx, "enter");
+        written(cx, &folder, key, Value::Text(String::new()));
+        assert_eq!(at(cx, &settings).1, Stop::Control(key));
+        assert!(cx.update(|_, cx| config::author(cx).picture.is_none()));
+        assert!(!there(cx, "settings-comment-picture-reset"));
+        // Closed with nothing chosen, the chooser changes nothing.
+        press(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| config::author(cx).picture.is_none()));
     }
 
     /// Types `entry` in the field of the names hidden and gives it.
@@ -2087,7 +2332,7 @@ mod tests {
         let settings = open(cx, &workspace);
         let default = Config::default();
         assert!(!there(cx, "settings-font-size-reset"), "at its default");
-        type_number(cx, Key::FontSize, "20");
+        type_value(cx, Key::FontSize, "20");
         written(cx, &folder, Key::FontSize, Value::Number(20.));
         click(cx, "settings-font-size-reset");
         written(cx, &folder, Key::FontSize, default.value(Key::FontSize));

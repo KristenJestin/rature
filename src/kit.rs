@@ -1,6 +1,7 @@
 //! What Rature adds to the design system and the kit does not have yet: the colour of links, the
-//! focus ring of a control, how wide a text is, the settings' modal, and what assistive technology
-//! is told of a field and of a list's row (`docs/accessibility.md`). To fold back into the kit.
+//! focus ring of a control, how wide a text is, the settings' modal, the picture of who comments,
+//! and what assistive technology is told of a field and of a list's row (`docs/accessibility.md`).
+//! To fold back into the kit.
 //!
 //! The settings widen the kit's rules on three points, for them alone:
 //!
@@ -18,17 +19,22 @@
 
 use gpui_design_system::color::{TEXT_CONTRAST, mix, readable};
 use gpui_design_system::motion::{HOVER, MODAL, Motion, RISE};
-use gpui_design_system::{Palette, Type, dismiss_on_navigate, fade, layer, palette, typography};
+use gpui_design_system::{
+    Icon, Palette, Type, dismiss_on_navigate, fade, icon, layer, palette, typography,
+};
 use gpui_kit::accesskit::{ActionData, Node};
 use gpui_kit::base::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AccessibleAction, AnyElement, App, BoxShadow, Div, ElementId, Entity, FocusHandle, Font,
-    FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt,
-    Window, anchored, deferred, div, font, point, px,
+    FontFeatures, FontWeight, Hsla, Image, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, TestSupportExt, Window, anchored, deferred, div, font, img, point, px,
 };
 use std::sync::Arc;
+
+use crate::account;
+use crate::comments::{Author, Origin};
 
 /// The colour of links: the theme's primary, or its blue when the primary is grey or near the
 /// text (it would not read as a link), made to read on the page, the cards and inline code.
@@ -103,6 +109,67 @@ pub fn text_width(text: &str, size: f32, weight: FontWeight, window: &Window) ->
     text.chars()
         .map(|c| f32::from(system.layout_width(face, px(size), c)))
         .sum()
+}
+
+/// Who `author` is, `side` wide: their `picture`, else their initials; round for the window's, square
+/// for the command line's, with a prompt at its bottom right corner, a little out of it. An
+/// animation stays on its first frame, having no id to play by.
+pub fn avatar(author: &Author, side: Pixels, picture: Option<Arc<Image>>, cx: &App) -> AnyElement {
+    let p = palette(cx);
+    let by_command = author.origin == Origin::CommandLine;
+    let radius = if by_command { px(5.) } else { side * 0.5 };
+    // The sizes at 26 px, followed at the others.
+    let at = |size: f32| px(size * f32::from(side) / 26.);
+    let bare = picture.is_none();
+    let shown = match picture {
+        Some(picture) => img(picture)
+            .size_full()
+            .rounded(radius)
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        None => account::initials(&author.name).into_any_element(),
+    };
+    div()
+        .relative()
+        .flex_none()
+        .size(side)
+        .rounded(radius)
+        .border_1()
+        .border_color(if by_command { p.faint } else { p.line2 })
+        .bg(p.card2)
+        .text_color(p.mute)
+        .text_size(at(if by_command { 9.5 } else { 10. }))
+        .line_height(at(14.))
+        .medium()
+        .flex()
+        .items_center()
+        .justify_center()
+        // Up and to the left, clear of the prompt.
+        .when(by_command && bare, |d| d.pr(at(4.)).pb(at(6.)))
+        .child(shown)
+        .when(by_command, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(at(-6.))
+                    .bottom(at(-5.))
+                    .size(at(15.))
+                    .rounded(at(4.))
+                    .bg(p.text)
+                    .shadow(vec![BoxShadow {
+                        color: p.card,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: at(2.),
+                        inset: false,
+                    }])
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Terminal).size(at(10.)).text_color(p.card)),
+            )
+        })
+        .into_any_element()
 }
 
 /// The settings' modal: wider than the kit's widest dialog, its height the same whatever the

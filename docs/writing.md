@@ -628,7 +628,7 @@ rature comment --help                                  # every option, every eve
 - `--text` is light Markdown. `--text-file` reads it from a file, or from stdin (`-`): prefer it for
   a text of several lines, or with quotes.
 - `--as` is the name shown, and `--picture` an image: say who you are, as without `--as` you sign as
-  the user. What is written is sent at once, and cannot be changed. The user's drafts are not shown.
+  the user, by the name and the picture of their settings. What is written is sent at once, and cannot be changed. The user's drafts are not shown.
 
 ### The events
 
@@ -646,8 +646,8 @@ absolute, links followed, and:
 
 The text of a comment and its words are never in an event: read them with `rature comment list`. An
 event nobody was listening for is gone. A program that starts catches up with `--since`, from a
-little before it last listed: what it has already, it knows by its ids. The window does not show
-comments yet, nor announce its three events.
+little before it last listed: what it has already, it knows by its ids. A window open on the note
+shows at once what `rature comment` writes.
 
 ## For agents
 

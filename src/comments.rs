@@ -255,9 +255,14 @@ impl Store {
         Self::at(state::folder().join("comments"))
     }
 
-    /// In a folder of the caller's own: a test's.
     pub(crate) fn at(folder: PathBuf) -> Self {
         Self { folder }
+    }
+
+    /// The folder they are kept in, made if it is not there yet.
+    pub fn make_folder(&self) -> io::Result<PathBuf> {
+        state::private_folder(&self.folder)?;
+        Ok(self.folder.clone())
     }
 
     fn file(&self, note: &Path) -> PathBuf {
@@ -281,6 +286,8 @@ impl Store {
     }
 
     /// Whether `note` has comments kept, readable or not.
+    // The command line's (#305); the window reads them.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has(&self, note: &Path) -> bool {
         self.file(&followed(note)).exists()
     }

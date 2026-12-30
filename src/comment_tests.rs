@@ -1,0 +1,808 @@
+//! The comments beside a note, in a window of GPUI's test platform: written, answered, sent,
+//! resolved and deleted as the user does, each test with a note and comments of its own.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+// Not the glob: gpui_kit's own `test` attribute would come with it.
+use gpui_kit::{
+    App, Bounds, ElementId, Entity, Modifiers, MouseButton, Pixels, Role, TestAppContext,
+    VisualTestContext, Window, point, px, size,
+};
+
+use crate::comment_cli;
+use crate::comment_desk;
+use crate::comment_events::test_bus::{self, Bus};
+use crate::comment_view::CommentView;
+use crate::comments::{Author, Origin, Store, Thread};
+use crate::config::Config;
+use crate::passage::Reading;
+use crate::reader::Reader;
+use crate::state::State;
+use crate::workspace::Workspace;
+
+const NOTE: &str = "\
+# The night ferry
+
+The boat is the only way in, and the last crossing leaves the harbour at a quarter to midnight, so \
+eat on the mainland: the kitchen on board closes as soon as the ropes are off.
+
+Sit on the port side for the lighthouse.
+
+- Book the cabin
+- Carry cash
+
+| ticket | price |
+|---|---|
+| adult | 24 |
+
+```
+season: winter
+```
+
+The pier is unlit. Follow the white stones to the road.
+";
+
+/// A note open in a window, beside `other.md`, and the comments kept in a folder of their own.
+struct Note {
+    root: PathBuf,
+    path: PathBuf,
+    store: Store,
+    reader: Entity<Reader>,
+    view: Entity<CommentView>,
+}
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn proofreader() -> Author {
+    Author {
+        name: "Proofreader".into(),
+        picture: None,
+        origin: Origin::CommandLine,
+    }
+}
+
+/// Lets the window and its threads run until `done`.
+fn until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut Window, &mut App) -> bool,
+) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        let done = cx.update(|window, cx| {
+            window.render_frame(cx);
+            done(window, cx)
+        });
+        if done {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("in time: {what}");
+}
+
+fn click(cx: &mut VisualTestContext, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update(|window, cx| window.click(id, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.render_frame(cx));
+}
+
+fn named(what: &str, id: &str) -> ElementId {
+    ElementId::Name(format!("{what}-{id}").into())
+}
+
+impl Note {
+    fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> (Self, &'a mut VisualTestContext) {
+        let root = format!("rature-beside-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(root);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("notes/ferry.md");
+        std::fs::write(&path, NOTE).unwrap();
+        std::fs::write(
+            root.join("notes/other.md"),
+            "# Other\n\nThe last crossing leaves the harbour at a quarter to midnight.\n",
+        )
+        .unwrap();
+        let store = Store::at(root.join("state/comments"));
+        // The watchers' events come from threads of their own.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_design_system::init(gpui_design_system::Identity::new("Rature"), cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Config {
+                comment_name: "Ada Brook".into(),
+                ..Config::default()
+            });
+            cx.set_global(State::default());
+            crate::windows::init(cx);
+            comment_desk::start(store.clone(), cx);
+            crate::reader::bind_keys(cx);
+            crate::live::bind_keys(cx);
+            crate::picker::bind_keys(cx);
+            crate::workspace::bind_keys(cx);
+        });
+        let (workspace, cx) = cx.add_window_view(Workspace::new);
+        cx.simulate_resize(size(px(1500.), px(900.)));
+        cx.update(|window, cx| {
+            let path = Some(path.clone());
+            workspace.update(cx, |workspace, cx| workspace.open(path, window, cx));
+        });
+        let reader = workspace.read_with(cx, |workspace, _| workspace.reader().clone());
+        let view = reader.read_with(cx, |reader, _| reader.comments().clone());
+        let note = Self {
+            root,
+            path,
+            store,
+            reader,
+            view,
+        };
+        note.focus(cx);
+        (note, cx)
+    }
+
+    fn draw(&self, cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+        }
+    }
+
+    fn focus(&self, cx: &mut VisualTestContext) {
+        self.draw(cx);
+        cx.update(|window, cx| {
+            let focus = self.reader.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
+        });
+        self.draw(cx);
+    }
+
+    fn press(&self, keys: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys);
+        self.draw(cx);
+    }
+
+    /// Where what is written first as `words` is drawn.
+    fn bounds(&self, words: &str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        let source = NOTE.find(words).expect("written in the note");
+        let bounds = self
+            .reader
+            .read_with(cx, |reader, _| reader.drawn_at(source));
+        bounds.unwrap_or_else(|| panic!("{words:?} is not drawn"))
+    }
+
+    /// Drags from the first letter of `from` to that of `to`.
+    fn select(&self, from: &str, to: &str, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        let on = |bounds: Bounds<Pixels>| bounds.origin + point(px(1.), bounds.size.height * 0.5);
+        let (from, to) = (on(self.bounds(from, cx)), on(self.bounds(to, cx)));
+        cx.simulate_mouse_move(from, None, none);
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        self.draw(cx);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        self.draw(cx);
+    }
+
+    /// Types `text` in the field open.
+    fn write(&self, text: &str, cx: &mut VisualTestContext) {
+        let field = self
+            .view
+            .read_with(cx, |view, _| view.field_typed())
+            .expect("a field");
+        field.update(cx, |field, cx| {
+            field.rewrite(text.to_string(), text.len()..text.len(), cx)
+        });
+        self.draw(cx);
+    }
+
+    fn typed(&self, cx: &mut VisualTestContext) -> Option<String> {
+        self.view.read_with(cx, |view, cx| view.typed_text(cx))
+    }
+
+    /// The threads on the disk.
+    fn threads(&self) -> Vec<Thread> {
+        self.store.read(&self.path).unwrap().threads
+    }
+
+    /// Waits for the window to show the comments as `is` says.
+    fn waits(
+        &self,
+        what: &str,
+        cx: &mut VisualTestContext,
+        mut is: impl FnMut(&CommentView) -> bool,
+    ) {
+        until(cx, what, |_, cx| is(self.view.read(cx)));
+    }
+
+    /// A thread with a draft on the words from `from` to `to`, made with the pointer and the keys:
+    /// its id, and the words it is on.
+    fn comment(
+        &self,
+        from: &str,
+        to: &str,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) -> (String, String) {
+        let count = self.threads().len();
+        self.select(from, to, cx);
+        self.press("c", cx);
+        self.write(text, cx);
+        self.press("escape", cx);
+        self.waits("the draft is kept", cx, |view| {
+            let open = view.opened().unwrap_or_default();
+            view.kept().len() == count + 1 && view.found_at(open).is_some() && !open.is_empty()
+        });
+        let thread = self.threads().pop().unwrap();
+        assert_eq!(thread.messages[0].text, text);
+        assert_eq!(thread.messages[0].sent, None, "a draft");
+        (thread.id, thread.passage.words)
+    }
+
+    /// Another program writes `text` on the words `words`: the thread.
+    fn written_outside(&self, words: &str, text: &str) -> String {
+        let start = NOTE.find(words).unwrap();
+        let passage = Reading::of(NOTE).passage(start..start + words.len());
+        let made = self
+            .store
+            .comment(&self.path, passage.unwrap(), proofreader(), text, false);
+        made.unwrap().thread
+    }
+
+    /// Writes the note anew, as another program does, and waits for the page to show it.
+    fn rewrite(&self, text: &str, cx: &mut VisualTestContext) {
+        std::fs::write(&self.path, text).unwrap();
+        until(cx, "the note is read again", |_, cx| {
+            let reader = self.reader.read(cx);
+            reader.document().is_some_and(|doc| doc.source == text)
+        });
+        self.draw(cx);
+    }
+
+    fn sent(&self, cx: &mut VisualTestContext, count: usize) {
+        self.waits("sent", cx, |view| {
+            let messages = view.kept().iter().flat_map(|thread| &thread.messages);
+            messages.filter(|message| message.sent.is_some()).count() == count
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn words_blocks_a_cell_an_item_and_code_are_commented(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("places", cx);
+    let words = |from: &str, to: &str, cx: &mut VisualTestContext| {
+        let (_, words) = note.comment(from, to, "Sure?", cx);
+        note.press("escape", cx);
+        words
+    };
+    assert_eq!(words("port side", "for the light", cx), "port side");
+    let two = words("on board closes", "side for the", cx);
+    assert!(two.starts_with("on board closes") && two.ends_with("Sit on the port"));
+    assert_eq!(words("cash", "ticket", cx), "cash");
+    assert_eq!(words("adult", "24", cx), "adult");
+    assert!(words("season", "pier", cx).contains("season: winter"));
+    assert_eq!(std::fs::read_to_string(&note.path).unwrap(), NOTE);
+}
+
+#[gpui_kit::test]
+fn the_note_keeps_its_bytes_whatever_is_done(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bytes", cx);
+    let same = || assert_eq!(std::fs::read(&note.path).unwrap(), NOTE.as_bytes());
+    let (thread, _) = note.comment("lighthouse", ".\n\n- Book", "Which one?", cx);
+    same();
+    note.press("ctrl-shift-enter", cx);
+    note.sent(cx, 1);
+    let sent = note.threads().remove(0).messages.remove(0);
+    assert_eq!(sent.by.name, "Ada Brook");
+    same();
+    note.press("enter", cx);
+    note.write("The old one.", cx);
+    note.press("ctrl-enter", cx);
+    note.waits("answered", cx, |view| view.kept()[0].messages.len() == 2);
+    note.press("ctrl-shift-enter", cx);
+    note.sent(cx, 2);
+    same();
+    note.press("x", cx);
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    same();
+    // It left the page, and stays in the list.
+    assert!(note.view.read_with(cx, |view, _| view.opened().is_none()));
+    note.view.update(cx, |view, cx| view.go_to(&thread, cx));
+    note.draw(cx);
+    note.press("delete", cx);
+    assert!(note.view.read_with(cx, |view, _| view.is_asking()));
+    assert_eq!(note.threads().len(), 1, "asked first");
+    click(cx, "delete-comments-action");
+    note.waits("deleted", cx, |view| view.kept().is_empty());
+    assert!(note.threads().is_empty());
+    same();
+}
+
+#[gpui_kit::test]
+fn a_mark_follows_its_passage_and_the_list_keeps_it_once_gone(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("moves", cx);
+    let (thread, words) = note.comment("port side for", ".\n\n- Book", "Left?", cx);
+    note.press("escape", cx);
+    let at = |cx: &mut VisualTestContext| {
+        let at = note.view.read_with(cx, |view, _| view.found_at(&thread));
+        let text = std::fs::read_to_string(&note.path).unwrap();
+        at.map(|at| text[at].to_string())
+    };
+    assert_eq!(at(cx), Some(words.clone()));
+    let moved = NOTE.replace(
+        "# The night ferry\n",
+        "# The night ferry\n\nOne more line.\n",
+    );
+    note.rewrite(&moved, cx);
+    assert_eq!(at(cx), Some(words.clone()));
+    let changed = moved.replace("for the lighthouse", "near the lighthouse");
+    note.rewrite(&changed, cx);
+    let said = "port side near the lighthouse";
+    until(cx, "found again", |_, cx| {
+        let at = note.view.read(cx).found_at(&thread);
+        at.is_some_and(|at| &changed[at] == said)
+    });
+    let gone = changed.replace("Sit on the port side near the lighthouse.\n\n", "");
+    note.rewrite(&gone, cx);
+    note.waits("in the list alone", cx, |view| {
+        view.listed_parts() == [vec![], vec![words.clone()], vec![]]
+    });
+    assert_eq!(at(cx), None);
+}
+
+#[gpui_kit::test]
+fn drafts_are_kept_changed_deleted_and_sent_alone_or_together(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("drafts", cx);
+    let (first, _) = note.comment("Book", "the cabin", "How early?", cx);
+    // Answered again, the same draft is changed.
+    note.press("enter", cx);
+    assert_eq!(note.typed(cx).as_deref(), Some("How early?"));
+    note.write("How early in August?", cx);
+    note.press("escape", cx);
+    note.waits("changed", cx, |view| {
+        view.kept()[0].messages[0].text == "How early in August?"
+    });
+    assert_eq!(note.threads()[0].messages.len(), 1);
+    let (second, _) = note.comment("Carry", "cash", "How much?", cx);
+    let (third, _) = note.comment("unlit", ". Follow", "Since when?", cx);
+    // After a restart: nothing but the disk tells them.
+    let again = Store::at(note.root.join("state/comments"));
+    assert_eq!(again.read(&note.path).unwrap().threads, note.threads());
+
+    // One alone.
+    let draft = |id: &str| {
+        let threads = note.threads();
+        let thread = threads.iter().find(|thread| thread.id == id).unwrap();
+        let messages = thread.messages.iter();
+        let mut drafts = messages.filter(|message| message.sent.is_none());
+        drafts.next().map(|message| message.id.clone())
+    };
+    let alone = draft(&third).unwrap();
+    click(cx, named("send-draft", &alone));
+    note.sent(cx, 1);
+    assert_eq!(draft(&third), None);
+    assert!(draft(&first).is_some() && draft(&second).is_some());
+    // An answer in the thread sent waits for the sending too.
+    note.press("enter", cx);
+    note.write("Since the storm.", cx);
+    note.press("escape", cx);
+    note.waits("three drafts", cx, |view| view.drafts() == 3);
+    // Deleted, its thread goes with it.
+    note.view.update(cx, |view, cx| view.go_to(&second, cx));
+    note.draw(cx);
+    let gone = draft(&second).unwrap();
+    click(cx, named("delete-draft", &gone));
+    note.waits("deleted", cx, |view| view.kept().len() == 2);
+    // The others together.
+    click(cx, "send-comments");
+    note.sent(cx, 3);
+    assert_eq!(note.view.read_with(cx, |view, _| view.drafts()), 0);
+}
+
+#[gpui_kit::test]
+fn a_thread_is_resolved_and_opened_again_with_drafts_unsent(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("resolved", cx);
+    let sent = note.written_outside("Carry cash", "How much?");
+    note.waits("it comes", cx, |view| view.found_at(&sent).is_some());
+    note.comment("unlit", ". Follow", "Since when?", cx);
+    note.view.update(cx, |view, cx| view.go_to(&sent, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    let parts = note.view.read_with(cx, |view, _| view.listed_parts());
+    assert_eq!(
+        parts,
+        [
+            vec!["unlit".to_string()],
+            vec![],
+            vec!["Carry cash".to_string()]
+        ]
+    );
+    assert_eq!(note.view.read_with(cx, |view, _| view.drafts()), 1);
+    // Opened again from the list.
+    note.view.update(cx, |view, cx| view.go_to(&sent, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    note.waits("open again", cx, |view| {
+        !view.kept()[0].is_resolved() && view.opened() == Some(&sent)
+    });
+    assert_eq!(note.view.read_with(cx, |view, _| view.drafts()), 1);
+}
+
+#[gpui_kit::test]
+fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("comes", cx);
+    let thread = note.written_outside("lighthouse", "Which one?");
+    note.waits("it comes", cx, |view| view.found_at(&thread).is_some());
+    assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 1);
+    note.press("] t", cx);
+    note.press("enter", cx);
+    note.write("The old", cx);
+    let y = |cx: &mut VisualTestContext| note.view.read_with(cx, |view, _| view.y(&thread));
+    let before = (y(cx), note.bounds("The boat", cx));
+    assert!(before.0.is_some());
+    // Another process: it knows nothing of this one but the folder.
+    let other = Store::at(note.root.join("state/comments"));
+    let text = "The one on the point.";
+    other
+        .answer(&note.path, &thread, proofreader(), text, false)
+        .unwrap();
+    note.waits("it waits", cx, |view| view.waiting() == 1);
+    assert_eq!(note.typed(cx).as_deref(), Some("The old"));
+    assert_eq!((y(cx), note.bounds("The boat", cx)), before);
+    assert!(cx.update(|window, _| window.try_find("waiting-answers").is_some()));
+    click(cx, "waiting-answers");
+    assert_eq!(note.view.read_with(cx, |view, _| view.waiting()), 0);
+    assert_eq!(note.typed(cx).as_deref(), Some("The old"));
+    // Seen once the thread was open long enough.
+    assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 2);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    note.waits("seen", cx, |view| view.unseen() == 0);
+}
+
+/// Set in the process the test below starts.
+const ANNOUNCES: &str = "RATURE_TEST_WINDOW_ANNOUNCES";
+
+/// What the user does in the window is said once done, on a bus of the test's own.
+#[gpui_kit::test]
+fn what_is_sent_resolved_and_opened_again_is_announced(cx: &mut TestAppContext) {
+    if std::env::var_os(ANNOUNCES).is_some() {
+        return announces(cx);
+    }
+    let folder = std::env::temp_dir().join(format!("rature-announced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let bus = Bus::start(&folder);
+    let test = "comment_tests::what_is_sent_resolved_and_opened_again_is_announced";
+    let window = bus.again(test).env(ANNOUNCES, "1").status();
+    assert!(window.unwrap().success());
+    let heard = bus.heard();
+    let names: Vec<&str> = heard.iter().map(|(name, _)| name.as_str()).collect();
+    // Drafts kept, and a thread resolved that was already, are no event.
+    assert_eq!(
+        names,
+        ["CommentsSent", "CommentResolved", "CommentReopened"]
+    );
+    let [sent, resolved, reopened] = [&heard[0].1, &heard[1].1, &heard[2].1];
+    assert_eq!(sent["count"], 2);
+    let first = &sent["comments"][0]["thread"];
+    assert!(first.is_string());
+    assert_eq!((&resolved["thread"], &reopened["thread"]), (first, first));
+    for said in [sent, resolved, reopened] {
+        let (file, folder) = (said["file"].as_str(), said["folder"].as_str());
+        let (file, folder) = (file.unwrap(), folder.unwrap());
+        // The folder open in the window, not the note's own.
+        assert_eq!(file.strip_prefix(folder), Some("/notes/ferry.md"));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn announces(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("announces", cx);
+    note.reader.update(cx, |reader, cx| {
+        reader.set_folder(Some(note.root.clone()), cx);
+    });
+    note.draw(cx);
+    let (first, _) = note.comment("Book", "the cabin", "How early?", cx);
+    note.comment("unlit", ". Follow", "Since when?", cx);
+    note.press("ctrl-shift-enter", cx);
+    test_bus::flush();
+    note.sent(cx, 2);
+    note.view.update(cx, |view, cx| view.go_to(&first, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    test_bus::flush();
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    // Again, as a window that did not see it yet would.
+    cx.update(|_, cx| {
+        let place = comment_desk::Place {
+            note: note.path.clone(),
+            folder: None,
+        };
+        let desk = comment_desk::desk(cx).unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.resolve(place, first.clone(), true, proofreader(), cx)
+                .detach();
+        });
+    });
+    test_bus::flush();
+    note.view.update(cx, |view, cx| view.go_to(&first, cx));
+    note.draw(cx);
+    note.press("x", cx);
+    test_bus::flush();
+    note.waits("open again", cx, |view| !view.kept()[0].is_resolved());
+    test_bus::flush();
+}
+
+#[gpui_kit::test]
+fn what_the_command_line_writes_shows_at_once(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("command", cx);
+    let file = note.path.to_str().unwrap().to_string();
+    // As a process of its own does: the window is told by the folder alone.
+    let command = |args: &[&str]| {
+        let store = Store::at(note.root.join("state/comments"));
+        comment_cli::run_in(store, args)
+    };
+    note.select("Book", "the cabin", cx);
+    note.press("c", cx);
+    note.write("How early", cx);
+    let made = command(&[
+        "add",
+        &file,
+        "--quote",
+        "lighthouse",
+        "--text",
+        "Which one?",
+        "--as",
+        "Robin",
+    ]);
+    let thread = made["thread"].as_str().unwrap();
+    note.waits("added", cx, |view| view.found_at(thread).is_some());
+    assert_eq!(note.view.read_with(cx, |view, _| view.unseen()), 1);
+    command(&["reply", thread, "--text", "The old one.", "--as", "Kit"]);
+    note.waits("answered", cx, |view| view.unseen() == 2);
+    command(&["resolve", thread, "--as", "Kit"]);
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    command(&["reopen", thread, "--as", "Kit"]);
+    note.waits("open again", cx, |view| !view.kept()[0].is_resolved());
+    // All the while, what was being typed is there, and the keys still go to it.
+    assert_eq!(note.typed(cx).as_deref(), Some("How early"));
+    cx.simulate_input("er");
+    note.draw(cx);
+    assert_eq!(note.typed(cx).as_deref(), Some("How earlyer"));
+    note.press("escape", cx);
+    note.waits("kept", cx, |view| view.drafts() == 1);
+    let threads = note.threads();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[1].messages[0].text, "How earlyer");
+}
+
+#[gpui_kit::test]
+fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("gone", cx);
+    note.written_outside("leaves the harbour at a quarter to midnight", "How much?");
+    let other = note.root.join("notes/other.md");
+    std::fs::remove_file(&note.path).unwrap();
+    cx.update(|window, cx| {
+        note.reader.update(cx, |reader, cx| {
+            reader.follow_link("other.md", window, cx);
+        });
+    });
+    note.focus(cx);
+    note.press("shift-c", cx);
+    let desk = cx.update(|_, cx| comment_desk::desk(cx).unwrap());
+    until(cx, "without a file", |_, cx| {
+        desk.read(cx).gone().len() == 1
+    });
+    click(cx, "comments-gone");
+    click(cx, ("attach-gone", 0usize));
+    // The notes of the folder, one chosen by its name.
+    cx.simulate_input("other");
+    until(cx, "attached", |window, cx| {
+        if desk
+            .read(cx)
+            .of(&other)
+            .is_none_or(|c| c.threads.is_empty())
+        {
+            window.press("enter", cx);
+            return false;
+        }
+        true
+    });
+    until(cx, "no note is left out", |_, cx| {
+        desk.read(cx).gone().is_empty()
+    });
+    let there = note.store.read(&other).unwrap();
+    assert_eq!(there.threads[0].messages[0].text, "How much?");
+    note.waits("found there", cx, |view| {
+        view.listed_parts()[0] == ["leaves the harbour at a quarter to midnight".to_string()]
+    });
+}
+
+#[gpui_kit::test]
+fn the_name_of_the_settings_signs_the_next_messages(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("name", cx);
+    let (first, _) = note.comment("Book", "the cabin", "How early?", cx);
+    note.comment("unlit", ". Follow", "Since when?", cx);
+    note.view.update(cx, |view, cx| view.go_to(&first, cx));
+    note.draw(cx);
+    let draft = note.threads()[0].messages[0].id.clone();
+    click(cx, named("send-draft", &draft));
+    note.sent(cx, 1);
+    cx.update(|_, cx| {
+        cx.set_global(Config {
+            comment_name: "Nora Vale".into(),
+            comment_picture: "00000000000000ab".into(),
+            ..Config::default()
+        })
+    });
+    note.press("ctrl-shift-enter", cx);
+    note.sent(cx, 2);
+    let by = |ix: usize| note.threads()[ix].messages[0].by.clone();
+    assert_eq!((by(0).name.as_str(), by(0).picture), ("Ada Brook", None));
+    // Written as a draft before, signed as it is sent.
+    let picture = Some("00000000000000ab".to_string());
+    assert_eq!((by(1).name.as_str(), by(1).picture), ("Nora Vale", picture));
+}
+
+#[gpui_kit::test]
+fn who_signs_is_changed_from_the_field(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("signature", cx);
+    // As one clicked in is: GPUI tells no focus lost in a window that is not active.
+    cx.update(|window, _| window.activate_window());
+    note.draw(cx);
+    note.select("Book", "cabin", cx);
+    note.press("c", cx);
+    note.write("How early?", cx);
+    click(cx, "comment-signature");
+    note.draw(cx);
+    // On their own section, what was typed kept.
+    let shown = |id: &'static str, cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.try_find(id).is_some())
+    };
+    assert!(shown("settings-comment-name-line", cx));
+    assert!(!shown("settings-theme-line", cx));
+    note.waits("kept", cx, |view| view.drafts() == 1);
+    assert_eq!(note.threads()[0].messages[0].text, "How early?");
+}
+
+#[gpui_kit::test]
+fn the_block_under_a_mark_is_edited_and_the_mark_follows(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("edited", cx);
+    let (thread, words) = note.comment("port side", "for the light", "Left?", cx);
+    // A click on the text edits it, and leaves the thread open.
+    let at = note.bounds("Sit on", cx).origin + point(px(1.), px(6.));
+    cx.simulate_click(at, Modifiers::default());
+    note.draw(cx);
+    note.press("home", cx);
+    cx.simulate_input("Now");
+    note.draw(cx);
+    assert!(
+        note.view
+            .read_with(cx, |view, _| view.opened() == Some(&thread))
+    );
+    note.press("escape", cx);
+    until(cx, "written", |_, _| {
+        std::fs::read_to_string(&note.path).is_ok_and(|text| text.contains("NowSit on"))
+    });
+    let text = std::fs::read_to_string(&note.path).unwrap();
+    until(cx, "the mark follows", |_, cx| {
+        let at = note.view.read(cx).found_at(&thread);
+        at.is_some_and(|at| text.get(at) == Some(&words))
+    });
+}
+
+#[gpui_kit::test]
+fn all_is_done_by_the_keys_and_told(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("keys", cx);
+    note.press("v", cx);
+    note.press("enter", cx);
+    cx.simulate_input("Sure");
+    note.draw(cx);
+    assert_eq!(note.typed(cx).as_deref(), Some("Sure"));
+    note.press("escape", cx);
+    note.waits("kept", cx, |view| view.kept().len() == 1);
+    note.press("ctrl-shift-enter", cx);
+    note.sent(cx, 1);
+    let other = note.written_outside("Carry cash", "How much?");
+    note.waits("it comes", cx, |view| view.found_at(&other).is_some());
+    note.press("escape", cx);
+    // Round the end, both ways.
+    let first = note.threads()[0].id.clone();
+    for (keys, open) in [
+        ("] t", &first),
+        ("] t", &other),
+        ("] t", &first),
+        ("[ t", &other),
+    ] {
+        note.press(keys, cx);
+        let opened = note
+            .view
+            .read_with(cx, |view, _| view.opened().map(str::to_string));
+        assert_eq!(opened.as_ref(), Some(open), "{keys}");
+    }
+    let said = cx.update(|window, cx| {
+        window.render_frame(cx);
+        let messages = window.find_all_by_role(Role::Comment);
+        let said = messages.iter().filter_map(|message| message.label());
+        said.map(|label| label.to_string()).collect::<Vec<String>>()
+    });
+    assert_eq!(said, ["Proofreader, now, by the command line, new"]);
+    // The list, and its rows.
+    note.press("escape", cx);
+    note.press("shift-c", cx);
+    let rows = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.try_find("comments-list").is_some())
+    };
+    assert!(rows(cx));
+    note.press("j j enter", cx);
+    assert!(!rows(cx));
+    let opened = note
+        .view
+        .read_with(cx, |view, _| view.opened().map(str::to_string));
+    assert_eq!(opened, Some(other));
+}
+
+#[gpui_kit::test]
+fn a_comment_written_on_what_is_in_sight_scrolls_nothing(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("still", cx);
+    cx.simulate_resize(size(px(1500.), px(500.)));
+    note.draw(cx);
+    for (from, to) in [
+        ("The boat", "only way"),
+        ("port side", "for the light"),
+        ("Book", "cabin"),
+    ] {
+        note.select(from, to, cx);
+        let before = note.bounds(from, cx);
+        note.press("c", cx);
+        assert_eq!(note.typed(cx).as_deref(), Some(""), "{from}");
+        assert_eq!(note.bounds(from, cx), before, "{from}");
+        note.press("escape", cx);
+        note.press("escape", cx);
+    }
+    assert!(note.threads().is_empty(), "nothing typed, nothing kept");
+}
+
+#[gpui_kit::test]
+fn the_thread_is_beside_the_text_or_under_its_block(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("narrow", cx);
+    let thread = note.written_outside("lighthouse", "Which one?");
+    note.waits("it comes", cx, |view| view.found_at(&thread).is_some());
+    let card = named("thread", &thread);
+    for dark in [true, false] {
+        let shade = match dark {
+            true => gpui_design_system::Palette::base(),
+            false => gpui_design_system::Palette::light(),
+        };
+        cx.update(|_, cx| gpui_design_system::theme::set_palette(shade, cx));
+        for (wide, beside) in [(1500., true), (1100., true), (900., true), (640., false)] {
+            note.press("escape", cx);
+            cx.simulate_resize(size(px(wide), px(700.)));
+            note.draw(cx);
+            let before = note.bounds("lighthouse", cx);
+            note.press("] t", cx);
+            let after = note.bounds("lighthouse", cx);
+            let away = f32::from(after.top() - before.top()).abs();
+            assert!(away <= 1., "{wide}: the passage moved by {away}");
+            let card = cx.update(|window, _| window.find(card.clone()).bounds());
+            assert!(card.right() <= px(wide), "{wide}: {card:?}");
+            if beside {
+                assert!(card.left() > after.right(), "{wide}: {card:?}");
+                assert!(card.size.width >= px(280.), "{wide}: {card:?}");
+            } else {
+                let next = note.bounds("Book", cx);
+                assert!(card.top() >= after.bottom(), "{wide}: {card:?}");
+                assert!(next.top() >= card.bottom(), "{wide}: {card:?}");
+            }
+        }
+    }
+}

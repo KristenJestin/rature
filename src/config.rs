@@ -15,6 +15,8 @@
 //! hidden = [".git", ".hg", ".svn", "node_modules", "__pycache__", ".DS_Store", "Thumbs.db"]
 //! canvas_grid = "dots" # or "lines", or "none": a canvas's grid, which cards snap to
 //! canvas_style = "clean" # or "draw": a canvas's outlines drawn by hand
+//! comment_name = ""    # who signs the comments; empty, the computer's account
+//! comment_picture = "" # the name of the picture the settings copied; empty, none
 //! ```
 //!
 //! With `motion` left on, the desktop's own wish for reduced motion is followed.
@@ -36,8 +38,9 @@ use gpui_kit::{App, Global, SharedString};
 use serde::Deserialize;
 
 use crate::canvas_sketch::Style;
+use crate::comments::{Author, Origin};
 use crate::fsio::{self, Update};
-use crate::{hidden, watch};
+use crate::{account, hidden, watch};
 
 /// The most of `config.toml` that is read or edited: a settings file holds a few hundred bytes.
 pub const MOST: u64 = 64 * 1024;
@@ -70,6 +73,12 @@ pub struct Config {
     /// How a canvas's cards, groups and edges are outlined, unless one chooses for itself with
     /// its own [`crate::canvas_sketch::FIELD`].
     pub canvas_style: Style,
+    /// Who signs the comments typed in the window: empty, the computer's account
+    /// ([`account::name`]).
+    pub comment_name: String,
+    /// Their picture, by the name [`crate::comments::Store::keep_picture`] gave its copy: empty,
+    /// none.
+    pub comment_picture: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -134,6 +143,8 @@ impl Default for Config {
             hidden: hidden::DEFAULT.map(String::from).to_vec(),
             canvas_grid: Grid::Dots,
             canvas_style: Style::Clean,
+            comment_name: String::new(),
+            comment_picture: String::new(),
         }
     }
 }
@@ -151,7 +162,7 @@ impl Config {
     /// A file's text, its widths and text size numbers Rature can draw: a text size within the
     /// settings' bounds (a canvas's zoom divides by it, and a huge one lays nothing out), one
     /// that is not a number the smallest; a width that is not a number or not above nothing is the
-    /// default one.
+    /// default one. A name that is none ([`account::check`]) is the default one too.
     pub(crate) fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         let fallback = Self::default();
@@ -167,6 +178,7 @@ impl Config {
             true => low,
             false => config.font_size.clamp(low, high),
         };
+        config.comment_name = account::check(&config.comment_name).unwrap_or_default();
         Ok(config)
     }
 
@@ -212,6 +224,8 @@ impl Config {
                 }
                 .into(),
             ),
+            Key::CommentName => Value::Text(self.comment_name.clone()),
+            Key::CommentPicture => Value::Text(self.comment_picture.clone()),
         }
     }
 
@@ -227,9 +241,22 @@ impl Config {
         self.holds(key, &Config::default().value(key))
     }
 
-    /// The value of `key` as a person reads and types it: `260`, `16.5`, `Geist`, `on`.
+    /// The user's name and picture, that sign their comments: without a name of their own, the
+    /// computer's account's ([`account::name`]); a picture by the name its copy is kept under.
+    pub fn signature(&self) -> (String, Option<String>) {
+        let picture = Some(self.comment_picture.clone());
+        (
+            self.shown(Key::CommentName),
+            picture.filter(|name| !name.is_empty()),
+        )
+    }
+
+    /// The value of `key` as a person reads and types it: `260`, `16.5`, `Geist`, `on`; the name in
+    /// use when none is set.
     pub fn shown(&self, key: Key) -> String {
         match self.value(key) {
+            Value::Text(text) if text.is_empty() && key == Key::CommentName => account::name(),
+            Value::Text(text) if text.is_empty() && key == Key::CommentPicture => "none".into(),
             Value::Text(text) => text,
             // An `f32` widened: written back in single precision, `16.1` stays `16.1`.
             Value::Number(number) => format!("{}", number as f32),
@@ -257,10 +284,12 @@ pub enum Key {
     Hidden,
     CanvasGrid,
     CanvasStyle,
+    CommentName,
+    CommentPicture,
 }
 
 impl Key {
-    pub const ALL: [Key; 13] = [
+    pub const ALL: [Key; 15] = [
         Key::Theme,
         Key::Tree,
         Key::TreeWidth,
@@ -274,6 +303,8 @@ impl Key {
         Key::Hidden,
         Key::CanvasGrid,
         Key::CanvasStyle,
+        Key::CommentName,
+        Key::CommentPicture,
     ];
 
     /// Its name in the file.
@@ -292,6 +323,8 @@ impl Key {
             Key::Hidden => "hidden",
             Key::CanvasGrid => "canvas_grid",
             Key::CanvasStyle => "canvas_style",
+            Key::CommentName => "comment_name",
+            Key::CommentPicture => "comment_picture",
         }
     }
 
@@ -335,8 +368,8 @@ impl Value {
     }
 }
 
-/// The value typed for `key`, or why it is refused: a number outside its bounds or not one. The
-/// other keys are chosen among what they can be, never typed.
+/// The value typed for `key`, or why it is refused: a number outside its bounds or not one, a name
+/// that is none. The other keys are chosen among what they can be, never typed.
 pub fn check(key: Key, typed: &str) -> Result<Value, String> {
     let typed = typed.trim();
     match key {
@@ -349,6 +382,12 @@ pub fn check(key: Key, typed: &str) -> Result<Value, String> {
                 return Err(format!("From {low} to {high} pixels."));
             }
             Ok(Value::Number(number))
+        }
+        Key::CommentName => {
+            let name = account::check(typed)?;
+            // The account's is the default: followed, not written.
+            let own = name == account::name();
+            Ok(Value::Text(if own { String::new() } else { name }))
         }
         _ => Err(format!("`{}` is chosen, not typed.", key.name())),
     }
@@ -562,6 +601,20 @@ pub fn write_later(
     result
 }
 
+/// Who signs what is written in the window from now on.
+pub fn author(cx: &App) -> Author {
+    let config = cx.try_global::<Config>();
+    let (name, picture) = match config {
+        Some(config) => config.signature(),
+        None => Config::default().signature(),
+    };
+    Author {
+        name,
+        picture,
+        origin: Origin::Window,
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Runs `job` on the thread that writes the config, after the jobs asked for before it; here, if
@@ -711,11 +764,16 @@ pub fn follow(cx: &mut App) {
     .detach();
 }
 
+/// Never the user's own from a test, which may ask who they are.
+#[cfg(test)]
 fn folder() -> PathBuf {
-    #[cfg(test)]
-    if let Some(folder) = TEST_FOLDER.with_borrow(Clone::clone) {
-        return folder;
-    }
+    let own = format!("rature-config-{}", std::process::id());
+    let folder = TEST_FOLDER.with_borrow(Clone::clone);
+    folder.unwrap_or_else(|| std::env::temp_dir().join(own))
+}
+
+#[cfg(not(test))]
+fn folder() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
@@ -926,7 +984,27 @@ mod tests {
             Key::Hidden => Value::List(vec![".git".into(), "*.log".into()]),
             Key::CanvasGrid => Value::Text("lines".into()),
             Key::CanvasStyle => Value::Text("draw".into()),
+            Key::CommentName => Value::Text("Ada Lune".into()),
+            Key::CommentPicture => Value::Text("00000000000000ab".into()),
         }
+    }
+
+    #[test]
+    fn the_comments_are_signed_by_the_account_unless_named() {
+        let named = |text: &str| Config::parse(text).unwrap().comment_name;
+        assert_eq!(named(""), "");
+        assert_eq!(named("comment_name = \" Ada  Lune \"\n"), "Ada Lune");
+        assert_eq!(named("comment_name = \"Ada\\nLune\"\n"), "", "two lines");
+        assert_eq!(
+            named(&format!("comment_name = \"{}\"\n", "a".repeat(61))),
+            ""
+        );
+        let default = Config::default();
+        assert_eq!(default.shown(Key::CommentName), account::name());
+        assert_eq!(default.shown(Key::CommentPicture), "none");
+        let text = |text: &str| Ok(Value::Text(text.into()));
+        assert_eq!(check(Key::CommentName, " Ada  Lune "), text("Ada Lune"));
+        assert_eq!(check(Key::CommentName, &account::name()), text(""));
     }
 
     #[test]
@@ -1027,6 +1105,9 @@ mod tests {
             // Chosen in a list, never typed.
             (Key::Font, "Comic Neue"),
             (Key::CanvasGrid, "dots"),
+            (Key::CommentPicture, "00000000000000ab"),
+            (Key::CommentName, " "),
+            (Key::CommentName, "Ada\nLune"),
         ];
         for (key, typed) in refused {
             let why = check(key, typed).unwrap_err();

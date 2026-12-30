@@ -1,6 +1,6 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
-//! read, the search inside it, the passage selected where it is read ([`crate::selection`]), and the
-//! block being edited.
+//! read, the search inside it, the passage selected where it is read ([`crate::selection`]), the
+//! room its comments take beside it ([`crate::comment_view`]), and the block being edited.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,7 @@ use gpui_kit::*;
 
 use crate::canvas_changes::BoardChanges;
 use crate::canvas_view::{self, Camera, CanvasView};
+use crate::comment_view::{self, CommentEvent, CommentView, plural};
 use crate::config::{Config, Side};
 use crate::delimited;
 use crate::diff::{Changes, Mark};
@@ -32,7 +33,7 @@ use crate::list::{self, ListEdit};
 use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
-use crate::picking::{self, Picks, Traces};
+use crate::picking::{self, Inks, Picks, SELECTED, Stands, Traces};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
 use crate::selection::{Passage, Selection, Step};
 use crate::slide_editor::{self, SlidesView};
@@ -42,7 +43,7 @@ use crate::table::TableEdit;
 use crate::transition::{self, Arrival, Look};
 use crate::whole::{self, Effect, Key, Replaced, Whole};
 use crate::workspace::{DiscardDraft, OpenSettings, ToggleTree};
-use crate::{drafts, files, format, slides, spoken, timing, watch, wikilink};
+use crate::{comment_desk, drafts, files, format, slides, spoken, timing, watch, wikilink};
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
@@ -127,7 +128,7 @@ pub fn keys() -> Vec<KeyBinding> {
     let at = Some("Reader");
     // After the reader's own, which they take the place of while a passage is selected.
     let selecting = Some("Reader && Selecting");
-    vec![
+    let mut keys = vec![
         KeyBinding::new("j", LineDown, at),
         // On a canvas, the arrows move the cards selected (`canvas_view::bind_keys`).
         KeyBinding::new("down", LineDown, Some("Reader && !Canvas")),
@@ -195,7 +196,9 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-s", Save, Some("Editing")),
         KeyBinding::new("ctrl-shift-s", SaveAs, Some("Editing")),
         KeyBinding::new("escape", ClearSearch, Some("SearchBar")),
-    ]
+    ];
+    keys.extend(comment_view::keys());
+    keys
 }
 
 /// A place the back and forward keys return to: a file, the top-level block at the top of the
@@ -252,6 +255,10 @@ fn blank_rows(count: usize, room: f32, high: Pixels) -> usize {
 pub enum ReaderEvent {
     Opened(PathBuf),
     MarkedRead(PathBuf),
+    /// A file is to be chosen for the comments of this one, no more there.
+    Attach(PathBuf),
+    /// Who signs the comments is to be changed, in the settings.
+    Signature,
 }
 
 impl EventEmitter<ReaderEvent> for Reader {}
@@ -472,6 +479,9 @@ pub struct Reader {
     /// pointer to find them.
     selected: Option<Selected>,
     traces: Traces,
+    /// The comments beside the note, and where the passages they are on start.
+    comments: Entity<CommentView>,
+    stands: Stands,
     press: Option<Press>,
     /// The page scrolling under a selection dragged past its edge.
     edge: Option<Task<()>>,
@@ -511,8 +521,11 @@ pub struct Reader {
     zoom: f32,
     /// The zoom the blocks were last laid out at.
     zoomed: f32,
-    /// How wide the page is, measured in each frame just before its blocks are laid out in it.
+    /// How wide the page's list is, measured in each frame just before its blocks are laid out in
+    /// it.
     wide: Rc<Cell<Pixels>>,
+    /// The page's size as last laid out, what its comments take included.
+    page_size: Rc<Cell<Size<Pixels>>>,
     /// The config the page was last shown with: a change from the settings, or the file
     /// edited by hand, lays it out again or compares it again.
     configured: Config,
@@ -527,7 +540,15 @@ impl Reader {
             field
         });
         let focus = cx.focus_handle();
+        let (list, stands) = (
+            ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            Stands::default(),
+        );
+        let comments =
+            cx.new(|cx| CommentView::new(focus.clone(), list.clone(), stands.clone(), window, cx));
         let subscriptions = vec![
+            cx.observe(&comments, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&comments, window, Self::comment_event),
             // Space let go where the page does not hear it: a canvas would pan at every drag.
             cx.on_focus_out(&focus, window, |this, _, _, cx| this.let_go_of_space(cx)),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -597,7 +618,7 @@ impl Reader {
             clicked_image: false,
             folded: HashSet::new(),
             data_lines: Rc::default(),
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
             rows: UniformListScrollHandle::new(),
             sideways: ScrollHandle::new(),
             cell: None,
@@ -613,6 +634,8 @@ impl Reader {
             editing: None,
             selected: None,
             traces: Traces::default(),
+            comments,
+            stands,
             press: None,
             edge: None,
             dragged: false,
@@ -634,6 +657,7 @@ impl Reader {
             zoom: 1.,
             zoomed: 1.,
             wide: Rc::default(),
+            page_size: Rc::default(),
             configured: cx.global::<Config>().clone(),
             _subscriptions: subscriptions,
         }
@@ -685,9 +709,100 @@ impl Reader {
             return;
         }
         self.shown = shown;
+        self.show_comments(cx);
         if matches!(self.content, Content::Markdown(_) | Content::Slides(_)) {
             self.reload(cx);
         }
+    }
+
+    /// The comments of the note shown stand beside it: a Markdown note, drawn.
+    fn show_comments(&mut self, cx: &mut Context<Self>) {
+        let shown = match (&self.path, &self.content) {
+            (Some(note), Content::Markdown(doc)) => Some((
+                comment_desk::Place {
+                    note: note.clone(),
+                    folder: self.shown.clone(),
+                },
+                doc.clone(),
+            )),
+            _ => None,
+        };
+        self.comments
+            .update(cx, |comments, cx| comments.show(shown, cx));
+    }
+
+    fn comment_event(
+        &mut self,
+        _: &Entity<CommentView>,
+        event: &CommentEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CommentEvent::Follow(link) => self.asked(link, window, cx),
+            CommentEvent::Reveal(block) => {
+                self.reveal(*block);
+                cx.notify();
+            }
+            CommentEvent::Attach(note) => cx.emit(ReaderEvent::Attach(note.clone())),
+            CommentEvent::Settings => cx.emit(ReaderEvent::Signature),
+        }
+    }
+
+    /// `c`: a comment on what is selected, written beside it.
+    fn comment(&mut self, _: &comment_view::Comment, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(passage) = self.passage().cloned() else {
+            return;
+        };
+        // Before the selection goes: the comment takes the place it had.
+        self.comments
+            .update(cx, |comments, cx| comments.comment(&passage, window, cx));
+        self.end_selecting(cx);
+    }
+
+    fn next_thread(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let comments = self.comments.clone();
+        if !comments.update(cx, |comments, cx| comments.step(forward, cx)) {
+            self.say("No comment on this note", cx);
+        }
+    }
+
+    /// `page` hearing what the comments' keys do.
+    fn on_comments(page: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        use comment_view as keys;
+        page.on_action(cx.listener(Self::comment))
+            .on_action(cx.listener(|this, _: &keys::NextThread, _, cx| this.next_thread(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &keys::PreviousThread, _, cx| this.next_thread(false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &keys::EnterThread, window, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.enter(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::ResolveThread, _, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.resolve_open(cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::DeleteThread, _, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.delete_open(cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::ToggleComments, _, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.toggle_list(cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::SendAll, window, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.send_all(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::NextRow, _, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.move_row(true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &keys::PreviousRow, _, cx| {
+                this.comments
+                    .update(cx, |comments, cx| comments.move_row(false, cx))
+            }))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -841,6 +956,10 @@ impl Reader {
         self.abandon_editing(cx);
         self.close(cx);
         self.forget(&path);
+        // Its comments go with it: they are on what no one else has.
+        if let Some(desk) = comment_desk::desk(cx) {
+            desk.update(cx, |desk, cx| desk.forget(&path, cx)).detach();
+        }
         Some(path)
     }
 
@@ -1181,6 +1300,7 @@ impl Reader {
         }
         self.content = content;
         self.prints = prints;
+        self.show_comments(cx);
         self.relist(cx);
         cx.notify();
     }
@@ -1443,6 +1563,7 @@ impl Reader {
         };
         self.write_edit(cx);
         self.write_code(cx);
+        self.comments.update(cx, |comments, cx| comments.keep(cx));
         if let Some(deck) = &self.deck {
             deck.update(cx, |deck, cx| deck.put_down(cx));
         }
@@ -2020,6 +2141,11 @@ impl Reader {
     }
 
     fn clear_search(&mut self, _: &ClearSearch, window: &mut Window, cx: &mut Context<Self>) {
+        // `Esc` leaves the thread open, then the list, before the search.
+        let comments = self.comments.clone();
+        if !self.searching && comments.update(cx, |comments, cx| comments.escape(window, cx)) {
+            return;
+        }
         self.searching = false;
         self.query.clear();
         self.cell = None;
@@ -2237,6 +2363,7 @@ impl Reader {
         self.press = None;
         self.edge = None;
         if self.selected.take().is_some() {
+            self.stands.forget(SELECTED);
             cx.notify();
         }
     }
@@ -2250,9 +2377,16 @@ impl Reader {
             .when_some(selected, |d, words| d.aria_description(words))
     }
 
-    /// What assistive technology is told of the block `ix` beside its text: what changed, then
-    /// what of it is selected. Copied only for a client that reads it (`told`).
-    fn notes(&self, doc: &Document, ix: usize, mark: Option<&Mark>, told: bool) -> Option<String> {
+    /// What assistive technology is told of the block `ix` beside its text: what changed, how many
+    /// threads are on it, then what of it is selected. Copied only for a client that reads it (`told`).
+    fn notes(
+        &self,
+        doc: &Document,
+        ix: usize,
+        mark: Option<&Mark>,
+        told: bool,
+        cx: &App,
+    ) -> Option<String> {
         let change = match mark {
             Some(Mark::Added) => Some("Added"),
             Some(Mark::Changed(_)) => Some("Changed"),
@@ -2260,7 +2394,13 @@ impl Reader {
         };
         let selected = self.selected.as_ref().filter(|_| told);
         let selected = selected.and_then(|s| doc.passages.part(&s.places, ix));
-        let notes = [change.map(str::to_string), selected.map(spoken::selected)];
+        let threads = match told {
+            true => self.comments.read(cx).count_in(&doc.spans[ix]),
+            false => 0,
+        };
+        let comments = (threads > 0).then(|| plural(threads, "comment"));
+        let selected = selected.map(spoken::selected);
+        let notes = [change.map(str::to_string), comments, selected];
         let notes: Vec<String> = notes.into_iter().flatten().collect();
         (!notes.is_empty()).then(|| notes.join(". "))
     }
@@ -2286,6 +2426,13 @@ impl Reader {
             return;
         }
         self.end_selecting(cx);
+        // Beside the text, a press leaves the thread open; on it, the thread stays.
+        let x = event.position.x - self.list.viewport_bounds().left();
+        self.comments.update(cx, |comments, cx| {
+            if comments.is_out_of_column(x) {
+                comments.leave(cx);
+            }
+        });
         self.press = self.place_at(event.position).map(|anchor| Press {
             from: event.position,
             anchor,
@@ -3531,6 +3678,11 @@ impl Reader {
         } else {
             div().into_any_element()
         };
+        // New messages on another note show in the tree: hidden, its button says there are some.
+        let elsewhere = match (comment_desk::desk(cx), &self.shown) {
+            (Some(desk), Some(root)) => desk.read(cx).unseen_in(root, self.path.as_deref()) > 0,
+            _ => false,
+        };
         let panel = self.tree.map(|(side, shown)| {
             let glyph = match (side, shown) {
                 (Side::Left, true) => icons::PANEL_LEFT_CLOSE,
@@ -3543,12 +3695,19 @@ impl Reader {
             } else {
                 "Show the tree  t"
             };
-            (
-                side,
-                act("toggle-tree", glyph, tip, |_, window, cx| {
-                    window.dispatch_action(Box::new(ToggleTree), cx)
-                }),
-            )
+            let button = act("toggle-tree", glyph, tip, |_, window, cx| {
+                window.dispatch_action(Box::new(ToggleTree), cx)
+            });
+            let dot = (elsewhere && !shown).then(|| {
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(3.))
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(p.run)
+            });
+            (side, div().relative().child(button).children(dot))
         });
         let (left, right) = match panel {
             Some((Side::Left, button)) => (Some(button), None),
@@ -3573,6 +3732,7 @@ impl Reader {
             .children(crumbs)
             .child(div().flex_1())
             .child(status)
+            .children(self.comment_buttons(cx))
             .children(draft_actions)
             // An empty note may be a deck: built on slides then, never typed as one.
             .when(self.is_blank(), |d| {
@@ -3616,6 +3776,73 @@ impl Reader {
             .children(right)
     }
 
+    /// The bar's "Send 4 comments", while there are drafts, and the list's button, with how many
+    /// messages are new.
+    fn comment_buttons(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = palette(cx);
+        let (drafts, new) = {
+            let comments = self.comments.read(cx);
+            if !comments.is_on() {
+                return None;
+            }
+            (comments.drafts(), comments.unseen())
+        };
+        let narrow = self.page_size.get().width < px(640.);
+        let (send, list) = (self.comments.clone(), self.comments.clone());
+        let label = match narrow {
+            true => drafts.to_string(),
+            false => format!("Send {}", plural(drafts, "comment")),
+        };
+        let tip = match new {
+            0 => "Comments  C".to_string(),
+            new => format!("Comments, {new} new  C"),
+        };
+        let badge = (new > 0).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .right(px(-1.))
+                .min_w(px(14.))
+                .h(px(14.))
+                .px(px(3.))
+                .rounded(px(7.))
+                .bg(p.run)
+                .text_color(p.bg)
+                .mono(9.5)
+                .line_height(px(14.))
+                .semibold()
+                .flex()
+                .justify_center()
+                .child(new.to_string())
+        });
+        let bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(space::XS)
+            .when(drafts > 0, |d| {
+                d.child(
+                    Button::secondary("send-comments", label)
+                        .leading(Icon::Send)
+                        .tooltip("Send every draft of this note  Ctrl-Shift-Enter")
+                        .on_click(move |_, window, cx| {
+                            send.update(cx, |comments, cx| comments.send_all(window, cx));
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .child(Button::icon("comments", icons::COMMENTS, tip).on_click(
+                        move |_, _, cx| {
+                            list.update(cx, |comments, cx| comments.toggle_list(cx));
+                        },
+                    ))
+                    .children(badge),
+            );
+        Some(bar)
+    }
+
     /// The item `ix` of the page's list, built only while it is in sight: a block of a Markdown
     /// file with the blocks removed before it, the blocks removed from its end, or what else the
     /// file shows.
@@ -3647,10 +3874,31 @@ impl Reader {
                     selected: self.passage().map(|passage| passage.source.clone()),
                     // The ink of a selection within a block edited.
                     ink: t.run.opacity(0.28),
+                    marks: self.comments.read(cx).marks(block),
+                    inks: Inks::new(&t),
+                    stands: self.stands.clone(),
                 })));
             }
             self.item_element(&ctx, ix, rises, cx)
         };
+        // In a narrow page, the open thread is under its block, and pushes what follows.
+        let under = self.comments.read(cx).under() == Some(ix);
+        let under = match under {
+            true => self
+                .comments
+                .update(cx, |comments, cx| comments.under_block(window, cx)),
+            false => None,
+        };
+        let under = under.map(|thread| {
+            div()
+                .w_full()
+                .max_w(px(config.column))
+                .px_8()
+                .pb_4()
+                .child(thread)
+        });
+        let edited = self.live_field(ix).is_some();
+        let (traces, stands) = (self.traces.clone(), self.stands.clone());
         // The page's own margins: above its first item, below its last. Its id keeps apart those
         // of the elements in it, counted from 0 in each item.
         div()
@@ -3661,8 +3909,9 @@ impl Reader {
             .items_center()
             .when(ix == 0, |d| d.pt(space::XXXL))
             .when(ix + 1 == count, |d| d.pb(px(160.)))
-            .child(picking::begins(self.traces.clone(), ix))
+            .child(picking::begins(traces, stands, ix, edited))
             .child(element)
+            .children(under)
             .into_any_element()
     }
 
@@ -3975,7 +4224,7 @@ impl Reader {
             }
             _ => render::drawn(ctx, block),
         };
-        let notes = self.notes(doc, ix, mark, ctx.is_telling());
+        let notes = self.notes(doc, ix, mark, ctx.is_telling(), cx);
         let inner = render::tell(ctx, block, notes.as_deref(), inner);
         let inner = match mark {
             Some(Mark::Added) => render::marked(ctx, t.ok, t.ok_bg, inner),
@@ -4280,7 +4529,8 @@ impl Render for Reader {
                 .deck
                 .as_ref()
                 .is_some_and(|deck| deck.read(cx).holds_keys(window, cx))
-            || self.page_has_keys(window, cx);
+            || self.page_has_keys(window, cx)
+            || self.comments.read(cx).is_typing();
         // A zoom changes every block's height.
         if self.zoomed != self.zoom {
             self.zoomed = self.zoom;
@@ -4291,6 +4541,11 @@ impl Render for Reader {
         // clearing the search, while one is chosen.
         let tool = board.as_ref().is_some_and(|board| board.read(cx).tool_on());
         let deck = self.deck.clone();
+        // What the comments take on the right of the page: the list lays its blocks out in the rest.
+        let (whole, column) = (self.page_size.get(), config.column);
+        let taken = self.comments.update(cx, |comments, cx| {
+            comments.lay_out(whole, column, window, cx)
+        });
         let page: AnyElement = if let Some(board) = &board {
             board.clone().into_any_element()
         } else if let Some(deck) = &deck {
@@ -4307,6 +4562,16 @@ impl Render for Reader {
             .size_full()
             .into_any_element()
         };
+        let page = match taken > px(0.) {
+            true => div().size_full().pr(taken).child(page).into_any_element(),
+            false => page,
+        };
+        let commented = self.comments.read(cx).is_on();
+        let threads = self
+            .comments
+            .update(cx, |comments, cx| comments.list_panel(window, cx));
+        // Not while the button is held: what is selected still changes.
+        let offers = self.selected.is_some() && self.press.is_none();
         let now = cx.background_executor().now();
         let look = self.page.look(now);
         if self.page.is_running(now) || self.crumbs.is_running(now) {
@@ -4328,13 +4593,15 @@ impl Render for Reader {
                     .id("page")
                     .map(|d| self.saying_page(d, named, told))
                     .when(!editing, |d| {
-                        d.key_context(match (&board, tool) {
+                        let context = match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
                             (Some(_), false) => "Reader Canvas",
                             (None, _) if deck.is_some() => "Reader Slides",
                             (None, _) if self.selected.is_some() => "Reader Selecting",
                             (None, _) => "Reader",
-                        })
+                        };
+                        let comments = self.comments.read(cx).context();
+                        d.key_context(format!("{context}{comments}").as_str())
                     })
                     .when_some(deck.clone(), |d, deck| slide_editor::on_keys(d, &deck))
                     .when_some(board, |d, board| {
@@ -4394,6 +4661,10 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::end_selection))
                     .on_action(cx.listener(Self::copy_selection))
                     .map(|d| Self::on_steps(d, cx))
+                    .map(|d| Self::on_comments(d, cx))
+                    .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+                        this.comments.update(cx, |comments, _| comments.let_go());
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
                     .flex_1()
                     .min_h_0()
@@ -4456,24 +4727,72 @@ impl Render for Reader {
                         // The page scrolls its list, or its rows, itself. Its width is measured
                         // before it, in the same frame: a resize lays its formulas out at once.
                         (None, None) => {
-                            let wide = self.wide.clone();
+                            let (wide, whole) = (self.wide.clone(), self.page_size.clone());
+                            let (stands, resized) = (self.stands.clone(), cx.entity().downgrade());
                             let measure =
-                                move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| {
-                                    wide.set(bounds.size.width)
+                                move |bounds: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+                                    wide.set(bounds.size.width - taken);
+                                    stands.in_page(bounds);
+                                    // The comments' room was made for the page as it was.
+                                    if whole.replace(bounds.size) != bounds.size && commented {
+                                        cx.defer(move |cx| {
+                                            resized.update(cx, |_, cx| cx.notify()).ok();
+                                        });
+                                    }
                                 };
                             let reader = cx.entity().downgrade();
                             let heard =
                                 canvas(measure, move |_, _, window, _| hear_drags(reader, window));
-                            d.child(heard.absolute().size_full()).child(page)
+                            d.relative()
+                                .child(heard.absolute().size_full())
+                                .child(page)
+                                .when(commented, |d| d.child(over_page(&self.comments, offers)))
+                                .children(threads)
                         }
                     })
                     .test_support(),
             )
+            .children(self.comments.update(cx, |comments, cx| comments.dialog(cx)))
     }
+}
+
+/// What the comments draw over the page, placed once its texts are laid out, in the same frame:
+/// cut at the page's edges.
+fn over_page(comments: &Entity<CommentView>, offers: bool) -> Div {
+    let comments = comments.clone();
+    let place = move |page: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let over = comments.update(cx, |comments, cx| comments.over(page, offers, window, cx));
+        let over = over.into_iter();
+        over.map(|over| over.place(page, window, cx))
+            .collect::<Vec<AnyElement>>()
+    };
+    let paint = |_: Bounds<Pixels>, over: Vec<AnyElement>, window: &mut Window, cx: &mut App| {
+        for mut element in over {
+            element.paint(window, cx);
+        }
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden()
+        .child(canvas(place, paint).size_full())
 }
 
 #[cfg(test)]
 impl Reader {
+    /// Where what is written at `source` of the note is drawn.
+    pub fn drawn_at(&self, source: usize) -> Option<Bounds<Pixels>> {
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        self.traces.place(source, top)
+    }
+
+    /// The comments beside the note shown.
+    pub fn comments(&self) -> &Entity<CommentView> {
+        &self.comments
+    }
+
     /// The slides of the deck shown.
     pub fn deck(&self) -> Option<Entity<SlidesView>> {
         self.deck.clone()
@@ -6421,7 +6740,7 @@ mod selection_tests {
         // The descriptions of the page's node and of its first blocks', made as they are drawn: a
         // window of the tests has no client of its tree, and gives no description.
         let said = |mark: Option<&Mark>, cx: &mut VisualTestContext| {
-            note.reader.read_with(cx, |reader, _| {
+            note.reader.read_with(cx, |reader, cx| {
                 let page = reader.saying_page(div().id("page"), Some("plan.md".into()), true);
                 let page = crate::kit::told(&page);
                 assert_eq!(
@@ -6431,7 +6750,7 @@ mod selection_tests {
                 let doc = reader.document().expect("a note");
                 let mut all = vec![page.description().map(str::to_string)];
                 for (ix, block) in doc.blocks.iter().enumerate().take(3) {
-                    let notes = reader.notes(doc, ix, mark, true);
+                    let notes = reader.notes(doc, ix, mark, true, cx);
                     let said = Said::of(block).expect("told");
                     let node = saying(div().id("block"), said.noted(notes.as_deref(), false));
                     let node = crate::kit::told(&node);

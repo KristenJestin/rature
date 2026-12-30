@@ -61,6 +61,29 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   copies the words as they are read; `Esc`, a click elsewhere, another file, or the file changed
   on disk ends the selection.
 
+**Commenting**
+
+- A passage selected offers **Comment** (`c`, or `Enter`): it is typed beside the passage, and the
+  file is never touched. The passage has a quiet mark, and a button at the end of its line opens its
+  thread, to the right of the text; `]t` and `[t` go from one to the next. The text makes room for
+  it, then narrows; in a page too narrow for both, the thread is under its block. `Esc`, the cross
+  at the end of the line or a click beside the text closes it; a click on the text edits it.
+- What you write is a draft, seen by you alone, until it is sent: a comment, or an answer (`Enter`)
+  in a thread. **Send 4 comments** in the bar (`Ctrl-Shift-Enter`) sends all the note's drafts, the
+  arrow on one sends it alone. A draft is changed and deleted freely; a message sent is not changed,
+  and a whole thread is deleted once confirmed (`Delete`).
+- `x` resolves a thread, or opens it again, at once. A resolved one leaves the page and stays in the
+  list (`C`, or the button in the bar): the open threads, those whose passage is no longer in the
+  note, with the words it had, then the resolved ones.
+- A message is light Markdown: bold, italic, code, lists and links are drawn; anything else, an image,
+  HTML, a table, shows as it is written, and nothing is loaded.
+- Messages are signed with a name, the computer's account's unless the settings give another, and a
+  picture if you choose one. One that another program wrote is marked "command line", its picture
+  square. It is new until its thread was open for three seconds; new ones on another note show in the
+  tree. One that comes in the thread you are answering waits under what you type.
+- The passage is found again when the note changes. The comments of a note renamed or deleted outside
+  Rature are in the list's second tab, **Without a file**, from where they are attached to another.
+
 **Editing in place**
 
 - Click a block, or press `i` for the block at the top, and type. The block still looks as it
@@ -379,8 +402,8 @@ it keeps as it is, are in [docs/slides.md](docs/slides.md).
 
 **Settings**
 
-- The settings, the ⚙ button beside "Open" or `Ctrl-,`, open over the window in four sections:
-  Look, Layout, Reading and Canvas. Every key of the config is there with what it does and its
+- The settings, the ⚙ button beside "Open" or `Ctrl-,`, open over the window in five sections:
+  Look, Layout, Reading, Canvas and Comments. Every key of the config is there with what it does and its
   default; a change is in use at once, written into `config.toml` with the rest of the file kept
   as it is (see Config).
 - The fonts are chosen among those installed, each shown in its own face, with a search; the
@@ -563,8 +586,8 @@ rature comment --help                             # every option
   written in Markdown. Not there, they are refused; there several times, they are refused with their
   lines, and `--line` chooses.
 - `--text-file` takes the text from a file, or from stdin (`-`), in place of `--text`.
-- `--as` and `--picture` are the name and the picture shown; without them, yours: for now, your
-  computer account's name. The name is a label, not a proof: any program of yours can take any.
+- `--as` and `--picture` are the name and the picture shown; without them, those of
+  your settings, your computer account's name when they give none. The name is a label, not a proof: any program of yours can take any.
 - What it writes is sent at once. Your own drafts are never shown to it, nor counted, nor said to
   be there: a thread that holds only drafts does not exist for it.
 
@@ -583,8 +606,8 @@ them, and none is needed: with nobody listening, or no bus, nothing changes.
 file's. Neither the text of a comment nor the words it is on are ever in an event. One holds 16 KiB
 at most: past that, `comments` is cut, `cut` is `true`, and `count` stays the whole number. An event
 nobody was listening for is gone: a program that starts catches up with `list --since`, from a little
-before it last listed; what it has already, it knows by its ids. The window announces nothing yet:
-its three events come with the comments shown in it.
+before it last listed; what it has already, it knows by its ids. A window open on
+the note shows at once what `rature comment` writes.
 
 ## Keys
 
@@ -610,6 +633,12 @@ its three events come with the comments shown in it.
 | with a passage selected: `h` `l`, `Left` `Right` | the word before, the next one |
 | with a passage selected: `Shift` and one of these | extend it |
 | with a passage selected: `Ctrl-c`, `Esc` | copy its words, end the selection |
+| with a passage selected: `c`, `Enter` | comment it |
+| `]t` `[t` | next, previous thread of the note |
+| with a thread open: `Enter`, `x`, `Delete`, `Esc` | answer, or go on with the draft; resolve it, or open it again; delete it, once confirmed; close it |
+| `C` | the list of the note's comments; `j` `k`, `Enter` in it |
+| `Ctrl-Shift-Enter` | send all the note's drafts |
+| typing a comment: `Esc`, `Ctrl-Enter` | keep it as a draft |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
 
@@ -742,6 +771,8 @@ line_numbers = true      # false: no line numbers beside a file's source
 hidden = [".git", ".hg", ".svn", "node_modules", "__pycache__", ".DS_Store", "Thumbs.db"]
 canvas_grid = "dots"     # or "lines", or "none": a canvas's grid, which cards snap to
 canvas_style = "clean"   # or "draw": a canvas's outlines drawn by hand
+comment_name = ""        # who signs the comments you write; empty, the computer's account
+comment_picture = ""     # the name of the picture the settings copied; empty, your initials
 ```
 
 Opening another file fades its page in as it rises into place, and the tree's highlight slides
@@ -783,7 +814,7 @@ Rature cannot use, the window shows its own dark colours. `"dark"` and `"light"`
 whatever the desktop.
 
 The settings (`Ctrl-,`, the ⚙ button beside "Open", or "Settings" in the "Open" menu) open over
-the window, on the section Look; a bar on their left goes to Layout, Reading and Canvas. They show
+the window, on the section Look; a bar on their left goes to Layout, Reading, Canvas and Comments. They show
 every key with what it does and its default, and the arrow beside a key that is not at its default
 brings it back. There is nothing to confirm: a change is in use at once, on the page or the canvas
 behind too. It is written into `config.toml` as an edit of that one value, so the file's comments,
@@ -792,6 +823,9 @@ written through.
 A font is chosen in the list of those installed, which a search narrows by name; for the code, the
 fonts whose `i` is as wide as their `M` come first. A font installed while Rature runs is listed
 at its next start.
+`comment_name` signs the comments you write from then on, those already sent keeping their name:
+one line of 60 characters at most. The picture beside it is chosen in the settings, which copy it
+with the comments, so that the original may go: a file that is no image is refused.
 A value refused says why in its card and is not written: a width or a size out of its bounds
 (tree 120 to 800 pixels, column 320 to 2400, text 8 to 48), a hidden entry that is no pattern. The
 file edited by hand while the window is open is read again; one that does not read keeps the
@@ -805,8 +839,7 @@ Rature writes nothing next to the files you read. Besides its config, it keeps i
 in their raw view, recent files and folders, the files shown last, a snapshot of each file as you
 last read it, which "what changed" compares to, the drafts of the blank notes not saved yet
 (`drafts/`, one Markdown file each), and the comments on your notes (`comments/`, one JSON file per
-note, and a copy of the authors' pictures). The window does not show comments yet: `rature comment`
-makes and lists them.
+note, and a copy of the authors' pictures).
 
 - The folder is readable by you alone (`0700`, its files `0600`), so a copy of a private note
   stays private.
@@ -841,6 +874,8 @@ makes and lists them.
   it reads, without its Markdown: a list's items without their bullets, a row's cells apart by a
   tab, a formula as its source. `Ctrl` held, a drag selects nothing. HTML in a quote or a list is
   taken whole, and what a folded section holds is taken with it when the passage goes over it.
+- A comment is on a Markdown note drawn: not on its raw view, a canvas, slides, a source or an HTML
+  page. While a block is edited, the marks in it are not drawn.
 - A `<details>` section is one block: edited whole, as its source, and shown old and new when
   something in it changed. Text in it with no blank line after its tags is read as HTML, not as
   Markdown. A comment, never shown, is edited in the raw file (`e`).
