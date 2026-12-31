@@ -70,10 +70,11 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 
 - A passage selected offers **Comment** (`c`, or `Enter`): it is typed beside the passage, and the
   file is never touched. The passage has a quiet mark, and a button at the end of its line opens its
-  thread, to the right of the text; `]t` and `[t` go from one to the next. The text makes room for
-  it, then narrows; in a page too narrow for both, the thread is under its block. `Esc`, the cross
-  at the end of the line or a click beside the text closes it. While the note is edited, the marks,
-  the buttons and an open thread stay; it is answered and resolved where the note is read.
+  thread; `]t` and `[t` go from one to the next. The text never moves for it: the thread is to the
+  right of the text where there is room, else over it, just under its passage, or above it at the
+  bottom of the window, the passage itself never covered. Taller than its room, it scrolls. `Esc`,
+  the cross at the end of the line or a click beside the text closes it. While the note is edited,
+  the marks, the buttons and an open thread stay; it is answered and resolved where the note is read.
 - **Send** (`Ctrl-Enter`) sends the comment you type, or the answer (`Enter`) in a thread, alone.
   **Keep as draft**, `Esc` or a click elsewhere keeps it as a draft instead, seen by you alone until
   it is sent. **Send 4 comments** in the bar (`Ctrl-Shift-Enter`) sends all the note's drafts, the

@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 // Not the glob: gpui_kit's own `test` attribute would come with it.
 use gpui_kit::{
-    App, Bounds, ElementId, Entity, Modifiers, MouseButton, Pixels, Point, Role, TestAppContext,
-    VisualTestContext, Window, point, px, size,
+    App, Bounds, ElementId, Entity, Modifiers, MouseButton, Pixels, Point, Role, ScrollDelta,
+    ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, Window, point, px, size,
 };
 
 use crate::comment_cli;
@@ -1424,8 +1424,380 @@ fn a_comment_written_on_what_is_in_sight_scrolls_nothing(cx: &mut TestAppContext
     assert!(note.threads().is_empty(), "nothing typed, nothing kept");
 }
 
+/// Where a thread stands against the text (#322). Nothing here draws the page once it is open: what is
+/// seen is what the window drew by itself.
+impl Note {
+    fn resize(&self, wide: f32, high: f32, cx: &mut VisualTestContext) {
+        cx.simulate_resize(size(px(wide), px(high)));
+        cx.run_until_parked();
+    }
+
+    /// Where each letter of the note from `from` to `to` is drawn: how the text is laid out.
+    fn letters(&self, from: &str, to: &str, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
+        let at = |words: &str| NOTE.find(words).expect("written in the note");
+        self.reader.read_with(cx, |reader, _| {
+            (at(from)..at(to))
+                .filter_map(|source| reader.drawn_at(source))
+                .collect()
+        })
+    }
+
+    fn text(&self, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
+        let text = self.letters("The night", " to the road", cx);
+        assert!(text.len() > 300, "the note is drawn: {}", text.len());
+        text
+    }
+
+    fn found(&self, id: impl Into<ElementId>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        let id = id.into();
+        cx.update(|window, _| window.find(id).bounds())
+    }
+
+    /// The passage from `from` to `to` is whole in the window, and so is its thread, `id`, which
+    /// covers nothing of it: where the thread is.
+    fn sees_both(
+        &self,
+        id: &str,
+        (from, to): (&str, &str),
+        what: &str,
+        cx: &mut VisualTestContext,
+    ) -> Bounds<Pixels> {
+        let card = self.found(named("thread", id), cx);
+        let page = self.found("page", cx);
+        let within = |it: &Bounds<Pixels>| {
+            it.left() >= page.left()
+                && it.right() <= page.right()
+                && it.top() >= page.top()
+                && it.bottom() <= page.bottom()
+        };
+        assert!(within(&card), "{what}: {card:?} in {page:?}");
+        let passage = self.letters(from, to, cx);
+        assert!(!passage.is_empty(), "{what}: the passage is drawn");
+        for letter in passage {
+            assert!(within(&letter), "{what}: {letter:?} in {page:?}");
+            assert!(!card.intersects(&letter), "{what}: {card:?} on {letter:?}");
+        }
+        card
+    }
+
+    /// The field typed in is whole in the window.
+    fn sees_field(&self, what: &str, cx: &mut VisualTestContext) {
+        let (field, page) = (self.found("comment-field", cx), self.found("page", cx));
+        assert!(field.top() >= page.top(), "{what}: {field:?} in {page:?}");
+        assert!(
+            field.bottom() <= page.bottom(),
+            "{what}: {field:?} in {page:?}"
+        );
+        assert!(field.size.height >= px(50.), "{what}: {field:?}");
+    }
+
+    /// The wheel turned at `position`, the page going `by` pixels further down.
+    fn wheel(&self, position: Point<Pixels>, by: f32, cx: &mut VisualTestContext) {
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-by))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+    }
+
+    /// A thread of another program on `words`, the page having shown it.
+    fn thread_on(&self, words: &str, cx: &mut VisualTestContext) -> String {
+        let thread = self.written_outside(words, "Sure?");
+        self.waits("it comes", cx, |view| view.found_at(&thread).is_some());
+        self.draw(cx);
+        thread
+    }
+
+    fn opened(&self, cx: &mut VisualTestContext) -> Option<String> {
+        self.view
+            .read_with(cx, |view, _| view.opened().map(str::to_string))
+    }
+}
+
+/// On one line, on several, across two blocks.
+const PASSAGES: [(&str, &str); 3] = [
+    ("port side", " for the light"),
+    ("The boat", " as soon as"),
+    ("on board closes", " side for the"),
+];
+/// The thread being written has no id yet.
+const NEW: &str = "";
+
 #[gpui_kit::test]
-fn the_thread_is_beside_the_text_or_under_its_block(cx: &mut TestAppContext) {
+fn a_card_opened_grown_and_closed_never_moves_the_text(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("unmoved", cx);
+    let thread = note.thread_on("lighthouse", cx);
+    for wide in [1400., 1100., 900., 640.] {
+        note.resize(wide, 900., cx);
+        let before = note.text(cx);
+        for (from, to) in PASSAGES {
+            note.select(from, to, cx);
+            cx.simulate_keystrokes("c");
+            assert_eq!(note.typed(cx).as_deref(), Some(""), "{wide}: {from}");
+            assert_eq!(note.text(cx), before, "{wide}: a new comment on {from}");
+            cx.simulate_keystrokes("escape");
+            cx.simulate_keystrokes("escape");
+            assert_eq!(note.text(cx), before, "{wide}: left, on {from}");
+        }
+        cx.simulate_keystrokes("] t");
+        assert_eq!(note.opened(cx).as_ref(), Some(&thread), "{wide}");
+        assert_eq!(note.text(cx), before, "{wide}: a thread");
+        let small = note.found(named("thread", &thread), cx).size.height;
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input(&"The one on the point. ".repeat(12));
+        let grown = note.found(named("thread", &thread), cx).size.height;
+        assert!(grown > small + px(60.), "{wide}: {small:?}, {grown:?}");
+        assert_eq!(note.text(cx), before, "{wide}: an answer");
+        cx.simulate_keystrokes("escape");
+        note.waits("kept", cx, |view| view.drafts() == 1);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(note.opened(cx), None, "{wide}");
+        assert_eq!(note.text(cx), before, "{wide}: closed");
+    }
+}
+
+#[gpui_kit::test]
+fn a_card_is_beside_the_text_or_over_it_under_its_passage(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("over", cx);
+    for wide in [1400., 1100., 900., 640.] {
+        note.resize(wide, 900., cx);
+        for (from, to) in PASSAGES {
+            let what = format!("{wide}: {from}");
+            note.select(from, to, cx);
+            cx.simulate_keystrokes("c");
+            let card = note.sees_both(NEW, (from, to), &what, cx);
+            note.sees_field(&what, cx);
+            let covered = note.text(cx).into_iter();
+            let covered = covered.filter(|letter| card.intersects(letter)).count();
+            if wide == 1400. {
+                assert_eq!(covered, 0, "{what}: beside the text");
+                let right = note.text(cx).into_iter().map(|letter| letter.right());
+                assert!(right.max().unwrap() < card.left(), "{what}: {card:?}");
+            } else {
+                let foot = note.letters(from, to, cx).into_iter();
+                let foot = foot.map(|letter| letter.bottom()).max().unwrap();
+                let away = f32::from(card.top() - foot);
+                assert!((0. ..=12.).contains(&away), "{what}: {away} under it");
+                assert!(covered > 0, "{what}: over the lines below");
+            }
+            cx.simulate_keystrokes("escape");
+            cx.simulate_keystrokes("escape");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn at_the_bottom_of_the_window_the_passage_and_the_field_are_seen(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bottom", cx);
+    for wide in [1400., 900., 640.] {
+        for (from, to) in [("unlit", ". Follow"), ("season", " the white")] {
+            let what = format!("{wide}: {from}");
+            note.resize(wide, 900., cx);
+            let last = note.letters(from, to, cx).pop().unwrap();
+            note.resize(wide, f32::from(last.bottom()) + 16., cx);
+            let before = note.text(cx);
+            note.select(from, to, cx);
+            cx.simulate_keystrokes("c");
+            let card = note.sees_both(NEW, (from, to), &what, cx);
+            note.sees_field(&what, cx);
+            if wide < 1400. {
+                let top = note.bounds(from, cx).top();
+                assert!(card.bottom() <= top, "{what}: above it, {card:?}");
+            }
+            // As it grows too.
+            cx.simulate_input(&"The one on the point. ".repeat(30));
+            note.sees_both(NEW, (from, to), &what, cx);
+            note.sees_field(&what, cx);
+            assert_eq!(note.text(cx), before, "{what}: nothing moved");
+            cx.simulate_keystrokes("ctrl-a backspace");
+            cx.simulate_keystrokes("escape");
+            cx.simulate_keystrokes("escape");
+            assert_eq!(note.opened(cx), None, "{what}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn in_a_low_window_the_page_scrolls_just_enough(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("low", cx);
+    let passage = ("port side", " for the light");
+    note.resize(640., 900., cx);
+    let at = note.bounds(passage.0, cx);
+    // Room for its thread neither above nor under it.
+    note.resize(640., f32::from(at.bottom()) + 120., cx);
+    note.select(passage.0, passage.1, cx);
+    cx.simulate_keystrokes("c");
+    note.sees_both(NEW, passage, "scrolled", cx);
+    note.sees_field("scrolled", cx);
+    assert!(note.bounds(passage.0, cx).top() < at.top());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    // One out of sight, at the end of the note, where it cannot go higher.
+    let thread = note.thread_on("unlit", cx);
+    note.resize(640., 420., cx);
+    cx.simulate_keystrokes("g g");
+    cx.simulate_keystrokes("] t");
+    assert_eq!(note.opened(cx).as_ref(), Some(&thread));
+    note.sees_both(&thread, ("unlit", ". Follow"), "at the end", cx);
+    cx.simulate_keystrokes("enter");
+    note.sees_both(&thread, ("unlit", ". Follow"), "answered", cx);
+    note.sees_field("answered", cx);
+}
+
+#[gpui_kit::test]
+fn a_thread_taller_than_the_window_is_read_to_its_end(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("tall", cx);
+    let thread = note.thread_on("port side", cx);
+    for ix in 0..20 {
+        let text = format!("Answer {ix}: the one on the point, by the old mooring.");
+        let store = &note.store;
+        store
+            .answer(&note.path, &thread, proofreader(), &text, false)
+            .unwrap();
+    }
+    note.waits("they come", cx, |view| view.kept()[0].messages.len() == 21);
+    note.draw(cx);
+    let last = note.threads()[0].messages.last().unwrap().id.clone();
+    for wide in [1400., 640.] {
+        let what = format!("{wide}");
+        note.resize(wide, 700., cx);
+        cx.simulate_keystrokes("] t");
+        let passage = ("port side", " for the light");
+        let card = note.sees_both(&thread, passage, &what, cx);
+        let end = note.found(named("message", &last), cx);
+        assert!(end.top() > card.bottom(), "{what}: {end:?} in {card:?}");
+        let text = note.text(cx);
+        note.wheel(card.center(), 5000., cx);
+        note.draw(cx);
+        assert_eq!(note.text(cx), text, "{what}: the page stays");
+        let end = note.found(named("message", &last), cx);
+        assert!(end.top() >= card.top(), "{what}: {end:?} in {card:?}");
+        assert!(end.bottom() <= card.bottom(), "{what}: {end:?} in {card:?}");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(note.typed(cx).as_deref(), Some(""), "{what}");
+        note.sees_both(&thread, passage, &what, cx);
+        note.sees_field(&what, cx);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(note.opened(cx), None, "{what}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_card_follows_its_passage_as_the_page_scrolls(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("scrolls", cx);
+    let thread = note.thread_on("port side", cx);
+    for wide in [1400., 640.] {
+        note.resize(wide, 600., cx);
+        cx.simulate_keystrokes("] t");
+        let places = |cx: &mut VisualTestContext| {
+            let card = note.found(named("thread", &thread), cx).top();
+            (note.bounds("port side", cx).top(), card)
+        };
+        let before = places(cx);
+        note.wheel(point(px(12.), px(300.)), 40., cx);
+        let after = places(cx);
+        assert_eq!(before.0 - after.0, px(40.), "{wide}: it scrolled");
+        let moved = f32::from(before.1 - after.1);
+        assert!((moved - 40.).abs() <= 1., "{wide}: the card went {moved}");
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("g g");
+    }
+}
+
+#[gpui_kit::test]
+fn a_resize_moves_the_card_and_keeps_what_is_typed(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("resized", cx);
+    cx.update(|window, _| window.activate_window());
+    note.resize(1400., 700., cx);
+    let passage = ("port side", " for the light");
+    note.select(passage.0, passage.1, cx);
+    cx.simulate_keystrokes("c");
+    let mut typed = String::new();
+    for (wide, words) in [
+        (1400., "How"),
+        (640., " old"),
+        (1100., " is"),
+        (1400., " it"),
+    ] {
+        let what = format!("{wide}");
+        note.resize(wide, 700., cx);
+        let card = note.sees_both(NEW, passage, &what, cx);
+        note.sees_field(&what, cx);
+        let right = note.text(cx).into_iter().map(|letter| letter.right());
+        let beside = card.left() > right.max().unwrap();
+        assert_eq!(beside, wide == 1400., "{what}: {card:?}");
+        // The keys still go to the field, after what is there.
+        cx.simulate_input(words);
+        typed.push_str(words);
+        assert_eq!(note.typed(cx).as_ref(), Some(&typed), "{what}");
+    }
+    assert!(note.threads().is_empty(), "still being typed");
+}
+
+/// The keys of a thread, in a window `wide` wide.
+fn keys_of_a_thread(wide: f32, cx: &mut TestAppContext) {
+    let (note, cx) = Note::open(&format!("keys-{wide}"), cx);
+    let first = note.thread_on("port side", cx);
+    let second = note.thread_on("Carry cash", cx);
+    note.resize(wide, 800., cx);
+    for (keys, open) in [("] t", &first), ("] t", &second), ("[ t", &first)] {
+        cx.simulate_keystrokes(keys);
+        assert_eq!(note.opened(cx).as_ref(), Some(open), "{keys}");
+        note.found(named("thread", open), cx);
+    }
+    // Sent, then kept as a draft: how many are drafts, and how many sent.
+    for (key, counts) in [("ctrl-enter", (0, 3)), ("escape", (1, 3))] {
+        cx.simulate_keystrokes("enter");
+        assert!(note.typed(cx).is_some(), "{key}");
+        cx.simulate_input("Sure.");
+        cx.simulate_keystrokes(key);
+        assert_eq!(note.typed(cx), None, "{key}");
+        note.waits(key, cx, |view| {
+            let messages = view.kept().iter().flat_map(|thread| &thread.messages);
+            let sent = messages.filter(|message| message.sent.is_some()).count();
+            (view.drafts(), sent) == counts
+        });
+        assert_eq!(note.opened(cx).as_ref(), Some(&first), "{key}: still open");
+    }
+    cx.simulate_keystrokes("x");
+    note.waits("resolved", cx, |view| view.kept()[0].is_resolved());
+    assert_eq!(note.opened(cx), None);
+    cx.simulate_keystrokes("] t");
+    assert_eq!(note.opened(cx).as_ref(), Some(&second));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(note.opened(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_keys_of_a_thread_beside_the_text(cx: &mut TestAppContext) {
+    keys_of_a_thread(1400., cx);
+}
+
+#[gpui_kit::test]
+fn the_keys_of_a_thread_over_the_text(cx: &mut TestAppContext) {
+    keys_of_a_thread(640., cx);
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_text_leaves_a_card_over_it_open_and_one_beside_closes_it(
+    cx: &mut TestAppContext,
+) {
+    let (note, cx) = Note::open("clicks", cx);
+    let thread = note.thread_on("port side", cx);
+    note.resize(1000., 800., cx);
+    cx.simulate_keystrokes("] t");
+    let on = note.bounds("The boat", cx).center();
+    cx.simulate_click(on, Modifiers::default());
+    assert_eq!(note.opened(cx).as_ref(), Some(&thread));
+    cx.simulate_click(point(px(20.), on.y), Modifiers::default());
+    assert_eq!(note.opened(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_card_stands_alike_in_both_themes(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("narrow", cx);
     let thread = note.written_outside("lighthouse", "Which one?");
     note.waits("it comes", cx, |view| view.found_at(&thread).is_some());
@@ -1436,24 +1808,21 @@ fn the_thread_is_beside_the_text_or_under_its_block(cx: &mut TestAppContext) {
             false => gpui_design_system::Palette::light(),
         };
         cx.update(|_, cx| gpui_design_system::theme::set_palette(shade, cx));
-        for (wide, beside) in [(1500., true), (1100., true), (900., true), (640., false)] {
+        for (wide, beside) in [(1500., true), (1100., false), (900., false), (640., false)] {
             note.press("escape", cx);
             cx.simulate_resize(size(px(wide), px(700.)));
             note.draw(cx);
             let before = note.bounds("lighthouse", cx);
             note.press("] t", cx);
             let after = note.bounds("lighthouse", cx);
-            let away = f32::from(after.top() - before.top()).abs();
-            assert!(away <= 1., "{wide}: the passage moved by {away}");
+            assert_eq!(after, before, "{wide}: the passage moved");
             let card = cx.update(|window, _| window.find(card.clone()).bounds());
             assert!(card.right() <= px(wide), "{wide}: {card:?}");
             if beside {
                 assert!(card.left() > after.right(), "{wide}: {card:?}");
                 assert!(card.size.width >= px(280.), "{wide}: {card:?}");
             } else {
-                let next = note.bounds("Book", cx);
                 assert!(card.top() >= after.bottom(), "{wide}: {card:?}");
-                assert!(next.top() >= card.bottom(), "{wide}: {card:?}");
             }
         }
     }

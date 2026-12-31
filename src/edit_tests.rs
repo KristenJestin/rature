@@ -667,6 +667,42 @@ fn the_block_left_is_selected_in_while_its_marks_fade_out(cx: &mut TestAppContex
     note.untouched("selected only");
 }
 
+/// The marks going move the passage: its card, over the text in a page this narrow, goes with it.
+#[gpui_kit::test]
+fn a_card_opened_while_the_marks_fade_out_is_under_its_passage(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("card", cx);
+    cx.simulate_resize(size(px(900.), px(800.)));
+    cx.run_until_parked();
+    let thread = note.commented("at dusk", cx);
+    for (keys, id) in [("] t", thread.as_str()), ("c", "")] {
+        note.edit_marked(1, cx);
+        note.keys("escape", cx);
+        if id.is_empty() {
+            note.drag("at dusk", "usk", cx);
+        }
+        note.keys(keys, cx);
+        let card = ElementId::Name(format!("thread-{id}").into());
+        let mut places = Vec::new();
+        for step in 0..=5 {
+            let faded = note.faded(cx).map(|(shown, _)| shown);
+            assert_eq!(faded.is_some(), step < 4, "{keys}: {step}, {faded:?}");
+            let passage = note.bounds("at dusk", cx);
+            let card = cx.update(|window, _| window.find(card.clone()).bounds());
+            let aside = f32::from(card.left() - passage.left()).abs();
+            assert!(aside <= 1., "{keys}: {step}, {card:?} by {passage:?}");
+            // It rises into its place as it opens.
+            let away = f32::from(card.top() - passage.bottom());
+            assert!((0. ..=24.).contains(&away), "{keys}: {step}, {away}");
+            places.push(card.left());
+            note.frame(ENTER / 4, cx);
+        }
+        assert!(places[0] > places[5] + px(4.), "{keys}: {places:?}");
+        note.keys("escape", cx);
+        note.keys("escape", cx);
+    }
+    note.untouched("commented only");
+}
+
 #[gpui_kit::test]
 fn a_press_before_what_was_typed_is_read_again_finds_its_words(cx: &mut TestAppContext) {
     let (note, cx) = Note::moving("unread", cx);

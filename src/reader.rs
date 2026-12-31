@@ -4889,22 +4889,6 @@ impl Reader {
             }
             self.item_element(&ctx, ix, rises, cx)
         };
-        // In a narrow page, the open thread is under its block, and pushes what follows.
-        let under = self.comments.read(cx).under() == Some(ix);
-        let under = match under {
-            true => self
-                .comments
-                .update(cx, |comments, cx| comments.under_block(window, cx)),
-            false => None,
-        };
-        let under = under.map(|thread| {
-            div()
-                .w_full()
-                .max_w(px(config.column))
-                .px_8()
-                .pb_4()
-                .child(thread)
-        });
         let edited = self.live_field(ix).is_some();
         let (traces, stands) = (self.traces.clone(), self.stands.clone());
         // The page's own margins: above its first item, below its last. Its id keeps apart those
@@ -4919,7 +4903,6 @@ impl Reader {
             .when(ix + 1 == count, |d| d.pb(px(160.)))
             .child(picking::begins(traces, stands, ix, edited))
             .child(element)
-            .children(under)
             .into_any_element()
     }
 
