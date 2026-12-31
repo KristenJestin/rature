@@ -1117,13 +1117,15 @@ impl Note {
         });
     }
 
-    /// Waits for the tree's row of `path` to say `new` messages.
+    /// Waits for the tree's row of `path` to have the mark of one new message, or none.
     fn row_says(&self, path: &str, new: usize, cx: &mut VisualTestContext) {
-        let said = (new > 0).then(|| format!("{new} new in its comments"));
-        until(cx, &format!("{path}: {said:?}"), |window, _| {
-            let rows = window.find_all_by_role(Role::TreeItem);
-            let row = rows.iter().find(|row| row.author_id() == Some(path));
-            row.is_some_and(|row| row.description() == said.as_deref())
+        let row = ElementId::Path(self.root.join(path).into());
+        until(cx, &format!("{path}: {new} new"), |window, _| {
+            let marked = |window: &mut Window| {
+                let mut row = window.within(row.clone());
+                row.try_find(("new-comments", 1usize)).is_some()
+            };
+            window.try_find(row.clone()).is_some() && marked(window) == (new == 1)
         });
     }
 }
@@ -1162,14 +1164,14 @@ fn an_answer_to_a_resolved_thread_is_new_in_the_list_alone(cx: &mut TestAppConte
     calls(&|new, cx| note.row_says("notes/ferry.md", new, cx), cx);
     let folder = cx.update(|window, _| {
         let rows = window.find_all_by_role(Role::TreeItem);
-        let folder = rows.iter().find(|row| row.author_id() == Some("notes"));
+        let folder = rows.iter().find(|row| row.label() == Some("notes"));
         folder.unwrap().bounds().center()
     });
     note.click_at(folder, cx);
     until(cx, "the folder is closed", |window, _| {
         let rows = window.find_all_by_role(Role::TreeItem);
         rows.iter()
-            .any(|row| row.author_id() == Some("notes") && row.expanded() == Some(false))
+            .any(|row| row.label() == Some("notes") && row.expanded() == Some(false))
     });
     calls(&|new, cx| note.row_says("notes", new, cx), cx);
     // The tree hidden: on the button that shows it.
