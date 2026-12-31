@@ -1685,6 +1685,211 @@ fn a_thread_taller_than_the_window_is_read_to_its_end(cx: &mut TestAppContext) {
     }
 }
 
+/// How high a thread over the text is (#328).
+impl Note {
+    /// A thread of `count` messages of another program, on what is written from `from` to `to`.
+    fn talk(&self, (from, to): (&str, &str), count: usize, cx: &mut VisualTestContext) -> String {
+        let at = |words: &str| NOTE.find(words).expect("written in the note");
+        let thread = self.thread_on(&NOTE[at(from)..at(to)], cx);
+        self.answered(&thread, count - 1, cx);
+        thread
+    }
+
+    /// `count` more messages of another program come in `thread`.
+    fn answered(&self, thread: &str, count: usize, cx: &mut VisualTestContext) {
+        let before = self.messages(thread).len();
+        for ix in before..before + count {
+            let text = format!("Answer {ix}.");
+            self.store
+                .answer(&self.path, thread, proofreader(), &text, false)
+                .unwrap();
+        }
+        self.waits("they come", cx, |view| {
+            let kept = view.kept().iter().find(|kept| kept.id == thread);
+            kept.is_some_and(|kept| kept.messages.len() == before + count)
+        });
+        self.draw(cx);
+    }
+
+    fn messages(&self, thread: &str) -> Vec<String> {
+        let threads = self.threads().into_iter();
+        let mut thread = threads.filter(|kept| kept.id == thread);
+        let messages = thread.next().unwrap().messages.into_iter();
+        messages.map(|message| message.id).collect()
+    }
+
+    /// Every message of `thread` shows whole in its card, `card`: nothing of it is to be scrolled.
+    fn reads_whole(
+        &self,
+        thread: &str,
+        card: Bounds<Pixels>,
+        what: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        for message in self.messages(thread) {
+            let at = self.found(named("message", &message), cx);
+            assert!(at.top() >= card.top(), "{what}: {at:?} in {card:?}");
+            assert!(at.bottom() <= card.bottom(), "{what}: {at:?} in {card:?}");
+        }
+    }
+
+    /// How far under what is written from `from` to `to` the card `card` starts.
+    fn under(
+        &self,
+        card: Bounds<Pixels>,
+        (from, to): (&str, &str),
+        cx: &mut VisualTestContext,
+    ) -> f32 {
+        let letters = self.letters(from, to, cx).into_iter();
+        f32::from(card.top() - letters.map(|letter| letter.bottom()).max().unwrap())
+    }
+}
+
+/// A passage from near the top of the page to near its foot, and what its first line holds.
+const LONG: (&str, &str) = ("The boat", " to the road");
+const LONG_START: (&str, &str) = ("The boat", " way in");
+/// One on a line.
+const SHORT: (&str, &str) = ("port side", " for the light");
+
+#[gpui_kit::test]
+fn a_thread_on_a_tall_passage_is_as_high_as_it_needs_under_its_first_line(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("tall-passage", cx);
+    let thread = note.talk(LONG, 5, cx);
+    for wide in [900., 640.] {
+        let what = format!("{wide}");
+        note.resize(wide, 800., cx);
+        let before = note.text(cx);
+        cx.simulate_keystrokes("] t");
+        let card = note.sees_both(&thread, LONG_START, &what, cx);
+        assert!(card.size.height > px(300.), "{what}: {card:?}");
+        note.reads_whole(&thread, card, &what, cx);
+        let away = note.under(card, LONG_START, cx);
+        assert!((0. ..=12.).contains(&away), "{what}: {away} under it");
+        assert_eq!(note.text(cx), before, "{what}: opened");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input(&"The one on the point. ".repeat(12));
+        note.sees_both(&thread, LONG_START, &what, cx);
+        note.sees_field(&what, cx);
+        assert_eq!(note.text(cx), before, "{what}: answered");
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(note.opened(cx), None, "{what}");
+        assert_eq!(note.text(cx), before, "{what}: closed");
+    }
+}
+
+#[gpui_kit::test]
+fn a_thread_on_a_short_passage_is_whole_on_the_side_it_fits(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("short-passage", cx);
+    let high = note.talk(SHORT, 5, cx);
+    let low = ("unlit", ". Follow");
+    let deep = note.talk(low, 5, cx);
+    for wide in [900., 640.] {
+        let what = format!("{wide}");
+        note.resize(wide, 800., cx);
+        let before = note.text(cx);
+        cx.simulate_keystrokes("] t");
+        assert_eq!(note.opened(cx).as_ref(), Some(&high), "{what}");
+        let card = note.sees_both(&high, SHORT, &what, cx);
+        note.reads_whole(&high, card, &what, cx);
+        let away = note.under(card, SHORT, cx);
+        assert!((0. ..=12.).contains(&away), "{what}: {away} under it");
+        cx.simulate_keystrokes("escape");
+        let foot = note.bounds(low.0, cx).bottom();
+        note.resize(wide, f32::from(foot) + 40., cx);
+        cx.simulate_keystrokes("[ t");
+        assert_eq!(note.opened(cx).as_ref(), Some(&deep), "{what}");
+        let card = note.sees_both(&deep, low, &what, cx);
+        note.reads_whole(&deep, card, &what, cx);
+        assert!(card.bottom() <= note.bounds(low.0, cx).top(), "{what}");
+        assert_eq!(note.text(cx), before, "{what}: nothing moved");
+        cx.simulate_keystrokes("escape");
+    }
+}
+
+#[gpui_kit::test]
+fn a_thread_open_grows_for_the_answers_that_come(cx: &mut TestAppContext) {
+    for (name, passage, start) in [("long", LONG, LONG_START), ("short", SHORT, SHORT)] {
+        let (note, cx) = Note::open(&format!("grows-{name}"), cx);
+        let thread = note.talk(passage, 1, cx);
+        note.resize(640., 800., cx);
+        let before = note.text(cx);
+        cx.simulate_keystrokes("] t");
+        let small = note.sees_both(&thread, start, name, cx);
+        note.answered(&thread, 4, cx);
+        let card = note.sees_both(&thread, start, name, cx);
+        note.reads_whole(&thread, card, name, cx);
+        assert!(card.size.height > small.size.height + px(150.), "{name}");
+        assert_eq!(note.text(cx), before, "{name}: nothing moved");
+    }
+}
+
+#[gpui_kit::test]
+fn a_long_answer_typed_keeps_the_card_on_its_side(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("typed-long", cx);
+    note.talk(LONG, 3, cx);
+    note.talk(SHORT, 3, cx);
+    let low = ("unlit", ". Follow");
+    note.talk(low, 3, cx);
+    note.resize(640., 800., cx);
+    let foot = note.bounds(low.0, cx).bottom();
+    note.resize(640., f32::from(foot) + 40., cx);
+    for (start, above) in [(LONG_START, false), (SHORT, false), (low, true)] {
+        let what = start.0;
+        cx.simulate_keystrokes("] t");
+        let thread = note.opened(cx).unwrap();
+        cx.simulate_keystrokes("enter");
+        let before = note.text(cx);
+        let card = note.sees_both(&thread, start, what, cx);
+        let edge = |card: Bounds<Pixels>| if above { card.bottom() } else { card.top() };
+        assert_eq!(
+            edge(card) <= note.bounds(start.0, cx).top(),
+            above,
+            "{what}"
+        );
+        for _ in 0..12 {
+            cx.simulate_input(&"The one on the point. ".repeat(4));
+            let grown = note.sees_both(&thread, start, what, cx);
+            let moved = f32::from(edge(grown) - edge(card)).abs();
+            assert!(moved <= 1., "{what}: {card:?}, then {grown:?}");
+            note.sees_field(what, cx);
+            let field = note.found("comment-field", cx);
+            let said = f32::from(field.top() - grown.top());
+            assert!(said > 180., "{what}: {said} left to the messages");
+        }
+        assert_eq!(note.text(cx), before, "{what}: nothing moved");
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_keystrokes("escape");
+    }
+}
+
+#[gpui_kit::test]
+fn a_thread_taller_than_the_window_on_a_tall_passage_is_read_to_its_end(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("tall-both", cx);
+    let thread = note.talk(LONG, 20, cx);
+    note.resize(640., 600., cx);
+    cx.simulate_keystrokes("] t");
+    let card = note.sees_both(&thread, LONG_START, "opened", cx);
+    let page = note.found("page", cx);
+    let left = f32::from(page.size.height - card.size.height);
+    assert!(left < 80., "all the window has: {card:?} in {page:?}");
+    let text = note.text(cx);
+    let last = note.messages(&thread).pop().unwrap();
+    let end = note.found(named("message", &last), cx);
+    assert!(end.top() > card.bottom(), "{end:?} in {card:?}");
+    note.wheel(card.center(), 5000., cx);
+    note.draw(cx);
+    let end = note.found(named("message", &last), cx);
+    assert!(end.top() >= card.top(), "{end:?} in {card:?}");
+    assert!(end.bottom() <= card.bottom(), "{end:?} in {card:?}");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("The one on the point.");
+    note.sees_both(&thread, LONG_START, "answered", cx);
+    note.sees_field("answered", cx);
+    assert_eq!(note.text(cx), text, "the page stays");
+}
+
 #[gpui_kit::test]
 fn a_card_follows_its_passage_as_the_page_scrolls(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("scrolls", cx);

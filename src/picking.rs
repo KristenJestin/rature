@@ -203,11 +203,12 @@ pub fn distance(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
     )
 }
 
-/// Where a passage starts: its row, and how far down from the row's top.
+/// Where a passage starts: its row, how far down from the row's top, and how high its first line is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stand {
     pub row: usize,
     pub down: Pixels,
+    pub line: Pixels,
 }
 
 /// What a passage covers of a row: down to where from the row's top, and from how far of the page's
@@ -217,6 +218,9 @@ pub struct Cover {
     pub bottom: Pixels,
     pub left: Pixels,
 }
+
+/// The most of a thing taken whole (code, an image) that is its first line.
+const HEAD: Pixels = px(48.);
 
 /// What is selected stands there under this name: it is no thread's.
 pub const SELECTED: &str = "selected";
@@ -320,13 +324,13 @@ impl Stands {
         rows.insert(row, cover);
     }
 
-    /// The passage of `thread` starts at `y`, in the row `row`. Held elsewhere, the list is asked
-    /// to scroll by as much: it lays its rows out again within the same frame.
-    fn put(&self, thread: &str, row: usize, y: Pixels, window: &mut Window) {
+    /// The passage of `thread` starts at `y`, in the row `row`, by a line `line` high. Held elsewhere,
+    /// the list is asked to scroll by as much: it lays its rows out again within the same frame.
+    fn put(&self, thread: &str, row: usize, (y, line): (Pixels, Pixels), window: &mut Window) {
         let mut standing = self.0.borrow_mut();
         if let Some(top) = standing.tops.get(&row).copied() {
             let down = y - top;
-            let stand = Stand { row, down };
+            let stand = Stand { row, down, line };
             standing.stands.insert(thread.to_string(), stand);
         }
         if let Some((held, down)) = &standing.held
@@ -441,7 +445,8 @@ pub fn over_words(picks: Rc<Picks>, layout: ZoomLayout, pieces: Pieces) -> impl 
             let marks = placed.marks.iter().map(|mark| mark.thread.as_str());
             for (name, start) in marks.zip(starts).chain([(SELECTED, chosen)]) {
                 if let Some(at) = start.and_then(|ix| starts_at(&places, ix)) {
-                    placed.stands.put(name, placed.row, at.y, window);
+                    let line = (at.y, places.line_height());
+                    placed.stands.put(name, placed.row, line, window);
                 }
             }
         },
@@ -479,7 +484,8 @@ pub fn over_thing(picks: Rc<Picks>, at: Range<usize>) -> impl IntoElement {
             for (name, at) in marks.chain(chosen).filter(|&(_, at)| taken(at, &thing)) {
                 placed.stands.covers(name, placed.row, bounds);
                 if thing.contains(&at.start) {
-                    placed.stands.put(name, placed.row, bounds.top(), window);
+                    let line = (bounds.top(), bounds.size.height.min(HEAD));
+                    placed.stands.put(name, placed.row, line, window);
                 }
             }
         },
