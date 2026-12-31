@@ -74,8 +74,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   it, then narrows; in a page too narrow for both, the thread is under its block. `Esc`, the cross
   at the end of the line or a click beside the text closes it. While the note is edited, the marks,
   the buttons and an open thread stay; it is answered and resolved where the note is read.
-- What you write is a draft, seen by you alone, until it is sent: a comment, or an answer (`Enter`)
-  in a thread. **Send 4 comments** in the bar (`Ctrl-Shift-Enter`) sends all the note's drafts, the
+- **Send** (`Ctrl-Enter`) sends the comment you type, or the answer (`Enter`) in a thread, alone.
+  **Keep as draft**, `Esc` or a click elsewhere keeps it as a draft instead, seen by you alone until
+  it is sent. **Send 4 comments** in the bar (`Ctrl-Shift-Enter`) sends all the note's drafts, the
   arrow on one sends it alone. A draft is changed and deleted freely; a message sent is not changed,
   and a whole thread is deleted once confirmed (`Delete`).
 - `x` resolves a thread, or opens it again, at once. A resolved one leaves the page and stays in the
@@ -84,9 +85,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - A message is light Markdown: bold, italic, code, lists and links are drawn; anything else, an image,
   HTML, a table, shows as it is written, and nothing is loaded.
 - Messages are signed with a name, the computer's account's unless the settings give another, and a
-  picture if you choose one. One that another program wrote is marked "command line", its picture
-  square. It is new until its thread was open for three seconds; new ones on another note show in the
-  tree. One that comes in the thread you are answering waits under what you type.
+  picture if you choose one. One that another program wrote is new until its thread was open for
+  three seconds; new ones on another note show in the tree. One that comes in the thread you are
+  answering waits under what you type.
 - The passage is found again when the note changes. The comments of a note renamed or deleted outside
   Rature are in the list's second tab, **Without a file**, from where they are attached to another:
   one of the folder open, or, on a blank note with none, of the folder they were in, else the one
@@ -657,7 +658,8 @@ the note shows at once what `rature comment` writes.
 | with a thread open: `Enter`, `x`, `Delete`, `Esc` | answer, or go on with the draft; resolve it, or open it again; delete it, once confirmed; close it |
 | `C` | the list of the note's comments; `j` `k`, `Enter` in it |
 | `Ctrl-Shift-Enter` | send all the note's drafts |
-| typing a comment: `Esc`, `Ctrl-Enter` | keep it as a draft |
+| typing a comment: `Ctrl-Enter` | send it, alone |
+| typing a comment: `Esc` | keep it as a draft |
 | `e` | open the file in nvim, in a new terminal (`xdg-terminal-exec`) |
 | `q` | close the window (the last one quits) |
 
