@@ -80,6 +80,7 @@ fn json_prints_the_list_and_leaves_nothing_behind() {
     assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
     place.assert_empty();
     let list: Value = serde_json::from_str(&ran.out).expect("JSON alone");
+    assert_eq!(ran.out, format!("{list:#}\n"));
     assert_eq!(keys(&list), ["source", "title", "events", "more"]);
     assert_eq!(list["source"], "app.rature");
     assert_eq!(list["title"], "Rature");
