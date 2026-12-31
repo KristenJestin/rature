@@ -1748,14 +1748,18 @@ fn keys_of_a_thread(wide: f32, cx: &mut TestAppContext) {
         assert_eq!(note.opened(cx).as_ref(), Some(open), "{keys}");
         note.found(named("thread", open), cx);
     }
-    let count = |view: &CommentView| view.kept()[0].messages.len();
-    for (key, messages) in [("ctrl-enter", 2), ("escape", 2)] {
+    // Sent, then kept as a draft: how many are drafts, and how many sent.
+    for (key, counts) in [("ctrl-enter", (0, 3)), ("escape", (1, 3))] {
         cx.simulate_keystrokes("enter");
         assert!(note.typed(cx).is_some(), "{key}");
         cx.simulate_input("Sure.");
         cx.simulate_keystrokes(key);
         assert_eq!(note.typed(cx), None, "{key}");
-        note.waits(key, cx, |view| count(view) >= messages);
+        note.waits(key, cx, |view| {
+            let messages = view.kept().iter().flat_map(|thread| &thread.messages);
+            let sent = messages.filter(|message| message.sent.is_some()).count();
+            (view.drafts(), sent) == counts
+        });
         assert_eq!(note.opened(cx).as_ref(), Some(&first), "{key}: still open");
     }
     cx.simulate_keystrokes("x");

@@ -2663,7 +2663,7 @@ fn offer(
         element: enter("comment-offer", 0, bar).into_any_element(),
         at: point(left, top),
         wide: None,
-        lifted: false,
+        stays: Stays::There,
     }
 }
 
