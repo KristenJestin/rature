@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::TestWindowExt as _;
 // Not the glob: gpui_kit's own `test` attribute would come with it.
 use gpui_kit::{
     App, Bounds, ClipboardItem, ElementId, Entity, Modifiers, MouseButton, MouseDownEvent,
