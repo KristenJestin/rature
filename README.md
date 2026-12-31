@@ -489,6 +489,7 @@ rature FILE.canvas --show ID[,ID...]       # a canvas, framed on those cards
 rature --new                               # a blank note (or -n)
 rature canvas read|edit|create FILE ...    # a canvas from the command line, no window
 rature comment list|add|reply|resolve|reopen ...  # the comments on notes, no window
+rature events --json                       # the events announced, described for a program
 rature --help-writing                      # the writing guide
 rature --version                           # the version, its channel and its commit
 rature --help                              # these, in short
@@ -616,17 +617,21 @@ them, and none is needed: with nobody listening, or no bus, nothing changes.
 
 | Event | When | Data, besides `file` and `folder` |
 |---|---|---|
-| `CommentsSent` | you send comments from the window: one event a sending | `count`, `comments`: `{thread, message}` each |
+| `CommentsSent` | you send comments from the window: one event a sending | `count`, `comments`: `{thread, message}` each, `cut` |
 | `CommentResolved`, `CommentReopened` | you resolve a thread from the window, or open it again | `thread` |
 | `CommentAdded`, `CommentAnswered` | `rature comment add`, `reply` | `thread`, `message`, `as` |
 | `CommentResolvedBy`, `CommentReopenedBy` | `rature comment resolve`, `reopen` | `thread`, `as` |
 
 `file` and `folder` are absolute, links followed; `folder` is the one open in the window, or the
 file's. Neither the text of a comment nor the words it is on are ever in an event. One holds 16 KiB
-at most: past that, `comments` is cut, `cut` is `true`, and `count` stays the whole number. An event
-nobody was listening for is gone: a program that starts catches up with `list --since`, from a little
-before it last listed; what it has already, it knows by its ids. A window open on
-the note shows at once what `rature comment` writes.
+at most: past that, `comments` is cut, `cut` is `true` (else `false`), and `count` stays the whole
+number. An event nobody was listening for is gone: a program that starts catches up with
+`list --since`, from a little before it last listed; what it has already, it knows by its ids. A
+window open on the note shows at once what `rature comment` writes.
+
+**`rature events --json`** prints this list for a program: when each event happens, what each field
+is, an example, and the command that reads a note's comments. It answers whether Rature runs or not,
+and opens no window.
 
 ## Keys
 
