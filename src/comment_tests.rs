@@ -1122,7 +1122,7 @@ impl Note {
         let row = ElementId::Path(self.root.join(path).into());
         until(cx, &format!("{path}: {new} new"), |window, _| {
             let marked = |window: &mut Window| {
-                let mut row = window.within(row.clone());
+                let row = window.within(row.clone());
                 row.try_find(("new-comments", 1usize)).is_some()
             };
             window.try_find(row.clone()).is_some() && marked(window) == (new == 1)
