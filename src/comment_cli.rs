@@ -1209,6 +1209,11 @@ Oil the pump in March, then the pump house.
             (&again["open"], &again["changed"]),
             (&json!(false), &json!(false))
         );
+        // Answered all the same, and still resolved.
+        let late = run(&["reply", thread, "--text", "Noon.", "--as", "Kit"]).json();
+        let listed = run(&["list", &note]).json();
+        assert_eq!(listed["threads"][0]["open"], false);
+        assert_eq!(texts(&listed["threads"][0]), ["Evening.", "Both.", "Noon."]);
         let reopened = run(&["reopen", thread, "--as", "Kit"]).json();
         assert_eq!(reopened["open"], true);
         let listed = run(&["list", &note]).json();
@@ -1222,7 +1227,7 @@ Oil the pump in March, then the pump house.
         assert_eq!(one["words"], "every morning");
         assert_eq!(one["line"], 5);
         assert_eq!(one["open"], true);
-        assert_eq!(texts(one), ["Evening.", "Both."]);
+        assert_eq!(texts(one), ["Evening.", "Both.", "Noon."]);
         assert_eq!(one["messages"][1]["id"], answer["message"]);
         assert_eq!(one["messages"][1]["author"], "Kit");
         assert_eq!(one["messages"][1]["origin"], "command-line");
@@ -1250,6 +1255,10 @@ Oil the pump in March, then the pump house.
                 json!({"message": answer["message"], "as": "Kit"}),
             ),
             ("CommentResolvedBy", json!({"as": "Robin"})),
+            (
+                "CommentAnswered",
+                json!({"message": late["message"], "as": "Kit"}),
+            ),
             ("CommentReopenedBy", json!({"as": "Kit"})),
         ]
         .map(|(name, said)| (name.to_owned(), place(said)));

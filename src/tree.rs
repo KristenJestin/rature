@@ -1554,6 +1554,7 @@ impl Tree {
             .when(new > 0, |d| {
                 d.child(
                     div()
+                        .id(("new-comments", new))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -1562,7 +1563,8 @@ impl Tree {
                         .medium()
                         .text_color(p.run)
                         .child(icon(icons::COMMENTS).size(px(12.)).text_color(p.run))
-                        .child(new.to_string()),
+                        .child(new.to_string())
+                        .test_support(),
                 )
             })
             .when(changed, |d| {
