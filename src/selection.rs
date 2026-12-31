@@ -95,6 +95,18 @@ pub enum Spot {
     Thing(Range<usize>),
 }
 
+impl Spot {
+    /// The same in a source where `by` bytes more, or less, are before it.
+    pub fn moved(self, by: isize) -> Self {
+        let to = |at: usize| at.saturating_add_signed(by);
+        match self {
+            Self::Before(at) => Self::Before(to(at)),
+            Self::After(at) => Self::After(to(at)),
+            Self::Thing(at) => Self::Thing(to(at.start)..to(at.end)),
+        }
+    }
+}
+
 impl Origin {
     fn of(bits: Vec<Bit>) -> Self {
         Self {
@@ -106,6 +118,12 @@ impl Origin {
     /// Of a text of `len` bytes that stands for all that is written at `source`.
     pub fn whole(source: Range<usize>, len: usize) -> Self {
         Self::one(source, len, Kind::Thing)
+    }
+
+    /// Of a text drawn as it is written at `source`, byte for byte.
+    pub fn exact(source: Range<usize>) -> Self {
+        let len = source.len();
+        Self::one(source, len, Kind::Exact)
     }
 
     fn one(source: Range<usize>, len: usize, kind: Kind) -> Self {

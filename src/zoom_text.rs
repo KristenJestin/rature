@@ -17,7 +17,8 @@
 //! headings of a card, while its Markdown is typed as one text.
 //!
 //! The zoom is the one of the [`crate::render::Scaled`] the text is in. Out of any, on a page, it
-//! is GPUI's own text ([`StyledText`]).
+//! is GPUI's own text ([`StyledText`]), but for one whose marks narrow as they fade out
+//! ([`ZoomText::giving_way`]).
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -78,6 +79,58 @@ impl Apart {
     }
 }
 
+/// Marks of a text that narrow as they fade out, what follows them on their line coming closer.
+struct GivingWay {
+    marks: Vec<Range<usize>>,
+    /// How wide they still are, against their width.
+    shown: f32,
+}
+
+impl GivingWay {
+    /// `line`, which starts at `start` in the text, its marks as wide as they are shown. Where it
+    /// wraps does not change.
+    fn narrowed(&self, mut line: WrappedLine, start: usize) -> WrappedLine {
+        let shaped = &line.unwrapped_layout;
+        let end = start + shaped.len;
+        let marks = self.marks.iter();
+        let marks: Vec<(f32, f32)> = marks
+            .filter(|mark| mark.start < end && start < mark.end)
+            .map(|mark| {
+                let x = |at: usize| f32::from(shaped.x_for_index(at.clamp(start, end) - start));
+                (x(mark.start), x(mark.end))
+            })
+            .collect();
+        let place = |x: Pixels| {
+            let x = f32::from(x);
+            let before = marks.iter().map(|(from, to)| x.min(*to).max(*from) - from);
+            px(x - before.sum::<f32>() * (1. - self.shown))
+        };
+        let glyph = |glyph: &ShapedGlyph| ShapedGlyph {
+            position: point(place(glyph.position.x), glyph.position.y),
+            ..glyph.clone()
+        };
+        let run = |run: &ShapedRun| ShapedRun {
+            font_id: run.font_id,
+            glyphs: run.glyphs.iter().map(glyph).collect(),
+        };
+        let unwrapped = LineLayout {
+            font_size: shaped.font_size,
+            width: place(shaped.width),
+            ascent: shaped.ascent,
+            descent: shaped.descent,
+            runs: shaped.runs.iter().map(run).collect(),
+            len: shaped.len,
+        };
+        let narrowed = WrappedLineLayout {
+            unwrapped_layout: Arc::new(unwrapped),
+            wrap_boundaries: line.wrap_boundaries.clone(),
+            wrap_width: line.wrap_width,
+        };
+        *line = Arc::new(narrowed);
+        line
+    }
+}
+
 /// The runs of the next `len` bytes, taken off `runs`.
 fn taken(runs: &mut VecDeque<TextRun>, mut len: usize) -> Vec<TextRun> {
     let mut out = Vec::new();
@@ -115,6 +168,7 @@ pub struct ZoomText {
     /// Which line it is of a text laid out a line at a time.
     line: usize,
     apart: Vec<Apart>,
+    giving_way: Option<GivingWay>,
     /// Laid out but not seen, until the pointer is over it.
     unseen: bool,
     /// The texts it is told to once it is placed.
@@ -136,6 +190,7 @@ impl ZoomText {
             room: None,
             line: 0,
             apart: Vec::new(),
+            giving_way: None,
             unseen: false,
             among: None,
             links: Links::default(),
@@ -185,6 +240,13 @@ impl ZoomText {
     /// picture of a card: none is noted while it is typed in.
     pub fn with_apart(mut self, apart: Vec<Apart>) -> Self {
         self.apart = apart;
+        self
+    }
+
+    /// Its `marks`, in order, only `shown` as wide as they are, from 1 to 0: they fade out, and the
+    /// text they pushed aside slides back. On a page.
+    pub fn giving_way(mut self, marks: Vec<Range<usize>>, shown: f32) -> Self {
+        self.giving_way = (!marks.is_empty()).then_some(GivingWay { marks, shown });
         self
     }
 
@@ -723,7 +785,9 @@ impl Element for ZoomText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let Some(zoom) = render::zoom_of(window) else {
+        // GPUI's own text does not say where each letter goes: one whose marks narrow is drawn here.
+        let on_page = self.giving_way.as_ref().map(|_| 1.);
+        let Some(zoom) = render::zoom_of(window).or(on_page) else {
             let mut plain = self.take_plain();
             *self.layout.0.borrow_mut() = Laid::Plain(plain.layout().clone());
             let (layout, ()) = plain.request_layout(id, inspector, window, cx);
@@ -732,7 +796,11 @@ impl Element for ZoomText {
         };
         let (style, rem) = (window.text_style(), window.rem_size());
         let size = style.font_size.to_pixels(rem);
-        let line_height = style.line_height.to_pixels(size.into(), rem);
+        let mut line_height = style.line_height.to_pixels(size.into(), rem);
+        if self.giving_way.is_some() {
+            // As GPUI has it on a page: its lines stay where they are once it is read again.
+            line_height = window.pixel_snap(line_height);
+        }
         let shaper = Rc::new(Shaper {
             text: self.text.clone(),
             runs: self.take_runs(&style),
@@ -807,7 +875,15 @@ impl Element for ZoomText {
                 picture.text(lines, bounds.origin, *line_height, links);
             }
         });
-        let lines = lines.into_iter().map(|line| zoomed(line, shaper.zoom));
+        let mut start = 0;
+        let lines = lines.into_iter().map(|line| {
+            let at = start;
+            start += line.len() + 1;
+            match &self.giving_way {
+                Some(giving_way) => giving_way.narrowed(line, at),
+                None => zoomed(line, shaper.zoom),
+            }
+        });
         *self.layout.0.borrow_mut() = Laid::Zoomed(Placed {
             lines: lines.collect(),
             spaces,

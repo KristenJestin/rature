@@ -64,7 +64,12 @@ impl Trace {
             let mut before = pieces.iter().rev().filter(|(range, _)| range.end <= ix);
             before.find_map(|(range, origin)| origin.after(range.len()))
         };
-        on.or_else(past)
+        // On the marks a text starts with, before anything written: before what comes first.
+        let first = || {
+            let mut after = pieces.iter().filter(|(range, _)| range.start >= ix);
+            after.find_map(|(range, origin)| origin.before(0, range.len()))
+        };
+        on.or_else(past).or_else(first)
     }
 
     /// Where what is written at `source` is drawn.
@@ -113,13 +118,13 @@ impl Traces {
         }
     }
 
-    /// What of the source is at `position`, or the nearest to it: on its line first, then
-    /// beside. `top` says where the top of a row is now, none when it is not laid out.
+    /// What of the source is at `position`, or the nearest to it, and its row: on its line first,
+    /// then beside. `top` says where the top of a row is now, none when it is not laid out.
     pub fn at(
         &self,
         position: Point<Pixels>,
         top: impl Fn(usize) -> Option<Pixels>,
-    ) -> Option<Spot> {
+    ) -> Option<(usize, Spot)> {
         let rows = self.0.borrow();
         let mut nearest: Option<Nearest> = None;
         for (&ix, row) in rows.iter() {
@@ -139,8 +144,8 @@ impl Traces {
                 }
             }
         }
-        let (_, _, trace, then) = nearest?;
-        trace.spot(then)
+        let (_, row, trace, then) = nearest?;
+        Some((row, trace.spot(then)?))
     }
 
     /// The row of the text nearest to `position`, on its line first, and the point of the text
