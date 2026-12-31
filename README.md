@@ -59,8 +59,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - A drag over the text selects it, from any block to any other, or from the margin beside one. Past
   the top or the bottom of the page, it scrolls it. A block of code, a formula, a diagram, an image
   or an embedded file in it is taken whole.
-- **Comment**, **Copy** and **Edit** are beside what is selected, on the words as they are read,
-  without their Markdown.
+- **Comment**, **Copy** and **Edit** are in a small bar just above what is selected, or just below
+  it at the top of the page. They act on the words as they are read, without their Markdown.
 - By the keys: `v` selects the first word in sight, the arrows (or `h` `j` `k` `l`) then go by word
   and by block, a list's item and a table's row being one each, and `Shift` extends. `Ctrl-c`
   copies the words as they are read; `Esc`, a click elsewhere or another file ends the selection.
@@ -74,7 +74,7 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   right of the text where there is room, else over it: just under its passage if it fits there whole,
   else above it, else over the passage, under its first line, as high as what it holds. The page
   scrolls for it only when it opens or is answered too low in the window. Taller than its room, it
-  scrolls. `Esc`, the cross at the end of the line or a click beside the text closes it. While the
+  scrolls. `Esc`, the cross in its corner or a click beside the text closes it. While the
   note is edited, the marks, the buttons and an open thread stay; it is answered and resolved where
   the note is read.
 - **Send** (`Ctrl-Enter`) sends the comment you type, or the answer (`Enter`) in a thread, alone.
@@ -99,7 +99,7 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 
 **Editing in place**
 
-- `i`, `Read | Edit` in the bar or "Edit" beside what is selected starts editing: the caret lands
+- `i`, `Read | Edit` in the bar or "Edit" by what is selected starts editing: the caret lands
   on the word selected, still selected, else where you last clicked, else on the first block in
   sight. So a word is corrected by a double click, `i`, and typing. The bar always shows which of
   the two the note is in; a new, empty note opens in Edit, any other file in Read.

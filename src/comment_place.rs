@@ -1,7 +1,7 @@
 //! Where a thread stands, free of GPUI's elements: to the right of the page's column where there is
 //! room for it as the page is, else over the text: just under its passage or just above it where it
 //! fits whole, else over the passage, under its first line. The text never gives way to it, only to
-//! the list of the note's threads.
+//! the list of the note's threads. And how far down the page the bar of a selection is.
 //!
 //! All is in pixels from the page's top left corner, the page being the window less the tree. The
 //! column is known by its right edge: going left for the list, it slides as it is to the page's own
@@ -18,6 +18,8 @@ const NEAR: f32 = 6.;
 /// How far a thread stays from the page's top and foot.
 const TOP: f32 = 8.;
 const FOOT: f32 = 12.;
+/// The least the bar of a selection stays from the page's edges.
+pub const EDGE: f32 = 4.;
 /// The room sought for what is typed in a thread to grow: four lines.
 const GROWS: f32 = 80.;
 /// How much of its messages a thread short of room still shows, at most: about nine lines.
@@ -231,6 +233,20 @@ impl Around {
             Side::Over => self.first() + NEAR,
         };
         y.min(self.high - FOOT - tall).max(TOP)
+    }
+
+    /// Where the bar of what can be done with this passage, selected, starts, `tall` pixels high:
+    /// above its first line, else under its last one, with which it goes out of the page. With room
+    /// for neither, at the top of the page, over the passage.
+    pub fn bar(&self, tall: f32) -> f32 {
+        let (above, under) = (self.top - NEAR - tall, self.bottom + NEAR);
+        if above >= EDGE {
+            above
+        } else if under + tall <= self.high - EDGE {
+            under
+        } else {
+            EDGE
+        }
     }
 
     /// Where the passage has to start for its thread to have the height it needs: where it is if it
@@ -554,6 +570,23 @@ mod tests {
         let gone_down = around(700., 1e6, 1e6);
         assert_eq!(gone_down.side(Some(Side::Under), &tall), Side::Above);
         assert_eq!(gone_down.y(Side::Above, 300.), 388.);
+    }
+
+    #[test]
+    fn the_bar_of_a_selection_is_above_it_else_under_it_else_at_the_top() {
+        let bar = |top: f32, bottom: f32| around(700., top, bottom).bar(36.);
+        assert_eq!(bar(300., 326.), 300. - NEAR - 36.);
+        assert_eq!(bar(300., 2000.), 300. - NEAR - 36.);
+        // At the top of the page, then gone up out of it.
+        for top in [40., 0., -20., -200., -1e6] {
+            assert_eq!(bar(top, top + 26.), top + 26. + NEAR, "{top}");
+        }
+        assert_eq!(bar(-1e6, 200.), 200. + NEAR);
+        // Room neither above nor under it.
+        for (top, bottom) in [(20., 690.), (-300., 660.), (-1e6, 1e6)] {
+            assert_eq!(bar(top, bottom), EDGE, "{top}");
+        }
+        assert!(bar(1e6, 1e6) > 700., "not come to yet");
     }
 
     #[test]

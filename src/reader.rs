@@ -5743,7 +5743,8 @@ impl Render for Reader {
             .comments
             .update(cx, |comments, cx| comments.list_panel(window, cx));
         // Not while the button is held: what is selected still changes.
-        let offers = self.selected.is_some() && self.press.is_none();
+        let offered = self.passage().filter(|_| self.press.is_none());
+        let offered = offered.map(|passage| passage.source.clone());
         let now = cx.background_executor().now();
         let look = self.page.look(now);
         if self.page.is_running(now) || self.crumbs.is_running(now) {
@@ -5926,7 +5927,7 @@ impl Render for Reader {
                             d.relative()
                                 .child(heard.absolute().size_full())
                                 .child(page)
-                                .when(commented, |d| d.child(over_page(&self.comments, offers)))
+                                .when(commented, |d| d.child(over_page(&self.comments, offered)))
                                 .children(threads)
                         }
                     })
@@ -5937,11 +5938,11 @@ impl Render for Reader {
 }
 
 /// What the comments draw over the page, placed once its texts are laid out, in the same frame:
-/// cut at the page's edges.
-fn over_page(comments: &Entity<CommentView>, offers: bool) -> Div {
+/// cut at the page's edges. `offered` is what is selected, once it is to be commented or copied.
+fn over_page(comments: &Entity<CommentView>, offered: Option<std::ops::Range<usize>>) -> Div {
     let comments = comments.clone();
     let place = move |page: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-        let over = comments.update(cx, |comments, cx| comments.over(page, offers, window, cx));
+        let over = comments.update(cx, |comments, cx| comments.over(page, offered, window, cx));
         let over = over.into_iter();
         over.map(|over| over.place(page, window, cx))
             .collect::<Vec<AnyElement>>()
