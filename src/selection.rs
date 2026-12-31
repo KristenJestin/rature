@@ -11,6 +11,7 @@
 //! selection is made there, by the pointer or by the keys, over as many blocks as it takes, and
 //! gives back the one range of the source it is written in ([`Passage`]).
 
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -660,6 +661,116 @@ impl Passages {
         words.find(|word| word.end > place)
     }
 
+    /// The word at `place`, what a double click selects: the one it is in or right after, else the
+    /// first of its text. What is taken whole is one.
+    pub fn word_on(&self, place: &Range<usize>) -> Option<Range<usize>> {
+        if !place.is_empty() {
+            return Some(place.clone());
+        }
+        let words = self.words(self.leaf_on(place.start)?);
+        let started = words.partition_point(|word| word.start <= place.start);
+        words.get(started.saturating_sub(1)).cloned()
+    }
+
+    /// All of the text `place` is in, what a triple click selects: a paragraph, an item's, a cell's.
+    pub fn text_on(&self, place: &Range<usize>) -> Option<Range<usize>> {
+        Some(self.leaf_on(place.start)?.text.clone())
+    }
+
+    /// The text `place` is in, its end included.
+    fn leaf_on(&self, place: usize) -> Option<&Leaf> {
+        let ix = self.leaves.partition_point(|leaf| leaf.text.end < place);
+        self.leaves.get(ix)
+    }
+
+    /// What the page reads of what is written at `source`; none when it reads nothing of it, as of a
+    /// link's address.
+    pub fn within(&self, source: &Range<usize>) -> Option<Selection> {
+        let first = self
+            .bits
+            .partition_point(|bit| bit.source.end <= source.start);
+        let last = self
+            .bits
+            .partition_point(|bit| bit.source.start < source.end);
+        let bits = self.bits.get(first..last)?;
+        let (first, last) = (bits.first()?, bits.last()?);
+        let start = match first.kind {
+            Kind::Exact => first.text.start + source.start.saturating_sub(first.source.start),
+            Kind::Sign | Kind::Thing => first.text.start,
+        };
+        let end = match last.kind {
+            Kind::Exact => last.text.end - last.source.end.saturating_sub(source.end),
+            Kind::Sign | Kind::Thing => last.text.end,
+        };
+        (start < end).then(|| Selection::between(start..start, end..end))
+    }
+
+    /// Where the character at `place` is written, or the end of the one before it.
+    pub fn written_at(&self, place: usize) -> Option<usize> {
+        let next = self.text.get(place..)?.chars().next();
+        let next = next.and_then(|c| self.taken(&(place..place + c.len_utf8())));
+        if let Some((_, source)) = next {
+            return Some(source.start);
+        }
+        let last = self.text[..place].chars().next_back()?;
+        let (_, source) = self.taken(&(place - last.len_utf8()..place))?;
+        Some(source.end)
+    }
+
+    /// `selection`, made in the page `was`, in this one, read since: `carry` says where what was
+    /// written somewhere is written now. None when its words are not all there any more.
+    pub fn carried(
+        &self,
+        was: &Self,
+        selection: &Selection,
+        carry: impl Fn(&Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Selection> {
+        let (text, now) = self.same(was, &selection.range(), &carry)?;
+        let moved = |place: &Range<usize>| {
+            let to = |at: usize| at.clamp(text.start, text.end) - text.start + now.start;
+            to(place.start)..to(place.end)
+        };
+        Some(Selection::between(
+            moved(&selection.anchor),
+            moved(&selection.head),
+        ))
+    }
+
+    /// [`Self::carried`], of the place a selection is being made from.
+    pub fn carried_place(
+        &self,
+        was: &Self,
+        place: &Range<usize>,
+        carry: impl Fn(&Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        if !place.is_empty() {
+            return Some(self.same(was, place, &carry)?.1);
+        }
+        let at = place.start;
+        if let Some(c) = was.text.get(at..)?.chars().next()
+            && let Some((_, now)) = self.same(was, &(at..at + c.len_utf8()), &carry)
+        {
+            return Some(now.start..now.start);
+        }
+        let c = was.text[..at].chars().next_back()?;
+        let (_, now) = self.same(was, &(at - c.len_utf8()..at), &carry)?;
+        Some(now.end..now.end)
+    }
+
+    /// What `range` takes of the page `was`, and where the same words are in this one.
+    fn same(
+        &self,
+        was: &Self,
+        range: &Range<usize>,
+        carry: &impl Fn(&Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let (text, source) = was.taken(range)?;
+        let start = self.place(&Spot::Before(carry(&source)?.start))?.start;
+        let now = start..start + text.len();
+        let same = self.text.get(now.clone())? == &was.text[text.clone()];
+        same.then_some((text, now))
+    }
+
     /// `from` moved, or its head alone when it `extends`; none when there is nothing further.
     pub fn step(&self, from: &Selection, step: Step, extends: bool) -> Option<Selection> {
         if !extends {
@@ -820,6 +931,43 @@ impl Passages {
             at += piece.len();
         }
     }
+}
+
+/// How much must be the same, what is looked for and around it, for it to be found among several
+/// changes.
+const ALIKE: usize = 24;
+
+/// Where what is written at `range` of the text `was` is in `now`, the same text changed: moved by
+/// what changed before it; else, among several changes, where it is written with the most of what was
+/// around it. None when it changed itself, or is not known from another alike.
+pub fn carried(was: &str, now: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let (old, new) = (was.as_bytes(), now.as_bytes());
+    let most = old.len().min(new.len());
+    let head = alike(old.iter().zip(new), most);
+    if range.end <= head {
+        return Some(range.clone());
+    }
+    let tail = alike(old.iter().rev().zip(new.iter().rev()), most - head);
+    if range.start >= old.len() - tail {
+        let moved = |at: usize| at + new.len() - old.len();
+        return Some(moved(range.start)..moved(range.end));
+    }
+    let written = was.get(range.clone()).filter(|text| !text.is_empty())?;
+    let around = |at: usize| {
+        let before = old[..range.start].iter().rev().zip(new[..at].iter().rev());
+        let end = at + written.len();
+        let after = old[range.end..].iter().zip(&new[end..]);
+        alike(before, ALIKE) + alike(after, ALIKE)
+    };
+    let found = now.match_indices(written).map(|(at, _)| (around(at), at));
+    let (around, at) =
+        found.max_by_key(|(around, at)| (*around, Reverse(at.abs_diff(range.start))))?;
+    (around + written.len() >= ALIKE).then(|| at..at + written.len())
+}
+
+/// How many of the first `most` pairs are of the same byte.
+fn alike<'a>(pairs: impl Iterator<Item = (&'a u8, &'a u8)>, most: usize) -> usize {
+    pairs.take(most).take_while(|(a, b)| a == b).count()
 }
 
 /// What an image reads as: its alt text, else its address as the page writes it.
@@ -1005,6 +1153,96 @@ mod tests {
             let taken = &source[passage.expect("a passage").source];
             assert_eq!(taken, expected, "{words:?} of {source:?}");
         }
+    }
+
+    /// The words a double and a triple click select on the first letter of `on`.
+    fn clicked(source: &str, on: &str) -> (String, String) {
+        let page = page(source);
+        let at = page.text.find(on).expect("read");
+        let words = |range: Option<Range<usize>>| page.text[range.expect("a text")].to_string();
+        (
+            words(page.word_on(&(at..at))),
+            words(page.text_on(&(at..at))),
+        )
+    }
+
+    #[test]
+    fn a_word_and_its_text_are_found_where_a_click_falls() {
+        let source = "# Beds\n\nSow (**beans**), now.\n\n- one item\n- two\n\n| a b | c |\n|---|---|\n| d | e |";
+        for (on, word, text) in [
+            ("Beds", "Beds", "Beds"),
+            ("eans", "beans", "Sow (beans), now."),
+            // On the mark or the space after a word, that word; before the first, the first.
+            ("), now", "beans", "Sow (beans), now."),
+            (" now", "beans", "Sow (beans), now."),
+            ("item", "item", "one item"),
+            ("b\tc", "b", "a b"),
+        ] {
+            assert_eq!(clicked(source, on), (word.into(), text.into()), "on {on:?}");
+        }
+        // At a text's end, still in it.
+        let page = page(source);
+        assert_eq!(&page.text[page.word_on(&(4..4)).unwrap()], "Beds");
+    }
+
+    #[test]
+    fn what_is_selected_as_written_is_read_without_its_marks() {
+        let source = "See **the** [beds](beds.md) `now`.\n\n```\nlet a;\n```\n";
+        let page = page(source);
+        let read = |written: &str| {
+            let at = source.find(written).expect("written");
+            let places = page.within(&(at..at + written.len()))?;
+            Some(page.passage(&places)?.words)
+        };
+        for (written, words) in [
+            ("See **the**", Some("See the")),
+            ("e** [be", Some("e be")),
+            ("[beds](beds.md) `now`", Some("beds now")),
+            ("](beds.md) ", Some(" ")),
+            ("beds.md", None),
+            ("**", None),
+            // Taken whole.
+            ("let", Some("let a;")),
+        ] {
+            assert_eq!(read(written).as_deref(), words, "{written:?}");
+        }
+        assert_eq!(page.within(&(5..5)), None);
+    }
+
+    #[test]
+    fn a_selection_follows_its_words_while_they_are_there() {
+        let was = "# Beds\n\nSow **beans** early now.\n\nWater the beans daily.\n\nThe end.\n";
+        let follow = |now: &str, words: &str, nth: usize| {
+            let (old, new) = (page(was), page(now));
+            let at = old.text.match_indices(words).nth(nth).unwrap().0;
+            let selection = Selection::between(at..at, at + words.len()..at + words.len());
+            let carry = |range: &Range<usize>| carried(was, now, range);
+            let places = new.carried(&old, &selection, carry)?;
+            let passage = new.passage(&places)?;
+            assert_eq!(passage.words, words);
+            let anchor = new.carried_place(&old, &(at..at), carry);
+            assert_eq!(anchor, Some(places.range().start..places.range().start));
+            Some(passage.source.start)
+        };
+        // The same place, whatever comes after it.
+        assert_eq!(
+            follow(&was.replace("daily", "twice"), "beans early", 0),
+            Some(14)
+        );
+        // Moved by what comes before.
+        let above = was.replace("# Beds\n", "# Beds\n\nNew.\n");
+        assert_eq!(follow(&above, "beans early", 0), Some(20));
+        // Between two changes, the one of the two that had the same around it.
+        let both = above.replace("The end", "An end");
+        let second = both.rfind("beans");
+        assert_eq!(follow(&both, "beans", 1), second);
+        // Its own words changed, or gone with their paragraph.
+        assert_eq!(
+            follow(&both.replace("early", "late"), "beans early", 0),
+            None
+        );
+        let gone = both.replace("Water the beans daily.\n\n", "");
+        assert_eq!(follow(&gone, "the beans", 0), None);
     }
 
     #[test]

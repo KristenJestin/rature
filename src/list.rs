@@ -1,13 +1,15 @@
 //! A Markdown list edited where it is read: its bullets, numbers and task boxes stay drawn, each
 //! line is edited in place beside its marker, and the list is written back as Markdown.
 
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::document::Links;
-use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
+use crate::live::{Caret, Commented, Edge, LiveBlock, LiveEvent};
 use crate::render;
 use gpui_design_system::{palette, space};
 
@@ -99,15 +101,24 @@ impl ListEdit {
             .collect();
         let last = parsed.len().saturating_sub(1);
         let offset = match caret {
-            Caret::Offset(at) => Some(line_caret(&source, at)),
+            Caret::Offset(at) => {
+                let (line, at) = line_caret(&source, at);
+                Some((line, at..at))
+            }
+            // What of it is on its first line.
+            Caret::Range(start, end) => {
+                let ((line, start), end) = (line_caret(&source, start), line_caret(&source, end));
+                let end = if end.0 == line { end.1 } else { usize::MAX };
+                Some((line, start..end))
+            }
             _ => None,
         };
         for (ix, (blank, (indent, bullet, task, text))) in parsed.into_iter().enumerate() {
             let at = match caret {
                 Caret::At(position) | Caret::Inside(position) => Caret::Inside(position),
                 Caret::Start if ix == 0 => Caret::Start,
-                Caret::Offset(_) => match offset {
-                    Some((line, at)) if line == ix => Caret::Offset(at),
+                Caret::Offset(_) | Caret::Range(..) => match &offset {
+                    Some((line, at)) if *line == ix => Caret::Range(at.start, at.end),
                     _ => Caret::Nowhere,
                 },
                 Caret::End if ix == last => Caret::End,
@@ -181,6 +192,46 @@ impl ListEdit {
     /// The handle of the line that takes the caret first.
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.lines[self.at].cell.read(cx).focus_handle().clone()
+    }
+
+    /// Where the caret is in the list's Markdown, or in the line that last had it.
+    pub fn caret(&self, cx: &App) -> usize {
+        let texts = texts(&self.value(cx));
+        let within = self.lines[self.at].cell.read(cx).caret();
+        let text = texts.get(self.at);
+        text.map_or(0, |text| (text.start + within).min(text.end))
+    }
+
+    /// The left button held since it was pressed beside the list is at `position`.
+    pub fn drag_to(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        for line in &self.lines {
+            line.cell
+                .update(cx, |cell, cx| cell.drag_to(position, window, cx));
+        }
+    }
+
+    /// What of the list's Markdown is commented, drawn in its lines.
+    pub fn mark(&mut self, marks: &[Commented], cx: &mut Context<Self>) {
+        for (line, text) in self.lines.iter().zip(texts(&self.value(cx))) {
+            let within = marks.iter().filter_map(|mark| mark.within(&text)).collect();
+            line.cell.update(cx, |cell, cx| cell.mark(within, cx));
+        }
+    }
+
+    /// The line nearest to `position` hears `event`, pressed beside the list.
+    pub fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let away = |line: &&Line| line.cell.read(cx).away(event.position);
+        let lines = self.lines.iter();
+        let nearest = lines.min_by(|a, b| away(a).partial_cmp(&away(b)).unwrap_or(Ordering::Equal));
+        if let Some(cell) = nearest.map(|line| line.cell.clone()) {
+            cell.update(cx, |cell, cx| cell.mouse_down(event, window, cx));
+        }
+    }
+
+    pub fn let_go(&mut self, cx: &mut Context<Self>) {
+        for line in &self.lines {
+            line.cell.update(cx, |cell, _| cell.let_go());
+        }
     }
 
     /// The list as Markdown: each line's indent, marker and text.
@@ -435,6 +486,28 @@ pub fn line_caret(source: &str, at: usize) -> (usize, usize) {
     last
 }
 
+/// Where the text of each line of the list `source` is in it, blank lines left out.
+fn texts(source: &str) -> Vec<Range<usize>> {
+    let mut start = 0;
+    let mut texts = Vec::new();
+    for raw in source.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if !line.trim().is_empty() {
+            texts.push(start + text_start(line)..start + line.len());
+        }
+        start += raw.len();
+    }
+    texts
+}
+
+/// Where the sign in the box of the task that starts at `at` of `source` is: a space, or its tick.
+pub fn tick_at(source: &str, at: usize) -> Option<usize> {
+    let line = source.get(at..)?.lines().next()?;
+    let sign = line.find('[')? + 1;
+    let known = matches!(line.get(sign..)?.as_bytes(), [b' ' | b'x' | b'X', b']', ..]);
+    known.then_some(at + sign)
+}
+
 /// Where the text of the line `line` starts: past its indent, its bullet and its task box.
 pub fn text_start(line: &str) -> usize {
     let (indent, bullet, task, _) = split(line);
@@ -485,6 +558,14 @@ fn task_box(marker: Stateful<Div>, text: &str, done: bool) -> Stateful<Div> {
         .role(Role::CheckBox)
         .aria_label(text.to_string())
         .aria_toggled(done.into())
+}
+
+#[cfg(test)]
+impl ListEdit {
+    /// What is selected of the line with the caret.
+    pub fn chosen(&self, cx: &App) -> String {
+        self.lines[self.at].cell.read(cx).chosen().to_string()
+    }
 }
 
 impl Render for ListEdit {
@@ -578,7 +659,7 @@ impl Render for ListEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::{line_caret, next_bullet, split, task_box, text_start};
+    use super::{line_caret, next_bullet, split, task_box, text_start, texts, tick_at};
     use crate::kit::told;
     use gpui_kit::{InteractiveElement as _, Role, Toggled, div};
 
@@ -622,6 +703,22 @@ mod tests {
         assert_eq!(line_caret("- a\n\n- bc", 8), (1, 1));
         assert_eq!(line_caret("- a\r\n- b", 8), (1, 1));
         assert_eq!(line_caret("- a", 99), (0, 1));
+    }
+
+    #[test]
+    fn the_text_of_each_line_is_found_in_the_list() {
+        let list = "- milk\n\n  1. [x] done\n   more\n";
+        let found: Vec<&str> = texts(list).into_iter().map(|at| &list[at]).collect();
+        assert_eq!(found, ["milk", "done", "more"]);
+    }
+
+    #[test]
+    fn the_sign_of_a_task_s_box_is_found() {
+        let list = "- [ ] [a](b)\n1. [x] done\n- milk [x]\n";
+        assert_eq!(tick_at(list, 0), Some(3));
+        assert_eq!(tick_at(list, 13), Some(17));
+        assert_eq!(tick_at("- milk", 0), None);
+        assert_eq!(tick_at("- [link](a)", 0), None);
     }
 
     #[test]

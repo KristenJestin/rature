@@ -2304,6 +2304,9 @@ mod tests {
             open_menu(opened, &workspace, cx);
             cx.simulate_keystrokes("escape");
             assert!(!menu_open(&workspace, cx), "{opened:?} heard Escape");
+            // The note is still edited: the block has them back, until Escape again.
+            assert_eq!(holder(&workspace, cx), Holder::Other, "{opened:?}");
+            cx.simulate_keystrokes("escape");
             assert_eq!(holder(&workspace, cx), Holder::Page, "{opened:?}");
         }
         let text = std::fs::read_to_string(root.join("README.md")).unwrap();

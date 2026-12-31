@@ -22,6 +22,7 @@ use crate::document::Links;
 use crate::highlight;
 use crate::line_break::{self, Edited};
 use crate::nesting::{self, Tree};
+use crate::picking::{commented, distance};
 use crate::render::{heading_scale, heading_space};
 use crate::whole::Key;
 use crate::zoom_text::{Apart, ZoomLayout, ZoomText};
@@ -105,12 +106,33 @@ pub enum Caret {
     /// At this offset of the text: where typing goes on in a line made a list. A list gives it
     /// to the line it falls on (`list::line_caret`).
     Offset(usize),
+    /// What is between these offsets selected, a list or a table giving it to the line or the cell
+    /// it starts in: the words that were selected where they were read.
+    Range(usize, usize),
     /// Where the block was clicked, in the window.
     At(Point<Pixels>),
     /// Where a table was clicked: the cell under it takes the caret, the others none.
     Inside(Point<Pixels>),
     /// No caret: a table's cell not chosen.
     Nowhere,
+}
+
+/// A commented passage of what is edited: where it is, its ground, and the line under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commented {
+    pub at: Range<usize>,
+    pub inks: (Hsla, Hsla),
+}
+
+impl Commented {
+    /// What of it is in `text`, a part of what is edited: a cell's, a line's.
+    pub fn within(&self, text: &Range<usize>) -> Option<Self> {
+        let (start, end) = (self.at.start.max(text.start), self.at.end.min(text.end));
+        (start < end).then(|| Self {
+            at: start - text.start..end - text.start,
+            inks: self.inks,
+        })
+    }
 }
 
 /// An edge of the block the caret was moved past.
@@ -177,6 +199,10 @@ pub struct LiveBlock {
     /// A caret placed from the window's coordinates once the text is laid out.
     pending: Option<Caret>,
     selecting: bool,
+    /// Where the pointer dragged from beside the text is, before the text is laid out.
+    dragged: Option<Point<Pixels>>,
+    /// The passages of it that are commented.
+    marks: Vec<Commented>,
     undo: Vec<Version>,
     redo: Vec<Version>,
     last_edit: Option<Instant>,
@@ -248,6 +274,8 @@ impl LiveBlock {
             headed: false,
             pending: Some(caret),
             selecting: false,
+            dragged: None,
+            marks: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: None,
@@ -915,7 +943,51 @@ impl LiveBlock {
         })
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether `position` is on the text: the block hears the pointer there by itself.
+    pub fn is_over(&self, position: Point<Pixels>) -> bool {
+        let layout = self.layout.as_ref();
+        layout.is_some_and(|layout| layout.bounds().contains(&position))
+    }
+
+    /// How far `position` is from the text: down, then across.
+    pub fn away(&self, position: Point<Pixels>) -> (f32, f32) {
+        let layout = self.layout.as_ref();
+        layout.map_or((f32::MAX, f32::MAX), |layout| {
+            distance(layout.bounds(), position)
+        })
+    }
+
+    /// The pointer, its button held since it was pressed beside the text, is at `position`: what is
+    /// between is selected, if the caret is in this text.
+    pub fn drag_to(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            self.dragged = Some(position);
+        } else if self.focus.is_focused(window) {
+            self.goal = None;
+            let at = self.index_at(position);
+            self.select_to(at, cx);
+        }
+    }
+
+    /// The button pressed beside the text is let go.
+    pub fn let_go(&mut self) {
+        self.selecting = false;
+    }
+
+    /// What of the text is commented, drawn over it.
+    pub fn mark(&mut self, marks: Vec<Commented>, cx: &mut Context<Self>) {
+        if self.marks != marks {
+            self.marks = marks;
+            cx.notify();
+        }
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.whole_key(Key::Drop, cx);
         window.focus(&self.focus, cx);
         self.goal = None;
@@ -927,7 +999,10 @@ impl LiveBlock {
         }
         match event.click_count {
             2 => {
-                self.selected = self.word_before(self.next(at))..self.word_after(at);
+                self.selected = match self.in_note {
+                    true => word_around(&self.text, at),
+                    false => self.word_before(self.next(at))..self.word_after(at),
+                };
                 self.reversed = false;
                 cx.notify();
             }
@@ -962,6 +1037,12 @@ impl LiveBlock {
             Some(Caret::Start) => 0,
             Some(Caret::End) => self.text.len(),
             Some(Caret::Offset(at)) => floor_char(&self.text, at),
+            Some(Caret::Range(start, end)) => {
+                let start = floor_char(&self.text, start);
+                self.move_to(start, cx);
+                let end = floor_char(&self.text, end).max(start);
+                return self.select_to(end, cx);
+            }
             Some(Caret::At(position)) => self.index_at(position),
             Some(Caret::Inside(position))
                 if self
@@ -972,9 +1053,16 @@ impl LiveBlock {
                 window.focus(&self.focus, cx);
                 self.index_at(position)
             }
-            _ => return cx.notify(),
+            _ => {
+                self.dragged = None;
+                return cx.notify();
+            }
         };
         self.move_to(at, cx);
+        if let Some(position) = self.dragged.take() {
+            let to = self.index_at(position);
+            self.select_to(to, cx);
+        }
     }
 
     fn utf16(&self, offset: usize) -> usize {
@@ -1144,6 +1232,25 @@ fn floor_char(text: &str, at: usize) -> usize {
     at
 }
 
+/// The word at `at` of a note's Markdown, what a double click selects: without the marks nor the
+/// punctuation around it, unless it is nothing else.
+fn word_around(text: &str, at: usize) -> Range<usize> {
+    let ends = |c: char| c.is_whitespace() || "*`[]()<>|~".contains(c);
+    let start = text[..at]
+        .char_indices()
+        .rfind(|(_, c)| ends(*c))
+        .map_or(0, |(ix, c)| ix + c.len_utf8());
+    let end = text[at..].find(ends).map_or(text.len(), |ix| at + ix);
+    let word = &text[start..end];
+    let mark = |c: char| c.is_ascii_punctuation();
+    let bare = word.trim_start_matches(mark);
+    if bare.is_empty() {
+        return start..end;
+    }
+    let start = end - bare.len();
+    start..start + bare.trim_end_matches(mark).len()
+}
+
 /// Where the offset `at` of the text falls in what is drawn of it, `hidden` left out.
 fn to_shown(hidden: &[Range<usize>], at: usize) -> usize {
     hidden.iter().fold(at, |shown, range| {
@@ -1191,6 +1298,22 @@ fn selection(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
         point(end.x, end.y + height),
     ));
     out
+}
+
+#[cfg(test)]
+impl LiveBlock {
+    /// What is selected of its text.
+    pub fn chosen(&self) -> &str {
+        &self.text[self.selected.clone()]
+    }
+
+    /// What of its text is drawn as commented.
+    pub fn marked(&self) -> Vec<String> {
+        let marks = self.marks.iter();
+        marks
+            .map(|mark| self.text[mark.at.clone()].to_string())
+            .collect()
+    }
 }
 
 impl Render for LiveBlock {
@@ -1314,6 +1437,10 @@ impl Render for LiveBlock {
             drawn(self.caret()),
         );
         let (caret_ink, selection_ink) = (p.acc, p.run.opacity(0.28));
+        let marks = self.marks.iter();
+        let marks: Vec<_> = marks
+            .map(|mark| (drawn(mark.at.start)..drawn(mark.at.end), mark.inks))
+            .collect();
         let goal = self.goal;
         let placing = self.pending.is_some();
         let whole = self.whole;
@@ -1379,6 +1506,9 @@ impl Render for LiveBlock {
                     move |bounds, _, window, cx| {
                         if placing {
                             entity.update(cx, |this, cx| this.place(window, cx));
+                            // What is asked while a frame is painted draws none: without motion, no
+                            // other would come, and the keys would not reach the text.
+                            cx.defer(move |cx| entity.update(cx, |_, cx| cx.notify()));
                             return;
                         }
                         if closing {
@@ -1389,6 +1519,11 @@ impl Render for LiveBlock {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
+                        for (range, inks) in &marks {
+                            for rect in selection(&layout, range) {
+                                commented(rect, *inks, window);
+                            }
+                        }
                         // A table's other cells keep no caret; the whole note selected is drawn
                         // by its owner, over every block.
                         if !focus.is_focused(window) || whole {
@@ -1412,7 +1547,7 @@ impl Render for LiveBlock {
                 .left_0()
                 .size_full(),
             )
-            .child(crate::render::link_layer(over))
+            .child(crate::render::link_layer(over, false))
             .test_support()
     }
 }
@@ -1827,7 +1962,7 @@ mod tests {
     use super::{
         Caret, Ink, Inks, LiveBlock, Modifiers, Rgba, Runs, TextRun, TextStyle, apart, face,
         fitting, floor_char, from_shown, headings, hsla, link_at, over_link, parsed, source_at,
-        text_run, to_shown,
+        text_run, to_shown, word_around,
     };
     use crate::config::Config;
     use crate::document::Links;
@@ -2094,6 +2229,23 @@ mod tests {
         // Below the text, far past its end: the end of the text, the caret placed there.
         assert_eq!(source_at(text, &hidden, Err(shown.len() + 40)), text.len());
         assert!(!over_link(text, &hidden, Err(shown.len() + 40)));
+    }
+
+    #[test]
+    fn the_word_of_a_double_click_leaves_out_what_is_around_it() {
+        let text = "The **old quay**, [a map](map.md) of l'été.";
+        for (on, word) in [
+            ("old", "old"),
+            ("uay", "quay"),
+            ("**, ", "quay"),
+            ("map]", "map"),
+            ("té.", "l'été"),
+            (".\0", "l'été"),
+        ] {
+            let at = text.find(on).unwrap_or(text.len());
+            assert_eq!(&text[word_around(text, at)], word, "{on:?}");
+        }
+        assert_eq!(word_around("", 0), 0..0);
     }
 
     #[test]

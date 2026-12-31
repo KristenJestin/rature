@@ -384,7 +384,7 @@ fn comment_is_offered_once_the_pointer_let_go_outside_is_back(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn comment_alone_is_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppContext) {
+fn comment_and_copy_are_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("offered-narrow", cx);
     for wide in [900., 640.] {
         cx.simulate_resize(size(px(wide), px(700.)));
@@ -392,7 +392,7 @@ fn comment_alone_is_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppConte
         let to = note.starts("lighthouse", cx)[0];
         for from in note.starts("Sit on", cx) {
             note.drag(from, to, cx);
-            assert_eq!(note.offered(cx), (true, false), "{wide}: from {from:?}");
+            assert_eq!(note.offered(cx), (true, true), "{wide}: from {from:?}");
             let button = cx.update(|window, _| window.find("comment-selection").bounds());
             assert!(button.right() <= px(wide), "{wide}: {button:?}");
             assert!(button.left() > to.x, "{wide}: {button:?}");
@@ -408,7 +408,7 @@ fn comment_alone_is_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_click_offers_nothing_and_still_edits(cx: &mut TestAppContext) {
+fn a_click_offers_nothing_and_i_edits_there(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("offered-click", cx);
     let [on, beside] = note.starts("Sit on", cx);
     let to = note.starts("lighthouse", cx)[0];
@@ -420,6 +420,7 @@ fn a_click_offers_nothing_and_still_edits(cx: &mut TestAppContext) {
     cx.simulate_click(on, Modifiers::default());
     assert_eq!(note.offered(cx), (false, false));
     note.draw(cx);
+    note.press("i", cx);
     note.press("home", cx);
     cx.simulate_input("Now");
     note.press("escape", cx);
@@ -988,10 +989,11 @@ fn who_signs_is_changed_from_the_field(cx: &mut TestAppContext) {
 fn the_block_under_a_mark_is_edited_and_the_mark_follows(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("edited", cx);
     let (thread, words) = note.comment("port side", "for the light", "Left?", cx);
-    // A click on the text edits it, and leaves the thread open.
+    // A click on the text, then `i`, edits it, and leaves the thread open.
     let at = note.bounds("Sit on", cx).origin + point(px(1.), px(6.));
     cx.simulate_click(at, Modifiers::default());
     note.draw(cx);
+    note.press("i", cx);
     note.press("home", cx);
     cx.simulate_input("Now");
     note.draw(cx);

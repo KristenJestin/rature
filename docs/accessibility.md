@@ -112,7 +112,7 @@ element's centre.
 
 | To | Roles | Name | Value and state | Action |
 |---|---|---|---|---|
-| read a note | `Document`; `Heading`, `Paragraph`, `ListItem`, `Table`, `Code`, `Image`; `Link` | the file; a link's text | the block's text, the heading's level | `Click` on a link, declared for it: the block's own click looks for the link under the pointer |
+| read a note | `Document`; `Heading`, `Paragraph`, `ListItem`, `Table`, `Code`, `Image`; `Link` | the file; a link's text | the block's text, the heading's level | `Click` on a link and on a task, declared for them: the block's own click looks for what is under the pointer |
 | click a tree row | `Tree`, `TreeItem` | the file or folder | level, expanded, selected | `Click`, already there |
 | read a canvas | `Canvas` or `Group`; `Article` for a card | the card's title or file | the card's text, selected | `Click`, to declare: the board takes the pointer itself |
 | change a setting | `Switch`, `RadioGroup` and `RadioButton`, `ComboBox`, `TextInput` | the setting | toggled, or the value; its hint as description | `Click`; `Focus` and `SetValue` on a field, to declare |
@@ -182,8 +182,11 @@ a canvas. In a note, each block in sight is a node in it:
 | the block being edited | `MultilineTextInput`, or `TextInput` for a cell or a list's line | `Text being edited`; its Markdown as its text | |
 
 - **A block's text is its name**, not its value: AT-SPI does not read the value of these roles.
-- **`Click` on a link follows it**, without `Ctrl`. A link's bounds are those of the text it is in: a
-  click of the pointer there edits the block, as anywhere on the page.
+- **`Click` on a link follows it**, without `Ctrl`, whether the note is read or edited. A link's bounds
+  are those of the text it is in: a click of the pointer there may fall beside it.
+- **`Click` on a task's `ListItem` ticks it, or unticks it** (#318), as a click on its box does.
+- **`Read | Edit`**, the control of the bar, is drawn by the kit, which gives it no role: each half
+  has its name and whether it is selected. A block being edited says the note is.
 - **`Click` on a `<details>` section opens or closes it** (#74). What it holds is told, each block
   by itself, only while it is open.
 - **What changed** comes first in a block's description: `Added`, `Changed`, or `Deleted` for a

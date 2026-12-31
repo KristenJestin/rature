@@ -53,13 +53,18 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 
 **Selecting a passage**
 
-- A drag over the text of a note selects it, from any block to any other, without editing
-  anything; a plain click still edits. Past the top or the bottom of the page, it scrolls it. A
-  block of code, a formula, a diagram, an image or an embedded file in it is taken whole.
+- A note is read by default: a click, a double click (a word), a triple click (a paragraph) and a
+  drag only select, and no letter changes the text. A click on a link follows it, on an image
+  selects it whole, on a task's box ticks it, in the file.
+- A drag over the text selects it, from any block to any other, or from the margin beside one. Past
+  the top or the bottom of the page, it scrolls it. A block of code, a formula, a diagram, an image
+  or an embedded file in it is taken whole.
+- **Comment**, **Copy** and **Edit** are beside what is selected, on the words as they are read,
+  without their Markdown.
 - By the keys: `v` selects the first word in sight, the arrows (or `h` `j` `k` `l`) then go by word
   and by block, a list's item and a table's row being one each, and `Shift` extends. `Ctrl-c`
-  copies the words as they are read; `Esc`, a click elsewhere, another file, or the file changed
-  on disk ends the selection.
+  copies the words as they are read; `Esc`, a click elsewhere or another file ends the selection.
+  The file changed on disk, by another program too, keeps it while its words are still there.
 
 **Commenting**
 
@@ -67,7 +72,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   file is never touched. The passage has a quiet mark, and a button at the end of its line opens its
   thread, to the right of the text; `]t` and `[t` go from one to the next. The text makes room for
   it, then narrows; in a page too narrow for both, the thread is under its block. `Esc`, the cross
-  at the end of the line or a click beside the text closes it; a click on the text edits it.
+  at the end of the line or a click beside the text closes it. While the note is edited, the marks,
+  the buttons and an open thread stay; it is answered and resolved where the note is read.
 - What you write is a draft, seen by you alone, until it is sent: a comment, or an answer (`Enter`)
   in a thread. **Send 4 comments** in the bar (`Ctrl-Shift-Enter`) sends all the note's drafts, the
   arrow on one sends it alone. A draft is changed and deleted freely; a message sent is not changed,
@@ -88,9 +94,17 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 
 **Editing in place**
 
-- Click a block, or press `i` for the block at the top, and type. The block still looks as it
-  reads: a Markdown mark (`##`, `**`, backticks, a link's address) shows, faint, only where the
-  caret touches it.
+- `i`, `Read | Edit` in the bar or "Edit" beside what is selected starts editing: the caret lands
+  on the word selected, still selected, else where you last clicked, else on the first block in
+  sight. So a word is corrected by a double click, `i`, and typing. The bar always shows which of
+  the two the note is in; a new, empty note opens in Edit, any other file in Read.
+- Edit lasts, from block to block, until `Esc`, `Ctrl-Enter` or "Read". What is selected in a
+  paragraph, a heading or code then stays selected as it is read: `Esc`, then `c`, comments it.
+- The block with the caret still looks as it reads: a Markdown mark (`##`, `**`, backticks, a link's
+  address) shows, faint, only where the caret touches it. A click puts the caret, on a link too:
+  `Ctrl`-click follows it. `Ctrl-c` and `Ctrl-x` take the Markdown, its marks included.
+- `Ctrl-z` undoes what you wrote in the note from Read too, a block at a time, and shows it; what
+  another program wrote elsewhere is kept.
 - `Enter` in a paragraph, in a quote too, starts a line that is still one once read, `Enter` again
   a new paragraph; in a quote, a third one goes out of it. Markdown needs a mark to keep a line
   break: a `\` at the end of the line, which `Backspace` at the start of the next one takes out
@@ -105,7 +119,8 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
 - Saved 800 ms after you stop typing. `Ctrl-s` saves and formats (Markdown with dprint, JSON
   pretty-printed).
 - Writes are atomic: a new file is renamed over the old one, its permissions kept, and a
-  symbolic link is followed to its file. If another program wrote the file in the meantime, it is
+  symbolic link is followed to its file. A file written by another program leaves you in Edit, the
+  caret and what is selected in place. If it wrote the file in the meantime, it is
   not overwritten: a Markdown block is merged into the new text, otherwise what you typed goes to
   the clipboard.
 
@@ -628,14 +643,16 @@ the note shows at once what `rature comment` writes.
 | `Ctrl-=` (or `Ctrl-+`) `Ctrl--` `Ctrl-0` | zoom in, out, reset |
 | `zM` `zR` | fold, unfold every JSON or YAML node, or every `<details>` section of a note |
 | `za` | open or close the first `<details>` section in sight |
-| `r` | the file's raw text, or back to the view it is drawn in (a canvas too); an HTML file's source, or its page |
+| `r` | the file's raw text, or back to the view it is drawn in (a canvas too); an HTML file's source, or its page. In a note's raw text, `i` goes back to edit it |
 | on an HTML page: a click or `i`, `Esc` | give the page the keyboard, take it back |
-| a drag, `v` | in a note: select a passage; its first word in sight |
+| a double, a triple click, a drag, `v` | in a note: select a word, a paragraph, a passage; the first word in sight |
+| click | in a note: follow a link, tick a task, select an image, open or fold a section |
+| `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | in a note: undo what you wrote in it, redo |
 | with a passage selected: `j` `k`, `Down` `Up` | the next block, the one before |
 | with a passage selected: `h` `l`, `Left` `Right` | the word before, the next one |
 | with a passage selected: `Shift` and one of these | extend it |
 | with a passage selected: `Ctrl-c`, `Esc` | copy its words, end the selection |
-| with a passage selected: `c`, `Enter` | comment it |
+| with a passage selected: `c`, `Enter`; `i` | comment it; edit it |
 | `]t` `[t` | next, previous thread of the note |
 | with a thread open: `Enter`, `x`, `Delete`, `Esc` | answer, or go on with the draft; resolve it, or open it again; delete it, once confirmed; close it |
 | `C` | the list of the note's comments; `j` `k`, `Enter` in it |
@@ -674,8 +691,10 @@ the note shows at once what `rature comment` writes.
 
 | Keys | Action |
 |---|---|
-| `i`, click | edit a block |
-| `Esc`, `Ctrl-Enter` | stop editing |
+| `i` | edit the note, from what is selected, else the last click, else the first block in sight |
+| click, double click | put the caret, in any block; select a word |
+| `Ctrl`-click | follow a link |
+| `Esc`, `Ctrl-Enter` | read again |
 | `Enter`, `Enter` twice | in a paragraph: a new line, kept once read; a new paragraph (a third time in a quote: out of it) |
 | `Ctrl-z`, `Ctrl-Shift-z` or `Ctrl-y` | undo, redo |
 | `Ctrl-a` | select the whole note: `Ctrl-c` `Ctrl-x` copy or cut its Markdown, typing replaces it (`Ctrl-z` undoes what was typed, then brings the note back), an arrow ends the selection |
@@ -870,14 +889,16 @@ note, and a copy of the authors' pictures).
 - The file finder lists the first 50,000 files of a folder and shows the 200 best matches.
 - Linux only: one process per user through a Unix socket, the XDG file chooser, nvim through
   `xdg-terminal-exec`.
-- Editing is per block. A heading or a list item shows its marks while you edit it, so its text
-  shifts by their width. `Enter` splits a block only once it is saved.
+- Editing is per block: nothing is selected over several. A heading shows its marks while you edit it,
+  as bold text or a link does at the caret, so the text shifts by their width. `Enter` splits a block
+  only once it is saved. Of a table's cell and a list's item, nothing stays selected once read.
+- A link follows the first click: its words are selected by a drag or by `v`, not by a double click.
 - A passage is selected in a note only, and not from its raw view, a card or a slide. It is copied as
   it reads, without its Markdown: a list's items without their bullets, a row's cells apart by a
   tab, a formula as its source. `Ctrl` held, a drag selects nothing. HTML in a quote or a list is
   taken whole, and what a folded section holds is taken with it when the passage goes over it.
 - A comment is on a Markdown note drawn: not on its raw view, a canvas, slides, a source or an HTML
-  page. While a block is edited, the marks in it are not drawn.
+  page.
 - A `<details>` section is one block: edited whole, as its source, and shown old and new when
   something in it changed. Text in it with no blank line after its tags is read as HTML, not as
   Markdown. A comment, never shown, is edited in the raw file (`e`).
