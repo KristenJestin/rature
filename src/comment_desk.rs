@@ -86,6 +86,14 @@ pub fn unseen(thread: &Thread) -> usize {
     thread.messages.iter().filter(|m| is_new(m)).count()
 }
 
+/// How many of them call the user: none once `thread` is resolved, whatever is still written in it.
+pub fn calling(thread: &Thread) -> usize {
+    match thread.is_resolved() {
+        true => 0,
+        false => unseen(thread),
+    }
+}
+
 pub fn is_new(message: &Message) -> bool {
     !message.seen && message.sent.is_some()
 }
@@ -235,10 +243,10 @@ impl Desk {
         &self.gone
     }
 
-    /// How many messages not seen yet `note` has.
+    /// How many messages not seen yet `note` has in its open threads.
     pub fn unseen(&self, note: &Path) -> usize {
         let threads = self.notes.get(self.real(note)).map(|c| &c.threads);
-        threads.into_iter().flatten().map(unseen).sum()
+        threads.into_iter().flatten().map(calling).sum()
     }
 
     /// The same for the notes inside `folder`, but for `shown`, whose own page tells its own.
@@ -247,7 +255,7 @@ impl Desk {
         let notes = self.notes.iter();
         notes
             .filter(|(note, _)| note.starts_with(folder) && Some(note.as_path()) != shown)
-            .flat_map(|(_, comments)| comments.threads.iter().map(unseen))
+            .flat_map(|(_, comments)| comments.threads.iter().map(calling))
             .sum()
     }
 

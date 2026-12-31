@@ -1079,6 +1079,152 @@ fn what_the_command_line_writes_shows_at_once(cx: &mut TestAppContext) {
     assert_eq!(threads[1].messages[0].text, "How earlyer");
 }
 
+/// What calls the user to the comments (#329).
+impl Note {
+    /// A thread another program wrote on `words`, already seen, and its answer, which is not.
+    fn answered_outside(&self, words: &str) -> String {
+        let thread = self.written_outside(words, "How much?");
+        let threads = self.threads();
+        let made = threads.iter().find(|made| made.id == thread).unwrap();
+        self.store
+            .see(&self.path, &[made.messages[0].id.as_str()])
+            .unwrap();
+        self.answer_outside(&thread);
+        thread
+    }
+
+    fn answer_outside(&self, thread: &str) {
+        self.store
+            .answer(&self.path, thread, proofreader(), "Ten.", false)
+            .unwrap();
+    }
+
+    fn turn_outside(&self, thread: &str, resolved: bool) {
+        let turned = self
+            .store
+            .resolve(&self.path, thread, resolved, proofreader());
+        assert!(turned.unwrap());
+    }
+
+    /// Waits for the bar's button to say `new` messages.
+    fn bar_says(&self, new: usize, cx: &mut VisualTestContext) {
+        let said = match new {
+            0 => "Comments  C".to_string(),
+            new => format!("Comments, {new} new  C"),
+        };
+        until(cx, &said, |window, _| {
+            window.find("comments").label() == Some(said.as_str())
+        });
+    }
+
+    /// Waits for the tree's row of `path` to say `new` messages.
+    fn row_says(&self, path: &str, new: usize, cx: &mut VisualTestContext) {
+        let said = (new > 0).then(|| format!("{new} new in its comments"));
+        until(cx, &format!("{path}: {said:?}"), |window, _| {
+            let rows = window.find_all_by_role(Role::TreeItem);
+            let row = rows.iter().find(|row| row.author_id() == Some(path));
+            row.is_some_and(|row| row.description() == said.as_deref())
+        });
+    }
+}
+
+/// #329, point 1.
+#[gpui_kit::test]
+fn an_answer_to_a_resolved_thread_is_new_in_the_list_alone(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("closed", cx);
+    let thread = note.answered_outside("Carry cash");
+    note.bar_says(1, cx);
+    note.turn_outside(&thread, true);
+    note.bar_says(0, cx);
+
+    note.press("shift-c", cx);
+    click(cx, ("comments-part", 2usize));
+    let row = named("comment-row", &thread);
+    until(cx, "1 new in the list", |window, _| {
+        let row = window.try_find(row.clone()).is_some();
+        row && window
+            .within(named("comment-row", &thread))
+            .try_find(("row-new", 1usize))
+            .is_some()
+    });
+    note.press("shift-c", cx);
+
+    // From another note, the tree shown: on the note, then on its folder closed.
+    note.show(note.root.clone(), cx);
+    note.show(note.root.join("notes/other.md"), cx);
+    let calls = |says: &dyn Fn(usize, &mut VisualTestContext), cx: &mut VisualTestContext| {
+        says(0, cx);
+        note.turn_outside(&thread, false);
+        says(1, cx);
+        note.turn_outside(&thread, true);
+        says(0, cx);
+    };
+    calls(&|new, cx| note.row_says("notes/ferry.md", new, cx), cx);
+    let folder = cx.update(|window, _| {
+        let rows = window.find_all_by_role(Role::TreeItem);
+        let folder = rows.iter().find(|row| row.author_id() == Some("notes"));
+        folder.unwrap().bounds().center()
+    });
+    note.click_at(folder, cx);
+    until(cx, "the folder is closed", |window, _| {
+        let rows = window.find_all_by_role(Role::TreeItem);
+        rows.iter()
+            .any(|row| row.author_id() == Some("notes") && row.expanded() == Some(false))
+    });
+    calls(&|new, cx| note.row_says("notes", new, cx), cx);
+    // The tree hidden: on the button that shows it.
+    note.focus(cx);
+    note.press("t", cx);
+    calls(
+        &|new, cx| {
+            until(cx, "the tree's button", |window, _| {
+                window.try_find("toggle-tree").is_some()
+                    && window.find_all_by_role(Role::TreeItem).is_empty()
+                    && window.try_find("new-elsewhere").is_some() == (new > 0)
+            })
+        },
+        cx,
+    );
+}
+
+/// #329, point 2.
+#[gpui_kit::test]
+fn only_the_open_threads_are_counted(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("counted", cx);
+    note.answered_outside("lighthouse");
+    let resolved = note.answered_outside("Carry cash");
+    note.bar_says(2, cx);
+    note.turn_outside(&resolved, true);
+    note.bar_says(1, cx);
+    // Another answer in it changes nothing.
+    note.answer_outside(&resolved);
+    note.waits("it comes", cx, |view| {
+        view.kept().iter().any(|thread| thread.messages.len() == 3)
+    });
+    note.bar_says(1, cx);
+    let desk = cx.update(|_, cx| comment_desk::desk(cx).unwrap());
+    assert_eq!(desk.read_with(cx, |desk, _| desk.unseen(&note.path)), 1);
+}
+
+/// #329, point 3.
+#[gpui_kit::test]
+fn a_thread_resolved_stops_counting_until_it_is_opened_again(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("stops", cx);
+    let thread = note.answered_outside("Carry cash");
+    note.bar_says(1, cx);
+    for new in [0, 1] {
+        note.view.update(cx, |view, cx| view.go_to(&thread, cx));
+        note.draw(cx);
+        note.press("x", cx);
+        note.bar_says(new, cx);
+        assert!(!note.threads()[0].messages[1].seen, "not marked as read");
+    }
+    for (resolved, new) in [(true, 0), (false, 1)] {
+        note.turn_outside(&thread, resolved);
+        note.bar_says(new, cx);
+    }
+}
+
 #[gpui_kit::test]
 fn the_comments_of_a_note_gone_are_attached_to_another(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("gone", cx);

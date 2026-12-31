@@ -24,7 +24,7 @@ use gpui_design_system::{
     toast,
 };
 
-use crate::comment_desk::{self, Desk, On, Place, is_new, unseen};
+use crate::comment_desk::{self, Desk, On, Place, calling, is_new, unseen};
 use crate::comment_place::{Around, BESIDE, Kept, LIST, Room, Side};
 use crate::comments::{Author, Comments, Message, Origin, Thread};
 use crate::config::{self, Config};
@@ -540,8 +540,9 @@ impl CommentView {
         messages.filter(|message| message.sent.is_none()).count()
     }
 
+    /// How many messages not seen yet the open threads have.
     pub fn unseen(&self) -> usize {
-        self.threads().iter().map(unseen).sum()
+        self.threads().iter().map(calling).sum()
     }
 
     /// Where the comment being written is, in the note as it is now.
@@ -1841,7 +1842,8 @@ impl CommentView {
                     .text_color(p.faint)
                     .child(plural(thread.messages.len(), "message"))
                     .when(new > 0, |d| {
-                        d.child(tag(format!("{new} new"), p.run, p.run_bg))
+                        let tag = tag(format!("{new} new"), p.run, p.run_bg);
+                        d.child(tag.id(("row-new", new)).test_support())
                     })
                     .when(draft, |d| d.child(tag("Draft", p.wait, p.wait_bg))),
             )

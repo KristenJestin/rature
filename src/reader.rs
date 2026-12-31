@@ -4684,12 +4684,14 @@ impl Reader {
             });
             let dot = (elsewhere && !shown).then(|| {
                 div()
+                    .id("new-elsewhere")
                     .absolute()
                     .top(px(3.))
                     .right(px(3.))
                     .size(px(7.))
                     .rounded_full()
                     .bg(p.run)
+                    .test_support()
             });
             (side, div().relative().child(button).children(dot))
         });

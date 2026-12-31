@@ -87,8 +87,9 @@ Off by default: a Markdown file or a canvas read again shows as it is now, with 
   HTML, a table, shows as it is written, and nothing is loaded.
 - Messages are signed with a name, the computer's account's unless the settings give another, and a
   picture if you choose one. One that another program wrote is new until its thread was open for
-  three seconds; new ones on another note show in the tree. One that comes in the thread you are
-  answering waits under what you type.
+  three seconds; new ones on another note show in the tree. In a resolved thread it is new in the
+  list alone: neither the bar nor the tree counts it, unless the thread is opened again. One that
+  comes in the thread you are answering waits under what you type.
 - The passage is found again when the note changes. The comments of a note renamed or deleted outside
   Rature are in the list's second tab, **Without a file**, from where they are attached to another:
   one of the folder open, or, on a blank note with none, of the folder they were in, else the one
