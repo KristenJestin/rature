@@ -2470,6 +2470,9 @@ impl Reader {
         if !press.selects || self.selected.is_none() {
             return;
         }
+        // What is offered beside the selection waits for this. Let go out of the window, nothing
+        // else draws the page again.
+        cx.notify();
         // The click this makes on what is under it comes next, in the same event.
         self.dragged = true;
         let this = cx.entity().downgrade();
