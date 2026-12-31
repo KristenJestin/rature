@@ -339,6 +339,87 @@ fn the_pointer_only_selects_in_a_note_read(cx: &mut TestAppContext) {
     note.untouched("selected only");
 }
 
+/// Drags from `from` to `to`, up or down the page: what is selected goes over every block between
+/// them, and is offered to comment and to copy.
+fn drag_over(note: &Note, from: &str, to: &str, cx: &mut VisualTestContext) {
+    note.drag(from, to, cx);
+    let what = format!("{from:?} to {to:?}");
+    let words = note.words(cx).expect(&what);
+    // Each block between the two, whichever is first.
+    let blocks = [
+        "crossing leaves",
+        "port side for the lighthouse.",
+        "Book the cabin",
+        "Carry cash",
+        "adult",
+        "season: winter",
+        "The pier is unlit. Follow the ",
+    ];
+    let source = &note.text;
+    let (a, b) = (source.find(from).unwrap(), source.find(to).unwrap());
+    let (first, last) = (a.min(b), a.max(b));
+    let mut over = 0;
+    for block in blocks {
+        let at = source.find(block).unwrap();
+        if at >= first && at + block.len() <= last {
+            assert!(words.contains(block), "{block:?} from {what}: {words}");
+            over += 1;
+        }
+    }
+    assert!(over >= 6, "{what}: {over}");
+    assert_eq!(note.offered(cx), [true; 3], "{what}");
+    assert_eq!(note.edits(cx), READ, "{what}");
+}
+
+/// The drags over the whole note, both ways: from a plain paragraph, a bold text and a link.
+const OVER: [(&str, &str); 5] = [
+    ("white", "The night"),
+    ("The night", "white"),
+    ("harbour**", "white"),
+    ("timetable", "white"),
+    ("white", "harbour**"),
+];
+
+#[gpui_kit::test]
+fn a_drag_goes_over_every_block_up_and_down(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("over", NOTE, cx);
+    for (from, to) in OVER {
+        // Clicked first, but on a link, which that follows.
+        if from != "timetable" {
+            let at = note.at(from, cx);
+            note.click(at, 1, cx);
+        }
+        drag_over(&note, from, to, cx);
+    }
+    // Up from the paragraph with a link to the heading above it.
+    note.drag("timetable", "The night", cx);
+    let above = "The night ferry\n\nThe last crossing leaves the old harbour at midnight, as the ";
+    assert_eq!(note.words(cx), words(above));
+    assert_eq!(note.offered(cx), [true; 3]);
+    note.untouched("selected only");
+}
+
+#[gpui_kit::test]
+fn a_drag_goes_over_every_block_right_after_edit(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("after", NOTE, cx);
+    // With motion, whose clock does not move here: nothing of the block left has faded yet.
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    for (from, to) in OVER {
+        // The block the drag starts in was the one edited.
+        let on = match from {
+            "timetable" => "last crossing",
+            from => from,
+        };
+        let at = note.at(on, cx);
+        note.click(at, 1, cx);
+        note.keys("i", cx);
+        assert!(note.edits(cx).0);
+        note.keys("escape", cx);
+        drag_over(&note, from, to, cx);
+    }
+    note.untouched("selected only");
+}
+
 #[gpui_kit::test]
 fn a_click_on_a_task_s_box_ticks_it_in_the_file(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("tick", NOTE, cx);

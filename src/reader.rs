@@ -3187,16 +3187,26 @@ impl Reader {
         let (Some(left), Some(doc)) = (&self.left, self.document()) else {
             return;
         };
-        if !left.keeps || self.edit || left.of != fingerprint(&doc.source) {
+        if self.edit || left.of != fingerprint(&doc.source) {
             return;
         }
-        let places = doc.passages.within(&left.at);
+        let places = match left.keeps {
+            true => doc.passages.within(&left.at),
+            false => None,
+        };
+        // The block left is read at once, its marks not fading out: what is selected shows, and a
+        // press on it finds its text.
+        let closed = self.closing.as_ref().map(|(block, ..)| *block);
+        let closed = closed.filter(|block| *block < doc.blocks.len());
+        let closed = closed.map(|block| fingerprint(doc.source_of(block)));
+        self.settled.extend(closed);
+        if self.closing.take().is_some() {
+            cx.notify();
+        }
         if let Some(left) = &mut self.left {
             left.keeps = false;
         }
         if let Some(places) = places {
-            // Read at once, its marks not fading out: what is selected shows.
-            self.closing = None;
             self.select(places, cx);
         }
     }
