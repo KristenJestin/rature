@@ -1,12 +1,10 @@
 //! `rature events`: the events Rature announces, described for the programs that listen, with no
-//! window. It only prints what `comment_events` lists: no bus, no running Rature, no file is
+//! window. It only prints what `comment_events` declares: no bus, no running Rature, no file is
 //! looked at.
 
 use std::ffi::OsString;
 
-use serde_json::{Value, json};
-
-use crate::{canvas_cli, comment_cli, comment_events};
+use crate::{canvas_cli, comment_events};
 
 const USAGE: &str = r##"usage: rature events --json
 
@@ -25,7 +23,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
     let args: Vec<OsString> = args.collect();
     let args: Vec<Option<&str>> = args.iter().map(|arg| arg.to_str()).collect();
     let wrong = match args.as_slice() {
-        [Some("--json")] => return canvas_cli::finish("events", Ok(described())),
+        [Some("--json")] => {
+            return canvas_cli::finish("events", Ok(comment_events::PROGRAM.describe()));
+        }
         [Some("-h" | "--help")] => {
             println!("{USAGE}");
             return 0;
@@ -35,21 +35,4 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
     };
     eprintln!("rature events: {wrong} (see `rature events --help`) [usage]");
     2
-}
-
-fn described() -> Value {
-    let events = comment_events::events().map(|event| {
-        json!({
-            "name": event.name,
-            "when": event.when,
-            "data": event.data,
-            "example": event.example,
-        })
-    });
-    json!({
-        "source": comment_events::SOURCE,
-        "title": "Rature",
-        "events": events,
-        "more": comment_cli::LIST,
-    })
 }

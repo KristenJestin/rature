@@ -951,12 +951,7 @@ Oil the pump in March, then the pump house.
                 input: &mut input,
             };
             let done = run(asked, &mut around);
-            let events = events.into_inner();
-            for event in &events {
-                let listed = comment_events::events();
-                comment_events::as_listed(&listed, event.name, &event.data).unwrap();
-            }
-            (done, events)
+            (done, events.into_inner())
         }
 
         fn run(&self, args: &[&str]) -> Value {
@@ -1762,8 +1757,8 @@ Oil the pump in March, then the pump house.
                 let command = format!("rature comment {command} ");
                 assert!(text.contains(&command), "{command} in {name}");
             }
-            for event in comment_events::events() {
-                assert!(text.contains(event.name), "{} in {name}", event.name);
+            for event in comment_events::names() {
+                assert!(text.contains(&event), "{event} in {name}");
             }
             assert!(text.contains("rature events --json"), "{name}");
             assert!(text.contains("app.rature"), "{name}");

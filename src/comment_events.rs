@@ -15,144 +15,173 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use crate::comments::Sent;
-use crate::state;
+use crate::{comment_cli, state};
 
-/// Who announces.
-pub const SOURCE: &str = "app.rature";
+/// A field of an event, and what it is.
+type Field = (&'static str, &'static str);
 
-/// An event as `rature events --json` describes it.
-pub struct Described {
-    pub name: &'static str,
-    /// When it happens, in one sentence.
-    pub when: &'static str,
-    /// What each field of its data is, by the field's name.
-    pub data: Value,
-    /// Its data as it could be, whole, each value of the type it always has.
-    pub example: Value,
-}
+const FILE: Field = ("file", "the note's path, absolute, links followed");
+/// Of an event of the window.
+const OPEN: Field = (
+    "folder",
+    "the folder open in the window, else the note's own, absolute, links followed",
+);
+/// Of an event of the command line.
+const OWN: Field = ("folder", "the note's own folder, absolute, links followed");
+const THREAD: Field = ("thread", "the thread's id");
+const NAME: Field = ("as", "the name it is signed with, a label and not a proof");
 
-/// Every event Rature announces: one that is not here is not announced ([`announce`]), and the
-/// tests hold what is announced to its example, field by field.
-pub fn events() -> [Described; 7] {
-    let file = "the note's path, absolute, links followed";
-    let open = "the folder open in the window, else the note's own, absolute, links followed";
-    let own = "the note's own folder, absolute, links followed";
-    let thread = "the thread's id";
-    let name = "the name it is signed with, a label and not a proof";
-    let turned = |name, when| Described {
-        name,
-        when,
-        data: json!({ "file": file, "folder": open, "thread": thread }),
-        example: json!({
-            "file": "/home/robin/garden/notes/plan.md",
-            "folder": "/home/robin/garden",
-            "thread": "6f0c2a91d4e83b57",
-        }),
-    };
-    let signed = |event, when, message: &str| Described {
-        name: event,
-        when,
-        data: json!({
-            "file": file,
-            "folder": own,
-            "thread": thread,
-            "message": message,
-            "as": name,
-        }),
-        example: json!({
-            "file": "/home/robin/garden/notes/plan.md",
-            "folder": "/home/robin/garden/notes",
-            "thread": "6f0c2a91d4e83b57",
-            "message": "b81d5e07c3f2964a",
-            "as": "Robin",
-        }),
-    };
-    let turned_by = |event, when| Described {
-        name: event,
-        when,
-        data: json!({ "file": file, "folder": own, "thread": thread, "as": name }),
-        example: json!({
-            "file": "/home/robin/garden/notes/plan.md",
-            "folder": "/home/robin/garden/notes",
-            "thread": "6f0c2a91d4e83b57",
-            "as": "Robin",
-        }),
-    };
-    [
-        Described {
+/// Every event Rature announces, as `rature events --json` prints them. `bugle` announces no other,
+/// and none whose data is not as its example here.
+pub const PROGRAM: bugle::Program = bugle::Program::new(
+    "app.rature",
+    "Rature",
+    &[
+        bugle::Description {
             name: "CommentsSent",
             when: "The user sent one or more comments or answers from the window, in one go.",
-            data: json!({
-                "file": file,
-                "folder": open,
-                "count": "how many were sent, those cut from comments included",
-                "comments": "those sent, in order, each {thread, message}: the thread's id, the message's id",
-                "cut": "whether comments leaves some out, as an event holds 16 KiB at most",
-            }),
-            example: json!({
-                "file": "/home/robin/garden/notes/plan.md",
-                "folder": "/home/robin/garden",
-                "count": 2,
-                "comments": [
-                    { "thread": "6f0c2a91d4e83b57", "message": "b81d5e07c3f2964a" },
-                    { "thread": "02e7d95b1ac8f364", "message": "9a46f1c08d3be275" },
-                ],
-                "cut": false,
-            }),
+            data: &[
+                FILE,
+                OPEN,
+                (
+                    "count",
+                    "how many were sent, those cut from comments included",
+                ),
+                (
+                    "comments",
+                    "those sent, in order, each {thread, message}: the thread's id, the message's id",
+                ),
+                (
+                    "cut",
+                    "whether comments leaves some out, as an event holds 16 KiB at most",
+                ),
+            ],
+            example: || {
+                json!({
+                    "file": "/home/robin/garden/notes/plan.md",
+                    "folder": "/home/robin/garden",
+                    "count": 2,
+                    "comments": [
+                        { "thread": "6f0c2a91d4e83b57", "message": "b81d5e07c3f2964a" },
+                        { "thread": "02e7d95b1ac8f364", "message": "9a46f1c08d3be275" },
+                    ],
+                    "cut": false,
+                })
+            },
         },
-        turned(
-            "CommentResolved",
-            "The user resolved a thread from the window.",
-        ),
-        turned(
-            "CommentReopened",
-            "The user opened a resolved thread again from the window.",
-        ),
-        signed(
-            "CommentAdded",
-            "A thread was made with `rature comment add`.",
-            "the id of the thread's first message",
-        ),
-        signed(
-            "CommentAnswered",
-            "A thread was answered with `rature comment reply`.",
-            "the answer's id",
-        ),
-        turned_by(
-            "CommentResolvedBy",
-            "A thread was resolved with `rature comment resolve`.",
-        ),
-        turned_by(
-            "CommentReopenedBy",
-            "A resolved thread was opened again with `rature comment reopen`.",
-        ),
-    ]
+        bugle::Description {
+            name: "CommentResolved",
+            when: "The user resolved a thread from the window.",
+            data: &[FILE, OPEN, THREAD],
+            example: turned_example,
+        },
+        bugle::Description {
+            name: "CommentReopened",
+            when: "The user opened a resolved thread again from the window.",
+            data: &[FILE, OPEN, THREAD],
+            example: turned_example,
+        },
+        bugle::Description {
+            name: "CommentAdded",
+            when: "A thread was made with `rature comment add`.",
+            data: &[
+                FILE,
+                OWN,
+                THREAD,
+                ("message", "the id of the thread's first message"),
+                NAME,
+            ],
+            example: signed_example,
+        },
+        bugle::Description {
+            name: "CommentAnswered",
+            when: "A thread was answered with `rature comment reply`.",
+            data: &[FILE, OWN, THREAD, ("message", "the answer's id"), NAME],
+            example: signed_example,
+        },
+        bugle::Description {
+            name: "CommentResolvedBy",
+            when: "A thread was resolved with `rature comment resolve`.",
+            data: &[FILE, OWN, THREAD, NAME],
+            example: turned_by_example,
+        },
+        bugle::Description {
+            name: "CommentReopenedBy",
+            when: "A resolved thread was opened again with `rature comment reopen`.",
+            data: &[FILE, OWN, THREAD, NAME],
+            example: turned_by_example,
+        },
+    ],
+)
+.more(comment_cli::LIST);
+
+fn turned_example() -> Value {
+    json!({
+        "file": "/home/robin/garden/notes/plan.md",
+        "folder": "/home/robin/garden",
+        "thread": "6f0c2a91d4e83b57",
+    })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+fn signed_example() -> Value {
+    json!({
+        "file": "/home/robin/garden/notes/plan.md",
+        "folder": "/home/robin/garden/notes",
+        "thread": "6f0c2a91d4e83b57",
+        "message": "b81d5e07c3f2964a",
+        "as": "Robin",
+    })
+}
+
+fn turned_by_example() -> Value {
+    json!({
+        "file": "/home/robin/garden/notes/plan.md",
+        "folder": "/home/robin/garden/notes",
+        "thread": "6f0c2a91d4e83b57",
+        "as": "Robin",
+    })
+}
+
+const SENT: bugle::Declared = PROGRAM.event("CommentsSent");
+const RESOLVED: bugle::Declared = PROGRAM.event("CommentResolved");
+const REOPENED: bugle::Declared = PROGRAM.event("CommentReopened");
+const ADDED: bugle::Declared = PROGRAM.event("CommentAdded");
+const ANSWERED: bugle::Declared = PROGRAM.event("CommentAnswered");
+const RESOLVED_BY: bugle::Declared = PROGRAM.event("CommentResolvedBy");
+const REOPENED_BY: bugle::Declared = PROGRAM.event("CommentReopenedBy");
+
+/// The names of the events, in the order they are declared.
+#[cfg(test)]
+pub fn names() -> Vec<String> {
+    let described = PROGRAM.describe();
+    let events = described["events"].as_array().unwrap().iter();
+    events
+        .map(|event| event["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[derive(Clone, Debug)]
 pub struct Event {
-    pub name: &'static str,
+    what: bugle::Declared,
     pub data: Value,
 }
 
 /// Announces `event`, and waits until the bus has it, a quarter of a second at most. What goes
 /// wrong is no matter: the comments are kept, and `rature comment list --since` gives them.
 ///
-/// The only place that calls `bugle`. An event that is not one of [`events`] goes no further.
+/// The only place that announces with `bugle`. Data that is not as [`PROGRAM`] declares it is not
+/// sent: a test ends there (`test_bus`).
 pub fn announce(event: Event) {
-    if !events().iter().any(|listed| listed.name == event.name) {
-        return;
-    }
-    let emit = || bugle::emit(SOURCE, event.name, &event.data);
+    let emit = || bugle::emit(event.what, &event.data);
     #[cfg(test)]
     test_bus::announce(emit);
     #[cfg(not(test))]
     let _ = emit();
 }
 
-/// The event `name` on `file`, in the folder `folder`, or in its own: both absolute, links
+/// The event `what` on `file`, in the folder `folder`, or in its own: both absolute, links
 /// followed. `said` is what it says besides.
-fn event(name: &'static str, file: &Path, folder: Option<&Path>, said: Value) -> Event {
+fn event(what: bugle::Declared, file: &Path, folder: Option<&Path>, said: Value) -> Event {
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let file = real(file);
     let folder = match folder {
@@ -166,7 +195,7 @@ fn event(name: &'static str, file: &Path, folder: Option<&Path>, said: Value) ->
         data.extend(said);
     }
     Event {
-        name,
+        what,
         data: Value::Object(data),
     }
 }
@@ -184,7 +213,7 @@ fn sent_event(file: &Path, folder: Option<&Path>, sent: &[Sent]) -> Option<Event
     }
     // `false` takes more room than `true`.
     let said = json!({ "count": sent.len(), "comments": [], "cut": false });
-    let mut event = event("CommentsSent", file, folder, said);
+    let mut event = event(SENT, file, folder, said);
     let mut left = bugle::MAX_DATA.saturating_sub(written(&event.data));
     let mut comments = Vec::new();
     for Sent { thread, message } in sent {
@@ -203,11 +232,11 @@ fn sent_event(file: &Path, folder: Option<&Path>, sent: &[Sent]) -> Option<Event
 }
 
 fn turned_event(file: &Path, folder: Option<&Path>, thread: &str, resolved: bool) -> Event {
-    let name = match resolved {
-        true => "CommentResolved",
-        false => "CommentReopened",
+    let what = match resolved {
+        true => RESOLVED,
+        false => REOPENED,
     };
-    event(name, file, folder, json!({ "thread": thread }))
+    event(what, file, folder, json!({ "thread": thread }))
 }
 
 /// Announces what `event` gives, if it gives one, off the main thread: on the one that writes the
@@ -252,63 +281,22 @@ pub fn reopened(file: &Path, folder: Option<&Path>, thread: &str) {
 /// `rature comment add` made a thread, signed `name`.
 pub fn added(file: &Path, made: &Sent, name: &str) -> Event {
     let said = json!({ "thread": made.thread, "message": made.message, "as": name });
-    event("CommentAdded", file, None, said)
+    event(ADDED, file, None, said)
 }
 
 /// `rature comment reply` answered in a thread.
 pub fn answered(file: &Path, answer: &Sent, name: &str) -> Event {
     let said = json!({ "thread": answer.thread, "message": answer.message, "as": name });
-    event("CommentAnswered", file, None, said)
+    event(ANSWERED, file, None, said)
 }
 
 /// `rature comment resolve` resolved `thread`, or `reopen` opened it again.
 pub fn turned_by(file: &Path, thread: &str, resolved: bool, name: &str) -> Event {
-    let event_name = match resolved {
-        true => "CommentResolvedBy",
-        false => "CommentReopenedBy",
+    let what = match resolved {
+        true => RESOLVED_BY,
+        false => REOPENED_BY,
     };
-    event(
-        event_name,
-        file,
-        None,
-        json!({ "thread": thread, "as": name }),
-    )
-}
-
-/// Whether the event `name` is one of `listed`, its `data` having the fields of its example and
-/// no other, each of the same type, inside lists too; else what is wrong.
-#[cfg(test)]
-pub fn as_listed(listed: &[Described], name: &str, data: &Value) -> Result<(), String> {
-    fn same(at: &str, example: &Value, value: &Value) -> Result<(), String> {
-        match (example, value) {
-            (Value::Object(example), Value::Object(value)) => {
-                if let Some(key) = example.keys().find(|&key| !value.contains_key(key)) {
-                    return Err(format!("{at}.{key} is missing"));
-                }
-                value.iter().try_for_each(|(key, value)| {
-                    let example = example.get(key);
-                    let example = example.ok_or_else(|| format!("{at}.{key} is not listed"))?;
-                    same(&format!("{at}.{key}"), example, value)
-                })
-            }
-            (Value::Array(example), Value::Array(value)) => {
-                let example = example.first();
-                let example = example.ok_or_else(|| format!("{at} has an empty example"))?;
-                let at = format!("{at}[]");
-                value.iter().try_for_each(|value| same(&at, example, value))
-            }
-            (Value::String(_), Value::String(_)) | (Value::Bool(_), Value::Bool(_)) => Ok(()),
-            (Value::Number(example), Value::Number(value))
-                if example.is_u64() == value.is_u64() =>
-            {
-                Ok(())
-            }
-            _ => Err(format!("{at} is {value}, of another type than {example}")),
-        }
-    }
-    let event = listed.iter().find(|event| event.name == name);
-    let event = event.ok_or_else(|| format!("{name} is not listed"))?;
-    same(name, &event.example, data)
+    event(what, file, None, json!({ "thread": thread, "as": name }))
 }
 
 /// A session bus of the test's own, as much of one as `bugle::emit` asks for: it says hello,
@@ -329,13 +317,13 @@ pub mod test_bus {
 
     use serde_json::Value;
 
-    use super::as_listed;
-
     /// Set in the processes the tests start on a bus of their own: a test never announces on the
     /// user's.
     const TEST_BUS: &str = "RATURE_TEST_BUS";
     /// Its value when that bus is a [`Bus`], which always answers in the end.
     const ANSWERS: &str = "answers";
+    /// How a process ends when `bugle` refuses what it announces: whoever started it sees it fail.
+    pub const REFUSED: i32 = 3;
     /// What [`Bus::heard`] sends, which no client of a bus does.
     const LAST: &[u8] = b"last\n";
 
@@ -352,6 +340,11 @@ pub mod test_bus {
             }
             std::thread::sleep(Duration::from_secs(1));
             error = emit();
+        }
+        if let Some(error @ (bugle::Error::BadData(_) | bugle::Error::TooLarge(_))) = error {
+            eprintln!("{error}");
+            // Not a panic, which on the state's thread would end nothing.
+            std::process::exit(REFUSED);
         }
     }
 
@@ -397,7 +390,8 @@ pub mod test_bus {
             address(&self.socket)
         }
 
-        /// The events heard since the last look, of the processes that ended, each as it is listed.
+        /// The events heard since the last look, of the processes that ended. `bugle` held each to
+        /// what it declares, but for what is inside `comments`, checked here.
         pub fn heard(&self) -> Vec<Heard> {
             // The clients are served one after the other: once this one is, which says one thing
             // no other does, all those before it are.
@@ -410,8 +404,12 @@ pub mod test_bus {
                 if events.first().is_some_and(|(name, _)| name.is_empty()) {
                     return heard;
                 }
-                for (name, data) in &events {
-                    as_listed(&super::events(), name, data).unwrap();
+                for (_, data) in &events {
+                    for comment in data["comments"].as_array().into_iter().flatten() {
+                        let fields = comment.as_object().unwrap();
+                        assert!(fields.keys().eq(["thread", "message"]), "{comment}");
+                        assert!(fields.values().all(Value::is_string), "{comment}");
+                    }
                 }
                 heard.extend(events);
             }
@@ -471,11 +469,11 @@ pub mod test_bus {
                     fields.windows(text.len()).any(|part| part == text)
                 };
                 assert!(holds("app.rature") && holds("/app/rature"));
-                let names = super::events().map(|event| event.name);
-                let name = names.iter().find(|name| holds(name)).unwrap();
+                let mut names = super::names().into_iter();
+                let name = names.find(|name| holds(name)).unwrap();
                 // Its one string: its length, its text, a zero.
                 let data = serde_json::from_slice(&body[4..body.len() - 1]).unwrap();
-                events.push((name.to_string(), data));
+                events.push((name, data));
             } else {
                 // "A return, to that call": nothing else, which is all that is waited for.
                 let mut answer = vec![b'l', 2, 1, 1];
@@ -508,9 +506,8 @@ mod tests {
     #[test]
     fn comments_sent_together_are_one_event_cut_when_they_do_not_fit() {
         let file = Path::new("/nowhere/notes/a.md");
-        assert_eq!(sent_event(file, None, &[]), None);
+        assert!(sent_event(file, None, &[]).is_none());
         let four = sent_event(file, Some(Path::new("/nowhere")), &many(4)).unwrap();
-        assert_eq!(four.name, "CommentsSent");
         assert_eq!(
             four.data,
             json!({
@@ -555,10 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn the_list_holds_the_seven_events_each_described_whole() {
-        let listed = events();
+    fn the_seven_events_are_declared_each_described_whole() {
+        PROGRAM.check().unwrap();
         assert_eq!(
-            listed.each_ref().map(|event| event.name),
+            names(),
             [
                 "CommentsSent",
                 "CommentResolved",
@@ -569,107 +566,69 @@ mod tests {
                 "CommentReopenedBy",
             ]
         );
-        for event in &listed {
-            let name = event.name;
-            assert!(event.when.len() > 10 && event.when.ends_with('.'), "{name}");
-            let fields = event.data.as_object().unwrap();
-            let example = event.example.as_object().unwrap();
-            assert!(fields.keys().eq(example.keys()), "{name}");
-            for (field, what) in fields {
-                assert!(!what.as_str().unwrap().is_empty(), "{name}.{field}");
-            }
+        for event in PROGRAM.describe()["events"].as_array().unwrap() {
+            assert!(event["when"].as_str().unwrap().ends_with('.'), "{event}");
+            let fields = event["data"].as_object().unwrap();
+            assert!(fields.values().all(|what| what != ""), "{event}");
             for field in ["file", "folder"] {
-                assert!(example.contains_key(field), "{name}.{field}");
+                assert!(fields.contains_key(field), "{event}");
             }
-            // Each item of its lists is as the first.
-            assert_eq!(as_listed(&listed, name, &event.example), Ok(()));
-            assert!(written(&event.example) <= bugle::MAX_DATA);
         }
     }
 
-    /// Each event, by the functions that make the window's and the command line's.
-    #[test]
-    fn every_event_announced_is_as_the_list_describes_it() {
-        let file = Path::new("/nowhere/notes/a.md");
-        let folder = Some(Path::new("/nowhere"));
-        let one = &many(1)[0];
-        let (whole, cut) = (many(3), many(5000));
-        let whole = sent_event(file, folder, &whole).unwrap();
-        let cut = sent_event(file, folder, &cut).unwrap();
-        assert_eq!(
-            (&whole.data["cut"], &cut.data["cut"]),
-            (&json!(false), &json!(true))
-        );
-        assert!(!cut.data["comments"].as_array().unwrap().is_empty());
-        let made = [
-            whole,
-            turned_event(file, folder, "t", true),
-            turned_event(file, folder, "t", false),
-            added(file, one, "Robin"),
-            answered(file, one, "Robin"),
-            turned_by(file, "t", true, "Robin"),
-            turned_by(file, "t", false, "Robin"),
-        ];
-        let listed = events();
-        assert_eq!(
-            made.each_ref().map(|event| event.name),
-            listed.each_ref().map(|event| event.name)
-        );
-        for event in made.iter().chain([&cut]) {
-            assert_eq!(as_listed(&listed, event.name, &event.data), Ok(()));
-        }
-    }
+    /// Set, to the data it announces, in the processes the test below starts.
+    const DATA: &str = "RATURE_TEST_EVENTS_DATA";
 
+    /// What every test on a bus relies on: a process that announces what `bugle` refuses fails.
     #[test]
-    fn an_event_that_is_not_as_listed_is_told() {
-        let listed = [Described {
-            name: "PlantWatered",
-            when: "A plant was watered.",
-            data: json!({}),
-            example: json!({ "bed": "north", "litres": 2, "plants": [{ "id": "a" }], "dry": false }),
-        }];
-        let check = |name: &str, data: Value| as_listed(&listed, name, &data);
-        let right = json!({
-            "bed": "south", "litres": 5, "plants": [{ "id": "b" }, { "id": "c" }], "dry": true,
-        });
-        assert_eq!(check("PlantWatered", right.clone()), Ok(()));
+    fn data_that_is_not_as_declared_fails_the_process_that_announces_it() {
+        let right = turned_event(Path::new("/nowhere/a.md"), None, "t", true);
+        if let Ok(data) = std::env::var(DATA) {
+            let data = serde_json::from_str(&data).unwrap();
+            announce(Event { data, ..right });
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("rature-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let bus = Bus::start(&folder);
+        let announced = |data: &Value| {
+            let test = "comment_events::tests::data_that_is_not_as_declared_fails_the_process_that_announces_it";
+            let ended = bus.again(test).env(DATA, data.to_string()).output();
+            let ended = ended.unwrap();
+            let said = String::from_utf8(ended.stderr).unwrap();
+            (ended.status.code(), said, bus.heard())
+        };
+        let (code, said, heard) = announced(&right.data);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(heard, [("CommentResolved".to_owned(), right.data.clone())]);
+
         let with = |field: &str, value: Value| {
-            let mut data = right.clone();
+            let mut data = right.data.clone();
             data[field] = value;
             data
         };
-        let mut missing = right.clone();
-        missing.as_object_mut().unwrap().remove("dry");
-        for (name, data, why) in [
-            ("PlantPicked", right.clone(), "PlantPicked is not listed"),
-            ("PlantWatered", missing, "dry is missing"),
-            ("PlantWatered", with("rain", json!(1)), "rain is not listed"),
-            ("PlantWatered", with("litres", json!("5")), "another type"),
-            ("PlantWatered", with("litres", json!(5.5)), "another type"),
-            ("PlantWatered", with("dry", Value::Null), "another type"),
+        let mut missing = right.data.clone();
+        missing.as_object_mut().unwrap().remove("thread");
+        for (data, why) in [
+            (missing, "\"thread\" is missing"),
+            (with("words", json!("x")), "\"words\" is not declared"),
+            (with("thread", json!(1)), "\"thread\" is a number"),
             (
-                "PlantWatered",
-                with("plants", json!([{ "id": "b" }, {}])),
-                "plants[].id is missing",
-            ),
-            (
-                "PlantWatered",
-                with("plants", json!([{ "id": "b", "row": 1 }])),
-                "plants[].row is not listed",
-            ),
-            (
-                "PlantWatered",
-                with("plants", json!([{ "id": 1 }])),
-                "another type",
+                with("thread", "t".repeat(bugle::MAX_DATA).into()),
+                "at most",
             ),
         ] {
-            let said = check(name, data).unwrap_err();
+            let (code, said, heard) = announced(&data);
+            assert_eq!(code, Some(test_bus::REFUSED), "{why}: {said}");
             assert!(said.contains(why), "{said}");
+            assert!(heard.is_empty(), "{heard:?}");
         }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn bugle_is_called_in_one_place_and_stays_at_its_version() {
+    fn bugle_is_called_in_one_place() {
         let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // Not written whole: this file is read too.
         let (call, import) = (concat!("bugle::", "emit("), concat!("use ", "bugle"));
@@ -685,11 +644,6 @@ mod tests {
             calls.extend(text.matches(call).map(|_| name.clone()));
         }
         assert_eq!(calls, ["comment_events.rs"]);
-        let manifest: toml::Table = include_str!("../Cargo.toml").parse().unwrap();
-        assert_eq!(
-            manifest["dependencies"]["bugle"]["tag"].as_str(),
-            Some("v0.1.0")
-        );
     }
 
     #[test]
@@ -720,6 +674,7 @@ mod tests {
         if std::env::var_os(WINDOW).is_some() {
             let folder = Some(Path::new("/nowhere"));
             sent(file, folder, many(4));
+            sent(file, folder, many(5000));
             sent(file, folder, Vec::new());
             resolved(file, folder, "t");
             reopened(file, None, "t");
@@ -737,12 +692,21 @@ mod tests {
         let names: Vec<&str> = heard.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
-            ["CommentsSent", "CommentResolved", "CommentReopened"]
+            [
+                "CommentsSent",
+                "CommentsSent",
+                "CommentResolved",
+                "CommentReopened"
+            ]
         );
-        assert_eq!(heard[0].1["count"], 4);
+        let open = Some(Path::new("/nowhere"));
+        for ((_, data), (count, cut)) in heard.iter().zip([(4, false), (5000, true)]) {
+            assert_eq!(*data, sent_event(file, open, &many(count)).unwrap().data);
+            assert_eq!((&data["count"], &data["cut"]), (&json!(count), &json!(cut)));
+        }
         let place = json!({"file": file, "folder": "/nowhere", "thread": "t"});
-        assert_eq!(heard[1].1, place);
-        assert_eq!(heard[2].1["folder"], "/nowhere/notes");
+        assert_eq!(heard[2].1, place);
+        assert_eq!(heard[3].1["folder"], "/nowhere/notes");
         fs::remove_dir_all(folder).unwrap();
     }
 }
