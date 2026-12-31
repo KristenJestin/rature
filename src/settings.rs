@@ -1076,7 +1076,7 @@ impl Settings {
             .flex()
             .items_center()
             .gap(space::MD)
-            .child(avatar(&author, px(40.), picture, cx))
+            .child(avatar(&author.name, px(40.), picture, cx))
             .child(held)
             .into_any_element()
     }
