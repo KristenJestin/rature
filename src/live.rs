@@ -1962,7 +1962,7 @@ mod tests {
     use super::{
         Caret, Ink, Inks, LiveBlock, Modifiers, Rgba, Runs, TextRun, TextStyle, apart, face,
         fitting, floor_char, from_shown, headings, hsla, link_at, over_link, parsed, source_at,
-        text_run, to_shown,
+        text_run, to_shown, word_around,
     };
     use crate::config::Config;
     use crate::document::Links;
