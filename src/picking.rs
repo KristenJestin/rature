@@ -205,6 +205,14 @@ pub struct Stand {
     pub down: Pixels,
 }
 
+/// What a passage covers of a row: down to where from the row's top, and from how far of the page's
+/// left edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cover {
+    pub bottom: Pixels,
+    pub left: Pixels,
+}
+
 /// What is selected stands there under this name: it is no thread's.
 pub const SELECTED: &str = "selected";
 
@@ -217,6 +225,8 @@ struct Standing {
     /// The tops of the rows being laid out.
     tops: HashMap<usize, Pixels>,
     stands: HashMap<String, Stand>,
+    /// What each passage covers of the rows it is in.
+    covers: HashMap<String, HashMap<usize, Cover>>,
     /// Where the page is, and the passage kept in its place there: how far from its top.
     page: Bounds<Pixels>,
     held: Option<(String, Pixels)>,
@@ -225,7 +235,9 @@ struct Standing {
 impl Stands {
     /// Another note is shown.
     pub fn clear(&self) {
-        self.0.borrow_mut().stands.clear();
+        let mut standing = self.0.borrow_mut();
+        standing.stands.clear();
+        standing.covers.clear();
     }
 
     /// The page is laid out in `page`.
@@ -245,20 +257,30 @@ impl Stands {
 
     /// Nothing is selected any more.
     pub fn forget(&self, name: &str) {
-        self.0.borrow_mut().stands.remove(name);
+        let mut standing = self.0.borrow_mut();
+        standing.stands.remove(name);
+        standing.covers.remove(name);
     }
 
     /// What stood as `from` is `to` from now on.
     pub fn rename(&self, from: &str, to: &str) {
-        let stands = &mut self.0.borrow_mut().stands;
-        if let Some(stand) = stands.remove(from) {
-            stands.insert(to.to_string(), stand);
+        let mut standing = self.0.borrow_mut();
+        if let Some(stand) = standing.stands.remove(from) {
+            standing.stands.insert(to.to_string(), stand);
+        }
+        if let Some(covers) = standing.covers.remove(from) {
+            standing.covers.insert(to.to_string(), covers);
         }
     }
 
     /// Where the passage of `thread` was last laid out.
     pub fn of(&self, thread: &str) -> Option<Stand> {
         self.0.borrow().stands.get(thread).copied()
+    }
+
+    /// What the passage of `thread` covers of the row `row`, as last laid out.
+    pub fn cover(&self, thread: &str, row: usize) -> Option<Cover> {
+        self.0.borrow().covers.get(thread)?.get(&row).copied()
     }
 
     /// The row `row` is laid out from `top`. What stood in it is found again, unless its block is
@@ -268,7 +290,29 @@ impl Stands {
         standing.tops.insert(row, top);
         if !held {
             standing.stands.retain(|_, stand| stand.row != row);
+            standing.covers.retain(|_, rows| {
+                rows.remove(&row);
+                !rows.is_empty()
+            });
         }
+    }
+
+    /// The passage of `thread` covers `rect` too, in the row `row`.
+    fn covers(&self, thread: &str, row: usize, rect: Bounds<Pixels>) {
+        let mut standing = self.0.borrow_mut();
+        let Some(from) = standing.tops.get(&row).copied() else {
+            return;
+        };
+        let mut cover = Cover {
+            bottom: rect.bottom() - from,
+            left: rect.left() - standing.page.left(),
+        };
+        let rows = standing.covers.entry(thread.to_string()).or_default();
+        if let Some(was) = rows.get(&row) {
+            cover.bottom = cover.bottom.max(was.bottom);
+            cover.left = cover.left.min(was.left);
+        }
+        rows.insert(row, cover);
     }
 
     /// The passage of `thread` starts at `y`, in the row `row`. Held elsewhere, the list is asked
@@ -371,16 +415,24 @@ pub fn begins(traces: Traces, stands: Stands, row: usize, held: bool) -> impl In
 /// it.
 pub fn over_words(picks: Rc<Picks>, layout: ZoomLayout, pieces: Pieces) -> impl IntoElement {
     let marks = picks.marks.iter();
-    let marks: Vec<_> = marks.map(|mark| selected(&pieces, &mark.at)).collect();
+    let marks: Rc<[_]> = marks.map(|mark| selected(&pieces, &mark.at)).collect();
     let starts = picks.marks.iter();
     let starts: Vec<_> = starts
         .map(|mark| starting(&pieces, mark.at.start))
         .collect();
     let chosen = picks.selected.as_ref();
+    let taken = chosen.map(|source| selected(&pieces, source));
     let chosen = chosen.and_then(|source| starting(&pieces, source.start));
-    let (placed, places) = (picks.clone(), layout.clone());
+    let (placed, places, covers) = (picks.clone(), layout.clone(), marks.clone());
     layer(
         move |_, window| {
+            let names = placed.marks.iter().map(|mark| mark.thread.as_str());
+            let taken = taken.iter().map(|ranges| (SELECTED, ranges));
+            for (name, ranges) in names.zip(covers.iter()).chain(taken) {
+                for rect in ranges.iter().flat_map(|range| covered(&places, range)) {
+                    placed.stands.covers(name, placed.row, rect);
+                }
+            }
             let marks = placed.marks.iter().map(|mark| mark.thread.as_str());
             for (name, start) in marks.zip(starts).chain([(SELECTED, chosen)]) {
                 if let Some(at) = start.and_then(|ix| starts_at(&places, ix)) {
@@ -389,7 +441,7 @@ pub fn over_words(picks: Rc<Picks>, layout: ZoomLayout, pieces: Pieces) -> impl 
             }
         },
         move |_, window| {
-            for (mark, ranges) in picks.marks.iter().zip(&marks) {
+            for (mark, ranges) in picks.marks.iter().zip(marks.iter()) {
                 let inks = picks.inks.of(mark.open);
                 for rect in ranges.iter().flat_map(|range| covered(&layout, range)) {
                     commented(rect, inks, window);
@@ -417,10 +469,13 @@ pub fn over_thing(picks: Rc<Picks>, at: Range<usize>) -> impl IntoElement {
     layer(
         move |bounds, window| {
             let marks = placed.marks.iter();
-            let marks = marks.map(|mark| (mark.thread.as_str(), mark.at.start));
-            let chosen = placed.selected.iter().map(|at| (SELECTED, at.start));
-            for (name, _) in marks.chain(chosen).filter(|(_, at)| thing.contains(at)) {
-                placed.stands.put(name, placed.row, bounds.top(), window);
+            let marks = marks.map(|mark| (mark.thread.as_str(), &mark.at));
+            let chosen = placed.selected.iter().map(|at| (SELECTED, at));
+            for (name, at) in marks.chain(chosen).filter(|&(_, at)| taken(at, &thing)) {
+                placed.stands.covers(name, placed.row, bounds);
+                if thing.contains(&at.start) {
+                    placed.stands.put(name, placed.row, bounds.top(), window);
+                }
             }
         },
         move |bounds, window| {
