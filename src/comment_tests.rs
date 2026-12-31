@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 // Not the glob: gpui_kit's own `test` attribute would come with it.
 use gpui_kit::{
-    App, Bounds, ElementId, Entity, Modifiers, MouseButton, Pixels, Role, TestAppContext,
+    App, Bounds, ElementId, Entity, Modifiers, MouseButton, Pixels, Point, Role, TestAppContext,
     VisualTestContext, Window, point, px, size,
 };
 
@@ -275,6 +275,157 @@ impl Note {
             messages.filter(|message| message.sent.is_some()).count() == count
         });
     }
+}
+
+/// What is offered beside a selection. Nothing here draws the page: what is seen is what the window
+/// drew by itself.
+impl Note {
+    /// Where a drag from the first letter of `words` starts: on it, or in the margin beside it,
+    /// which is no block's.
+    fn starts(&self, words: &str, cx: &mut VisualTestContext) -> [Point<Pixels>; 2] {
+        let bounds = self.bounds(words, cx);
+        let at = |x: f32| bounds.origin + point(px(x), bounds.size.height * 0.5);
+        [at(1.), at(-6.)]
+    }
+
+    /// The left button pressed at `from`, and the pointer moved to `to`.
+    fn hold(&self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        cx.simulate_mouse_move(from, None, none);
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        assert_eq!(self.offered(cx), (false, false), "the button is held");
+    }
+
+    fn drag(&self, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        self.hold(from, to, cx);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    }
+
+    /// Whether "Comment" and "Copy" are shown.
+    fn offered(&self, cx: &mut VisualTestContext) -> (bool, bool) {
+        cx.update(|window, _| {
+            let shown = |id: &'static str| window.try_find(id).is_some_and(|it| it.visible());
+            (shown("comment-selection"), shown("copy-selection"))
+        })
+    }
+
+    /// Clicks "Comment" where it is.
+    fn click_comment(&self, cx: &mut VisualTestContext) {
+        let button = cx.update(|window, _| window.find("comment-selection").bounds());
+        cx.simulate_click(button.center(), Modifiers::default());
+        assert_eq!(self.typed(cx).as_deref(), Some(""), "a comment is typed");
+    }
+
+    /// Clicks "Comment" and writes one: the words it is on.
+    fn comment_offered(&self, cx: &mut VisualTestContext) -> String {
+        let count = self.threads().len();
+        self.click_comment(cx);
+        self.draw(cx);
+        self.write("Sure?", cx);
+        self.press("escape", cx);
+        self.waits("kept", cx, |view| view.kept().len() == count + 1);
+        self.press("escape", cx);
+        self.threads().pop().unwrap().passage.words
+    }
+}
+
+#[gpui_kit::test]
+fn comment_is_offered_once_a_drag_in_a_paragraph_is_let_go(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("offered", cx);
+    let to = note.starts("kitchen", cx)[0];
+    for from in note.starts("The boat", cx) {
+        note.drag(from, to, cx);
+        assert_eq!(note.offered(cx), (true, true), "from {from:?}");
+        let words = note.comment_offered(cx);
+        assert!(words.starts_with("The boat is"), "{words}");
+        assert!(words.trim_end().ends_with("mainland: the"), "{words}");
+    }
+}
+
+#[gpui_kit::test]
+fn comment_is_offered_over_two_blocks_whichever_way(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("offered-blocks", cx);
+    let down = note.starts("for the light", cx)[0];
+    for from in note.starts("The boat", cx) {
+        note.drag(from, down, cx);
+        assert_eq!(note.offered(cx), (true, true), "down from {from:?}");
+        let words = note.comment_offered(cx);
+        assert!(words.starts_with("The boat is"), "{words}");
+        assert!(
+            words.trim_end().ends_with("Sit on the port side"),
+            "{words}"
+        );
+    }
+    let up = note.starts("only way", cx)[0];
+    for from in note.starts("Sit on", cx) {
+        note.drag(from, up, cx);
+        assert_eq!(note.offered(cx), (true, true), "up from {from:?}");
+        let words = note.comment_offered(cx);
+        assert!(words.starts_with("only way in"), "{words}");
+        assert!(words.trim_end().ends_with("ropes are off."), "{words}");
+    }
+}
+
+#[gpui_kit::test]
+fn comment_is_offered_once_the_pointer_let_go_outside_is_back(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("offered-outside", cx);
+    let back = note.starts("lighthouse", cx)[0];
+    let outside = point(px(1600.), back.y);
+    for from in note.starts("Sit on", cx) {
+        // Let go there, the window hears nothing of it.
+        note.hold(from, outside, cx);
+        cx.simulate_mouse_move(back, None, Modifiers::default());
+        assert_eq!(note.offered(cx), (true, true), "from {from:?}");
+        note.click_comment(cx);
+        note.press("escape", cx);
+        note.press("escape", cx);
+    }
+}
+
+#[gpui_kit::test]
+fn comment_alone_is_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("offered-narrow", cx);
+    for wide in [900., 640.] {
+        cx.simulate_resize(size(px(wide), px(700.)));
+        note.draw(cx);
+        let to = note.starts("lighthouse", cx)[0];
+        for from in note.starts("Sit on", cx) {
+            note.drag(from, to, cx);
+            assert_eq!(note.offered(cx), (true, false), "{wide}: from {from:?}");
+            let button = cx.update(|window, _| window.find("comment-selection").bounds());
+            assert!(button.right() <= px(wide), "{wide}: {button:?}");
+            assert!(button.left() > to.x, "{wide}: {button:?}");
+            assert!(
+                button.top() < from.y && button.bottom() > from.y,
+                "{wide}: on the line of {from:?}: {button:?}"
+            );
+            note.click_comment(cx);
+            note.press("escape", cx);
+            note.press("escape", cx);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_offers_nothing_and_still_edits(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("offered-click", cx);
+    let [on, beside] = note.starts("Sit on", cx);
+    let to = note.starts("lighthouse", cx)[0];
+    cx.simulate_click(beside, Modifiers::default());
+    assert_eq!(note.offered(cx), (false, false));
+    // What was offered for a selection goes with it.
+    note.drag(beside, to, cx);
+    assert_eq!(note.offered(cx), (true, true));
+    cx.simulate_click(on, Modifiers::default());
+    assert_eq!(note.offered(cx), (false, false));
+    note.draw(cx);
+    note.press("home", cx);
+    cx.simulate_input("Now");
+    note.press("escape", cx);
+    until(cx, "written", |_, _| {
+        std::fs::read_to_string(&note.path).is_ok_and(|text| text.contains("NowSit on"))
+    });
 }
 
 #[gpui_kit::test]
