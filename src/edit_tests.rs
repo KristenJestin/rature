@@ -626,6 +626,8 @@ fn the_block_left_is_selected_in_while_its_marks_fade_out(cx: &mut TestAppContex
                         dragged
                     }
                     false => {
+                        // The first click on a link follows it: the word after it.
+                        let word = if block == 2 { "now" } else { word };
                         let at = note.at(word, cx);
                         note.click(at, 2, cx);
                         word
@@ -697,9 +699,10 @@ fn a_press_before_what_was_typed_is_read_again_finds_its_words(cx: &mut TestAppC
     }
     // A drag to the block below, let go before the note is read, then after.
     for late in [false, true] {
+        // Where it is drawn does not change as the block above is typed in.
+        let to = note.at("See", cx);
         typed(cx);
         let from = note.written("harbour", cx);
-        let to = note.at("See", cx);
         note.pointer_at_once(down(from, 1), cx);
         note.pointer_at_once(moved(from + point(px(6.), px(0.))), cx);
         note.pointer_at_once(moved(to), cx);
