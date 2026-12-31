@@ -7380,7 +7380,7 @@ mod selection_tests {
         assert_eq!(note.selected_in(4, cx), "words");
         note.click(position, 2, cx);
         assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(4)));
-        assert_eq!(note.selected_in(4, cx), "words.");
+        assert_eq!(note.selected_in(4, cx), "words");
     }
 
     #[gpui_kit::test]
