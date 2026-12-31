@@ -156,6 +156,8 @@ impl Reader<'_> {
                     .iter()
                     .map(|item| Item {
                         checked: None,
+                        // Never ticked, wherever it is.
+                        at: 0,
                         blocks: self.blocks(item),
                     })
                     .collect(),

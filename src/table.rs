@@ -1,6 +1,8 @@
 //! A Markdown table edited where it is read: its grid stays, each cell is a line edited in
 //! place, rows and columns are added and deleted, and the table is written back as Markdown.
 
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -8,7 +10,7 @@ use gpui_kit::*;
 
 use crate::document::Links;
 use crate::icons;
-use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
+use crate::live::{Caret, Commented, Edge, LiveBlock, LiveEvent};
 use crate::render;
 use gpui_design_system::{Button, Icon, Type, enter, palette, space};
 
@@ -79,6 +81,12 @@ impl TableEdit {
             })
             .collect();
         let last = (rows.len() - 1, width - 1);
+        // The cell a place of the source falls in, and where in its text.
+        let within = match caret {
+            Caret::Offset(at) => cell_of(&source, width, &(at..at)),
+            Caret::Range(start, end) => cell_of(&source, width, &(start..end)),
+            _ => None,
+        };
         let focus = cx.focus_handle();
         let blur = cx.on_focus_out(&focus, window, |this: &mut Self, _, _, cx| {
             if !this.closing {
@@ -90,8 +98,9 @@ impl TableEdit {
             rule,
             source,
             changed: false,
-            at: match caret {
-                Caret::End => last,
+            at: match (caret, &within) {
+                (Caret::End, _) => last,
+                (_, Some((at, _))) => *at,
                 _ => (0, 0),
             },
             closing: false,
@@ -112,6 +121,13 @@ impl TableEdit {
                             }
                             Caret::Start if (r, c) == (0, 0) => Caret::Start,
                             Caret::End if (r, c) == last => Caret::End,
+                            Caret::Offset(_) | Caret::Range(..) => match &within {
+                                Some((at, range)) if *at == (r, c) => {
+                                    Caret::Range(range.start, range.end)
+                                }
+                                None if (r, c) == (0, 0) => Caret::Start,
+                                _ => Caret::Nowhere,
+                            },
                             _ => Caret::Nowhere,
                         };
                         this.cell(text, at, window, cx)
@@ -178,6 +194,49 @@ impl TableEdit {
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         let (r, c) = self.at;
         self.cells[r][c].read(cx).focus_handle().clone()
+    }
+
+    /// Where the caret is in the table's Markdown, or in the cell that last had it.
+    pub fn caret(&self, cx: &App) -> usize {
+        let (r, c) = self.at;
+        let texts = texts(&self.value(cx), self.cells[0].len());
+        let text = texts.get(r).and_then(|row| row.get(c));
+        let within = self.cells[r][c].read(cx).caret();
+        text.map_or(0, |text| (text.start + within).min(text.end))
+    }
+
+    /// The left button held since it was pressed beside the table is at `position`.
+    pub fn drag_to(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        for cell in self.cells.iter().flatten() {
+            cell.update(cx, |cell, cx| cell.drag_to(position, window, cx));
+        }
+    }
+
+    /// What of the table's Markdown is commented, drawn in its cells.
+    pub fn mark(&mut self, marks: &[Commented], cx: &mut Context<Self>) {
+        let texts = texts(&self.value(cx), self.cells[0].len());
+        for (cells, texts) in self.cells.iter().zip(texts) {
+            for (cell, text) in cells.iter().zip(texts) {
+                let within = marks.iter().filter_map(|mark| mark.within(&text)).collect();
+                cell.update(cx, |cell, cx| cell.mark(within, cx));
+            }
+        }
+    }
+
+    /// The cell nearest to `position` hears `event`, pressed beside the table.
+    pub fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cells = self.cells.iter().flatten();
+        let away = |cell: &&Entity<LiveBlock>| cell.read(cx).away(event.position);
+        let nearest = cells.min_by(|a, b| away(a).partial_cmp(&away(b)).unwrap_or(Ordering::Equal));
+        if let Some(cell) = nearest.cloned() {
+            cell.update(cx, |cell, cx| cell.mouse_down(event, window, cx));
+        }
+    }
+
+    pub fn let_go(&mut self, cx: &mut Context<Self>) {
+        for cell in self.cells.iter().flatten() {
+            cell.update(cx, |cell, _| cell.let_go());
+        }
     }
 
     /// The table as Markdown: one line per row, the cells between pipes.
@@ -354,29 +413,75 @@ impl TableEdit {
 /// The cells of a table's line, their Markdown as written: split at the pipes that are neither
 /// escaped nor in code.
 fn cells(line: &str) -> Vec<String> {
-    let line = line.trim();
-    let line = line.strip_prefix('|').unwrap_or(line);
-    let line = line
-        .strip_suffix('|')
-        .filter(|_| !line.ends_with("\\|"))
-        .unwrap_or(line);
+    let cells = spans(line).into_iter();
+    cells.map(|cell| line[cell].to_string()).collect()
+}
+
+/// Where the cells of a table's line are in it, without the spaces around them.
+fn spans(line: &str) -> Vec<Range<usize>> {
+    let mut from = line.len() - line.trim_start().len();
+    let mut inner = line.trim();
+    if let Some(rest) = inner.strip_prefix('|') {
+        inner = rest;
+        from += 1;
+    }
+    if let Some(rest) = inner.strip_suffix('|')
+        && !inner.ends_with("\\|")
+    {
+        inner = rest;
+    }
+    let bare = |cell: Range<usize>| {
+        let text = &inner[cell.clone()];
+        let start = from + cell.start + text.len() - text.trim_start().len();
+        start..start + text.trim().len()
+    };
     let mut cells = Vec::new();
-    let (mut cell, mut code, mut escaped) = (String::new(), false, false);
-    for c in line.chars() {
-        match c {
-            '|' if !code && !escaped => cells.push(std::mem::take(&mut cell)),
-            _ => cell.push(c),
+    let (mut start, mut code, mut escaped) = (0, false, false);
+    for (ix, c) in inner.char_indices() {
+        if c == '|' && !code && !escaped {
+            cells.push(bare(start..ix));
+            start = ix + 1;
         }
         if c == '`' {
             code = !code;
         }
         escaped = c == '\\' && !escaped;
     }
-    cells.push(cell);
+    cells.push(bare(start..inner.len()));
     cells
-        .into_iter()
-        .map(|cell| cell.trim().to_string())
-        .collect()
+}
+
+/// Where the texts of the cells are in the table `source`, `width` cells wide: its header's, then
+/// its rows'.
+fn texts(source: &str, width: usize) -> Vec<Vec<Range<usize>>> {
+    let mut start = 0;
+    let mut rows = Vec::new();
+    for (ix, raw) in source.split_inclusive('\n').enumerate() {
+        // The line under the header holds no text.
+        if ix != 1 {
+            let line = raw.trim_end_matches(['\n', '\r']);
+            let cells = spans(line).into_iter().take(width);
+            rows.push(cells.map(|at| start + at.start..start + at.end).collect());
+        }
+        start += raw.len();
+    }
+    rows
+}
+
+/// The cell of the table `source` that `range` starts in, and what of the cell's text it takes.
+fn cell_of(
+    source: &str,
+    width: usize,
+    range: &Range<usize>,
+) -> Option<((usize, usize), Range<usize>)> {
+    let rows = texts(source, width);
+    let mut cells = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| row.iter().enumerate().map(move |(c, text)| ((r, c), text)));
+    let (at, text) = cells.find(|(_, text)| range.start <= text.end)?;
+    let within = |place: usize| place.clamp(text.start, text.end) - text.start;
+    Some((at, within(range.start)..within(range.end)))
 }
 
 /// The table's tools, floating over its top edge so the table does not move for them.
@@ -452,6 +557,15 @@ fn tools(cx: &mut Context<TableEdit>) -> impl IntoElement {
         ))
 }
 
+#[cfg(test)]
+impl TableEdit {
+    /// What is selected of the cell with the caret.
+    pub fn chosen(&self, cx: &App) -> String {
+        let (r, c) = self.at;
+        self.cells[r][c].read(cx).chosen().to_string()
+    }
+}
+
 impl Render for TableEdit {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.current(window, cx);
@@ -501,11 +615,27 @@ impl Render for TableEdit {
 
 #[cfg(test)]
 mod tests {
-    use super::cells;
+    use super::{cell_of, cells};
 
     #[test]
     fn a_line_is_cut_at_its_pipes_but_not_in_code_or_escaped() {
         assert_eq!(cells("| `a|b` | c \\| d |  |"), ["`a|b`", "c \\| d", ""]);
         assert_eq!(cells("| --- | :-: |"), ["---", ":-:"]);
+        assert_eq!(cells("  a | b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_place_of_the_table_falls_in_its_cell() {
+        let table = "| bed | sown |\n|---|---|\n| **one** | March |\n";
+        for (words, cell) in [("sown", (0, 1)), ("one", (1, 0)), ("March", (1, 1))] {
+            let at = table.find(words).unwrap();
+            let (found, within) = cell_of(table, 2, &(at..at + words.len())).unwrap();
+            assert_eq!(found, cell, "{words}");
+            let start = if words == "one" { 2 } else { 0 };
+            assert_eq!(within, start..start + words.len(), "{words}");
+        }
+        // On a cell's edge, the text after it; past the last one, none.
+        assert_eq!(cell_of(table, 2, &(0..0)), Some(((0, 0), 0..0)));
+        assert_eq!(cell_of(table, 2, &(99..99)), None);
     }
 }

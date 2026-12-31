@@ -36,6 +36,8 @@ mod diff;
 mod document;
 mod dollars;
 mod drafts;
+#[cfg(test)]
+mod edit_tests;
 mod embed;
 mod file_manager;
 mod files;

@@ -50,19 +50,28 @@ use gpui_design_system::{Icon, Palette, Type, icon, layer};
 /// The view a page is drawn in, the reader or a canvas's board: what a click on what is drawn
 /// asks of it.
 pub trait Host: Sized + 'static {
-    /// Whether a click on a block drawn edits it, the block showing `EDITABLE` (the reader's,
-    /// when its file is edited at all): an image drawn in it shows `IMAGE`, since no text is
-    /// edited there.
+    /// Whether a click on a block drawn puts the caret in it or selects in it, the block showing
+    /// `EDITABLE` (the reader's): an image drawn in it shows `IMAGE`, since no text is there.
     const CLICK_EDITS: bool = false;
-    /// A link was clicked: the click on its block, which comes next, edits the block, or
-    /// follows the link with Ctrl held.
+    /// Whether a click on the box of a task ticks it ([`Host::ticked`]).
+    const TICKS: bool = false;
+    /// A link was clicked: the click on its block, which comes next, follows it, edits the block
+    /// or leaves it, as the page is read or edited and as Ctrl is held.
     fn link_clicked(&mut self, link: String);
+    /// Whether a click on a link follows it now, Ctrl held (`secondary`) or not.
+    fn follows(&self, secondary: bool) -> bool {
+        secondary
+    }
+    /// The box of the task that starts at `at` of the source was clicked.
+    fn ticked(&mut self, at: usize, cx: &mut Context<Self>) {
+        let _ = (at, cx);
+    }
     /// An image was clicked, `link` what Ctrl follows from it: the click on its block, which
-    /// comes next, leaves the block as it is, or follows the link with Ctrl held.
+    /// comes next, selects or edits it, or follows the link with Ctrl held.
     fn image_clicked(&mut self, link: String) {
         self.link_clicked(link)
     }
-    /// Follows a link, Ctrl-clicked.
+    /// Follows a link clicked ([`Host::follows`]).
     fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
     /// Follows a link assistive technology clicked, wherever the pointer and the keys are.
     fn asked(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,6 +126,8 @@ pub struct Ctx<'a, 'b, H: Host> {
     pub noting: bool,
     /// What a selection is made in the texts drawn with: none where none is, out of a page read.
     pub picks: RefCell<Option<Rc<Picks>>>,
+    /// A plain click follows the links, which show the hand: a page that is read.
+    pub plain: bool,
     /// The text's size and its line's height at zoom 1, where they are not the page's: formulas
     /// follow them.
     set: Cell<Option<(f32, f32)>>,
@@ -159,6 +170,7 @@ impl<'a, 'b, H: Host> Ctx<'a, 'b, H> {
             boxes: false,
             noting: false,
             picks: RefCell::default(),
+            plain: false,
             set: Cell::new(None),
             room: Cell::new(None),
             page: false,
@@ -1316,9 +1328,49 @@ pub fn click(link: Option<String>, image: bool, secondary: bool) -> Click {
     }
 }
 
-/// What a click on a block does when it may have fallen on a canvas the page embeds, `open` what
-/// that opens: the canvas opens, Ctrl held or not, since it is never edited there; else as
-/// [`click`].
+/// What a click fell on, in a block of a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Under {
+    /// What a canvas the page embeds opens.
+    pub open: Option<String>,
+    pub link: Option<String>,
+    /// On an image drawn, `link` what Ctrl follows from it.
+    pub image: bool,
+    /// What leads to the note embedded that holds what was clicked.
+    pub frame: Option<String>,
+}
+
+/// What a click does in a page that is read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Read {
+    Follow(String),
+    /// An image is selected whole.
+    Choose,
+    Nothing,
+}
+
+/// What a click on a block does while the page is read: it follows a link, or opens a canvas
+/// embedded, Ctrl held or not; an image leads somewhere, and a note embedded is opened, with Ctrl
+/// alone.
+pub fn click_read(under: Under, secondary: bool) -> Read {
+    match under {
+        Under {
+            open: Some(open), ..
+        } => Read::Follow(open),
+        Under { image: true, .. } if !secondary => Read::Choose,
+        Under {
+            link: Some(link), ..
+        } => Read::Follow(link),
+        Under {
+            frame: Some(frame), ..
+        } if secondary => Read::Follow(frame),
+        _ => Read::Nothing,
+    }
+}
+
+/// What a click on a block does while the page is edited, when it may have fallen on a canvas the
+/// page embeds, `open` what that opens: the canvas opens, Ctrl held or not, since it is never edited
+/// there; else as [`click`].
 pub fn click_in_page(
     open: Option<String>,
     link: Option<String>,
@@ -1339,9 +1391,8 @@ pub const EDITABLE: CursorStyle = CursorStyle::IBeam;
 /// source (`Click::EditImage`). With Ctrl held, the hand (`image_cursor`).
 pub const IMAGE: CursorStyle = CursorStyle::Arrow;
 
-/// The cursor over a block read: `EDITABLE` where a click edits it, the arrow over a file shown
-/// but never edited (text that is not UTF-8), where a click does nothing but follow a link with
-/// Ctrl held.
+/// The cursor over a block: `EDITABLE` where a click selects in it or edits it, the arrow over a
+/// file shown but never edited (text that is not UTF-8).
 pub fn block_cursor(editable: bool) -> CursorStyle {
     if editable {
         EDITABLE
@@ -1356,9 +1407,9 @@ pub fn image_cursor(follows: bool, modifiers: Modifiers) -> CursorStyle {
     link_cursor(follows, modifiers).unwrap_or(IMAGE)
 }
 
-/// The cursor over a link, or over an image a Ctrl-click follows: the hand only while Ctrl is
-/// held, since only then does a click follow it. Otherwise none, and the cursor of what holds
-/// the link shows what a plain click does there: `EDITABLE` over a block it edits.
+/// The cursor over a link that only a Ctrl-click follows, or over an image: the hand only while
+/// Ctrl is held. Otherwise none, and the cursor of what holds the link shows what a plain click
+/// does there: `EDITABLE` over a block it edits.
 pub fn link_cursor(over_link: bool, modifiers: Modifiers) -> Option<CursorStyle> {
     (over_link && modifiers.secondary()).then_some(CursorStyle::PointingHand)
 }
@@ -1426,22 +1477,26 @@ fn forget_link_press(modifiers: Modifiers) {
 }
 
 /// A layer the size of what holds it, laid over links, that shows the hand where `over` says
-/// a point of the window falls on one, only while Ctrl is held (`link_cursor`). The cursor is
-/// chosen as the layer is painted, and GPUI paints nothing for a modifier pressed nor for a
-/// move inside the same hitbox: `modifiers_changed` draws the window again when Ctrl changes,
-/// and a move with Ctrl held onto a link or off it, here, does the same. A move without Ctrl
-/// draws nothing.
-pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoElement {
+/// a point of the window falls on one, only while Ctrl is held (`link_cursor`) unless a `plain`
+/// click follows them. The cursor is chosen as the layer is painted, and GPUI paints nothing for a
+/// modifier pressed nor for a move inside the same hitbox: `modifiers_changed` draws the window
+/// again when Ctrl changes, and a move onto a link or off it, here, does the same. A move that
+/// changes no cursor draws nothing.
+pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static, plain: bool) -> impl IntoElement {
     let over = Rc::new(over);
+    let hand = move |modifiers, inside: bool, over: &dyn Fn() -> bool| match plain {
+        true => inside && over(),
+        false => hand_at(modifiers, inside, over),
+    };
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             let modifiers = window.modifiers();
             let at = window.mouse_position();
-            let shown = hand_at(modifiers, hitbox.bounds.contains(&at), || over(at));
+            let shown = hand(modifiers, hitbox.bounds.contains(&at), &|| over(at));
             PAINTED_CTRL.set(modifiers.secondary());
-            if let Some(cursor) = link_cursor(shown, modifiers) {
-                window.set_cursor_style(cursor, &hitbox);
+            if shown {
+                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
             }
             let (pressed, on) = (hitbox.clone(), over.clone());
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
@@ -1455,12 +1510,9 @@ pub fn link_layer(over: impl Fn(Point<Pixels>) -> bool + 'static) -> impl IntoEl
             });
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
                 // Capture: nothing in front stops it.
+                let inside = hitbox.bounds.contains(&event.position);
                 if phase == DispatchPhase::Capture
-                    && hand_at(
-                        event.modifiers,
-                        hitbox.bounds.contains(&event.position),
-                        || over(event.position),
-                    ) != shown
+                    && hand(event.modifiers, inside, &|| over(event.position)) != shown
                 {
                     window.refresh();
                 }
@@ -1763,7 +1815,7 @@ fn beneath<H: Host>(ctx: &Ctx<H>) -> Div {
 }
 
 /// The box `beneath` a text with links, `to` where the one seen at a point leads: it shows the hand
-/// as the text does, and a Ctrl-click there follows the link itself, what holds the text not
+/// as the text does, and a click that follows the link does it itself, what holds the text not
 /// hearing it.
 fn links_beneath<H: Host>(
     ctx: &Ctx<H>,
@@ -1772,7 +1824,10 @@ fn links_beneath<H: Host>(
     let over = to.clone();
     beneath(ctx)
         .id(ctx.id("foot"))
-        .child(link_layer(move |position| over(position).is_some()))
+        .child(link_layer(
+            move |position| over(position).is_some(),
+            ctx.plain,
+        ))
         .on_click(
             ctx.cx
                 .listener(move |this: &mut H, event: &ClickEvent, window, cx| {
@@ -1782,8 +1837,8 @@ fn links_beneath<H: Host>(
                     let Some(link) = to(click.down.position) else {
                         return;
                     };
-                    if event.modifiers().secondary() && to(click.up.position) == Some(link.clone())
-                    {
+                    let follows = this.follows(event.modifiers().secondary());
+                    if follows && to(click.up.position) == Some(link.clone()) {
                         cx.stop_propagation();
                         this.follow(&link, window, cx);
                     }
@@ -1903,9 +1958,9 @@ fn told_image<H: Host>(
 /// An image of the document, as its file was found and checked when the document was read; its
 /// address, as the document writes it, after its `alt` if it has one, when it is on the web, and
 /// why it is not drawn when its file was not found or refused.
-/// A click on the image leaves its block as it is, and follows with Ctrl held the link it sits in
-/// (`link`), or else the image itself; a click on the address, as on a link's text, edits the
-/// block, which shows what to correct.
+/// A click on the image follows with Ctrl held the link it sits in (`link`), or else the image
+/// itself; without, it selects the image where the page is read. Where it is edited, a click on the
+/// address, as on a link's text, edits the block, which shows what to correct.
 fn image<H: Host>(
     ctx: &Ctx<H>,
     url: &str,
@@ -1943,7 +1998,7 @@ fn image<H: Host>(
     let layer = if drawn {
         image_layer(H::CLICK_EDITS).into_any_element()
     } else {
-        link_layer(|_| true).into_any_element()
+        link_layer(|_| true, false).into_any_element()
     };
     div()
         .id(ctx.id("image"))
@@ -1953,7 +2008,8 @@ fn image<H: Host>(
         .children(noted)
         .on_click(move |_, _, cx| {
             host.update(cx, |this, _| {
-                if drawn {
+                // Read, an image is one thing, drawn or not.
+                if drawn || this.follows(false) {
                     this.image_clicked(link.clone())
                 } else {
                     this.link_clicked(link.clone())
@@ -2121,17 +2177,34 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
         let number = format!("{number}.");
         beside = beside.max(ctx.wide(&number, &ctx.config.code_font, 0.85));
     }
+    // Only what the page itself holds is ticked, never what it embeds.
+    let ticks = H::TICKS && item.checked.is_some() && ctx.picks.borrow().is_some();
+    let marker = noted_marker(
+        size,
+        ctx.theme,
+        &ctx.config.code_font,
+        item.checked,
+        ordered,
+        number,
+        ctx.noting,
+    );
+    let at = item.at;
+    let marker = match ticks {
+        true => div()
+            .id(ctx.id("task"))
+            .cursor_pointer()
+            .child(marker)
+            .on_click(ctx.cx.listener(move |this: &mut H, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.ticked(at, cx);
+            }))
+            .test_support()
+            .into_any_element(),
+        false => marker,
+    };
     let line = bullet(
         size,
-        noted_marker(
-            size,
-            ctx.theme,
-            &ctx.config.code_font,
-            item.checked,
-            ordered,
-            number,
-            ctx.noting,
-        ),
+        marker,
         ctx.inside(beside + ctx.styled(8.), || {
             div()
                 .flex()
@@ -2143,7 +2216,17 @@ fn item<H: Host>(ctx: &Ctx<H>, ordered: bool, number: usize, item: &Item) -> Any
     )
     .into_any_element();
     let line = match tells {
-        true => say(ctx, Said::item(item), &[], line),
+        true => {
+            let host = ctx.cx.entity().downgrade();
+            speaking(ctx, Said::item(item), &[], line)
+                .when(ticks, |line| {
+                    line.on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        host.update(cx, |this, cx| this.ticked(at, cx)).ok();
+                    })
+                })
+                .test_support()
+                .into_any_element()
+        }
         false => line,
     };
     ctx.held(line, None)
@@ -2393,7 +2476,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
         .child(styled)
         .children(over)
         .children(drawn)
-        .child(link_layer(on_link))
+        .child(link_layer(on_link, ctx.plain))
         .when(leaves, |d| d.child(address_layer(row, address, t)))
         .child(links_beneath(ctx, to))
         .children(foot)
@@ -2408,7 +2491,7 @@ fn text_flow<H: Host>(ctx: &Ctx<H>, inlines: &[Inline]) -> AnyElement {
             if link_at(&ranges[..], click.up.position) != Some(ix) {
                 return;
             }
-            // The block's own click edits it, or follows this with Ctrl held.
+            // The block's own click follows this, or edits the block.
             let link = targets[ix].to_string();
             host.update(cx, |this, _| this.link_clicked(link)).ok();
         })
@@ -2778,7 +2861,7 @@ fn word<H: Host>(
             d.text_color(if marks.broken { t.fail } else { ctx.link })
                 .underline()
                 .relative()
-                .child(link_layer(|_| true))
+                .child(link_layer(|_| true, ctx.plain))
         })
         .when(change == Change::Inserted, |d| d.bg(t.ok.opacity(0.25)))
         .when(change == Change::Deleted, |d| {
@@ -2797,8 +2880,8 @@ fn word<H: Host>(
                 .on_click(
                     ctx.cx
                         .listener(move |this: &mut H, event: &ClickEvent, window, cx| {
-                            // A click edits, as anywhere else; ctrl-click follows.
-                            if !event.modifiers().secondary() {
+                            // Else the click is the block's, as anywhere else in it.
+                            if !this.follows(event.modifiers().secondary()) {
                                 return;
                             }
                             cx.stop_propagation();
@@ -2974,7 +3057,7 @@ pub fn pictured<H: Host>(
         .id("picture")
         .relative()
         .child(painted)
-        .child(link_layer(over))
+        .child(link_layer(over, false))
         .when(picture.leaves(), |d| {
             d.child(address_layer(row, address, ctx.theme))
         })
@@ -3565,12 +3648,12 @@ pub fn image_file<H: Host>(ctx: &Ctx<H>, file: &ImageFile) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES,
-        address_foot, address_place, address_tip, address_under, block_cursor, click,
-        click_in_page, data_lines, forget_link_press, formula_drop, hand_at, icon_after, icon_box,
-        image_cursor, image_layer_cursor, laid_out, line_height, lines, link_cursor, link_node,
-        link_pressed, link_ranges, link_under, next_word, node, node_at, note_press, one_line,
-        redraws, sheet_column, shown_address,
+        ADDRESS_SHOWN, Click, Drawn, EDITABLE, ICON_ROOM, IMAGE, LINE, REM, ROOM_SPACES, Read,
+        Under, address_foot, address_place, address_tip, address_under, block_cursor, click,
+        click_in_page, click_read, data_lines, forget_link_press, formula_drop, hand_at,
+        icon_after, icon_box, image_cursor, image_layer_cursor, laid_out, line_height, lines,
+        link_cursor, link_node, link_pressed, link_ranges, link_under, next_word, node, node_at,
+        note_press, one_line, redraws, sheet_column, shown_address,
     };
     use crate::config::Config;
     use crate::diff::{Change, Mark, compare};
@@ -4239,6 +4322,45 @@ mod tests {
             Click::Follow("/v/beds.md".into())
         );
         assert_eq!(click_in_page(None, None, false, true), Click::Edit);
+    }
+
+    #[test]
+    fn a_click_in_a_page_read_follows_a_link_and_selects_an_image() {
+        let to = |link: &str| Some(link.to_string());
+        let follows = |link: &str| Read::Follow(link.to_string());
+        let link = Under {
+            link: to("a.md"),
+            // The link of a note embedded comes before the note.
+            frame: to("beds.md"),
+            ..Under::default()
+        };
+        let image = Under {
+            link: to("a.png"),
+            image: true,
+            ..Under::default()
+        };
+        let frame = Under {
+            frame: to("beds.md"),
+            ..Under::default()
+        };
+        let canvas = Under {
+            open: to("b.canvas"),
+            ..Under::default()
+        };
+        for (under, plain, ctrl) in [
+            (link, follows("a.md"), follows("a.md")),
+            (image, Read::Choose, follows("a.png")),
+            (frame, Read::Nothing, follows("beds.md")),
+            (canvas, follows("b.canvas"), follows("b.canvas")),
+            (Under::default(), Read::Nothing, Read::Nothing),
+        ] {
+            assert_eq!(click_read(under.clone(), false), plain, "{under:?}");
+            assert_eq!(
+                click_read(under.clone(), true),
+                ctrl,
+                "{under:?}, Ctrl held"
+            );
+        }
     }
 
     #[test]

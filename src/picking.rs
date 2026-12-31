@@ -10,6 +10,7 @@
 //! is drawn beside it is placed in the same frame.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -142,6 +143,33 @@ impl Traces {
         trace.spot(then)
     }
 
+    /// The row of the text nearest to `position`, on its line first, and the point of the text
+    /// nearest to it: where a press beside a block falls in it.
+    pub fn near(
+        &self,
+        position: Point<Pixels>,
+        top: impl Fn(usize) -> Option<Pixels>,
+    ) -> Option<(usize, Point<Pixels>)> {
+        let rows = self.0.borrow();
+        let placed = rows.iter().filter_map(|(&ix, row)| {
+            let by = point(px(0.), top(ix)? - row.top);
+            let bounds = row.traces.iter().map(move |trace| trace.bounds() + by);
+            Some(bounds.map(move |bounds| (ix, bounds)))
+        });
+        let nearest = placed.flatten().min_by(|a, b| {
+            let away = |(ix, bounds): &(usize, Bounds<Pixels>)| (distance(*bounds, position), *ix);
+            away(a).partial_cmp(&away(b)).unwrap_or(Ordering::Equal)
+        });
+        let (row, bounds) = nearest?;
+        // On the text, not on its edge: what hears it there is the text.
+        let on = |at: Pixels, from: Pixels, to: Pixels| at.min(to - px(1.)).max(from + px(1.));
+        let at = point(
+            on(position.x, bounds.left(), bounds.right()),
+            on(position.y, bounds.top(), bounds.bottom()),
+        );
+        Some((row, at))
+    }
+
     /// Where what is written at `source` is drawn now, in one of the rows painted.
     pub fn place(
         &self,
@@ -159,7 +187,7 @@ impl Traces {
 }
 
 /// How far `position` is from `bounds`: down, then across.
-fn distance(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
+pub fn distance(bounds: Bounds<Pixels>, position: Point<Pixels>) -> (f32, f32) {
     let away = |at: Pixels, from: Pixels, to: Pixels| {
         let (before, after) = (f32::from(from - at), f32::from(at - to));
         before.max(after).max(0.)
@@ -299,9 +327,17 @@ impl Inks {
         }
     }
 
-    fn of(&self, open: bool) -> (Hsla, Hsla) {
+    pub fn of(&self, open: bool) -> (Hsla, Hsla) {
         if open { self.open } else { self.closed }
     }
+}
+
+/// Draws a commented passage over `rect`, one line of it: its ground, and the line under it.
+pub fn commented(rect: Bounds<Pixels>, (ground, line): (Hsla, Hsla), window: &mut Window) {
+    window.paint_quad(fill(rect, ground));
+    let foot = point(rect.left(), rect.bottom() - UNDER);
+    let under = Bounds::from_corners(foot, rect.bottom_right());
+    window.paint_quad(fill(under, line));
 }
 
 /// How high the line under a commented passage is.
@@ -354,12 +390,9 @@ pub fn over_words(picks: Rc<Picks>, layout: ZoomLayout, pieces: Pieces) -> impl 
         },
         move |_, window| {
             for (mark, ranges) in picks.marks.iter().zip(&marks) {
-                let (ground, line) = picks.inks.of(mark.open);
+                let inks = picks.inks.of(mark.open);
                 for rect in ranges.iter().flat_map(|range| covered(&layout, range)) {
-                    window.paint_quad(fill(rect, ground));
-                    let foot = point(rect.left(), rect.bottom() - UNDER);
-                    let under = Bounds::from_corners(foot, rect.bottom_right());
-                    window.paint_quad(fill(under, line));
+                    commented(rect, inks, window);
                 }
             }
             if let Some(source) = &picks.selected {

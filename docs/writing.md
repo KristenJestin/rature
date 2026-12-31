@@ -281,8 +281,8 @@ Shows: link `The plan` to `plan.md`; link `its beds` to `plan.md#raised-beds`; l
   a heading's (as above) or a footnote's (`#fn-1`).
 - A link to a file that is not there, or to an anchor this note does not have, shows in red. An
   anchor in another file is not checked.
-- A plain click on a link edits it as text; `Ctrl`-click follows it: a file opens in Rature, at
-  its heading.
+- A click on a link follows it where the note is read, `Ctrl`-click where it is edited: a file opens
+  in Rature, at its heading.
 - Only `http`, `https` and `mailto` links open outside Rature, in the desktop's browser or mail.
   These and any other scheme (`file:`, `vscode:`...) show an arrow out of a box after their text;
   the other schemes never open.
@@ -311,7 +311,7 @@ An image by reference, `![alt][ref]`, is an image as `![alt](address)` is.
 
 Shows: wikilink `plan` to `plan.md`; wikilink `our plan` to `plan.md`; wikilink `plan > Raised beds` to `plan.md#raised-beds`; wikilink `beds` to `plan.md#raised-beds`; wikilink `plan > ^first` to `plan.md`; wikilink `tomato` to `seeds/tomato.md`; wikilink `seeds/tomato` to `seeds/tomato.md`; wikilink `Wikilinks` to `#wikilinks`; broken wikilink `orchard`
 
-A wikilink shows its text after `|`, else its target, a heading after ` > `. `Ctrl`-click follows
+A wikilink shows its text after `|`, else its target, a heading after ` > `. A click follows
 it to the file, then to its heading (of `[[note#A#B]]`, the last one, `B`). `#^block` opens the
 note at its top. One that finds nothing shows in red.
 
@@ -362,7 +362,8 @@ Shows: embedded note `plan > Raised beds`; in `plan > Raised beds`: paragraph `F
 
 - `![[note]]` shows the note's blocks in a frame, its name above; `![[note#Heading]]` only that
   heading's part, down to the next heading of its level or above. A heading it does not have
-  shows all of it, said in orange. A click on it edits the block; `Ctrl`-click opens the note.
+  shows all of it, said in orange. `Ctrl`-click opens the note; a link in it is followed as the
+  page's own are.
 - `![[board.canvas]]`, or a lone `![](board.canvas)`, draws the canvas whole, to the page's
   width and between 160 and 420 pixels high. It is not moved, zoomed nor edited there: a click
   opens it.

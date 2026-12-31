@@ -193,6 +193,8 @@ pub enum Alert {
 
 pub struct Item {
     pub checked: Option<bool>,
+    /// Where it starts in the source, its marker first.
+    pub at: usize,
     pub blocks: Vec<Block>,
 }
 
@@ -726,6 +728,7 @@ impl Reader<'_> {
                     .filter_map(|child| match child {
                         Node::ListItem(item) => Some(Item {
                             checked: item.checked,
+                            at: written_at(child).start,
                             blocks: self.blocks(&item.children),
                         }),
                         _ => None,

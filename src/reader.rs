@@ -1,6 +1,10 @@
 //! The file being read: what it shows, where the reading stands, what changed since it was last
 //! read, the search inside it, the passage selected where it is read ([`crate::selection`]), the
 //! room its comments take beside it ([`crate::comment_view`]), and the block being edited.
+//!
+//! A note is read, or edited once asked (`Reader::edit`). Read, the pointer and the letters only
+//! select, but for a task's box; edited, one block at a time holds the caret, and leaving it for
+//! another, or for something else in the window, stays in Edit until it is left (`leave_edit`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -30,12 +34,12 @@ use crate::html_page::{self, Leads};
 use crate::icons;
 use crate::kit::{focus_frame, placeholder, text_input};
 use crate::list::{self, ListEdit};
-use crate::live::{Caret, Edge, LiveBlock, LiveEvent};
+use crate::live::{Caret, Commented, Edge, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
 use crate::picking::{self, Inks, Picks, SELECTED, Stands, Traces};
-use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Wanted};
-use crate::selection::{Passage, Selection, Step};
+use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Read, Under, Wanted};
+use crate::selection::{self, Passage, Selection, Step};
 use crate::slide_editor::{self, SlidesView};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
@@ -47,7 +51,9 @@ use crate::{comment_desk, drafts, files, format, slides, spoken, timing, watch, 
 use gpui_design_system::field::{field_style, follow_theme};
 use gpui_design_system::motion::{ENTER, MODAL};
 use gpui_design_system::toast::Toast;
-use gpui_design_system::{Button, Icon, Palette, Type, enter, icon, palette, space, toast};
+use gpui_design_system::{
+    Button, Icon, Palette, Segmented, Type, enter, icon, palette, space, tipped, toast,
+};
 use gpui_servo::{HtmlView, HtmlViewEvent};
 
 /// What `j` and `k` move.
@@ -67,6 +73,13 @@ const EDGE_SHARE: f32 = 0.2;
 const EDGE_STEP: (f32, f32) = (2., 40.);
 /// In how many frames the end of a selection moved out of sight is laid out, at most.
 const SHOWN_WITHIN: usize = 3;
+/// What a letter with no use where a note is read says.
+const READING: &str = "Reading. Press i to edit.";
+/// How many changes `Ctrl-z` goes back over at most, and how much text they hold.
+const CHANGES: usize = 200;
+const CHANGED: usize = 8 * 1024 * 1024;
+/// The page's padding either side of its text.
+const SIDE: f32 = 32.;
 /// Why a file that is not UTF-8 is not edited.
 pub(crate) const NOT_UTF8: &str =
     "Not UTF-8 text: shown, never edited, so its bytes stay as they are";
@@ -96,6 +109,8 @@ actions!(
         Forward,
         EditBlock,
         StopEditing,
+        UndoChange,
+        RedoChange,
         Save,
         SaveAs,
         FoldAll,
@@ -161,6 +176,13 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-i", Forward, at),
         KeyBinding::new("alt-right", Forward, at),
         KeyBinding::new("i", EditBlock, at),
+        KeyBinding::new("ctrl-z", UndoChange, Some("Reader && !Canvas && !Slides")),
+        KeyBinding::new(
+            "ctrl-shift-z",
+            RedoChange,
+            Some("Reader && !Canvas && !Slides"),
+        ),
+        KeyBinding::new("ctrl-y", RedoChange, Some("Reader && !Canvas && !Slides")),
         KeyBinding::new("ctrl-s", Save, at),
         KeyBinding::new("ctrl-shift-s", SaveAs, at),
         KeyBinding::new("z shift-m", FoldAll, at),
@@ -329,6 +351,66 @@ impl Field {
         }
     }
 
+    /// What of the block's source is selected, or where the caret is; and whether what is selected
+    /// is found again where the block is read: a table's cell and a list's line are not.
+    fn chosen(&self, cx: &App) -> (std::ops::Range<usize>, bool) {
+        let caret = match self {
+            Field::Text(field) => {
+                let chosen = field.read(cx).selection();
+                let keeps = !chosen.is_empty();
+                return (chosen, keeps);
+            }
+            Field::Table(table) => table.read(cx).caret(cx),
+            Field::List(list) => list.read(cx).caret(cx),
+        };
+        (caret..caret, false)
+    }
+
+    /// Whether the block hears by itself a press at `position`, `beside` when it is out of the
+    /// column its text is in.
+    fn hears(&self, position: Point<Pixels>, beside: bool, cx: &App) -> bool {
+        match self {
+            Field::Text(field) => field.read(cx).is_over(position),
+            // Its markers and its tools are its own too.
+            Field::Table(_) | Field::List(_) => !beside,
+        }
+    }
+
+    /// The text nearest to `event`, a press beside the block, takes it.
+    fn press(&self, event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+        match self {
+            Field::Text(field) => field.update(cx, |field, cx| field.mouse_down(event, window, cx)),
+            Field::Table(table) => table.update(cx, |table, cx| table.press(event, window, cx)),
+            Field::List(list) => list.update(cx, |list, cx| list.press(event, window, cx)),
+        }
+    }
+
+    /// The button held since a press beside the block, the pointer is at `position`.
+    fn drag_to(&self, position: Point<Pixels>, window: &Window, cx: &mut App) {
+        match self {
+            Field::Text(field) => field.update(cx, |f, cx| f.drag_to(position, window, cx)),
+            Field::Table(table) => table.update(cx, |t, cx| t.drag_to(position, window, cx)),
+            Field::List(list) => list.update(cx, |l, cx| l.drag_to(position, window, cx)),
+        }
+    }
+
+    fn let_go(&self, cx: &mut App) {
+        match self {
+            Field::Text(field) => field.update(cx, |field, _| field.let_go()),
+            Field::Table(table) => table.update(cx, |table, cx| table.let_go(cx)),
+            Field::List(list) => list.update(cx, |list, cx| list.let_go(cx)),
+        }
+    }
+
+    /// What of the block's source is commented.
+    fn mark(&self, marks: Vec<Commented>, cx: &mut App) {
+        match self {
+            Field::Text(field) => field.update(cx, |field, cx| field.mark(marks, cx)),
+            Field::Table(table) => table.update(cx, |table, cx| table.mark(&marks, cx)),
+            Field::List(list) => list.update(cx, |list, cx| list.mark(&marks, cx)),
+        }
+    }
+
     fn close(&self, cx: &mut App) {
         match self {
             Field::Text(field) => field.update(cx, |field, cx| field.close(cx)),
@@ -365,12 +447,57 @@ impl Field {
 }
 
 struct Editing {
+    /// One for each block edited: what is written of it is undone at once where it is read.
+    id: u64,
     block: usize,
     /// The block's source as last written: what is looked for in the file to replace it.
     original: String,
     field: Field,
     autosave: Option<Task<()>>,
     _events: Subscription,
+}
+
+/// Where the note was last clicked, or its caret left.
+struct Left {
+    /// The fingerprint of the note `at` is a place of.
+    of: u64,
+    at: std::ops::Range<usize>,
+    /// What is there was selected in the block left: it is selected where it is read.
+    keeps: bool,
+}
+
+/// A change Rature wrote in the note: `was` at `at`, `now` since.
+struct Change {
+    /// The block edited it was typed in ([`Editing::id`]); 0 for what is not typed.
+    edit: u64,
+    at: usize,
+    was: String,
+    now: String,
+    /// The fingerprints of the note before it and since.
+    before: u64,
+    after: u64,
+}
+
+impl Change {
+    /// Where it is in the note `file`, `undone` or not: where it was made, else where its text is
+    /// alone; none when it is not known any more.
+    fn place(&self, file: &str, undone: bool) -> Option<usize> {
+        let (text, of) = match undone {
+            true => (&self.was, self.before),
+            false => (&self.now, self.after),
+        };
+        if text.is_empty() {
+            return (fingerprint(file) == of).then_some(self.at);
+        }
+        if file
+            .get(self.at..)
+            .is_some_and(|rest| rest.starts_with(text.as_str()))
+        {
+            return Some(self.at);
+        }
+        let mut found = file.match_indices(text.as_str()).map(|(at, _)| at);
+        found.next().filter(|_| found.next().is_none())
+    }
 }
 
 /// A passage selected where it is read.
@@ -447,8 +574,10 @@ pub struct Reader {
     /// The animations the page no longer shows: GPUI keeps each frame it drew of them until the
     /// window, at its next frame, is told to let go.
     retired: Vec<Arc<RenderImage>>,
-    /// The link under the last click, followed if Ctrl was held.
+    /// The link under the last click.
     clicked_link: Option<String>,
+    /// What leads to the note embedded in the page that the last click fell in.
+    clicked_frame: Option<String>,
     /// The last click fell on an image drawn: its block is not edited for it.
     clicked_image: bool,
     folded: HashSet<Vec<usize>>,
@@ -474,7 +603,19 @@ pub struct Reader {
     search_field: Entity<InputState>,
     searching: bool,
     query: String,
+    /// The note is edited, no more only read: until `Esc`, `Ctrl-Enter` or "Read".
+    edit: bool,
     editing: Option<Editing>,
+    /// How many blocks were edited.
+    edits: u64,
+    left: Option<Left>,
+    /// The note's raw text was left to edit it: once it is read as it is drawn, it is.
+    pending_start: bool,
+    /// What Rature wrote in the note, the last one last, and what of it was undone.
+    done: Vec<Change>,
+    undone: Vec<Change>,
+    /// Where a change was undone or made again, to be shown once the note is read again.
+    pending_sight: Option<usize>,
     /// The passage selected where the note is read, and where its texts are drawn, for the
     /// pointer to find them.
     selected: Option<Selected>,
@@ -547,7 +688,12 @@ impl Reader {
         let comments =
             cx.new(|cx| CommentView::new(focus.clone(), list.clone(), stands.clone(), window, cx));
         let subscriptions = vec![
-            cx.observe(&comments, |_, _, cx| cx.notify()),
+            cx.observe(&comments, |this: &mut Self, _, cx| {
+                this.mark_field(cx);
+                cx.notify()
+            }),
+            // Edited, the note takes its caret back with the keys.
+            cx.on_focus(&focus, window, |this, window, cx| this.resume(window, cx)),
             cx.subscribe_in(&comments, window, Self::comment_event),
             // Space let go where the page does not hear it: a canvas would pan at every drag.
             cx.on_focus_out(&focus, window, |this, _, _, cx| this.let_go_of_space(cx)),
@@ -615,6 +761,7 @@ impl Reader {
             drawn: Drawn::default(),
             retired: Vec::new(),
             clicked_link: None,
+            clicked_frame: None,
             clicked_image: false,
             folded: HashSet::new(),
             data_lines: Rc::default(),
@@ -631,7 +778,14 @@ impl Reader {
             open_menu: None,
             searching: false,
             query: String::new(),
+            edit: false,
             editing: None,
+            edits: 0,
+            left: None,
+            pending_start: false,
+            done: Vec::new(),
+            undone: Vec::new(),
+            pending_sight: None,
             selected: None,
             traces: Traces::default(),
             comments,
@@ -847,7 +1001,19 @@ impl Reader {
         self.compares.next();
         self.pending_jump = None;
         self.pending_show = None;
+        self.forget_edits(cx);
         self.set_content(Content::Empty, Vec::new(), cx);
+    }
+
+    /// Another file is shown, or none: it is read, with nothing to undo.
+    fn forget_edits(&mut self, cx: &mut Context<Self>) {
+        self.set_edit(false, cx);
+        self.left = None;
+        self.pending_edit = None;
+        self.pending_start = false;
+        self.pending_sight = None;
+        self.done.clear();
+        self.undone.clear();
     }
 
     /// Shows the file at `path`, follows its changes, and puts the reading position where
@@ -874,6 +1040,7 @@ impl Reader {
         self.take_keys_from_page(window, cx);
         self.put_down(cx);
         self.replaced = None;
+        self.forget_edits(cx);
         self.draft = drafts::is_draft(&path);
         let watched = timing::time("  open: watcher made", || watch::file(&path));
         self.watch = match watched {
@@ -943,6 +1110,7 @@ impl Reader {
         self.open(path, Jump::Top, Opening::Inside, window, cx);
         if self.loading {
             self.pending_edit = Some((0, Caret::Start));
+            self.set_edit(true, cx);
         }
     }
 
@@ -976,11 +1144,13 @@ impl Reader {
             return;
         };
         let (block, within) = self.position(cx);
+        let edited = self.edited(cx);
         // The old path is not there any more: nothing is put down, nor kept, under it.
         self.abandon_editing(cx);
         self.path = None;
         // Where the recent ones list it, it was renamed already (`State::moved`).
         self.open(new, Jump::Block(block, within), Opening::Inside, window, cx);
+        self.edit_on(edited, window, cx);
     }
 
     /// `gone` was deleted: the back and forward keys do not lead into it, and the file shown, when
@@ -1117,11 +1287,33 @@ impl Reader {
         {
             board.update(cx, |board, cx| board.show_cards(ids, cx));
         }
+        if self.document().is_none() {
+            // A deck, or the raw text: it is not edited as a note is.
+            self.set_edit(false, cx);
+        }
+        // What was selected in the block left is so where it is read, unless the note is another.
+        self.keep_selected(cx);
+        if let Some(left) = &mut self.left {
+            left.keeps = false;
+        }
         if let Some((block, caret)) = self.pending_edit.take() {
             let last = self
                 .document()
                 .map_or(0, |doc| doc.blocks.len().saturating_sub(1));
             self.edit_block(block.min(last), caret, window, cx);
+        }
+        if std::mem::take(&mut self.pending_start) && self.document().is_some() {
+            self.start_edit(window, cx);
+        }
+        self.mark_field(cx);
+        self.resume(window, cx);
+        if let Some(at) = self.pending_sight.take() {
+            let block = self.block_at(at);
+            Self::once_drawn(window, cx, move |this, cx| this.bring_in_sight(block, cx));
+        }
+        // The words under the pointer that selects may be others now.
+        if self.press.as_ref().is_some_and(|press| press.selects) && !self.edit {
+            Self::once_drawn(window, cx, |this, cx| this.select_to_pointer(cx));
         }
         if let Some(at) = timing::started() {
             eprintln!(
@@ -1289,20 +1481,66 @@ impl Reader {
         if !matches!(content, Content::Raw { .. }) {
             self.raw = None;
         }
-        // Another text: a selection would cover other words.
-        let same = match (&self.content, &content) {
-            (Content::Markdown(was), Content::Markdown(now)) => was.source == now.source,
-            _ => false,
-        };
-        if !same {
-            self.end_selecting(cx);
-            self.traces.clear();
+        match (&self.content, &content) {
+            (Content::Markdown(was), Content::Markdown(now)) => {
+                if was.source != now.source {
+                    let (was, now) = (was.clone(), now.clone());
+                    self.carry(&was, &now);
+                    self.traces.clear();
+                }
+            }
+            _ => {
+                self.end_selecting(cx);
+                self.traces.clear();
+            }
         }
         self.content = content;
         self.prints = prints;
         self.show_comments(cx);
         self.relist(cx);
         cx.notify();
+    }
+
+    /// The note `was` is read again as `now`: what is selected, where a drag under way started, the
+    /// block being edited and the place last left are found again where their words are.
+    fn carry(&mut self, was: &Document, now: &Document) {
+        let carry = |at: &std::ops::Range<usize>| selection::carried(&was.source, &now.source, at);
+        let (old, new) = (&was.passages, &now.passages);
+        if let Some(selected) = self.selected.take() {
+            let places = new.carried(old, &selected.places, carry);
+            let found = places.and_then(|places| Some((new.passage(&places)?, places)));
+            match found {
+                Some((passage, places)) => self.selected = Some(Selected { places, passage }),
+                None => self.stands.forget(SELECTED),
+            }
+        }
+        if let Some(press) = self.press.as_mut().filter(|_| !self.edit) {
+            match new.carried_place(old, &press.anchor, carry) {
+                Some(anchor) => press.anchor = anchor,
+                None => {
+                    self.press = None;
+                    self.edge = None;
+                }
+            }
+        }
+        let of = fingerprint(&now.source);
+        if let Some(left) = self.left.take_if(|left| left.of != of)
+            && left.of == fingerprint(&was.source)
+            && let Some(at) = carry(&left.at)
+        {
+            let keeps = false;
+            self.left = Some(Left { of, at, keeps });
+        }
+        // Another program added blocks above it, or took some out.
+        if let Some(editing) = &mut self.editing {
+            let is_it = |block: usize| now.source_of(block) == editing.original;
+            let count = now.blocks.len();
+            if editing.block >= count || !is_it(editing.block) {
+                let near = |block: &usize| block.abs_diff(editing.block);
+                let found = (0..count).filter(|block| is_it(*block)).min_by_key(near);
+                editing.block = found.unwrap_or(editing.block);
+            }
+        }
     }
 
     /// The canvases the page `content` embeds drawn on their boards, read only: a board kept for
@@ -1622,6 +1860,7 @@ impl Reader {
             return self.say("This file has no other view", cx);
         }
         self.finish_editing(window, cx);
+        self.set_edit(false, cx);
         self.take_keys_from_page(window, cx);
         // An HTML file's source, the one raw view typed in.
         self.write_code(cx);
@@ -2412,20 +2651,37 @@ impl Reader {
         self.document()?.passages.place(&spot)
     }
 
-    /// The left button pressed on the page: what was selected is no more, and a drag from here
-    /// selects. Not with Ctrl, which follows links, nor in the block being edited, which selects
-    /// by itself.
-    fn press(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Whether `position` is beside the column the page's text is in.
+    fn is_beside(&self, position: Point<Pixels>, cx: &App) -> bool {
+        let wide = self.wide.get();
+        let column = wide.min(px(cx.global::<Config>().column));
+        let left = self.list.viewport_bounds().left() + (wide - column) * 0.5 + px(SIDE);
+        position.x < left || position.x > left + column - px(2. * SIDE)
+    }
+
+    /// Does `then` once the page as it is now was drawn.
+    fn once_drawn(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        // What is asked of the next frame is done before it is drawn.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| then(this, cx));
+        });
+    }
+
+    /// The left button pressed on the page. Read, what was selected is no more, a second press
+    /// selects the word there, a third its text, and a drag selects from there. Not with Ctrl, which
+    /// follows links.
+    fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.dragged = false;
         if self.document().is_none() || event.modifiers.secondary() {
             return;
         }
-        let edited = self.editing.as_ref().map(|editing| editing.block);
-        let edited = edited.and_then(|block| self.list.bounds_for_item(block));
-        if edited.is_some_and(|bounds| bounds.contains(&event.position)) {
-            return;
+        if !self.edit {
+            self.end_selecting(cx);
         }
-        self.end_selecting(cx);
         // Beside the text, a press leaves the thread open; on it, the thread stays.
         let x = event.position.x - self.list.viewport_bounds().left();
         self.comments.update(cx, |comments, cx| {
@@ -2433,41 +2689,125 @@ impl Reader {
                 comments.leave(cx);
             }
         });
-        self.press = self.place_at(event.position).map(|anchor| Press {
+        if self.edit {
+            return self.press_edited(event, window, cx);
+        }
+        let place = self.place_at(event.position);
+        let (Some(place), Some(doc)) = (place, self.document()) else {
+            return;
+        };
+        let at = doc.passages.written_at(place.start);
+        let left = at.map(|at| Left {
+            of: fingerprint(&doc.source),
+            at: at..at,
+            keeps: false,
+        });
+        let selects = event.click_count > 1;
+        let anchor = match event.click_count {
+            0 | 1 => Some(place),
+            2 => doc.passages.word_on(&place),
+            _ => doc.passages.text_on(&place),
+        };
+        self.left = left;
+        let Some(anchor) = anchor else {
+            return;
+        };
+        if selects {
+            self.select(Selection::of(anchor.clone()), cx);
+        }
+        self.press = Some(Press {
             from: event.position,
             anchor,
             now: event.position,
-            selects: false,
+            selects,
         });
     }
 
+    /// [`Reader::press`], the note edited. What the block being edited does not hear itself, beside
+    /// its text, is given to it; elsewhere, a drag opens the block it starts in, as a click does.
+    fn press_edited(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = event.position;
+        let beside = self.is_beside(at, cx);
+        let mut press = Press {
+            from: at,
+            anchor: 0..0,
+            now: at,
+            selects: false,
+        };
+        if let Some(editing) = &self.editing
+            && let Some(row) = self.list.bounds_for_item(editing.block)
+            && row.contains(&at)
+        {
+            let field = editing.field.clone();
+            if field.hears(at, beside, cx) {
+                return;
+            }
+            field.press(event, window, cx);
+            // The page does not take the keys the text was just given.
+            window.prevent_default();
+            press.selects = true;
+        }
+        self.press = Some(press);
+    }
+
+    /// Edits the block nearest to `position`, the caret as near.
+    fn edit_near(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        if let Some((block, at)) = self.traces.near(position, top) {
+            self.edit_block(block, Caret::At(at), window, cx);
+        }
+    }
+
     /// The pointer moved, wherever it is in the window.
-    fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(press) = &mut self.press else {
             return;
         };
         // Let go out of the window.
         if !event.dragging() {
-            return self.release(cx);
+            return self.release(window, cx);
         }
         press.now = event.position;
         let moved = event.position - press.from;
-        if f32::from(moved.x).hypot(f32::from(moved.y)) > CLICK {
-            press.selects = true;
-        }
-        if press.selects {
+        let starts = !press.selects && f32::from(moved.x).hypot(f32::from(moved.y)) > CLICK;
+        press.selects |= starts;
+        let (from, selects) = (press.from, press.selects);
+        if self.edit {
+            if starts {
+                self.edit_near(from, window, cx);
+            }
+            if selects && let Some(editing) = &self.editing {
+                editing.field.clone().drag_to(event.position, window, cx);
+            }
+        } else if selects {
             self.select_to_pointer(cx);
             self.scroll_at_edge(cx);
         }
     }
 
     /// The left button let go, wherever the pointer is.
-    fn release(&mut self, cx: &mut Context<Self>) {
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edge = None;
         let Some(press) = self.press.take() else {
             return;
         };
-        if !press.selects || self.selected.is_none() {
+        if self.edit {
+            if press.selects {
+                if let Some(editing) = &self.editing {
+                    editing.field.clone().let_go(cx);
+                }
+            } else if self.is_beside(press.from, cx) {
+                self.edit_near(press.from, window, cx);
+            }
+            // A click where no text is leaves the caret where it was.
+            cx.defer_in(window, |this, window, cx| this.resume(window, cx));
+        }
+        if !press.selects {
             return;
         }
         // What is offered beside the selection waits for this. Let go out of the window, nothing
@@ -2557,6 +2897,22 @@ impl Reader {
         }
     }
 
+    /// A key the page does nothing with, where a note is read: of a letter, it says how to write.
+    fn unused(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.edit || self.document().is_none() || self.comments.read(cx).is_typing() {
+            return;
+        }
+        let key = &event.keystroke;
+        let held = key.modifiers.control || key.modifiers.alt || key.modifiers.platform;
+        let mut typed = key.key_char.as_deref().unwrap_or(&key.key).chars();
+        let letter = typed.next().is_some_and(char::is_alphabetic) && typed.next().is_none();
+        // The start of a key of two letters.
+        let starts = matches!(key.key.as_str(), "g" | "z");
+        if letter && !held && !starts {
+            self.say(READING, cx);
+        }
+    }
+
     /// Moves the selection by `step`, or its end alone when it `extends`.
     fn step(&mut self, step: Step, extends: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(doc), Some(selected)) = (self.document(), &self.selected) else {
@@ -2633,8 +2989,8 @@ impl Reader {
         });
     }
 
-    /// Edits the first block of the window, in place.
-    fn edit_first_block(&mut self, _: &EditBlock, window: &mut Window, cx: &mut Context<Self>) {
+    /// `i`: the file is edited, a note as [`Reader::start_edit`] says.
+    fn edit_asked(&mut self, _: &EditBlock, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(code) = &self.code {
             let focus = code.field.read(cx).focus_handle(cx);
             return window.focus(&focus, cx);
@@ -2644,10 +3000,228 @@ impl Reader {
             let focus = page.read(cx).focus_handle(cx);
             return window.focus(&focus, cx);
         }
+        self.start_edit(window, cx);
+    }
+
+    /// Whether the file shown is a note, drawn or raw, which is read or edited.
+    fn is_note(&self) -> bool {
+        match &self.content {
+            Content::Markdown(_) => true,
+            Content::Raw { lang, text } => *lang == "md" && !slides::is_deck(text),
+            _ => false,
+        }
+    }
+
+    fn set_edit(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.edit == on {
+            return;
+        }
+        self.edit = on;
+        self.comments
+            .update(cx, |comments, cx| comments.set_writing(on, cx));
+        cx.notify();
+    }
+
+    /// The note is edited from now on: what is selected in a block stays selected in it; else the
+    /// caret goes where the note was last clicked, or the caret left, when it is in sight; else to
+    /// the first block in sight. Over several blocks, it goes where what is selected starts.
+    fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::Raw { .. }) && self.is_note() {
+            self.toggle_view(&ToggleView, window, cx);
+            self.pending_start = true;
+            return;
+        }
+        let Some(doc) = self.document().filter(|_| self.editable && !self.edit) else {
+            // It says why it is not.
+            return match self.edit {
+                true => self.resume(window, cx),
+                false => self.edit_block(0, Caret::Start, window, cx),
+            };
+        };
+        let left = self.left.as_ref();
+        let left = left.filter(|left| left.of == fingerprint(&doc.source));
+        let place = match (self.passage(), left) {
+            (Some(passage), _) => {
+                let at = passage.source.clone();
+                let (first, last) = (self.block_at(at.start), self.block_at(at.end - 1));
+                // What has no words of its own is not typed over by the first letter.
+                let whole = match doc.blocks.get(first) {
+                    Some(Block::FrontMatter(_)) => true,
+                    block => block.is_some_and(|block| block.whole().is_some()),
+                };
+                match (first == last, whole) {
+                    (true, false) => Some(at),
+                    // An image's address is what is put right.
+                    (true, true) if doc.source[at.clone()].starts_with('!') => Some(at.end..at.end),
+                    _ => Some(at.start..at.start),
+                }
+            }
+            (None, Some(left)) => Some(left.at.clone()).filter(|at| self.is_in_sight(at.start)),
+            (None, None) => None,
+        };
+        match place {
+            Some(at) => self.edit_at(at, window, cx),
+            None => self.edit_in_sight(window, cx),
+        }
+    }
+
+    /// Edits the block that holds what is written at `at` of the note, that selected.
+    fn edit_at(&mut self, at: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let block = self.block_at(at.start);
+        let span = self
+            .document()
+            .and_then(|doc| doc.spans.get(block).cloned());
+        let span = span.unwrap_or(0..0);
+        let within = |place: usize| place.clamp(span.start, span.end) - span.start;
+        let caret = Caret::Range(within(at.start), within(at.end));
+        self.edit_block(block, caret, window, cx);
+    }
+
+    /// The top-level block that holds what is written at `at`, its end included, else the next one.
+    fn block_at(&self, at: usize) -> usize {
+        self.document().map_or(0, |doc| {
+            let block = doc.spans.partition_point(|span| span.end < at);
+            block.min(doc.spans.len().saturating_sub(1))
+        })
+    }
+
+    /// Whether what is written at `at` is drawn in the window.
+    fn is_in_sight(&self, at: usize) -> bool {
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        let drawn = |at| self.traces.place(at, top);
+        // The end of a text is after its last character.
+        let drawn = drawn(at).or_else(|| drawn(at.checked_sub(1)?));
+        let view = self.list.viewport_bounds();
+        drawn.is_some_and(|at| at.top() < view.bottom() && at.bottom() > view.top())
+    }
+
+    /// Scrolls to the block `block`, once laid out, when none of it is in sight.
+    fn bring_in_sight(&mut self, block: usize, cx: &mut Context<Self>) {
+        let view = self.list.viewport_bounds();
+        let seen = self.list.bounds_for_item(block);
+        if !seen.is_some_and(|row| row.top() < view.bottom() && row.bottom() > view.top()) {
+            self.list.scroll_to_reveal_item(block);
+            cx.notify();
+        }
+    }
+
+    /// The note is edited and no block of it is, the page with the keys: the caret goes back where
+    /// it was left. Not while the button is held: what it is pressed for comes first.
+    fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waits = self.press.is_some() || self.loading || self.pending_edit.is_some();
+        let Some(doc) = self.document() else {
+            return;
+        };
+        if !self.edit || self.editing.is_some() || waits || !self.focus.is_focused(window) {
+            return;
+        }
+        let of = fingerprint(&doc.source);
+        let left = self.left.as_ref().filter(|left| left.of == of);
+        match left.map(|left| left.at.clone()) {
+            Some(at) => self.edit_at(at, window, cx),
+            // Written, and not read again yet: `loaded` asks again.
+            None if self.left.is_some() => {}
+            None => self.edit_in_sight(window, cx),
+        }
+    }
+
+    /// Edits the first block in sight.
+    fn edit_in_sight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (top, within) = self.position(cx);
         // A block more than half gone above is not the one being read.
         let block = if within > 40. { top + 1 } else { top };
-        self.edit_block(block, Caret::Start, window, cx);
+        let last = self.document().map_or(0, |doc| doc.blocks.len());
+        self.edit_block(block.min(last.saturating_sub(1)), Caret::Start, window, cx);
+    }
+
+    /// The block edited, for the note to go on being edited there under another path.
+    fn edited(&self, cx: &App) -> Option<Option<Left>> {
+        self.edit.then(|| self.left_at(cx))
+    }
+
+    /// [`Reader::edited`], once the note is being read at its new path.
+    fn edit_on(
+        &mut self,
+        edited: Option<Option<Left>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(left) = edited {
+            self.left = left;
+            self.set_edit(true, cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Where the caret is, in the note as it was last read, what is typed in the block written.
+    fn left_at(&self, cx: &App) -> Option<Left> {
+        let (editing, doc) = (self.editing.as_ref()?, self.document()?);
+        if editing.field.value(cx) != editing.original {
+            return None;
+        }
+        let start = match doc.spans.get(editing.block) {
+            Some(span) if doc.source_of(editing.block) == editing.original => span.start,
+            None if editing.original.is_empty() => 0,
+            _ => return None,
+        };
+        let (at, keeps) = editing.field.chosen(cx);
+        Some(Left {
+            of: fingerprint(&doc.source),
+            at: start + at.start..start + at.end,
+            keeps: keeps && self.whole.is_none(),
+        })
+    }
+
+    /// The note is read again, what is selected in the block left still selected, as it is read.
+    fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_editing(window, cx);
+        self.pending_edit = None;
+        self.press = None;
+        self.set_edit(false, cx);
+        self.keep_selected(cx);
+    }
+
+    /// Selects where it is read what was selected in the block left, once the note is the one it
+    /// was written in.
+    fn keep_selected(&mut self, cx: &mut Context<Self>) {
+        let (Some(left), Some(doc)) = (&self.left, self.document()) else {
+            return;
+        };
+        if !left.keeps || self.edit || left.of != fingerprint(&doc.source) {
+            return;
+        }
+        let places = doc.passages.within(&left.at);
+        if let Some(left) = &mut self.left {
+            left.keeps = false;
+        }
+        if let Some(places) = places {
+            // Read at once, its marks not fading out: what is selected shows.
+            self.closing = None;
+            self.select(places, cx);
+        }
+    }
+
+    /// What of the block being edited is commented, drawn in it: where it was before what is typed.
+    fn mark_field(&mut self, cx: &mut Context<Self>) {
+        let (Some(editing), Some(doc)) = (&self.editing, self.document()) else {
+            return;
+        };
+        let Some(span) = doc.spans.get(editing.block).cloned() else {
+            return;
+        };
+        let (was, now) = (doc.source_of(editing.block), editing.field.value(cx));
+        let inks = Inks::new(&palette(cx));
+        let marks = self.comments.read(cx).marks(&span).into_iter();
+        let marks = marks.filter_map(|mark| {
+            let start = mark.at.start.max(span.start) - span.start;
+            let end = mark.at.end.min(span.end) - span.start;
+            Some(Commented {
+                at: selection::carried(was, &now, &(start..end))?,
+                inks: inks.of(mark.open),
+            })
+        });
+        let marks = marks.collect();
+        editing.field.clone().mark(marks, cx);
     }
 
     /// Edits the block `block` where it is read, the caret where `caret` says.
@@ -2714,9 +3288,16 @@ impl Reader {
                        event: &LiveEvent,
                        window: &mut Window,
                        cx: &mut Context<Self>| {
+            // Not where it was opened: another program may have moved it since.
+            let Some(block) = this.editing.as_ref().map(|editing| editing.block) else {
+                return;
+            };
             match event {
-                LiveEvent::Change => this.changed(block, typed_over, window, cx),
-                LiveEvent::Blur => this.finish_editing(window, cx),
+                LiveEvent::Change => {
+                    this.changed(block, typed_over, window, cx);
+                    this.mark_field(cx);
+                }
+                LiveEvent::Blur => this.blurred(window, cx),
                 LiveEvent::Leave(edge) => this.leave(block, *edge, window, cx),
                 // A paragraph breaks its own lines; tables and lists take these themselves.
                 LiveEvent::Break(_) | LiveEvent::Join => {}
@@ -2751,7 +3332,10 @@ impl Reader {
         };
         let focus = field.focus_handle(cx);
         window.focus(&focus, cx);
+        self.set_edit(true, cx);
+        self.edits += 1;
         self.editing = Some(Editing {
+            id: self.edits,
             block,
             original,
             field,
@@ -2759,6 +3343,7 @@ impl Reader {
             _events: events,
         });
         self.keep_built(block, Some(focus));
+        self.mark_field(cx);
         cx.notify();
     }
 
@@ -2850,27 +3435,22 @@ impl Reader {
         if text == editing.original {
             return None;
         }
-        let original = editing.original.clone();
+        let (original, edit) = (editing.original.clone(), editing.id);
         let written = fsio::update(&path, |now| whole::spliced(now, &original, &text));
         match written {
             Ok(Update::Written { before, after }) => {
-                // Your own change is read already: what is shown as new stays what others wrote.
-                match state::last_read(&path) {
-                    Some(read) if original.is_empty() && read.trim().is_empty() => {
-                        state::mark_read(&path, &after);
-                        cx.emit(ReaderEvent::MarkedRead(path));
-                    }
-                    Some(read)
-                        if !original.is_empty() && read.matches(original.as_str()).count() == 1 =>
-                    {
-                        state::mark_read(&path, &read.replacen(original.as_str(), &text, 1));
-                        cx.emit(ReaderEvent::MarkedRead(path));
-                    }
-                    _ => {}
-                }
                 // Read again as written, it is back in place: it does not rise into it.
                 self.settled.insert(fingerprint(&text));
-                editing.original = text;
+                editing.original = text.clone();
+                Self::read_too(&path, &original, &text, &after, cx);
+                self.wrote(Change {
+                    edit,
+                    at: before.find(&original).unwrap_or(0),
+                    was: original,
+                    now: text,
+                    before: fingerprint(&before),
+                    after: fingerprint(&after),
+                });
                 // Shown at once as written, rather than when the watch tells of it: the page
                 // left now is marked read with the change in it.
                 self.reload(cx);
@@ -2895,13 +3475,149 @@ impl Reader {
         None
     }
 
-    /// The block being edited, if any, is written and left; the page takes the keys.
-    pub fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing.is_none() {
-            return;
+    /// The user's own change of `was` for `now` in the file at `path`, which holds `after` since, is
+    /// read already: what is shown as new stays what others wrote.
+    fn read_too(path: &Path, was: &str, now: &str, after: &str, cx: &mut Context<Self>) {
+        let read = match state::last_read(path) {
+            Some(read) if was.is_empty() && read.trim().is_empty() => after.to_string(),
+            Some(read) if !was.is_empty() && read.matches(was).count() == 1 => {
+                read.replacen(was, now, 1)
+            }
+            _ => return,
+        };
+        state::mark_read(path, &read);
+        cx.emit(ReaderEvent::MarkedRead(path.to_path_buf()));
+    }
+
+    /// Keeps `change`, just written, to be undone where the note is read: with what was written of
+    /// the same block since it is edited.
+    fn wrote(&mut self, change: Change) {
+        self.undone.clear();
+        match self.done.last_mut() {
+            Some(last) if change.edit > 0 && last.edit == change.edit => {
+                last.at = change.at;
+                last.now = change.now;
+                last.after = change.after;
+                if last.was == last.now {
+                    self.done.pop();
+                }
+            }
+            _ => self.done.push(change),
         }
-        self.whole = None;
-        self.write_edit(cx);
+        let held = |changes: &[Change]| -> usize {
+            let texts = changes.iter().map(|c| c.was.len() + c.now.len());
+            texts.sum()
+        };
+        while self.done.len() > CHANGES || (self.done.len() > 1 && held(&self.done) > CHANGED) {
+            self.done.remove(0);
+        }
+    }
+
+    /// `Ctrl-z` where the note is read: the last change Rature wrote in it is undone, and shown.
+    fn undo_change(&mut self, _: &UndoChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(false, cx);
+    }
+
+    fn redo_change(&mut self, _: &RedoChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_change(true, cx);
+    }
+
+    /// The last change undone, or the last one undone made `again`: what another program wrote
+    /// elsewhere in the note is kept.
+    fn step_change(&mut self, again: bool, cx: &mut Context<Self>) {
+        if !self.is_note() {
+            return cx.propagate();
+        }
+        let from = if again {
+            &mut self.undone
+        } else {
+            &mut self.done
+        };
+        let (Some(mut change), Some(path)) = (from.pop(), self.path.clone()) else {
+            let what = if again { "redo" } else { "undo" };
+            return self.say(format!("Nothing to {what}"), cx);
+        };
+        let (old, new) = match again {
+            true => (change.was.clone(), change.now.clone()),
+            false => (change.now.clone(), change.was.clone()),
+        };
+        let mut at = None;
+        let written = fsio::update(&path, |file| {
+            let start = change.place(file, again)?;
+            at = Some(start);
+            let (head, tail) = (file.get(..start)?, file.get(start + old.len()..)?);
+            Some(format!("{head}{new}{tail}"))
+        });
+        match written {
+            Ok(Update::Written { after, .. }) => {
+                Self::read_too(&path, &old, &new, &after, cx);
+                change.at = at.unwrap_or(change.at);
+                self.pending_sight = Some(change.at);
+                let to = if again {
+                    &mut self.done
+                } else {
+                    &mut self.undone
+                };
+                to.push(change);
+                self.reload(cx);
+            }
+            Ok(Update::Left(_)) => {
+                self.say("The note changed there since: it is left as it is", cx)
+            }
+            Ok(Update::Busy) => {
+                self.put_back(change, again);
+                self.fail("The file kept changing: nothing done yet", cx)
+            }
+            Err(error) => {
+                self.put_back(change, again);
+                self.fail(format!("Cannot write: {error}"), cx)
+            }
+        }
+    }
+
+    /// `change` could not be undone, or made `again`, now: it can be later.
+    fn put_back(&mut self, change: Change, again: bool) {
+        match again {
+            true => self.undone.push(change),
+            false => self.done.push(change),
+        }
+    }
+
+    /// The keys left the block being edited: it is written. They stay where they went, or go to
+    /// the page when they went nowhere, the window left for another.
+    fn blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let own = self.editing.as_ref().map(|e| e.field.focus_handle(cx));
+        let focused = window.focused(cx);
+        let went = focused.filter(|to| Some(to) != own.as_ref() && *to != self.focus);
+        self.finish_editing(window, cx);
+        if let Some(went) = went {
+            window.focus(&went, cx);
+        }
+    }
+
+    /// The block being edited, if any, is written and left; the page takes the keys. The note is
+    /// still edited, if it was.
+    pub fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let (original, typed) = (editing.original.clone(), editing.field.value(cx));
+        let (chosen, keeps) = editing.field.chosen(cx);
+        self.left = self.left_at(cx);
+        let whole = self.whole.take().is_some();
+        let keeps = keeps && !whole;
+        let written = self.write_edit(cx);
+        // Written, it is a place of the note as it is since.
+        if typed != original
+            && let Some((before, after)) = written
+        {
+            let start = before.find(&original).unwrap_or(0);
+            self.left = Some(Left {
+                of: fingerprint(&after),
+                at: start + chosen.start..start + chosen.end,
+                keeps,
+            });
+        }
         let Some(editing) = self.editing.take() else {
             return;
         };
@@ -3041,6 +3757,14 @@ impl Reader {
                 }
                 // What the block held went with the rest: it is not written back.
                 self.abandon_editing(cx);
+                self.wrote(Change {
+                    edit: 0,
+                    at: 0,
+                    was: note.to_string(),
+                    now: after.clone(),
+                    before: fingerprint(note),
+                    after: fingerprint(&after),
+                });
                 self.replaced = Some((replaced, read));
                 // A line typed over the note is edited at once, as the paragraph or the list's
                 // item it is: the keys that follow reach it, never the reader's own (`q`
@@ -3083,6 +3807,9 @@ impl Reader {
         match undone {
             Ok(Update::Written { .. }) => {
                 let read = self.replaced.take().and_then(|(_, read)| read);
+                // The note is what it was before it was replaced: what was changed since is gone.
+                self.done.clear();
+                self.undone.clear();
                 // What the block held went with the note it was typed in.
                 self.abandon_editing(cx);
                 window.focus(&self.focus, cx);
@@ -3111,7 +3838,7 @@ impl Reader {
             self.write_code(cx);
             return window.focus(&self.focus, cx);
         }
-        self.finish_editing(window, cx);
+        self.leave_edit(window, cx);
     }
 
     /// The code editor of the file shown, made the first time it is drawn and given the file's
@@ -3472,6 +4199,7 @@ impl Reader {
             return self.say(saved, cx);
         }
         let (block, within) = self.position(cx);
+        let edited = self.edited(cx);
         if draft {
             // Its draft is gone: nothing is left to write in it.
             self.abandon_editing(cx);
@@ -3486,6 +4214,7 @@ impl Reader {
         }
         // Its place chosen in the save dialog, as a file is in the chooser: at the top.
         self.open(target, Jump::Block(block, within), Opening::Top, window, cx);
+        self.edit_on(edited, window, cx);
         self.say(saved, cx);
     }
 
@@ -3746,6 +4475,9 @@ impl Reader {
                     |this, window, cx| this.make_deck(window, cx),
                 ))
             })
+            .when(self.is_note() && self.editable, |d| {
+                d.child(self.mode(window, cx))
+            })
             .when(self.has_two_views(), |d| {
                 let html = self.path.as_deref().is_some_and(formats::is_html);
                 let (glyph, tip) = match (self.view, html) {
@@ -3777,6 +4509,25 @@ impl Reader {
                 ))
             })
             .children(right)
+    }
+
+    /// `Read | Edit`: which of the two the note is in, and the way to the other.
+    fn mode(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity().downgrade();
+        let options = [("read", "Read"), ("edit", "Edit")];
+        let chosen = usize::from(self.edit);
+        let choice = Segmented::new("note-mode", "Mode", options, chosen).on_choose(
+            move |to, window, cx| {
+                this.update(cx, |this, cx| match to {
+                    0 => this.leave_edit(window, cx),
+                    _ => this.start_edit(window, cx),
+                })
+                .ok();
+            },
+        );
+        let tip = if self.edit { "Read  Esc" } else { "Edit  i" };
+        let frame = div().id("note-mode-tip").flex_none().child(choice);
+        tipped(frame, tip, 26., window, cx).into_any_element()
     }
 
     /// The bar's "Send 4 comments", while there are drafts, and the list's button, with how many
@@ -3867,6 +4618,7 @@ impl Reader {
                 .telling(window.is_a11y_active() || cfg!(test))
                 .on_page(self.wide.get().min(px(config.column)) - window.rem_size() * 4.);
             ctx.boards = Some(&self.boards);
+            ctx.plain = !self.edit;
             if let Content::Markdown(doc) = &self.content
                 && let Some(block) = doc.spans.get(ix)
             {
@@ -4247,20 +4999,34 @@ impl Reader {
         };
         div()
             .id(("block", ix))
-            // A click edits it, on a link as anywhere, unless the file is never edited: the link
-            // shows the hand with Ctrl only.
+            // Read, a click selects in it, and a link shows the hand; edited, a click edits it, on
+            // a link as anywhere, which shows the hand with Ctrl only.
             .cursor(render::block_cursor(self.editable))
             .child(arrived)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
                 let image = std::mem::take(&mut this.clicked_image);
                 let open = this.clicked_open.take();
+                let frame = this.clicked_frame.take();
                 // A passage was just selected: that was no click.
                 if this.dragged {
                     return;
                 }
                 let secondary = event.modifiers().secondary();
-                match render::click_in_page(open, link, image, secondary) {
+                if !this.edit {
+                    let under = Under {
+                        open,
+                        link,
+                        image,
+                        frame,
+                    };
+                    return match render::click_read(under, secondary) {
+                        Read::Follow(link) => this.follow(&link, window, cx),
+                        Read::Choose => this.choose(event.position(), cx),
+                        Read::Nothing => {}
+                    };
+                }
+                match render::click_in_page(open, link.or(frame), image, secondary) {
                     Click::Follow(link) => this.follow(&link, window, cx),
                     Click::Edit => this.edit_block(ix, Caret::At(event.position()), window, cx),
                     // Its link is edited where it is written; the image stays drawn under it.
@@ -4268,6 +5034,13 @@ impl Reader {
                 }
             }))
             .into_any_element()
+    }
+
+    /// Selects whole what has no words of its own at `position`: an image clicked.
+    fn choose(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(at) = self.place_at(position).filter(|at| !at.is_empty()) {
+            self.select(Selection::of(at), cx);
+        }
     }
 
     /// The field the block `ix` is edited in, or was until its marks fade out.
@@ -4284,8 +5057,7 @@ impl Reader {
             })
     }
 
-    /// What an empty page shows: the field its first line is written in, else that line, which
-    /// a click edits.
+    /// What an empty page shows: the field its first line is written in, else how to write it.
     fn blank_line(&self, cx: &Context<Self>) -> AnyElement {
         if let Some(field) = self.live_field(0) {
             return div()
@@ -4297,12 +5069,8 @@ impl Reader {
         }
         div()
             .id("blank-line")
-            .cursor_text()
             .text_color(palette(cx).faint)
-            .child("Empty. Press i, or click here, to write.")
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.edit_block(0, Caret::End, window, cx)
-            }))
+            .child("Empty. Press i to write.")
             .into_any_element()
     }
 }
@@ -4367,6 +5135,71 @@ fn save_folder(cx: &App) -> PathBuf {
 
 impl Host for Reader {
     const CLICK_EDITS: bool = true;
+    const TICKS: bool = true;
+
+    fn follows(&self, secondary: bool) -> bool {
+        (secondary || !self.edit) && !self.dragged
+    }
+
+    /// Ticks the task that starts at `at`, or unticks it, in the file at once: read or edited, the
+    /// note stays so.
+    fn ticked(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.clicked_link = None;
+        if self.dragged {
+            return;
+        }
+        if !self.editable {
+            return self.say(NOT_UTF8, cx);
+        }
+        let (Some(path), Content::Markdown(doc)) = (self.path.clone(), &self.content) else {
+            return;
+        };
+        let Some(sign) = list::tick_at(&doc.source, at) else {
+            return;
+        };
+        let source = &doc.source;
+        let start = source[..sign].rfind('\n').map_or(0, |ix| ix + 1);
+        let end = source[sign..]
+            .find('\n')
+            .map_or(source.len(), |ix| sign + ix);
+        let was = source[start..end].to_string();
+        let mut now = was.clone();
+        let ticked = if &source[sign..sign + 1] == " " {
+            "x"
+        } else {
+            " "
+        };
+        now.replace_range(sign - start..sign - start + 1, ticked);
+        let mut at = None;
+        let written = fsio::update(&path, |file| {
+            let line = selection::carried(source, file, &(start..end))?;
+            at = Some(line.start);
+            Some(format!("{}{now}{}", &file[..line.start], &file[line.end..]))
+        });
+        match written {
+            Ok(Update::Written { before, after }) => {
+                let at = at.unwrap_or(start);
+                // Its list is back in place: it does not rise into it.
+                let spans = document::block_spans(&after);
+                if let Some(span) = spans.into_iter().find(|span| span.contains(&at)) {
+                    self.settled.insert(fingerprint(&after[span]));
+                }
+                Self::read_too(&path, &was, &now, &after, cx);
+                self.wrote(Change {
+                    edit: 0,
+                    at,
+                    was,
+                    now,
+                    before: fingerprint(&before),
+                    after: fingerprint(&after),
+                });
+                self.reload(cx);
+            }
+            Ok(Update::Left(_)) => self.say("The task changed on disk: it is left as it is", cx),
+            Ok(Update::Busy) => self.fail("The file kept changing: nothing ticked yet", cx),
+            Err(error) => self.fail(format!("Cannot write: {error}"), cx),
+        }
+    }
 
     fn link_clicked(&mut self, link: String) {
         self.clicked_link = Some(link);
@@ -4380,8 +5213,9 @@ impl Host for Reader {
     fn embed_clicked(&mut self, link: String, opens: bool) {
         if opens {
             self.clicked_open = Some(link);
-        } else if self.clicked_link.is_none() {
-            self.clicked_link = Some(link);
+        } else {
+            // The innermost, heard first.
+            self.clicked_frame.get_or_insert(link);
         }
     }
 
@@ -4475,14 +5309,18 @@ fn notice(
 /// window: a selection goes on past the page's edge. Heard before what is under the pointer.
 fn hear_drags(reader: WeakEntity<Reader>, window: &mut Window) {
     let moved = reader.clone();
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture {
-            moved.update(cx, |reader, cx| reader.drag(event, cx)).ok();
+            moved
+                .update(cx, |reader, cx| reader.drag(event, window, cx))
+                .ok();
         }
     });
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-            reader.update(cx, |reader, cx| reader.release(cx)).ok();
+            reader
+                .update(cx, |reader, cx| reader.release(window, cx))
+                .ok();
         }
     });
 }
@@ -4522,7 +5360,7 @@ impl Render for Reader {
             raw.height = (window.viewport_size().height - px(44.) - space::XL).max(px(LINE));
             raw.field.clone()
         });
-        let editing = self.editing.is_some()
+        let editing = self.edit
             || code
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle(cx).contains_focused(window, cx))
@@ -4595,6 +5433,10 @@ impl Render for Reader {
                 div()
                     .id("page")
                     .map(|d| self.saying_page(d, named, told))
+                    // Between two blocks edited, the letters are no keys of the page's.
+                    .when(self.edit && self.editing.is_none(), |d| {
+                        d.key_context("Editing")
+                    })
                     .when(!editing, |d| {
                         let context = match (&board, tool) {
                             (Some(_), true) => "Reader Canvas Tool",
@@ -4650,9 +5492,13 @@ impl Render for Reader {
                     .on_action(cx.listener(Self::switch_baseline))
                     .on_action(cx.listener(Self::go_back))
                     .on_action(cx.listener(Self::go_forward))
-                    .on_action(cx.listener(Self::edit_first_block))
+                    .on_action(cx.listener(Self::edit_asked))
+                    .on_action(cx.listener(Self::undo_change))
+                    .on_action(cx.listener(Self::redo_change))
+                    .on_key_down(cx.listener(Self::unused))
                     .on_action(cx.listener(Self::save))
                     .on_action(cx.listener(Self::save_as_action))
+                    .when(self.edit, |d| d.on_action(cx.listener(Self::stop_editing)))
                     .on_action(cx.listener(Self::fold_all))
                     .on_action(cx.listener(Self::unfold_all))
                     .on_action(cx.listener(Self::toggle_section))
@@ -4789,6 +5635,29 @@ impl Reader {
     pub fn drawn_at(&self, source: usize) -> Option<Bounds<Pixels>> {
         let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
         self.traces.place(source, top)
+    }
+
+    /// Whether the note is edited, and the block that has the caret.
+    pub fn edits(&self) -> (bool, Option<usize>) {
+        let block = self.editing.as_ref().map(|editing| editing.block);
+        (self.edit, block)
+    }
+
+    /// The Markdown selected in the block being edited.
+    pub fn chosen(&self, cx: &App) -> Option<String> {
+        Some(match &self.editing.as_ref()?.field {
+            Field::Text(field) => field.read(cx).chosen().to_string(),
+            Field::Table(table) => table.read(cx).chosen(cx),
+            Field::List(list) => list.read(cx).chosen(cx),
+        })
+    }
+
+    /// What of the block being edited is drawn as commented.
+    pub fn marked(&self, cx: &App) -> Vec<String> {
+        match self.editing.as_ref().map(|editing| &editing.field) {
+            Some(Field::Text(field)) => field.read(cx).marked(),
+            _ => Vec::new(),
+        }
     }
 
     /// The comments beside the note shown.
@@ -6381,6 +7250,13 @@ mod selection_tests {
             self.selected(cx).map(|(words, _)| words)
         }
 
+        /// The words selected, the note another than the one opened.
+        fn passage_words(&self, cx: &mut VisualTestContext) -> Option<String> {
+            self.reader.read_with(cx, |reader, _| {
+                reader.passage().map(|passage| passage.words.clone())
+            })
+        }
+
         /// The words selected once `keys` are pressed.
         fn press(&self, keys: &str, cx: &mut VisualTestContext) -> Option<String> {
             cx.simulate_keystrokes(keys);
@@ -6467,42 +7343,52 @@ mod selection_tests {
     }
 
     #[gpui_kit::test]
-    fn a_click_and_a_small_movement_still_edit(cx: &mut TestAppContext) {
+    fn a_click_and_a_small_movement_select_nothing_and_i_edits_there(cx: &mut TestAppContext) {
         let (note, cx) = Note::open("click", NOTE, cx);
         let none = Modifiers::default();
         let at = note.at("beans", cx);
         for moved in [px(0.), px(3.)] {
             note.drag(at, at + point(moved, px(0.)), cx);
-            assert_eq!(note.edited(cx), Some(1), "moved by {moved:?}");
+            assert_eq!(note.edited(cx), None, "moved by {moved:?}");
             assert_eq!(note.selected(cx), None);
-            cx.update(|window, cx| {
-                let reader = note.reader.clone();
-                reader.update(cx, |reader, cx| reader.finish_editing(window, cx));
-            });
-            note.draw(cx);
+            note.press("i", cx);
+            assert_eq!(note.edited(cx), Some(1), "moved by {moved:?}");
+            note.press("escape", cx);
+            assert_eq!(note.edited(cx), None);
         }
-        // A click elsewhere ends the selection, and edits what it is on.
+        // A click elsewhere ends the selection, and `i` edits what it is on.
         note.dragged("beds", "beans", cx);
         let elsewhere = note.at("Last", cx);
         cx.simulate_click(elsewhere, none);
         note.draw(cx);
+        assert_eq!((note.selected(cx), note.edited(cx)), (None, None));
+        note.press("i", cx);
         assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(4)));
     }
 
     #[gpui_kit::test]
-    fn a_double_click_still_selects_a_word_of_the_block_it_edits(cx: &mut TestAppContext) {
+    fn a_double_click_selects_a_word_read_and_of_the_block_edited(cx: &mut TestAppContext) {
         let (note, cx) = Note::open("double", NOTE, cx);
         let position = note.at("words", cx);
+        note.click(position, 2, cx);
+        assert_eq!(note.selected(cx), Some(pair("words", "words")));
+        assert_eq!(note.edited(cx), None);
+        note.press("i", cx);
+        assert_eq!(note.selected_in(4, cx), "words");
         note.click(position, 2, cx);
         assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(4)));
         assert_eq!(note.selected_in(4, cx), "words.");
     }
 
     #[gpui_kit::test]
-    fn a_triple_click_still_selects_a_line_of_the_block_it_edits(cx: &mut TestAppContext) {
+    fn a_triple_click_selects_a_text_read_and_a_line_of_the_block_edited(cx: &mut TestAppContext) {
         let text = "# The beds\n\nSow **beans**,\nthen water.\n";
         let (note, cx) = Note::open("triple", text, cx);
         let position = note.at("Sow", cx);
+        note.click(position, 3, cx);
+        let all = pair("Sow beans, then water.", "Sow **beans**,\nthen water.");
+        assert_eq!((note.selected(cx), note.edited(cx)), (Some(all), None));
+        note.press("i", cx);
         note.click(position, 3, cx);
         assert_eq!((note.selected(cx), note.edited(cx)), (None, Some(1)));
         assert_eq!(note.selected_in(1, cx), "Sow **beans**,");
@@ -6700,7 +7586,7 @@ mod selection_tests {
     }
 
     #[gpui_kit::test]
-    fn the_file_written_again_ends_the_selection(cx: &mut TestAppContext) {
+    fn a_selection_follows_its_words_in_the_file_written_again(cx: &mut TestAppContext) {
         let (note, cx) = Note::open("rewritten", NOTE, cx);
         let read_again = |cx: &mut VisualTestContext| {
             note.reader.update(cx, |reader, cx| reader.reload(cx));
@@ -6710,19 +7596,29 @@ mod selection_tests {
         let words = note.dragged("beans", "now", cx);
         // The same text: what is selected is still there.
         read_again(cx);
-        assert_eq!(note.selected(cx), Some(words));
+        assert_eq!(note.selected(cx), Some(words.clone()));
+        // Moved by what changed above it.
         let other = NOTE.replace("# The beds", "# All of the beds");
         std::fs::write(note.root.join("plan.md"), other).unwrap();
         read_again(cx);
-        assert_eq!(note.words(cx), None);
+        assert_eq!(note.passage_words(cx), Some(words.0));
+        // Its own words changed.
+        let gone = NOTE.replace("early", "late");
+        std::fs::write(note.root.join("plan.md"), gone).unwrap();
+        read_again(cx);
+        assert_eq!(note.passage_words(cx), None);
 
-        // Written while the button is held: nothing is selected by the moves that follow.
+        // Written while the button is held: the moves that follow select from where it was pressed.
         note.pull(from, from, cx);
         std::fs::write(note.root.join("plan.md"), NOTE).unwrap();
         read_again(cx);
-        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
-        note.draw(cx);
-        assert_eq!(note.words(cx), None);
+        note.drag_on(to, cx);
+        let selected = note.words(cx).expect("a passage");
+        assert!(
+            selected.starts_with("Sow beans early now.\n\none"),
+            "{selected}"
+        );
+        assert_eq!(note.edited(cx), None);
     }
 
     #[gpui_kit::test]

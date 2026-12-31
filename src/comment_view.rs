@@ -68,6 +68,8 @@ const MOST: usize = 64 * 1024;
 const ABOVE: Pixels = px(10.);
 const FROM_TOP: Pixels = px(8.);
 const FROM_FOOT: Pixels = px(12.);
+/// How high what can be done with a selection is in the gutter: its three buttons and its edge.
+const STACK: Pixels = px(80.);
 /// Threads whose passages start this near share one button in the gutter.
 const SAME_LINE: Pixels = px(20.);
 
@@ -228,6 +230,8 @@ pub struct CommentView {
     typed: Option<Typed>,
     written: Option<Written>,
     list: bool,
+    /// The note is being written: its threads are read, and nothing is done to them.
+    writing: bool,
     tab: Tab,
     /// The thread open in the list: resolved, or its passage gone.
     listed: Option<String>,
@@ -299,6 +303,7 @@ impl CommentView {
             typed: None,
             written: None,
             list: false,
+            writing: false,
             tab: Tab::Note,
             listed: None,
             resolved_shown: false,
@@ -457,6 +462,19 @@ impl CommentView {
 
     pub fn is_typing(&self) -> bool {
         self.typed.is_some()
+    }
+
+    /// The note is being written (`on`), or read again. What was typed in a thread is kept.
+    pub fn set_writing(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.writing == on {
+            return;
+        }
+        self.writing = on;
+        if on {
+            self.keep(cx);
+            self.menu.update(cx, |menu, cx| menu.close(cx));
+        }
+        cx.notify();
     }
 
     /// The thread the keys act on.
@@ -1829,6 +1847,8 @@ impl CommentView {
         }
         let foot = if is_typed {
             Some(self.field(sent, waiting, window, cx))
+        } else if self.writing {
+            None
         } else if let Some(turn) = thread
             .as_ref()
             .and_then(|t| t.turns.last())
@@ -1947,7 +1967,7 @@ impl CommentView {
         let (sent, removed) = (message.id.clone(), message.id.clone());
         let face = face(&by, px(26.), cx);
         let id = &message.id;
-        let first = head.map(|resolved| {
+        let first = head.filter(|_| !self.writing).map(|resolved| {
             div()
                 .flex()
                 .gap(px(1.))
@@ -1960,7 +1980,8 @@ impl CommentView {
                 })
                 .child(self.menu.clone())
         });
-        let actions = (draft && kept).then(|| {
+        let changes = draft && !self.writing;
+        let actions = (changes && kept).then(|| {
             div()
                 .flex()
                 .gap(px(1.))
@@ -2048,14 +2069,14 @@ impl CommentView {
                     .id(named("message-text", id))
                     .mt(px(5.))
                     .when(cut, |d| d.max_h(CUT).overflow_hidden())
-                    .when(draft, |d| d.cursor_text())
+                    .when(changes, |d| d.cursor_text())
                     .child(self.text_of(&message.text, cx))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         match this.clicked_link.take() {
                             Some(link) if event.modifiers().secondary() => {
                                 cx.emit(CommentEvent::Follow(link))
                             }
-                            _ if draft => this.answer(window, cx),
+                            _ if changes => this.answer(window, cx),
                             _ => {}
                         }
                     })),
@@ -2254,8 +2275,8 @@ impl CommentView {
     }
 
     /// What is drawn over the page, which takes `page`, once its texts are laid out in it: the
-    /// open thread beside its passage, the buttons of the threads in the gutter, and "Comment"
-    /// beside what is selected (`offers`).
+    /// open thread beside its passage, the buttons of the threads in the gutter, and what can be
+    /// done with what is selected beside it (`offers`).
     pub fn over(
         &mut self,
         page: Bounds<Pixels>,
@@ -2280,7 +2301,7 @@ impl CommentView {
         {
             let free = page.right() - edge;
             let taken: Vec<Pixels> = out.iter().map(|over| over.at.y).collect();
-            let whole = free >= px(190.) && self.open.is_none() && !self.list;
+            let whole = free >= px(270.) && self.open.is_none() && !self.list;
             out.push(offer(page, edge, y, whole, &taken, cx));
         }
         if self.is_beside()
@@ -2402,8 +2423,8 @@ impl CommentView {
     }
 }
 
-/// "Comment" and "Copy" beside the first line of what is selected; where there is no room, one
-/// button in the gutter, clear of those already there (`taken`).
+/// "Comment", "Copy" and "Edit" beside the first line of what is selected; where there is no room,
+/// their icons one under the other in the gutter, clear of the buttons already there (`taken`).
 fn offer(
     page: Bounds<Pixels>,
     edge: Pixels,
@@ -2437,9 +2458,11 @@ fn offer(
             .on_click(move |_: &ClickEvent, window, cx| window.dispatch_action(act(), cx));
         hoverable(element, move |d, hover| d.bg(p.hover.opacity(hover)))
     };
+    let line = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2);
     let bar = div()
         .occlude()
         .flex()
+        .when(!whole, |d| d.flex_col())
         .items_center()
         .p(px(if whole { 4. } else { 0. }))
         .rounded(px(9.))
@@ -2455,16 +2478,21 @@ fn offer(
             icons::ADD_COMMENT,
             || Box::new(Comment),
         ))
-        .when(whole, |d| {
-            d.child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2))
-                .child(part("copy-selection", ("Copy", None), Icon::Copy, || {
-                    Box::new(crate::reader::CopySelection)
-                }))
-        });
+        .when(whole, |d| d.child(line()))
+        .child(part("copy-selection", ("Copy", None), Icon::Copy, || {
+            Box::new(crate::reader::CopySelection)
+        }))
+        .when(whole, |d| d.child(line()))
+        .child(part(
+            "edit-selection",
+            ("Edit", Some("i")),
+            Icon::Edit,
+            || Box::new(crate::reader::EditBlock),
+        ));
     let mut top = y.max(page.top() + px(8.)) - px(if whole { 6. } else { 2. });
     if !whole {
         for other in taken {
-            if top < *other + px(26.) && top + px(28.) > *other {
+            if top < *other + px(26.) && top + STACK > *other {
                 top = *other + px(26.);
             }
         }
