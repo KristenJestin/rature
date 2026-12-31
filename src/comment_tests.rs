@@ -17,6 +17,7 @@ use crate::comment_events::test_bus::{self, Bus};
 use crate::comment_view::CommentView;
 use crate::comments::{Author, Origin, Store, Thread};
 use crate::config::Config;
+use crate::image_kind::samples;
 use crate::passage::Reading;
 use crate::reader::Reader;
 use crate::state::State;
@@ -460,8 +461,6 @@ fn the_note_keeps_its_bytes_whatever_is_done(cx: &mut TestAppContext) {
     note.press("enter", cx);
     note.write("The old one.", cx);
     note.press("ctrl-enter", cx);
-    note.waits("answered", cx, |view| view.kept()[0].messages.len() == 2);
-    note.press("ctrl-shift-enter", cx);
     note.sent(cx, 2);
     same();
     note.press("x", cx);
@@ -622,23 +621,46 @@ fn an_answer_that_comes_while_another_is_typed_moves_nothing(cx: &mut TestAppCon
     note.waits("seen", cx, |view| view.unseen() == 0);
 }
 
-/// Set in the process the test below starts.
+/// Set in the process a test starts to run again on a bus of its own.
 const ANNOUNCES: &str = "RATURE_TEST_WINDOW_ANNOUNCES";
+
+/// Runs `window` in a process of its own, this very `test` started again, on a bus of its own: what
+/// was announced on it. None in that process, once `window` is done.
+fn announced(
+    test: &str,
+    cx: &mut TestAppContext,
+    window: fn(&mut TestAppContext),
+) -> Option<Vec<(String, serde_json::Value)>> {
+    if std::env::var_os(ANNOUNCES).is_some() {
+        window(cx);
+        return None;
+    }
+    let folder = new_folder(test);
+    let bus = Bus::start(&folder);
+    let mut again = bus.again(&format!("comment_tests::{test}"));
+    assert!(again.env(ANNOUNCES, "1").status().unwrap().success());
+    let heard = bus.heard();
+    std::fs::remove_dir_all(folder).unwrap();
+    Some(heard)
+}
+
+/// A new folder for `test`, its name short: the path of a socket in it is bounded.
+fn new_folder(test: &str) -> PathBuf {
+    let short: String = test.chars().take(16).collect();
+    let folder = format!("rature-{short}-{}", std::process::id());
+    let folder = std::env::temp_dir().join(folder);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
 
 /// What the user does in the window is said once done, on a bus of the test's own.
 #[gpui_kit::test]
 fn what_is_sent_resolved_and_opened_again_is_announced(cx: &mut TestAppContext) {
-    if std::env::var_os(ANNOUNCES).is_some() {
-        return announces(cx);
-    }
-    let folder = std::env::temp_dir().join(format!("rature-announced-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
-    let bus = Bus::start(&folder);
-    let test = "comment_tests::what_is_sent_resolved_and_opened_again_is_announced";
-    let window = bus.again(test).env(ANNOUNCES, "1").status();
-    assert!(window.unwrap().success());
-    let heard = bus.heard();
+    let test = "what_is_sent_resolved_and_opened_again_is_announced";
+    let Some(heard) = announced(test, cx, announces) else {
+        return;
+    };
     let names: Vec<&str> = heard.iter().map(|(name, _)| name.as_str()).collect();
     // Drafts kept, and a thread resolved that was already, are no event.
     assert_eq!(
@@ -656,7 +678,6 @@ fn what_is_sent_resolved_and_opened_again_is_announced(cx: &mut TestAppContext) 
         // The folder open in the window, not the note's own.
         assert_eq!(file.strip_prefix(folder), Some("/notes/ferry.md"));
     }
-    std::fs::remove_dir_all(folder).unwrap();
 }
 
 fn announces(cx: &mut TestAppContext) {
@@ -694,6 +715,325 @@ fn announces(cx: &mut TestAppContext) {
     test_bus::flush();
     note.waits("open again", cx, |view| !view.kept()[0].is_resolved());
     test_bus::flush();
+}
+
+/// What is typed, sent or kept as the user does it, with the mouse and the keys, in the window they
+/// are in. Once it is typed, nothing here draws the page: what is seen is what the window drew by
+/// itself.
+impl Note {
+    /// [`Note::open`], its window the active one: GPUI tells no focus lost in another.
+    fn active<'a>(name: &str, cx: &'a mut TestAppContext) -> (Self, &'a mut VisualTestContext) {
+        let (note, cx) = Note::open(name, cx);
+        cx.update(|window, _| window.activate_window());
+        note.draw(cx);
+        (note, cx)
+    }
+
+    /// A comment on the words from `from` to `to`, `text` typed in its field, still there.
+    fn types(&self, from: &str, to: &str, text: &str, cx: &mut VisualTestContext) {
+        self.draw(cx);
+        self.select(from, to, cx);
+        self.press("c", cx);
+        assert_eq!(self.typed(cx).as_deref(), Some(""), "a new comment");
+        self.goes_on(text, cx);
+    }
+
+    fn goes_on(&self, text: &str, cx: &mut VisualTestContext) {
+        cx.simulate_input(text);
+        cx.run_until_parked();
+        assert_eq!(self.typed(cx).as_deref(), Some(text));
+    }
+
+    /// Presses the left button at `at`, then lets it go, the window drawn between the two if it
+    /// asks for it.
+    fn click_at(&self, at: Point<Pixels>, cx: &mut VisualTestContext) {
+        let none = Modifiers::default();
+        cx.simulate_mouse_move(at, None, none);
+        cx.simulate_mouse_down(at, MouseButton::Left, none);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        cx.run_until_parked();
+    }
+
+    /// Clicks the middle of the element `id`, where it is.
+    fn click_on(&self, id: &'static str, cx: &mut VisualTestContext) {
+        let button = cx.update(|window, _| window.find(id).bounds());
+        self.click_at(button.center(), cx);
+    }
+
+    fn keys(&self, keys: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+
+    /// Waits for the window to show, by itself, a thread whose messages are told as `said`, with
+    /// nothing being typed.
+    fn says(&self, said: &[&str], cx: &mut VisualTestContext) {
+        let mut told = Vec::new();
+        for _ in 0..500 {
+            cx.run_until_parked();
+            told = cx.update(|window, _| {
+                let messages = window.find_all_by_role(Role::Comment);
+                let told = messages.iter().filter_map(|message| message.label());
+                told.map(str::to_string).collect::<Vec<String>>()
+            });
+            if told == said && self.typed(cx).is_none() {
+                let field = cx.update(|window, _| window.try_find("send-typed").is_some());
+                assert!(!field, "the field is gone");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("told {told:?}, not {said:?}");
+    }
+
+    /// How many drafts the disk holds, and how many messages sent.
+    fn counts(&self) -> (usize, usize) {
+        let threads = self.threads();
+        let messages = threads.iter().flat_map(|thread| &thread.messages);
+        let (sent, drafts): (Vec<_>, Vec<_>) = messages.partition(|m| m.sent.is_some());
+        (drafts.len(), sent.len())
+    }
+
+    /// Waits for what was typed to be a draft, shown as one: `count` of them are kept, and nothing
+    /// is sent.
+    fn keeps(&self, count: usize, how: &str, cx: &mut VisualTestContext) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if self.view.read_with(cx, |view, _| view.drafts()) == count {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.says(&["Ada Brook, not sent"], cx);
+        assert_eq!(self.counts(), (count, 0), "{how}");
+    }
+
+    /// Three comments kept as drafts: by the button, by `Esc`, by a click on the note's text.
+    fn keeps_three(&self, cx: &mut VisualTestContext) {
+        self.types("Book", "the cabin", "Early", cx);
+        self.click_on("keep-draft", cx);
+        self.keeps(1, "by the button", cx);
+        self.types("Carry", "cash", "Coins", cx);
+        self.keys("escape", cx);
+        self.keeps(2, "by Esc", cx);
+        self.types("unlit", ". Follow", "Since", cx);
+        let text = self.starts("The boat", cx)[0];
+        self.click_at(text, cx);
+        self.keeps(3, "by a click elsewhere", cx);
+    }
+}
+
+/// The counts of the sendings among `heard`, which are all there is, and the thread of each one's
+/// first comment.
+fn sendings(heard: &[(String, serde_json::Value)]) -> (Vec<u64>, Vec<&str>) {
+    let sent = heard.iter().map(|(name, said)| {
+        assert_eq!(name, "CommentsSent");
+        let thread = said["comments"][0]["thread"].as_str().unwrap();
+        (said["count"].as_u64().unwrap(), thread)
+    });
+    sent.unzip()
+}
+
+/// #321, points 1 to 3.
+#[gpui_kit::test]
+fn a_comment_and_an_answer_are_sent_by_default_and_announced_once(cx: &mut TestAppContext) {
+    let test = "a_comment_and_an_answer_are_sent_by_default_and_announced_once";
+    let Some(heard) = announced(test, cx, sends_by_default) else {
+        return;
+    };
+    let (counts, threads) = sendings(&heard);
+    assert_eq!(counts, [1, 1, 1, 1]);
+    assert_eq!((threads[0], threads[2]), (threads[1], threads[3]));
+    assert_ne!(threads[0], threads[2]);
+}
+
+fn sends_by_default(cx: &mut TestAppContext) {
+    let (note, cx) = Note::active("default", cx);
+    let one = "Ada Brook, now";
+    note.types("Book", "the cabin", "Early", cx);
+    note.click_on("send-typed", cx);
+    note.says(&[one], cx);
+    note.click_on("answer-thread", cx);
+    note.goes_on("Noon", cx);
+    note.click_on("send-typed", cx);
+    note.says(&[one, one], cx);
+    note.types("unlit", ". Follow", "Since", cx);
+    note.keys("ctrl-enter", cx);
+    note.says(&[one], cx);
+    note.keys("enter", cx);
+    note.goes_on("Winter", cx);
+    note.keys("ctrl-enter", cx);
+    note.says(&[one, one], cx);
+    assert_eq!(note.counts(), (0, 4));
+    test_bus::flush();
+}
+
+/// #321, points 4 and 5.
+#[gpui_kit::test]
+fn drafts_are_announced_only_once_sent_and_one_sent_leaves_the_others(cx: &mut TestAppContext) {
+    let test = "drafts_are_announced_only_once_sent_and_one_sent_leaves_the_others";
+    let Some(heard) = announced(test, cx, sends_one_then_all) else {
+        return;
+    };
+    let (counts, _) = sendings(&heard);
+    assert_eq!(counts, [1, 3]);
+}
+
+fn sends_one_then_all(cx: &mut TestAppContext) {
+    let (note, cx) = Note::active("others", cx);
+    note.keeps_three(cx);
+    note.types("port side", "for the light", "Left", cx);
+    note.keys("ctrl-enter", cx);
+    note.says(&["Ada Brook, now"], cx);
+    assert_eq!(note.counts(), (3, 1));
+    note.keys("ctrl-shift-enter", cx);
+    note.sent(cx, 4);
+    assert_eq!(note.counts(), (0, 4));
+    test_bus::flush();
+}
+
+/// #321, point 4: the comments are read from the disk by another desk, for another window, as
+/// Rature started again does.
+#[gpui_kit::test]
+fn drafts_kept_each_way_are_there_after_a_restart(cx: &mut TestAppContext) {
+    let (note, cx) = Note::active("restart", cx);
+    note.keeps_three(cx);
+    let threads = note.threads();
+    let again = Store::at(note.root.join("state/comments"));
+    cx.update(|_, cx| comment_desk::start(again, cx));
+    let path = note.path.clone();
+    let (workspace, cx) = cx.add_window_view(Workspace::new);
+    cx.simulate_resize(size(px(1500.), px(900.)));
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open(Some(path), window, cx));
+    });
+    let reader = workspace.read_with(cx, |workspace, _| workspace.reader().clone());
+    let view = reader.read_with(cx, |reader, _| reader.comments().clone());
+    until(cx, "the drafts are there", |_, cx| {
+        view.read(cx).drafts() == 3
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.kept().to_vec()),
+        threads,
+        "with their words"
+    );
+}
+
+/// #321, point 6.
+#[gpui_kit::test]
+fn nothing_typed_is_not_sent(cx: &mut TestAppContext) {
+    let (note, cx) = Note::active("blank", cx);
+    let refused = |cx: &mut VisualTestContext| {
+        let before = note.counts();
+        for blank in ["", "  "] {
+            note.write(blank, cx);
+            note.click_on("send-typed", cx);
+            assert_eq!(note.typed(cx).as_deref(), Some(blank), "by the button");
+            note.keys("ctrl-enter", cx);
+            assert_eq!(note.typed(cx).as_deref(), Some(blank), "by the keys");
+        }
+        crate::state::flush();
+        assert_eq!(note.counts(), before);
+        note.write("", cx);
+    };
+    note.select("Book", "the cabin", cx);
+    note.press("c", cx);
+    refused(cx);
+    // The field still has the keys, and sends once there is something to send.
+    note.goes_on("Early", cx);
+    note.keys("ctrl-enter", cx);
+    note.says(&["Ada Brook, now"], cx);
+    note.keys("enter", cx);
+    refused(cx);
+    note.goes_on("Noon", cx);
+    note.click_on("send-typed", cx);
+    note.says(&["Ada Brook, now", "Ada Brook, now"], cx);
+    assert_eq!(note.counts(), (0, 2));
+}
+
+/// #321, point 7.
+#[gpui_kit::test]
+fn a_message_of_another_program_shows_as_any_other(cx: &mut TestAppContext) {
+    let (note, cx) = Note::active("program", cx);
+    note.types("Book", "the cabin", "Early", cx);
+    note.keys("ctrl-enter", cx);
+    note.says(&["Ada Brook, now"], cx);
+    let own = note.threads()[0].id.clone();
+
+    let picture = note.root.join("robin.png");
+    let [(_, _, png), ..] = samples::whole();
+    std::fs::write(&picture, png).unwrap();
+    // Where the window looks for it; the comments of this test are in a folder of the note's.
+    Store::open().keep_picture(&picture).unwrap();
+    let [file, picture] = [&note.path, &picture].map(|path| path.to_str().unwrap());
+    let made = comment_cli::run_in(
+        note.store.clone(),
+        &[
+            "add",
+            file,
+            "--quote",
+            "lighthouse",
+            "--text",
+            "Which",
+            "--as",
+            "Robin",
+            "--picture",
+            picture,
+        ],
+    );
+    let other = made["thread"].as_str().unwrap().to_string();
+    note.waits("it comes", cx, |view| view.found_at(&other).is_some());
+
+    // Where the face, the name and the time of the thread's one message are in it.
+    let places = |thread: &str, face: &'static str, cx: &mut VisualTestContext| {
+        note.view.update(cx, |view, cx| view.go_to(thread, cx));
+        let threads = note.threads();
+        let thread = threads.iter().find(|it| it.id == thread).unwrap();
+        let message = named("message", &thread.messages[0].id);
+        until(cx, face, |window, _| {
+            window.try_find(message.clone()).is_some()
+                && window.within(message.clone()).try_find(face).is_some()
+        });
+        note.draw(cx);
+        cx.update(|window, _| {
+            let corner = window.find(message.clone()).bounds().origin;
+            let message = window.within(message.clone());
+            let face = message.find(face).bounds();
+            let [name, when] = ["message-name", "message-when"].map(|id| message.find(id).bounds());
+            assert_eq!(name.left(), when.left(), "nothing before the time");
+            [
+                face.left() - corner.x,
+                face.top() - corner.y,
+                face.size.width,
+                face.size.height,
+                name.left() - corner.x,
+                name.top() - corner.y,
+                when.top() - corner.y,
+            ]
+            .map(f32::from)
+        })
+    };
+    let as_any = places(&own, "author-initials", cx);
+    let shown = places(&other, "author-picture", cx);
+    // Within a pixel: the two threads are not at the same height.
+    let same = |(one, other): (&f32, &f32)| (one - other).abs() <= 1.;
+    assert!(
+        shown.iter().zip(&as_any).all(same),
+        "{shown:?}, not {as_any:?}"
+    );
+    note.says(&["Robin, now, new"], cx);
+
+    note.press("escape", cx);
+    note.press("shift-c", cx);
+    let said = note.view.read_with(cx, |view, _| view.rows_said());
+    assert_eq!(said, ["Robin: Which", "You: Early"]);
+    let [when, own_when] = [&other, &own].map(|thread| {
+        let row = named("comment-row", thread);
+        cx.update(|window, _| window.within(row).find("row-when").bounds())
+    });
+    assert!(when.size.width > px(0.), "its time is shown");
+    assert_eq!((when.left(), when.size), (own_when.left(), own_when.size));
 }
 
 #[gpui_kit::test]
@@ -1047,7 +1387,7 @@ fn all_is_done_by_the_keys_and_told(cx: &mut TestAppContext) {
         let said = messages.iter().filter_map(|message| message.label());
         said.map(|label| label.to_string()).collect::<Vec<String>>()
     });
-    assert_eq!(said, ["Proofreader, now, by the command line, new"]);
+    assert_eq!(said, ["Proofreader, now, new"]);
     // The list, and its rows.
     note.press("escape", cx);
     note.press("shift-c", cx);

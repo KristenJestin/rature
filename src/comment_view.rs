@@ -47,6 +47,7 @@ actions!(
         DeleteThread,
         ToggleComments,
         SendAll,
+        SendTyped,
         KeepDraft,
         NextRow,
         PreviousRow,
@@ -102,7 +103,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("c", Comment, selecting),
         KeyBinding::new("enter", Comment, selecting),
         KeyBinding::new("escape", KeepDraft, field),
-        KeyBinding::new("ctrl-enter", KeepDraft, field),
+        KeyBinding::new("ctrl-enter", SendTyped, field),
         KeyBinding::new("ctrl-shift-enter", SendAll, field),
     ]
 }
@@ -1116,11 +1117,13 @@ impl CommentView {
 
     /// Sends the draft `one`, or all the note's, what is being typed too.
     fn send(&mut self, one: Option<String>, cx: &mut Context<Self>) {
-        self.keep_then(cx, move |this, _, cx| this.send_kept(one, cx));
+        let place = self.place.clone();
+        self.keep_then(cx, move |this, _, cx| this.send_kept(place, one, cx));
     }
 
-    fn send_kept(&mut self, one: Option<String>, cx: &mut Context<Self>) {
-        let (Some(desk), Some(place)) = (self.desk.clone(), self.place.clone()) else {
+    /// `place` is where it was asked: another note may be shown once the draft is on the disk.
+    fn send_kept(&mut self, place: Option<Place>, one: Option<String>, cx: &mut Context<Self>) {
+        let (Some(desk), Some(place)) = (self.desk.clone(), place) else {
             return;
         };
         let by = config::author(cx);
@@ -1150,12 +1153,17 @@ impl CommentView {
         self.send(None, cx);
     }
 
-    /// Sends what is being typed, alone.
+    /// Sends what is being typed, alone; nothing typed, the field stays.
     fn send_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.typed.as_ref();
+        if typed.is_none_or(|typed| typed.field.read(cx).value().trim().is_empty()) {
+            return;
+        }
+        let place = self.place.clone();
         // Before the keys leave the field, which would keep it by itself.
-        self.keep_then(cx, |this, made, cx| {
+        self.keep_then(cx, move |this, made, cx| {
             if let Some(made) = made {
-                this.send_kept(Some(made.draft), cx);
+                this.send_kept(place, Some(made.draft), cx);
             }
         });
         window.focus(&self.page, cx);
@@ -1728,6 +1736,18 @@ impl CommentView {
         out
     }
 
+    /// Who wrote the last message of `thread`, and its text on one line.
+    fn last_said(&self, thread: &Thread) -> (String, String) {
+        let Some(last) = thread.messages.last() else {
+            return Default::default();
+        };
+        let by = match last.by.origin {
+            Origin::Window => "You".to_string(),
+            Origin::CommandLine => last.by.name.clone(),
+        };
+        (by, self.line_of(&last.text))
+    }
+
     fn thread_row(
         &self,
         thread: &Thread,
@@ -1740,14 +1760,10 @@ impl CommentView {
         let resolved = thread.is_resolved();
         let new = unseen(thread);
         let draft = thread.messages.iter().any(|m| m.sent.is_none());
-        let by = last.map(|m| match m.by.origin {
-            Origin::Window => "You".to_string(),
-            Origin::CommandLine => m.by.name.clone(),
-        });
-        let said = last.map(|m| self.line_of(&m.text)).unwrap_or_default();
+        let (by, said) = self.last_said(thread);
         let when = last.and_then(|m| m.sent).map(ago).unwrap_or_default();
         let words = cut(&thread.passage.words, 200);
-        let label = format!("{words}. {}: {said}", by.clone().unwrap_or_default());
+        let label = format!("{words}. {by}: {said}");
         let (id, again) = (thread.id.clone(), thread.id.clone());
         let on = self.row == Some(row);
         let element = div()
@@ -1781,7 +1797,15 @@ impl CommentView {
                             .line_clamp(if gone { 3 } else { 1 })
                             .child(words),
                     )
-                    .child(div().flex_none().mono(11.).text_color(p.faint).child(when))
+                    .child(
+                        div()
+                            .id("row-when")
+                            .flex_none()
+                            .mono(11.)
+                            .text_color(p.faint)
+                            .child(when)
+                            .test_support(),
+                    )
                     .when(resolved, |d| {
                         d.child(
                             Button::icon(
@@ -1805,7 +1829,7 @@ impl CommentView {
                     .text_color(p.mute)
                     .overflow_hidden()
                     .line_clamp(2)
-                    .child(format!("{}: {said}", by.unwrap_or_default())),
+                    .child(format!("{by}: {said}")),
             )
             .child(
                 div()
@@ -2082,13 +2106,9 @@ impl CommentView {
         } else {
             message.by.clone()
         };
-        let command = by.origin == Origin::CommandLine;
         let new = is_new(message);
         let when = message.sent.map_or_else(|| "not sent".to_string(), ago);
         let mut label = format!("{}, {when}", by.name);
-        if command {
-            label.push_str(", by the command line");
-        }
         if new {
             label.push_str(", new");
         }
@@ -2138,42 +2158,27 @@ impl CommentView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    // Clear of the prompt on a square picture.
-                    .when(command, |d| d.pl(px(3.)))
                     .line_height(px(16.))
                     .child(
                         div()
+                            .id("message-name")
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(px(13.))
                             .medium()
-                            .child(by.name.clone()),
+                            .child(by.name.clone())
+                            .test_support(),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
+                            .id("message-when")
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .mono(10.5)
                             .text_color(p.faint)
-                            .when(command, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(p.line2)
-                                        .bg(p.card2)
-                                        .text_color(p.mute)
-                                        .text_size(px(10.))
-                                        .child("command line"),
-                                )
-                            })
-                            .child(when),
+                            .child(when)
+                            .test_support(),
                     ),
             )
             .when(new, |d| {
@@ -2330,6 +2335,9 @@ impl CommentView {
         let focus = typed.field.clone();
         div()
             .key_context("CommentField")
+            .on_action(cx.listener(|this, _: &SendTyped, window, cx| {
+                this.send_typed(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &KeepDraft, window, cx| {
                 this.keep_draft(window, cx);
             }))
@@ -2374,19 +2382,19 @@ impl CommentView {
                     .justify_end()
                     .gap(px(6.))
                     .child(
-                        Button::quiet("send-typed", "Send now")
-                            .tooltip("Send this one, now")
-                            .disabled(blank)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_typed(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::primary("keep-draft", "Keep as draft")
-                            .tooltip("Esc, Ctrl-Enter")
+                        Button::quiet("keep-draft", "Keep as draft")
+                            .tooltip("Esc")
                             .disabled(blank)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.keep_draft(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::primary("send-typed", "Send")
+                            .tooltip("Ctrl-Enter")
+                            .disabled(blank)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_typed(window, cx);
                             })),
                     ),
             )
@@ -2682,7 +2690,7 @@ fn face(by: &Author, side: Pixels, cx: &mut Context<CommentView>) -> AnyElement 
         .picture
         .as_deref()
         .and_then(|name| pictures::get(name, cx));
-    avatar(by, side, picture, cx)
+    avatar(&by.name, side, picture, cx)
 }
 
 fn float(p: &Palette) -> Vec<BoxShadow> {
@@ -2772,6 +2780,15 @@ impl CommentView {
     /// The thread open beside its passage or over the text.
     pub fn opened(&self) -> Option<&str> {
         self.open.as_deref()
+    }
+
+    /// Who wrote last in each thread of the list, and what, as its row says it.
+    pub fn rows_said(&self) -> Vec<String> {
+        let rows = self.listing();
+        let rows = rows.iter().filter_map(|id| self.thread(id));
+        rows.map(|thread| self.last_said(thread))
+            .map(|(by, said)| format!("{by}: {said}"))
+            .collect()
     }
 
     pub fn kept(&self) -> &[Thread] {
