@@ -1,5 +1,5 @@
-//! The comments beside a note: the thread open to the right of its passage, or over the text just
-//! under it when the page is too narrow, a comment being written, the note's list of threads, and the
+//! The comments beside a note: the thread open to the right of its passage, or over the text by it
+//! when the page is too narrow, as high as it needs to be read, a comment being written, the note's list of threads, and the
 //! comments whose note is gone. The reader makes room for the list alone, and draws the passages'
 //! marks: a thread never moves the text.
 //!
@@ -25,7 +25,7 @@ use gpui_design_system::{
 };
 
 use crate::comment_desk::{self, Desk, On, Place, is_new, unseen};
-use crate::comment_place::{Around, BESIDE, Kept, LIST, Room, Side};
+use crate::comment_place::{Around, BESIDE, FIELD, Kept, LIST, Room, Side, Tall};
 use crate::comments::{Author, Comments, Message, Origin, Thread};
 use crate::config::{self, Config};
 use crate::document::{Block, Document, Links};
@@ -70,11 +70,10 @@ const MOST: usize = 64 * 1024;
 const ABOVE: Pixels = px(10.);
 const FROM_TOP: Pixels = px(8.);
 const FROM_FOOT: Pixels = px(12.);
-/// How high the field of a message is, at least and at most, and what stands around it in a thread:
-/// who signs, the buttons, and an answer that waits.
-const FIELD: (Pixels, Pixels) = (px(58.), px(260.));
-const AROUND_FIELD: Pixels = px(96.);
-const WAITING: Pixels = px(42.);
+/// How high the line of the answers that wait is, under the field of a message.
+const WAITING: f32 = 42.;
+/// More characters than the field of a message shows at its highest.
+const SHOWN: usize = 2000;
 /// How high what can be done with a selection is in the gutter: its three buttons and its edge.
 const STACK: Pixels = px(80.);
 /// Threads whose passages start this near share one button in the gutter.
@@ -204,12 +203,8 @@ enum Stays {
     There,
     /// There too, but whole within the page's height.
     Lifted,
-    /// Under its passage or above it: on `side` as last drawn. It grows as it is typed in (`grows`).
-    Near {
-        around: Around,
-        side: Rc<Cell<Option<Side>>>,
-        grows: bool,
-    },
+    /// On `side` of its passage.
+    Near { around: Around, side: Side },
 }
 
 impl Over {
@@ -229,15 +224,8 @@ impl Over {
                 let lowest = page.bottom() - FROM_FOOT - taken.height;
                 at.y = at.y.min(lowest).max(page.top() + FROM_TOP);
             }
-            Stays::Near {
-                around,
-                side,
-                grows,
-            } => {
-                let tall = f32::from(taken.height);
-                let on = around.side(side.get(), tall, grows);
-                side.set(Some(on));
-                at.y = page.top() + px(around.y(on, tall));
+            Stays::Near { around, side } => {
+                at.y = page.top() + px(around.y(side, taken.height.into()));
             }
         }
         self.element.prepaint_at(at, window, cx);
@@ -259,7 +247,7 @@ pub struct CommentView {
     /// The thread open beside the page or over its text.
     open: Option<String>,
     /// The side of its passage it is on, over the text.
-    side: Rc<Cell<Option<Side>>>,
+    side: Option<Side>,
     /// Its passage is in sight, as last drawn.
     sighted: bool,
     /// Once the page is laid out, its passage is brought where it is seen whole with it.
@@ -338,7 +326,7 @@ impl CommentView {
             looked: Arc::default(),
             looking: None,
             open: None,
-            side: Rc::default(),
+            side: None,
             sighted: false,
             bringing: false,
             last: None,
@@ -730,6 +718,10 @@ impl CommentView {
             high: self.height,
             top: f32::from(top - page),
             bottom: f32::from(bottom.max(top) - page),
+            line: match self.stands.of(thread) {
+                Some(stand) => stand.line.into(),
+                None => f32::from(bottom.max(top) - top),
+            },
         })
     }
 
@@ -749,21 +741,29 @@ impl CommentView {
             return;
         };
         cx.emit(CommentEvent::Reveal(block));
-        if !self.keep_seen(thread, cx) {
+        if !self.keep_seen(thread, None, cx) {
             self.jump(thread, block);
             // How high it is is not known yet.
             self.bringing = true;
         }
     }
 
-    /// Keeps the passage of `thread` where it is, or as near as it is seen whole with its thread.
-    /// False when it is not in sight.
-    fn keep_seen(&mut self, thread: &str, cx: &mut Context<Self>) -> bool {
+    /// Keeps the passage of `thread` where it is, or as near as its thread, `tall` high, has the room
+    /// it needs: over the text, once it is measured. False when it is not in sight.
+    fn keep_seen(&mut self, thread: &str, tall: Option<&Tall>, cx: &mut Context<Self>) -> bool {
         let Some(y) = self.seen(thread) else {
             return false;
         };
-        let to = match (self.is_beside(), self.around(thread)) {
-            (false, Some(around)) => around.brought(self.rest()),
+        let to = match (self.is_beside(), self.around(thread), tall) {
+            (false, Some(around), Some(tall)) => {
+                let to = around.brought(tall, self.rest());
+                self.side = Some(around.at(to).side(self.side, tall));
+                to
+            }
+            (false, ..) => {
+                self.bringing = true;
+                y
+            }
             // Beside it, its first line is enough.
             _ => y.min(self.height - 32.).max(0.),
         };
@@ -792,15 +792,12 @@ impl CommentView {
     }
 
     /// Does what waited for the page to be laid out: the passage of the open thread seen with it.
-    fn bring_laid_out(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.open.clone() else {
-            return;
-        };
-        if !self.keep_seen(&open, cx) {
-            let Some(block) = self.block_of(&open, false) else {
+    fn bring_laid_out(&mut self, open: &str, tall: &Tall, cx: &mut Context<Self>) {
+        if !self.keep_seen(open, Some(tall), cx) {
+            let Some(block) = self.block_of(open, false) else {
                 return;
             };
-            self.jump(&open, block);
+            self.jump(open, block);
         }
         // The page is being drawn: it is to be again.
         let this = cx.entity().downgrade();
@@ -835,7 +832,7 @@ impl CommentView {
         let in_page = !kept.is_resolved() && self.looked.at.contains_key(thread);
         if in_page {
             self.open = Some(thread.to_string());
-            self.side.set(None);
+            self.side = None;
             self.listed = None;
             self.list = false;
             self.bring(thread, cx);
@@ -897,7 +894,7 @@ impl CommentView {
         self.list = false;
         self.listed = None;
         self.open = Some(NEW.to_string());
-        self.side.set(None);
+        self.side = None;
         self.typing(
             NEW.to_string(),
             Some((doc, passage.source.clone())),
@@ -924,7 +921,8 @@ impl CommentView {
         let draft = draft.map(|draft| (draft.id.clone(), draft.text.clone()));
         self.typing(id.clone(), None, draft, window, cx);
         if self.open.as_ref() == Some(&id) {
-            self.keep_seen(&id, cx);
+            self.side = None;
+            self.keep_seen(&id, None, cx);
         }
     }
 
@@ -1428,6 +1426,13 @@ impl CommentView {
         typed.is_some_and(|typed| !typed.shown.contains(&message.id) && message.sent.is_some())
     }
 
+    /// How many answers wait in `thread`.
+    fn waiting_in(&self, thread: &str) -> usize {
+        let messages = self.thread(thread).into_iter();
+        let messages = messages.flat_map(|thread| &thread.messages);
+        messages.filter(|m| self.waits(thread, m)).count()
+    }
+
     fn show_waiting(&mut self, cx: &mut Context<Self>) {
         let Some(typed) = &self.typed else {
             return;
@@ -1438,6 +1443,7 @@ impl CommentView {
         if let Some(typed) = &mut self.typed {
             typed.shown = shown;
         }
+        self.side = None;
         self.see_later(cx);
         cx.notify();
     }
@@ -1727,7 +1733,7 @@ impl CommentView {
             for thread in threads {
                 out.push(self.thread_row(&thread, row, ix == 1, cx));
                 if self.listed.as_ref() == Some(&thread.id) {
-                    let card = self.card(&thread.id, Pixels::MAX, window, cx);
+                    let card = self.card(&thread.id, px(FIELD.1), window, cx);
                     out.push(div().mt(px(2.)).mb(px(8.)).child(card).into_any_element());
                 }
                 row += 1;
@@ -1956,21 +1962,22 @@ impl CommentView {
         said.map_or_else(|| cut(text, 200), |said| said.line.clone())
     }
 
-    /// The thread `id`, its messages and what is typed in it, for a room `most` high.
-    fn card(
-        &mut self,
+    /// What the thread `id` holds: its messages, and what is under them, the field of what is typed
+    /// in it at most `high`; none to measure them alone, which draws nothing.
+    fn inside(
+        &self,
         id: &str,
-        most: Pixels,
+        high: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (Div, Option<Div>) {
         let p = palette(cx);
+        let measured = high.is_none();
         let thread = self.thread(id).cloned();
         let typed = self.typed.as_ref().filter(|typed| typed.thread == id);
         let typed_draft = typed.and_then(|typed| typed.draft.clone());
         let is_typed = typed.is_some();
-        let waiting = thread.iter().flat_map(|thread| &thread.messages);
-        let waiting = waiting.filter(|m| self.waits(id, m)).count();
+        let waiting = self.waiting_in(id);
         let resolved = thread.as_ref().is_some_and(Thread::is_resolved);
         let messages = thread.iter().flat_map(|thread| &thread.messages);
         let mut shown: Vec<(Message, bool)> = messages
@@ -1995,10 +2002,10 @@ impl CommentView {
         let mut rows = Vec::new();
         for (ix, (message, kept)) in shown.iter().enumerate() {
             let head = (ix == 0 && sent).then_some(resolved);
-            rows.push(self.message(message, *kept, head, cx));
+            rows.push(self.message(message, *kept, head, measured, cx));
         }
         let foot = if is_typed {
-            Some(self.field(sent, waiting, most, window, cx))
+            Some(self.field(sent, waiting, high, window, cx))
         } else if self.writing {
             None
         } else if let Some(turn) = thread
@@ -2047,13 +2054,57 @@ impl CommentView {
         } else {
             None
         };
-        let words = thread.as_ref().map(|t| cut(&t.passage.words, 80));
-        let label = match words {
-            Some(words) => format!("Comments on “{words}”"),
+        let messages = div().when(foot.is_none(), |d| d.pb(px(12.))).children(rows);
+        let foot = foot.map(|foot| {
+            div()
+                .flex_none()
+                .px(px(12.))
+                .pt(px(10.))
+                .pb(px(12.))
+                .child(foot)
+        });
+        (messages, foot)
+    }
+
+    /// How high the thread `id` is, `wide` wide, with nothing of it to be scrolled.
+    fn measure(&self, id: &str, wide: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Tall {
+        // Its edges.
+        let edges = px(2.);
+        let room = size(
+            AvailableSpace::Definite(wide - edges),
+            AvailableSpace::MinContent,
+        );
+        let (said, foot) = window.with_element_namespace("measured", |window| {
+            let (messages, foot) = self.inside(id, None, window, cx);
+            let mut high = |part: Div| {
+                let mut part = lettered(div(), cx).w_full().child(part).into_any_element();
+                part.layout_as_root(room, window, cx).height
+            };
+            (high(messages), foot.map_or(px(0.), high))
+        });
+        let typed = self.typed.as_ref().filter(|typed| typed.thread == id);
+        Tall {
+            said: said.into(),
+            foot: (foot + edges).into(),
+            typed: typed.map(|_| if self.waiting_in(id) > 0 { WAITING } else { 0. }),
+        }
+    }
+
+    /// The thread `id`, its messages and what is typed in it, the field of that at most `high`.
+    fn card(
+        &self,
+        id: &str,
+        high: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let (messages, foot) = self.inside(id, Some(high), window, cx);
+        let label = match self.thread(id) {
+            Some(thread) => format!("Comments on “{}”", cut(&thread.passage.words, 80)),
             None => "New comment".to_string(),
         };
-        let has_foot = foot.is_some();
-        div()
+        lettered(div(), cx)
             .id(named("thread", id))
             .role(Role::Group)
             .aria_label(label)
@@ -2065,37 +2116,27 @@ impl CommentView {
             .border_1()
             .border_color(p.line2)
             .bg(p.card)
-            .font_family(cx.global::<Config>().font.clone())
-            .text_size(px(TEXT))
-            .line_height(px(TEXT * LINE))
             .text_color(p.text)
             .child(
-                div()
+                messages
                     .id("thread-messages")
                     .min_h_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .when(!has_foot, |d| d.pb(px(12.)))
-                    .children(rows),
+                    .track_scroll(&self.scroll),
             )
-            .children(foot.map(|foot| {
-                div()
-                    .flex_none()
-                    .px(px(12.))
-                    .pt(px(10.))
-                    .pb(px(12.))
-                    .child(foot)
-            }))
+            .children(foot)
             .test_support()
             .into_any_element()
     }
 
     /// A message; `head` for the thread's first, with what is done to the thread, resolved or not.
+    /// `measured`, it is not drawn: the menu, a view, is laid out once a frame, and takes no height.
     fn message(
         &self,
         message: &Message,
         kept: bool,
         head: Option<bool>,
+        measured: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
@@ -2126,7 +2167,7 @@ impl CommentView {
                             .on_click(cx.listener(|this, _, _, cx| this.resolve_open(cx))),
                     )
                 })
-                .child(self.menu.clone())
+                .when(!measured, |d| d.child(self.menu.clone()))
         });
         let changes = draft && !self.writing;
         let actions = (changes && kept).then(|| {
@@ -2255,13 +2296,14 @@ impl CommentView {
             .into_any_element()
     }
 
-    /// The field a message is typed in, with who signs it, and what came meanwhile, in a thread at
-    /// most `most` high.
+    /// The field a message is typed in, at most `high`, with who signs it, and what came meanwhile.
+    /// Measured (`high` is none), it holds the text alone: what is typed in is a view, laid out once
+    /// a frame.
     fn field(
         &self,
         answers: bool,
         waiting: usize,
-        most: Pixels,
+        high: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2303,8 +2345,14 @@ impl CommentView {
             .child(icon(Icon::Settings).size(px(12.)).text_color(p.faint))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CommentEvent::Settings)))
             .test_support();
-        let around = AROUND_FIELD + if waiting > 0 { WAITING } else { px(0.) };
-        let high = (most - around).min(FIELD.1).max(FIELD.0);
+        let text = match high {
+            Some(_) => typed.field.clone().into_any_element(),
+            None => {
+                let text = typed.field.read(cx).value();
+                let text: String = text.chars().take(SHOWN).collect();
+                div().child(text).into_any_element()
+            }
+        };
         let hint = if answers { "Answer…" } else { "Comment…" };
         let frame = div()
             .id("comment-field")
@@ -2312,8 +2360,8 @@ impl CommentView {
             .aria_label(if answers { "Answer" } else { "Comment" })
             .relative()
             .w_full()
-            .min_h(FIELD.0)
-            .max_h(high)
+            .min_h(px(FIELD.0))
+            .max_h(high.unwrap_or(px(FIELD.1)))
             .overflow_y_scroll()
             .px(px(10.))
             .py(px(6.))
@@ -2330,7 +2378,7 @@ impl CommentView {
                         .child(hint),
                 )
             })
-            .child(typed.field.clone());
+            .child(text);
         let frame = focus_frame("comment-field", frame, focused, window, cx);
         let focus = typed.field.clone();
         div()
@@ -2406,7 +2454,7 @@ impl CommentView {
     }
 
     /// What is drawn over the page, which takes `page`, once its texts are laid out in it: the
-    /// open thread beside its passage or under it, the buttons of the threads in the gutter, and what can be
+    /// open thread beside its passage or by it, the buttons of the threads in the gutter, and what can be
     /// done with what is selected beside it (`offers`).
     pub fn over(
         &mut self,
@@ -2422,8 +2470,14 @@ impl CommentView {
         let Some(room) = self.room else {
             return Vec::new();
         };
-        if std::mem::take(&mut self.bringing) {
-            self.bring_laid_out(cx);
+        let open = self.open.clone().map(|open| {
+            let tall = self.measure(&open, px(room.across()), window, cx);
+            (open, tall)
+        });
+        if std::mem::take(&mut self.bringing)
+            && let Some((open, tall)) = &open
+        {
+            self.bring_laid_out(open, tall, cx);
         }
         // Resized since, the page is not yet the one it was in sight in.
         if (room.wide, self.height) == (page.size.width.into(), page.size.height.into()) {
@@ -2443,37 +2497,36 @@ impl CommentView {
             let whole = free >= px(270.) && self.open.is_none() && !self.list;
             out.push(offer(page, edge, y, whole, &taken, cx));
         }
-        if let Some(open) = self.open.clone()
+        if let Some((open, tall)) = open
             && let Some(y) = self.y_of(&open)
             && let Some(around) = self.around(&open)
             && let Some((_, left)) = self.end_of(&open)
         {
             let p = palette(cx);
-            let (at, wide, most, stays) = match room.is_beside() {
+            let wide = px(room.across());
+            let (at, most, stays) = match room.is_beside() {
                 true => (
                     point(edge + px(BESIDE), y - ABOVE),
-                    px(room.card() - BESIDE),
                     page.size.height - px(24.),
                     Stays::Lifted,
                 ),
                 false => {
-                    let (x, wide) = room.over(f32::from(edge - page.left()), left.into());
-                    let most = px(around.most(self.side.get()));
-                    let stays = Stays::Near {
-                        around,
-                        side: self.side.clone(),
-                        grows: self.typed.is_some(),
+                    let x = room.over(f32::from(edge - page.left()), left.into());
+                    // As the page scrolls for it, it is already on the side it will have room on.
+                    let side = match (self.side, &self.held) {
+                        (Some(side), Some(_)) => side,
+                        (was, _) => around.side(was, &tall),
                     };
+                    self.side = Some(side);
                     (
                         point(page.left() + px(x), page.top()),
-                        px(wide),
-                        most,
-                        stays,
+                        px(around.most(side, &tall)),
+                        Stays::Near { around, side },
                     )
                 }
             };
             let most = most.max(px(80.));
-            let card = self.card(&open, most, window, cx);
+            let card = self.card(&open, px(tall.field(most.into())), window, cx);
             let bubble = div()
                 .occlude()
                 .w(wide)
@@ -2695,6 +2748,14 @@ fn face(by: &Author, side: Pixels, cx: &mut Context<CommentView>) -> AnyElement 
         .as_deref()
         .and_then(|name| pictures::get(name, cx));
     avatar(&by.name, side, picture, cx)
+}
+
+/// `block` in the letters of a thread.
+fn lettered(block: Div, cx: &App) -> Div {
+    block
+        .font_family(cx.global::<Config>().font.clone())
+        .text_size(px(TEXT))
+        .line_height(px(TEXT * LINE))
 }
 
 fn float(p: &Palette) -> Vec<BoxShadow> {
