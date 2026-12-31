@@ -8,9 +8,12 @@ use std::time::Duration;
 use gpui_kit::test::TestWindowExt as _;
 // Not the glob: gpui_kit's own `test` attribute would come with it.
 use gpui_kit::{
-    App, Bounds, ClipboardItem, ElementId, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, Window, point, px, size,
+    App, Bounds, ClipboardItem, ElementId, Entity, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext,
+    VisualTestContext, Window, point, px, size,
 };
+
+use gpui_design_system::motion::{ENTER, MODAL};
 
 use crate::comment_desk;
 use crate::comments::{Author, Origin, Store};
@@ -418,6 +421,409 @@ fn a_drag_goes_over_every_block_right_after_edit(cx: &mut TestAppContext) {
         drag_over(&note, from, to, cx);
     }
     note.untouched("selected only");
+}
+
+/// A heading, a bold text and a link, each on one line with its marks.
+const MARKED: &str = "\
+# The night ferry
+
+The **old harbour** at dusk.
+
+See [the timetable](other.md) now.
+";
+
+/// Its blocks: the marks around the caret put there by [`Note::edit_marked`], and words after them.
+const FADING: [(usize, &[&str], &str); 3] = [
+    (0, &["# "], "night"),
+    (1, &["**", "**"], "at dusk"),
+    (2, &["[", "](other.md)"], "now."),
+];
+
+impl Note {
+    /// Opened with motion, its clock standing still but for [`Note::frame`].
+    fn moving<'a>(name: &str, cx: &'a mut TestAppContext) -> (Self, &'a mut VisualTestContext) {
+        let (note, cx) = Self::open(name, MARKED, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        (note, cx)
+    }
+
+    /// Edits the block `block`, the caret among its marks, all shown.
+    fn edit_marked(&self, block: usize, cx: &mut VisualTestContext) {
+        let at = self.at(["The night", "harbour", "See"][block], cx);
+        self.click(at, 1, cx);
+        self.keys("i", cx);
+        if block == 2 {
+            // Into the link, which a click follows.
+            self.keys("right right right right right", cx);
+        }
+        assert_eq!(self.edits(cx), (true, Some(block)));
+        self.frame(ENTER, cx);
+        assert_eq!(self.shown_marks(block, cx), Some(1.));
+    }
+
+    /// `by` goes by, then the display asks for a frame: what asked for one is drawn, nothing else.
+    fn frame(&self, by: Duration, cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(by);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+
+    fn shown_marks(&self, block: usize, cx: &mut VisualTestContext) -> Option<f32> {
+        self.reader
+            .read_with(cx, |reader, cx| reader.marks_shown(block, cx))
+    }
+
+    /// How far the marks of the block left were shown when it was last drawn, and which.
+    fn faded(&self, cx: &mut VisualTestContext) -> Option<(f32, Vec<String>)> {
+        self.reader
+            .read_with(cx, |reader, cx| reader.last_faded(cx))
+    }
+
+    /// A key, and the frame it draws, before anything is read off the main thread.
+    fn key_at_once(&self, key: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+    }
+
+    /// The same for the pointer.
+    fn pointer_at_once(&self, event: PlatformInput, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.dispatch_event(event, cx);
+        });
+    }
+
+    /// Whether the page shows the note as the disk has it.
+    fn is_read(&self, cx: &mut VisualTestContext) -> bool {
+        let disk = self.disk();
+        self.reader.read_with(cx, |reader, _| {
+            reader.document().is_some_and(|doc| doc.source == disk)
+        })
+    }
+
+    /// On the first letter of `words` of the block just left, drawn as the disk has it.
+    fn written(&self, words: &str, cx: &mut VisualTestContext) -> Point<Pixels> {
+        let at = self.disk().find(words).expect("written");
+        let bounds = self.reader.read_with(cx, |reader, _| reader.drawn_at(at));
+        let bounds = bounds.expect("drawn");
+        bounds.origin + point(px(1.), bounds.size.height * 0.5)
+    }
+}
+
+fn down(position: Point<Pixels>, click_count: usize) -> PlatformInput {
+    PlatformInput::MouseDown(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count,
+        first_mouse: false,
+    })
+}
+
+fn up(position: Point<Pixels>, click_count: usize) -> PlatformInput {
+    PlatformInput::MouseUp(MouseUpEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count,
+    })
+}
+
+fn moved(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position,
+        modifiers: Modifiers::default(),
+        pressed_button: Some(MouseButton::Left),
+    })
+}
+
+#[gpui_kit::test]
+fn the_marks_of_the_block_left_fade_out_as_they_came(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("fades", cx);
+    let step = ENTER / 4;
+    // As they come.
+    let at = note.at("The night", cx);
+    note.click(at, 1, cx);
+    note.keys("i", cx);
+    let mut coming = Vec::new();
+    for _ in 0..3 {
+        note.frame(step, cx);
+        coming.push(note.shown_marks(0, cx).expect("edited"));
+    }
+    note.frame(ENTER, cx);
+    note.keys("escape", cx);
+    note.frame(ENTER, cx);
+
+    for typed in [false, true] {
+        for (block, marks, words) in FADING {
+            for leave in ["escape", "ctrl-enter", "Read"] {
+                let what = format!("{words:?} by {leave}, typed: {typed}");
+                let read = note.at(words, cx).x;
+                note.edit_marked(block, cx);
+                if typed {
+                    cx.simulate_input("Z");
+                }
+                match leave {
+                    "Read" => note.press("note-mode-read", cx),
+                    keys => note.keys(keys, cx),
+                }
+                assert_eq!(note.edits(cx), READ, "{what}");
+                assert!(note.is_read(cx), "{what}");
+                let (shown, drawn) = note.faded(cx).expect(&what);
+                assert_eq!(
+                    (shown, drawn),
+                    (1., marks.iter().map(|it| it.to_string()).collect()),
+                    "{what}"
+                );
+                let mut last = note.at(words, cx).x;
+                assert!(last > read + px(4.), "{what}: pushed aside");
+                for came in &coming {
+                    note.frame(step, cx);
+                    let (shown, _) = note.faded(cx).expect(&what);
+                    assert!((shown + came - 1.).abs() < 0.01, "{what}: {shown}, {came}");
+                    let now = note.at(words, cx).x;
+                    assert!(now < last, "{what}: {now:?} after {last:?}");
+                    last = now;
+                }
+                note.frame(step, cx);
+                assert_eq!(note.faded(cx), None, "{what}: read again");
+                let end = note.at(words, cx).x;
+                assert!(end < last, "{what}");
+                match typed {
+                    true => {
+                        assert!(note.disk().contains('Z'), "{what}");
+                        note.rewrite(MARKED, cx);
+                    }
+                    false => assert_eq!(end, read, "{what}"),
+                }
+            }
+        }
+    }
+    note.untouched("written back");
+}
+
+#[gpui_kit::test]
+fn the_block_left_is_selected_in_while_its_marks_fade_out(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("selects", cx);
+    for typed in [false, true] {
+        for (block, word, to, dragged) in [
+            (0, "night", "ferry", "night "),
+            (1, "harbour", "dusk", "harbour at "),
+            (2, "timetable", "now.", "timetable "),
+        ] {
+            for drags in [false, true] {
+                let what = format!("{word:?}, typed: {typed}, dragged: {drags}");
+                note.edit_marked(block, cx);
+                if typed {
+                    // Away from the word.
+                    note.keys("end", cx);
+                    cx.simulate_input(" Z");
+                }
+                note.keys("escape", cx);
+                note.frame(ENTER / 4, cx);
+                let expected = match drags {
+                    true => {
+                        note.drag(word, to, cx);
+                        dragged
+                    }
+                    false => {
+                        // The first click on a link follows it: the word after it.
+                        let word = if block == 2 { "now" } else { word };
+                        let at = note.at(word, cx);
+                        note.click(at, 2, cx);
+                        word
+                    }
+                };
+                let (shown, _) = note.faded(cx).expect(&what);
+                assert!(shown > 0. && shown < 1., "{what}: {shown}");
+                assert_eq!(note.words(cx), words(expected), "{what}");
+                assert_eq!(note.offered(cx), [true; 3], "{what}");
+                assert_eq!(note.edits(cx), READ, "{what}");
+                note.frame(ENTER, cx);
+                assert_eq!(note.faded(cx), None, "{what}");
+                assert_eq!(note.words(cx), words(expected), "{what}: read again");
+                if typed {
+                    note.rewrite(MARKED, cx);
+                }
+                note.keys("escape", cx);
+            }
+        }
+    }
+    // On the marks before the first letter too, and a click follows a link.
+    note.edit_marked(0, cx);
+    note.keys("escape", cx);
+    let mark = note.at("The night", cx) - point(px(6.), px(0.));
+    note.click(mark, 2, cx);
+    assert_eq!(note.words(cx), words("The"));
+    note.edit_marked(2, cx);
+    note.keys("escape", cx);
+    assert!(note.faded(cx).is_some());
+    let link = note.at("timetable", cx);
+    note.click(link, 1, cx);
+    let other = note.root.join("notes/other.md");
+    let shown = note
+        .reader
+        .read_with(cx, |reader, _| reader.path().map(PathBuf::from));
+    assert_eq!(shown, Some(other));
+    note.untouched("selected only");
+}
+
+#[gpui_kit::test]
+fn a_press_before_what_was_typed_is_read_again_finds_its_words(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("unread", cx);
+    // The bold text's block, typed in before the words pressed.
+    let typed = |cx: &mut VisualTestContext| {
+        note.edit_marked(1, cx);
+        note.keys("home", cx);
+        cx.simulate_input("Zinc ");
+        note.key_at_once("escape", cx);
+        assert!(note.disk().contains("Zinc The **old"));
+        assert!(!note.is_read(cx), "not read again yet");
+        assert!(note.faded(cx).is_some());
+    };
+    // A word that was there, one just typed.
+    for word in ["harbour", "Zinc"] {
+        typed(cx);
+        let at = note.written(word, cx);
+        for click in 1..=2 {
+            note.pointer_at_once(down(at, click), cx);
+            note.pointer_at_once(up(at, click), cx);
+        }
+        assert!(!note.is_read(cx));
+        cx.run_until_parked();
+        assert!(note.is_read(cx));
+        assert_eq!(note.words(cx), words(word));
+        assert_eq!(note.offered(cx), [true; 3]);
+        note.rewrite(MARKED, cx);
+        note.keys("escape", cx);
+        note.frame(ENTER, cx);
+    }
+    // A drag to the block below, let go before the note is read, then after.
+    for late in [false, true] {
+        // Where it is drawn does not change as the block above is typed in.
+        let to = note.at("See", cx);
+        typed(cx);
+        let from = note.written("harbour", cx);
+        note.pointer_at_once(down(from, 1), cx);
+        note.pointer_at_once(moved(from + point(px(6.), px(0.))), cx);
+        note.pointer_at_once(moved(to), cx);
+        if late {
+            cx.run_until_parked();
+            assert!(note.is_read(cx));
+        }
+        note.pointer_at_once(up(to, 1), cx);
+        cx.run_until_parked();
+        assert!(note.is_read(cx));
+        // Up to the first letter there: nothing of that block.
+        assert_eq!(note.words(cx), words("harbour at dusk."), "late: {late}");
+        note.rewrite(MARKED, cx);
+        note.keys("escape", cx);
+        note.frame(ENTER, cx);
+    }
+}
+
+#[gpui_kit::test]
+fn what_is_selected_in_edit_stays_so_while_the_marks_fade_out(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("keeps", cx);
+    for typed in [false, true] {
+        note.drag("old", "at dusk", cx);
+        note.keys("i", cx);
+        note.frame(ENTER, cx);
+        let expected = match typed {
+            false => "old harbour ",
+            true => {
+                cx.simulate_input("new pier");
+                note.keys("shift-left shift-left shift-left shift-left", cx);
+                "pier"
+            }
+        };
+        note.keys("escape", cx);
+        for _ in 0..3 {
+            assert!(note.faded(cx).is_some());
+            assert_eq!(note.words(cx), words(expected));
+            assert_eq!(note.offered(cx), [true; 3]);
+            note.frame(ENTER / 4, cx);
+        }
+        note.frame(ENTER, cx);
+        assert_eq!(note.faded(cx), None);
+        assert_eq!(note.words(cx), words(expected));
+        note.keys("escape", cx);
+    }
+}
+
+#[gpui_kit::test]
+fn edit_is_gone_back_to_while_the_marks_fade_out(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("again", cx);
+    note.edit_marked(1, cx);
+    cx.simulate_input("A");
+    note.keys("escape", cx);
+    note.frame(ENTER / 4, cx);
+    let (left, _) = note.faded(cx).expect("fading");
+    assert!(left > 0. && left < 1.);
+    note.keys("i", cx);
+    assert_eq!(note.edits(cx), (true, Some(1)));
+    // From where they were.
+    assert_eq!(note.shown_marks(1, cx), Some(left));
+    cx.simulate_input("B");
+    note.frame(ENTER, cx);
+    assert_eq!(note.shown_marks(1, cx), Some(1.));
+    // Before the note is read again as it was left.
+    cx.simulate_input("C");
+    note.key_at_once("escape", cx);
+    assert!(!note.is_read(cx), "not read again yet");
+    note.key_at_once("i", cx);
+    assert_eq!(note.edits(cx), (true, Some(1)));
+    cx.simulate_input("D");
+    note.keys("escape", cx);
+    note.frame(ENTER, cx);
+    assert_eq!(note.disk(), MARKED.replace("harbour", "ABCDharbour"));
+    assert!(note.is_read(cx));
+    assert_eq!(note.edits(cx), READ);
+}
+
+#[gpui_kit::test]
+fn with_reduced_motion_the_marks_are_gone_at_once(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("still", cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    for (block, _, words) in FADING {
+        let read = note.at(words, cx).x;
+        note.edit_marked(block, cx);
+        note.key_at_once("escape", cx);
+        assert_eq!(note.faded(cx), None);
+        assert_eq!(note.at(words, cx).x, read);
+        // Typed, it is drawn without its marks until it is read again.
+        note.edit_marked(block, cx);
+        cx.simulate_input("Z");
+        note.key_at_once("escape", cx);
+        assert!(!note.is_read(cx));
+        assert_eq!(note.faded(cx), Some((0., Vec::new())));
+        let unread = note.written(words, cx).x;
+        cx.run_until_parked();
+        assert!(note.is_read(cx));
+        assert_eq!(note.faded(cx), None);
+        assert_eq!(note.at(words, cx).x, unread);
+        note.rewrite(MARKED, cx);
+    }
+}
+
+#[gpui_kit::test]
+fn from_one_block_to_another_in_edit_the_marks_fade_as_before(cx: &mut TestAppContext) {
+    let (note, cx) = Note::moving("between", cx);
+    note.edit_marked(0, cx);
+    note.keys("down", cx);
+    assert_eq!(note.edits(cx), (true, Some(1)));
+    assert_eq!(note.faded(cx), None, "not left to be read");
+    assert_eq!(note.shown_marks(0, cx), Some(1.));
+    assert_eq!(note.shown_marks(1, cx), Some(0.));
+    note.frame(MODAL / 2, cx);
+    let (out, coming) = (note.shown_marks(0, cx), note.shown_marks(1, cx));
+    assert!(out.is_some_and(|out| out > 0. && out < 1.), "{out:?}");
+    assert!(coming.is_some_and(|coming| coming > 0. && coming < 1.));
+    note.frame(MODAL / 2, cx);
+    assert_eq!(note.shown_marks(0, cx), None, "read again");
+    assert_eq!(note.edits(cx), (true, Some(1)));
+    note.frame(ENTER, cx);
+    assert_eq!(note.shown_marks(1, cx), Some(1.));
+    note.untouched("moved only");
 }
 
 #[gpui_kit::test]

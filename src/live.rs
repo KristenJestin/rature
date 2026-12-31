@@ -22,8 +22,9 @@ use crate::document::Links;
 use crate::highlight;
 use crate::line_break::{self, Edited};
 use crate::nesting::{self, Tree};
-use crate::picking::{commented, distance};
+use crate::picking::{self, Picks, Pieces, commented, distance};
 use crate::render::{heading_scale, heading_space};
+use crate::selection::Origin;
 use crate::whole::Key;
 use crate::zoom_text::{Apart, ZoomLayout, ZoomText};
 use gpui_design_system::motion::{ENTER, MODAL, Motion};
@@ -208,6 +209,9 @@ pub struct LiveBlock {
     last_edit: Option<Instant>,
     /// How far the marks are shown: they fade in as the block opens, out as it closes.
     shown: Motion,
+    /// How far they were shown when it was last drawn fading, and which.
+    #[cfg(test)]
+    faded: Option<(f32, Vec<String>)>,
     /// A table's cell or a list's line: Enter and Backspace at its start go to its owner.
     single_line: bool,
     /// The most bytes its text holds: what is typed or pasted past them is left out.
@@ -280,6 +284,8 @@ impl LiveBlock {
             redo: Vec::new(),
             last_edit: None,
             shown,
+            #[cfg(test)]
+            faded: None,
             single_line: false,
             most: None,
             in_note: false,
@@ -347,7 +353,158 @@ impl LiveBlock {
         cx.notify();
     }
 
-    /// Fades the marks out, the way they came: the block is read again once they are gone.
+    /// Opened again while its marks were fading out, `shown` as far: they come back from there. Its
+    /// caret is placed at once when it does not wait for the text to be laid out, or the marks would
+    /// be gone for a frame.
+    pub fn going_on(mut self, shown: f32, cx: &mut Context<Self>) -> Self {
+        self.shown = Motion::settled(shown);
+        self.shown.animate(
+            1.,
+            ENTER,
+            cx.background_executor().now(),
+            cx.reduce_motion(),
+        );
+        let (start, end) = match self.pending {
+            Some(Caret::Start) => (0, 0),
+            Some(Caret::End) => (self.text.len(), self.text.len()),
+            Some(Caret::Offset(at)) => (at, at),
+            Some(Caret::Range(start, end)) => (start, end),
+            _ => return self,
+        };
+        let start = floor_char(&self.text, start);
+        self.selected = start..floor_char(&self.text, end).max(start);
+        self.pending = None;
+        self
+    }
+
+    /// How far its marks are shown now.
+    pub fn shown(&self, cx: &App) -> f32 {
+        self.shown.value(cx.background_executor().now())
+    }
+
+    /// Left for the note to be read: the marks around the caret go as they came, in as long and
+    /// along the same curve. It is drawn by [`Fading`] from now on.
+    pub fn fade(&mut self, cx: &mut Context<Self>) {
+        let (looks, _) = self.looked(crate::render::is_dark(cx));
+        let selected = &self.selected;
+        let near = |(from, to): (usize, usize)| {
+            self.pending.is_none() && selected.start <= to && selected.end >= from
+        };
+        let away = looks
+            .into_iter()
+            .filter(|(_, look)| look.ink == Ink::Mark && look.zone.is_some_and(|zone| !near(zone)));
+        self.hidden = away.map(|(range, _)| range).collect();
+        self.shown.animate(
+            0.,
+            ENTER,
+            cx.background_executor().now(),
+            cx.reduce_motion(),
+        );
+    }
+
+    /// How its text is drawn, with its headings, found again when it or the theme changed.
+    fn looked(&mut self, dark: bool) -> (Runs, Vec<Heading>) {
+        let known = self.looks.as_ref();
+        if known.is_none_or(|(text, was_dark, ..)| *text != self.text || *was_dark != dark) {
+            let colours = code_colours(&self.text, dark);
+            let links = self.links.clone();
+            let tree = parsed(&self.text);
+            let headings = match self.headed {
+                true => headings(&self.text, &tree.root),
+                false => Vec::new(),
+            };
+            let broken = |link: &str| links.broken(link);
+            let found = looks(&self.text, &tree.root, &colours, &headings, &broken);
+            self.looks = Some((self.text.clone(), dark, found, headings));
+        }
+        self.looks
+            .as_ref()
+            .map(|(_, _, looks, headings)| (looks.clone(), headings.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The address of the link drawn at `position`.
+    pub fn link_under(&self, position: Point<Pixels>) -> Option<String> {
+        let at = self.layout.as_ref()?.index_for_position(position).ok()?;
+        link_at(&self.text, source_at(&self.text, &self.hidden, Ok(at)))
+    }
+
+    /// What [`Fading`] draws of it.
+    fn faded(
+        &mut self,
+        start: usize,
+        picks: Rc<Picks>,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette(cx);
+        let code_font: SharedString = cx.global::<Config>().code_font.clone().into();
+        let now = cx.background_executor().now();
+        if self.shown.is_running(now) {
+            window.request_animation_frame();
+        }
+        let shown = self.shown.value(now);
+        let (looks, _) = self.looked(crate::render::is_dark(cx));
+        let is_mark = |look: &Look| look.ink == Ink::Mark && look.zone.is_some();
+        if shown == 0. {
+            // Its lines break as they do once read.
+            let marks = looks.iter().filter(|(_, look)| is_mark(look));
+            self.hidden = marks.map(|(range, _)| range.clone()).collect();
+        }
+        let looks: Vec<_> = looks
+            .into_iter()
+            .filter(|(range, _)| !self.hidden.contains(range))
+            .collect();
+        let (mut text, mut marks, mut pieces) = (String::new(), Vec::new(), Pieces::new());
+        for (range, look) in &looks {
+            let at = text.len()..text.len() + range.len();
+            text.push_str(&self.text[range.clone()]);
+            match is_mark(look) {
+                true => marks.push(at),
+                false => {
+                    let written = start + range.start..start + range.end;
+                    pieces.push((at, Origin::exact(written)));
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let marks = marks.iter().map(|at| text[at.clone()].to_string());
+            self.faded = Some((shown, marks.collect()));
+        }
+        let base = window.text_style();
+        let inks = Inks {
+            text: base.color,
+            mark: p.faint.opacity(shown),
+            link: crate::kit::link(&p),
+            broken: p.fail,
+            shade: p.card2,
+        };
+        let runs: Vec<TextRun> = looks
+            .iter()
+            .map(|(range, look)| {
+                let font = face(look, base.font(), &code_font, cx.text_system());
+                text_run(look, range.len(), font, &inks)
+            })
+            .collect();
+        let text = ZoomText::new(text).with_runs(runs).giving_way(marks, shown);
+        let layout = text.layout().clone();
+        self.layout = Some(layout.clone());
+        let (source, hidden, drawn) = (self.text.clone(), self.hidden.clone(), layout.clone());
+        let over = move |position| {
+            let on = drawn.index_for_position(position);
+            on.is_ok() && over_link(&source, &hidden, on)
+        };
+        div()
+            .relative()
+            .child(text)
+            .child(picking::over_words(picks, layout, pieces))
+            .child(crate::render::link_layer(over, plain))
+    }
+
+    /// Fades the marks out for another block to be edited: this one is read again once they are
+    /// gone.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.selected = self.caret()..self.caret();
         self.shown.animate(
@@ -1300,8 +1457,34 @@ fn selection(layout: &ZoomLayout, range: &Range<usize>) -> Vec<Bounds<Pixels>> {
     out
 }
 
+/// A block of a note just edited, drawn where it is read while its marks fade out: what it draws
+/// says where it is written, its text being at `start` of the note, so that it is selected in
+/// meanwhile. Drawn by the page, in the same frames, and not a view of its own: where a text is
+/// painted is let go of as its row is ([`picking::begins`]).
+#[derive(IntoElement)]
+pub struct Fading {
+    pub block: Entity<LiveBlock>,
+    pub start: usize,
+    pub picks: Rc<Picks>,
+    /// A plain click follows a link: the hand is over it.
+    pub plain: bool,
+}
+
+impl RenderOnce for Fading {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (start, picks, plain) = (self.start, self.picks, self.plain);
+        self.block
+            .update(cx, |block, cx| block.faded(start, picks, plain, window, cx))
+    }
+}
+
 #[cfg(test)]
 impl LiveBlock {
+    /// How far its marks were shown when it was last drawn fading, and which.
+    pub fn last_faded(&self) -> Option<(f32, Vec<String>)> {
+        self.faded.clone()
+    }
+
     /// What is selected of its text.
     pub fn chosen(&self) -> &str {
         &self.text[self.selected.clone()]
@@ -1334,27 +1517,7 @@ impl Render for LiveBlock {
             Some(_) => p.bg.l < 0.5,
             None => crate::render::is_dark(cx),
         };
-        if self
-            .looks
-            .as_ref()
-            .is_none_or(|(text, was_dark, ..)| *text != self.text || *was_dark != dark)
-        {
-            let colours = code_colours(&self.text, dark);
-            let links = self.links.clone();
-            let tree = parsed(&self.text);
-            let headings = match self.headed {
-                true => headings(&self.text, &tree.root),
-                false => Vec::new(),
-            };
-            let broken = |link: &str| links.broken(link);
-            let found = looks(&self.text, &tree.root, &colours, &headings, &broken);
-            self.looks = Some((self.text.clone(), dark, found, headings));
-        }
-        let (looks, headings) = self
-            .looks
-            .as_ref()
-            .map(|(_, _, looks, headings)| (looks.clone(), headings.clone()))
-            .unwrap_or_default();
+        let (looks, headings) = self.looked(dark);
         // Marks show around the caret only. Closing, they go at once but for a line's leading
         // ones, which slide away; a block not yet given its caret is laid out as it is read,
         // so the click that opened it lands where it was aimed.

@@ -34,12 +34,12 @@ use crate::html_page::{self, Leads};
 use crate::icons;
 use crate::kit::{focus_frame, placeholder, text_input};
 use crate::list::{self, ListEdit};
-use crate::live::{Caret, Commented, Edge, LiveBlock, LiveEvent};
+use crate::live::{Caret, Commented, Edge, Fading, LiveBlock, LiveEvent};
 use crate::load::{self, Against, Baseline, Done, Entrances, Generation, Old, fingerprint};
 use crate::open_menu::{self, Place};
-use crate::picking::{self, Inks, Picks, SELECTED, Stands, Traces};
+use crate::picking::{self, Inks, Marked, Picks, SELECTED, Stands, Traces};
 use crate::render::{self, Click, Ctx, DataRow, Drawn, Host, Read, Under, Wanted};
-use crate::selection::{self, Passage, Selection, Step};
+use crate::selection::{self, Passage, Selection, Spot, Step};
 use crate::slide_editor::{self, SlidesView};
 use crate::start::key_hint;
 use crate::state::{self, Opening, State};
@@ -457,6 +457,25 @@ struct Editing {
     _events: Subscription,
 }
 
+/// A block just edited, until it is read again.
+struct Closing {
+    block: usize,
+    field: Field,
+    /// The note was left to be read: the block is selected in while its marks fade out.
+    fade: Option<Fade>,
+    /// Its marks are gone.
+    ended: bool,
+    _end: Task<()>,
+}
+
+/// The text of a block whose marks fade out, and where it is in the note it was last written in.
+struct Fade {
+    /// The fingerprint of that note: the page may not have read it yet.
+    of: u64,
+    start: usize,
+    text: String,
+}
+
 /// Where the note was last clicked, or its caret left.
 struct Left {
     /// The fingerprint of the note `at` is a place of.
@@ -515,6 +534,18 @@ struct Press {
     now: Point<Pixels>,
     /// It moved further than a click does: it selects.
     selects: bool,
+    /// The page did not know its places yet, instead of `anchor`.
+    held: Option<Held>,
+}
+
+/// A press on the note, and the drag from it, before the page read what was just written: where
+/// they are written in that note, for them to select once it is read.
+struct Held {
+    /// The fingerprint of that note.
+    of: u64,
+    clicks: usize,
+    from: Spot,
+    to: Option<Spot>,
 }
 
 /// What a button of the bar does to the reader.
@@ -656,7 +687,9 @@ pub struct Reader {
     /// The last click fell on a canvas embedded in the page: what it opens, Ctrl held or not.
     clicked_open: Option<String>,
     /// A block just edited, its marks fading out before it is read again.
-    closing: Option<(usize, Field, Task<()>)>,
+    closing: Option<Closing>,
+    /// The button was let go before the note was read as it was just written.
+    held: Option<Held>,
     /// Blocks read again after an edit: they are back in place, they do not rise into it.
     settled: HashSet<u64>,
     zoom: f32,
@@ -807,6 +840,7 @@ impl Reader {
             embeds_watch: None,
             clicked_open: None,
             closing: None,
+            held: None,
             settled: HashSet::new(),
             zoom: 1.,
             zoomed: 1.,
@@ -1291,8 +1325,10 @@ impl Reader {
             // A deck, or the raw text: it is not edited as a note is.
             self.set_edit(false, cx);
         }
+        self.check_fade(cx);
         // What was selected in the block left is so where it is read, unless the note is another.
         self.keep_selected(cx);
+        self.select_held(cx);
         if let Some(left) = &mut self.left {
             left.keeps = false;
         }
@@ -1514,7 +1550,8 @@ impl Reader {
                 None => self.stands.forget(SELECTED),
             }
         }
-        if let Some(press) = self.press.as_mut().filter(|_| !self.edit) {
+        let press = self.press.as_mut().filter(|press| press.held.is_none());
+        if let Some(press) = press.filter(|_| !self.edit) {
             match new.carried_place(old, &press.anchor, carry) {
                 Some(anchor) => press.anchor = anchor,
                 None => {
@@ -2600,6 +2637,7 @@ impl Reader {
     /// Nothing is selected any more, nor being so.
     fn end_selecting(&mut self, cx: &mut Context<Self>) {
         self.press = None;
+        self.held = None;
         self.edge = None;
         if self.selected.take().is_some() {
             self.stands.forget(SELECTED);
@@ -2647,8 +2685,86 @@ impl Reader {
     /// What of the page as it reads is at `position` in the window, or the nearest to it.
     fn place_at(&self, position: Point<Pixels>) -> Option<std::ops::Range<usize>> {
         let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
-        let spot = self.traces.at(position, top)?;
+        let (_, spot) = self.traces.at(position, top)?;
         self.document()?.passages.place(&spot)
+    }
+
+    /// The block just left, while the page has not read the note as it was written since: it draws
+    /// that block as it is written there.
+    fn unread(&self) -> Option<(&Closing, &Fade)> {
+        let closing = self.closing.as_ref()?;
+        let (fade, doc) = (closing.fade.as_ref()?, self.document()?);
+        (fade.of != fingerprint(&doc.source)).then_some((closing, fade))
+    }
+
+    /// What of the note as it was just written is at `position`, the page not having read it yet:
+    /// what follows the block left is further there by what was typed in it.
+    fn spot_unread(&self, position: Point<Pixels>) -> Option<Spot> {
+        let (closing, fade) = self.unread()?;
+        let was = self.document()?.spans.get(closing.block)?.len();
+        let top = |row| self.list.bounds_for_item(row).map(|row| row.top());
+        let (row, spot) = self.traces.at(position, top)?;
+        Some(match row > closing.block {
+            true => spot.moved(fade.text.len() as isize - was as isize),
+            false => spot,
+        })
+    }
+
+    /// Where a press at `place` of the page leaves the caret, and what a drag from there takes
+    /// with it: the word there from the second click on, its text from the third.
+    fn pressed_on(
+        &self,
+        place: std::ops::Range<usize>,
+        clicks: usize,
+    ) -> (Option<Left>, Option<std::ops::Range<usize>>) {
+        let Some(doc) = self.document() else {
+            return (None, None);
+        };
+        let at = doc.passages.written_at(place.start);
+        let left = at.map(|at| Left {
+            of: fingerprint(&doc.source),
+            at: at..at,
+            keeps: false,
+        });
+        let anchor = match clicks {
+            0 | 1 => Some(place),
+            2 => doc.passages.word_on(&place),
+            _ => doc.passages.text_on(&place),
+        };
+        (left, anchor)
+    }
+
+    /// The note is read as it was written: what was pressed meanwhile selects, and a drag still
+    /// under way goes on from there. Nothing when another program wrote it since.
+    fn select_held(&mut self, cx: &mut Context<Self>) {
+        let pressed = self.press.as_mut().and_then(|press| press.held.take());
+        let under_way = pressed.is_some();
+        let Some(held) = pressed.or(self.held.take()) else {
+            return;
+        };
+        let doc = self.document().filter(|_| !self.edit);
+        let doc = doc.filter(|doc| held.of == fingerprint(&doc.source));
+        let place = |spot: &Spot| doc?.passages.place(spot);
+        let (from, to) = (place(&held.from), held.to.as_ref().and_then(place));
+        let (left, anchor) = match from {
+            Some(from) => self.pressed_on(from, held.clicks),
+            None => (None, None),
+        };
+        let Some(anchor) = anchor else {
+            if under_way {
+                self.press = None;
+            }
+            return;
+        };
+        self.left = left;
+        if let Some(press) = self.press.as_mut().filter(|_| under_way) {
+            press.anchor = anchor.clone();
+        }
+        match to {
+            Some(to) => self.select(Selection::between(anchor, to), cx),
+            None if held.clicks > 1 => self.select(Selection::of(anchor), cx),
+            None => {}
+        }
     }
 
     /// Whether `position` is beside the column the page's text is in.
@@ -2692,22 +2808,28 @@ impl Reader {
         if self.edit {
             return self.press_edited(event, window, cx);
         }
-        let place = self.place_at(event.position);
-        let (Some(place), Some(doc)) = (place, self.document()) else {
+        let (clicks, selects) = (event.click_count, event.click_count > 1);
+        if let Some(of) = self.unread().map(|(_, fade)| fade.of) {
+            self.left = None;
+            let from = self.spot_unread(event.position);
+            self.press = from.map(|from| Press {
+                from: event.position,
+                anchor: 0..0,
+                now: event.position,
+                selects,
+                held: Some(Held {
+                    of,
+                    clicks,
+                    from,
+                    to: None,
+                }),
+            });
+            return;
+        }
+        let Some(place) = self.place_at(event.position) else {
             return;
         };
-        let at = doc.passages.written_at(place.start);
-        let left = at.map(|at| Left {
-            of: fingerprint(&doc.source),
-            at: at..at,
-            keeps: false,
-        });
-        let selects = event.click_count > 1;
-        let anchor = match event.click_count {
-            0 | 1 => Some(place),
-            2 => doc.passages.word_on(&place),
-            _ => doc.passages.text_on(&place),
-        };
+        let (left, anchor) = self.pressed_on(place, clicks);
         self.left = left;
         let Some(anchor) = anchor else {
             return;
@@ -2720,6 +2842,7 @@ impl Reader {
             anchor,
             now: event.position,
             selects,
+            held: None,
         });
     }
 
@@ -2738,6 +2861,7 @@ impl Reader {
             anchor: 0..0,
             now: at,
             selects: false,
+            held: None,
         };
         if let Some(editing) = &self.editing
             && let Some(row) = self.list.bounds_for_item(editing.block)
@@ -2793,9 +2917,10 @@ impl Reader {
     /// The left button let go, wherever the pointer is.
     fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edge = None;
-        let Some(press) = self.press.take() else {
+        let Some(mut press) = self.press.take() else {
             return;
         };
+        self.held = press.held.take();
         if self.edit {
             if press.selects {
                 if let Some(editing) = &self.editing {
@@ -2829,8 +2954,15 @@ impl Reader {
         };
         let view = self.list.viewport_bounds();
         let y = press.now.y.max(view.top()).min(view.bottom());
-        let anchor = press.anchor.clone();
-        if let Some(head) = self.place_at(point(press.now.x, y)) {
+        let (anchor, head) = (press.anchor.clone(), point(press.now.x, y));
+        if press.held.is_some() {
+            let to = self.spot_unread(head);
+            if let Some(held) = self.press.as_mut().and_then(|press| press.held.as_mut()) {
+                held.to = to.or(held.to.take());
+            }
+            return;
+        }
+        if let Some(head) = self.place_at(head) {
             self.select(Selection::between(anchor, head), cx);
         }
     }
@@ -3038,6 +3170,19 @@ impl Reader {
                 false => self.edit_block(0, Caret::Start, window, cx),
             };
         };
+        // Not read again yet since it was left: edited as it was written, or what is typed next
+        // would be put in place of a text the file does not hold any more.
+        if let Some((closing, fade)) = self.unread() {
+            let len = fade.text.len();
+            let left = self.left.as_ref().filter(|left| left.of == fade.of);
+            let within = |at: usize| at.saturating_sub(fade.start).min(len);
+            let caret = match left {
+                Some(left) => Caret::Range(within(left.at.start), within(left.at.end)),
+                None => Caret::End,
+            };
+            let (block, text) = (closing.block, fade.text.clone());
+            return self.edit(block, caret, Some(text), window, cx);
+        }
         let left = self.left.as_ref();
         let left = left.filter(|left| left.of == fingerprint(&doc.source));
         let place = match (self.passage(), left) {
@@ -3174,7 +3319,7 @@ impl Reader {
 
     /// The note is read again, what is selected in the block left still selected, as it is read.
     fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_editing(window, cx);
+        self.finish(true, window, cx);
         self.pending_edit = None;
         self.press = None;
         self.set_edit(false, cx);
@@ -3194,20 +3339,63 @@ impl Reader {
             true => doc.passages.within(&left.at),
             false => None,
         };
-        // The block left is read at once, its marks not fading out: what is selected shows, and a
-        // press on it finds its text.
-        let closed = self.closing.as_ref().map(|(block, ..)| *block);
-        let closed = closed.filter(|block| *block < doc.blocks.len());
-        let closed = closed.map(|block| fingerprint(doc.source_of(block)));
-        self.settled.extend(closed);
-        if self.closing.take().is_some() {
-            cx.notify();
+        // A block that cannot be selected in while its marks fade out is read at once: what is
+        // selected shows, and a press on it finds its text.
+        if self.closing.as_ref().is_some_and(|it| it.fade.is_none()) {
+            self.read_closed(cx);
         }
         if let Some(left) = &mut self.left {
             left.keeps = false;
         }
         if let Some(places) = places {
             self.select(places, cx);
+        }
+    }
+
+    /// The block just edited is read again.
+    fn read_closed(&mut self, cx: &mut Context<Self>) {
+        let Some(closing) = self.closing.take() else {
+            return;
+        };
+        // It is back in place: it does not rise into it.
+        if let Some(doc) = self.document()
+            && closing.block < doc.blocks.len()
+        {
+            let print = fingerprint(doc.source_of(closing.block));
+            self.settled.insert(print);
+        }
+        cx.notify();
+    }
+
+    /// The marks of the block just edited are gone: it is read again, once the page has read what
+    /// was typed in it.
+    fn marks_gone(&mut self, cx: &mut Context<Self>) {
+        if let Some(closing) = &mut self.closing {
+            closing.ended = true;
+        }
+        if self.unread().is_none() {
+            self.read_closed(cx);
+        }
+    }
+
+    /// The note was read again: the block just left goes on fading out while it is still there as
+    /// it was left, and is read as the page now is otherwise.
+    fn check_fade(&mut self, cx: &mut Context<Self>) {
+        let Some(closing) = &self.closing else {
+            return;
+        };
+        let Some(fade) = &closing.fade else {
+            return;
+        };
+        let block = closing.block;
+        let same = self.document().is_some_and(|doc| {
+            fade.of == fingerprint(&doc.source)
+                && doc.blocks.get(block).is_some_and(fades)
+                && doc.spans[block].start == fade.start
+                && doc.source_of(block).trim_end() == fade.text.trim_end()
+        });
+        if !same || closing.ended {
+            self.read_closed(cx);
         }
     }
 
@@ -3320,6 +3508,12 @@ impl Reader {
                 LiveEvent::NothingToUndo => this.undo_note(window, cx),
             }
         };
+        // Edited again while its marks were fading out.
+        let again = self.closing.take_if(|closing| closing.block == block);
+        let shown = again.and_then(|closing| match closing.field {
+            Field::Text(field) => Some(field.read(cx).shown(cx)),
+            _ => None,
+        });
         let (field, events) = if table {
             let table = cx.new(|cx| TableEdit::new(original.clone(), caret, links, window, cx));
             let events = cx.subscribe_in(&table, window, move |this, _, event, window, cx| {
@@ -3334,9 +3528,13 @@ impl Reader {
             (Field::List(list), events)
         } else {
             let text = cx.new(|cx| {
-                LiveBlock::new(original.clone(), caret, links, window, cx)
+                let text = LiveBlock::new(original.clone(), caret, links, window, cx)
                     .in_note()
-                    .keeping_breaks()
+                    .keeping_breaks();
+                match shown {
+                    Some(shown) => text.going_on(shown, cx),
+                    None => text,
+                }
             });
             let events = cx.subscribe_in(&text, window, move |this, _, event, window, cx| {
                 on(this, event, window, cx)
@@ -3611,6 +3809,12 @@ impl Reader {
     /// The block being edited, if any, is written and left; the page takes the keys. The note is
     /// still edited, if it was.
     pub fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish(false, window, cx);
+    }
+
+    /// [`Reader::finish_editing`], the note left to be read when `reads`: the block's marks then
+    /// fade out as they came, and it is selected in meanwhile.
+    fn finish(&mut self, reads: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
         };
@@ -3634,31 +3838,66 @@ impl Reader {
         let Some(editing) = self.editing.take() else {
             return;
         };
+        let fade = match reads {
+            true => self.fade_of(&editing, typed),
+            false => None,
+        };
         let (block, field) = (editing.block, editing.field);
-        field.close(cx);
+        match (&field, &fade) {
+            (Field::Text(text), Some(_)) => text.update(cx, |text, cx| text.fade(cx)),
+            _ => field.close(cx),
+        }
         self.keep_built(block, None);
         // The marks fade out first; without motion they are gone already.
-        let fading = if cx.reduce_motion() {
-            Duration::ZERO
-        } else {
-            MODAL
+        let still = cx.reduce_motion();
+        let fading = match &fade {
+            _ if still => Duration::ZERO,
+            Some(_) => ENTER,
+            None => MODAL,
         };
-        let done = cx.spawn(async move |this, cx| {
+        let end = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(fading).await;
-            this.update(cx, |this, cx| {
-                if let Some(doc) = this.document()
-                    && block < doc.blocks.len()
-                {
-                    this.settled.insert(fingerprint(doc.source_of(block)));
-                }
-                this.closing = None;
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.marks_gone(cx)).ok();
         });
-        self.closing = Some((block, field, done));
+        let gone = still && fade.is_some();
+        self.closing = Some(Closing {
+            block,
+            field,
+            fade,
+            ended: false,
+            _end: end,
+        });
+        if gone {
+            self.marks_gone(cx);
+        }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// What the block `editing`, just left holding `text`, is while its marks fade out; none for
+    /// what is read otherwise than as a paragraph or a heading, and when what was typed could not
+    /// be written.
+    fn fade_of(&self, editing: &Editing, text: String) -> Option<Fade> {
+        let doc = self.document()?;
+        let is_text = matches!(editing.field, Field::Text(_));
+        if !is_text || !doc.blocks.get(editing.block).is_some_and(fades) {
+            return None;
+        }
+        if doc.source_of(editing.block) == text {
+            return Some(Fade {
+                of: fingerprint(&doc.source),
+                start: doc.spans[editing.block].start,
+                text,
+            });
+        }
+        // Written, now or as it was typed, and not read again yet.
+        let last = self.done.last();
+        let last = last.filter(|last| last.edit == editing.id && last.now == text)?;
+        Some(Fade {
+            of: last.after,
+            start: last.at,
+            text,
+        })
     }
 
     /// The caret was moved out of the block `block`: the one beyond is edited, the caret on
@@ -4635,14 +4874,15 @@ impl Reader {
             if let Content::Markdown(doc) = &self.content
                 && let Some(block) = doc.spans.get(ix)
             {
+                let (block, selected, marks) = self.picked(ix, block, cx);
                 ctx.picks = RefCell::new(Some(Rc::new(Picks {
                     traces: self.traces.clone(),
                     row: ix,
-                    block: block.clone(),
-                    selected: self.passage().map(|passage| passage.source.clone()),
+                    block,
+                    selected,
                     // The ink of a selection within a block edited.
                     ink: t.run.opacity(0.28),
-                    marks: self.comments.read(cx).marks(block),
+                    marks,
                     inks: Inks::new(&t),
                     stands: self.stands.clone(),
                 })));
@@ -4664,6 +4904,42 @@ impl Reader {
             .child(picking::begins(traces, stands, ix, edited))
             .child(element)
             .into_any_element()
+    }
+
+    /// Where the block `ix`, at `block` of the note, is written, what is selected of the note, and
+    /// what of the block is commented: in the note as it was just written for the block left, which
+    /// is drawn as it is there, until the page reads it.
+    fn picked(
+        &self,
+        ix: usize,
+        block: &std::ops::Range<usize>,
+        cx: &App,
+    ) -> (
+        std::ops::Range<usize>,
+        Option<std::ops::Range<usize>>,
+        Vec<Marked>,
+    ) {
+        let marks = self.comments.read(cx).marks(block);
+        let unread = self.unread().filter(|(closing, _)| closing.block == ix);
+        let (Some((_, fade)), Some(doc)) = (unread, self.document()) else {
+            let selected = self.passage().map(|passage| passage.source.clone());
+            return (block.clone(), selected, marks);
+        };
+        let left = self.left.as_ref();
+        let left = left.filter(|left| left.keeps && left.of == fade.of);
+        let was = doc.source_of(ix);
+        let marks = marks.into_iter().filter_map(|mark| {
+            let start = mark.at.start.max(block.start) - block.start;
+            let end = mark.at.end.min(block.end) - block.start;
+            let now = selection::carried(was, &fade.text, &(start..end))?;
+            let at = fade.start + now.start..fade.start + now.end;
+            Some(Marked { at, ..mark })
+        });
+        (
+            fade.start..fade.start + fade.text.len(),
+            left.map(|left| left.at.clone()),
+            marks.collect(),
+        )
     }
 
     fn item_element(
@@ -4770,7 +5046,11 @@ impl Reader {
                                 None => edited.into_any_element(),
                             }
                         }
-                        None => self.block_element(ctx, doc, ix, block, mark, rises, cx),
+                        None => self
+                            .fading_element(ctx, doc, ix, block, mark, cx)
+                            .unwrap_or_else(|| {
+                                self.block_element(ctx, doc, ix, block, mark, rises, cx)
+                            }),
                     };
                     item = item.child(shown);
                     wrap(item.into_any_element())
@@ -4954,6 +5234,48 @@ impl Reader {
             .collect()
     }
 
+    /// The block `ix`, just left, its marks fading out: as it is read otherwise. None for any other.
+    fn fading_element(
+        &self,
+        ctx: &Ctx<Self>,
+        doc: &Document,
+        ix: usize,
+        block: &Block,
+        mark: Option<&Mark>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let closing = self.closing.as_ref().filter(|it| it.block == ix)?;
+        let (Field::Text(text), Some(fade)) = (&closing.field, &closing.fade) else {
+            return None;
+        };
+        let frame = div().child(Fading {
+            block: text.clone(),
+            start: fade.start,
+            picks: ctx.picks.borrow().clone()?,
+            plain: ctx.plain,
+        });
+        let frame = match block {
+            Block::Heading(level, _) => render::heading(ctx, *level, frame),
+            _ => frame,
+        };
+        let inner = match render::kept_images(ctx, block) {
+            Some(images) => div().flex().flex_col().gap_2().child(frame).child(images),
+            None => frame,
+        };
+        let notes = self.notes(doc, ix, mark, ctx.is_telling(), cx);
+        let inner = render::tell(ctx, block, notes.as_deref(), inner.into_any_element());
+        Some(self.clicked_block(ix, inner, cx))
+    }
+
+    /// The link at `position` of the block `ix`, its marks fading out.
+    fn faded_link(&self, ix: usize, position: Point<Pixels>, cx: &App) -> Option<String> {
+        let closing = self.closing.as_ref().filter(|it| it.block == ix)?;
+        match (&closing.field, &closing.fade) {
+            (Field::Text(text), Some(_)) => text.read(cx).link_under(position),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn block_element(
         &self,
@@ -4993,14 +5315,20 @@ impl Reader {
         } else {
             inner
         };
+        self.clicked_block(ix, arrived, cx)
+    }
+
+    /// The block `ix`, drawn as `inner`, with what a click on it does.
+    fn clicked_block(&self, ix: usize, inner: AnyElement, cx: &Context<Self>) -> AnyElement {
         div()
             .id(("block", ix))
             // Read, a click selects in it, and a link shows the hand; edited, a click edits it, on
             // a link as anywhere, which shows the hand with Ctrl only.
             .cursor(render::block_cursor(self.editable))
-            .child(arrived)
+            .child(inner)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let link = this.clicked_link.take();
+                let link = link.or_else(|| this.faded_link(ix, event.position(), cx));
                 let image = std::mem::take(&mut this.clicked_image);
                 let open = this.clicked_open.take();
                 let frame = this.clicked_frame.take();
@@ -5039,7 +5367,7 @@ impl Reader {
         }
     }
 
-    /// The field the block `ix` is edited in, or was until its marks fade out.
+    /// The field the block `ix` is edited in, or was until its marks fade out, another being edited.
     fn live_field(&self, ix: usize) -> Option<Field> {
         self.editing
             .as_ref()
@@ -5048,8 +5376,8 @@ impl Reader {
             .or_else(|| {
                 self.closing
                     .as_ref()
-                    .filter(|(block, ..)| *block == ix)
-                    .map(|(_, field, _)| field.clone())
+                    .filter(|closing| closing.block == ix && closing.fade.is_none())
+                    .map(|closing| closing.field.clone())
             })
     }
 
@@ -5069,6 +5397,11 @@ impl Reader {
             .child("Empty. Press i to write.")
             .into_any_element()
     }
+}
+
+/// Whether `block` is selected in while its marks fade out: what is read as its text without them.
+fn fades(block: &Block) -> bool {
+    matches!(block, Block::Paragraph(_) | Block::Heading(..))
 }
 
 /// The style of an editor of a file's source on `background`. Its line numbers are all in the muted
@@ -5637,6 +5970,26 @@ impl Reader {
     pub fn edits(&self) -> (bool, Option<usize>) {
         let block = self.editing.as_ref().map(|editing| editing.block);
         (self.edit, block)
+    }
+
+    /// How far the marks of the block `ix` are shown now, edited or just left.
+    pub fn marks_shown(&self, ix: usize, cx: &App) -> Option<f32> {
+        let left = self.closing.as_ref().filter(|it| it.block == ix);
+        let field = self.live_field(ix);
+        match field.or(left.map(|it| it.field.clone()))? {
+            Field::Text(text) => Some(text.read(cx).shown(cx)),
+            _ => None,
+        }
+    }
+
+    /// How far the marks of the block left to be read were shown when it was last drawn, and which;
+    /// none once it is read again.
+    pub fn last_faded(&self, cx: &App) -> Option<(f32, Vec<String>)> {
+        let closing = self.closing.as_ref().filter(|it| it.fade.is_some())?;
+        match &closing.field {
+            Field::Text(text) => text.read(cx).last_faded(),
+            _ => None,
+        }
     }
 
     /// The Markdown selected in the block being edited.
