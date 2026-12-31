@@ -638,12 +638,17 @@ Rature announces what happens to the comments on the session's D-Bus, as
 `app.rature`, on the path `/app/rature`, whose one string is JSON. Each has `file` and `folder`,
 absolute, links followed, and:
 
-- `CommentsSent`: the user sent comments from the window, one event a sending: `count`, and
-  `comments`, each `{"thread", "message"}`. An event holds 16 KiB at most: past that, `comments` is
-  cut and `cut` is `true`; `count` is always all of them.
+- `CommentsSent`: the user sent comments from the window, one event a sending: `count`, `comments`,
+  each `{"thread", "message"}`, and `cut`. An event holds 16 KiB at most: past that, `comments` is
+  cut and `cut` is `true`, else `false`; `count` is always all of them.
 - `CommentResolved` and `CommentReopened`: the user did, from the window: `thread`.
 - `CommentAdded` and `CommentAnswered`: `rature comment` did: `thread`, `message`, `as`.
 - `CommentResolvedBy` and `CommentReopenedBy`: `rature comment` did: `thread`, `as`.
+
+`rature events --json` prints this list for a program: `source` (`app.rature`), `title`, `events`,
+each with its `name`, `when` it happens, its `data` (what each field is) and an `example` of it, and
+`more`, the command that reads a note's comments. An event always has the fields of its example, of
+the same types. It answers whether Rature runs or not, with no bus, and opens no window.
 
 The text of a comment and its words are never in an event: read them with `rature comment list`. An
 event nobody was listening for is gone. A program that starts catches up with `--since`, from a

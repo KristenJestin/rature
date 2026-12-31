@@ -39,6 +39,7 @@ mod drafts;
 #[cfg(test)]
 mod edit_tests;
 mod embed;
+mod events_cli;
 mod file_manager;
 mod files;
 mod fonts;
@@ -121,6 +122,7 @@ const USAGE: &str = "usage: rature [file or folder]
        rature --new
        rature canvas read|edit|create FILE ...
        rature comment list|add|reply|resolve|reopen ...
+       rature events --json
        rature --help-writing
        rature --version
 
@@ -139,6 +141,9 @@ typed, opened again at the next launch, and listed on the start page.
 `rature comment` lists, makes, answers and resolves the comments on notes from the command line,
 in JSON (`rature comment --help`): no window opens. A file named `comment` opens as `./comment`.
 
+`rature events --json` describes the events Rature announces on the session's bus
+(`rature events --help`): no window opens. A file named `events` opens as `./events`.
+
 `rature --help-writing` prints the writing guide: what Rature draws of a note or a canvas
 written for it (Markdown, links and wikilinks, embeds, images, canvases' fields), and what it
 shows as source or leaves out, each with an example.
@@ -154,11 +159,13 @@ fn version() -> String {
 }
 
 fn main() {
-    // A canvas or the comments read or changed: no window, no hand-over to one, the terminal kept.
+    // A canvas or the comments read or changed, or the events described: no window, no hand-over to
+    // one, the terminal kept.
     let mut args = std::env::args_os();
     match args.nth(1) {
         Some(arg) if arg == "canvas" => std::process::exit(canvas_cli::main(args)),
         Some(arg) if arg == "comment" => std::process::exit(comment_cli::main(args)),
+        Some(arg) if arg == "events" => std::process::exit(events_cli::main(args)),
         _ => {}
     }
     let started = Instant::now();
@@ -360,7 +367,7 @@ fn canonical(path: &Path) -> PathBuf {
     })
 }
 
-/// What the command line asks for, `canvas` and `comment` put aside.
+/// What the command line asks for, `canvas`, `comment` and `events` put aside.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
@@ -493,6 +500,11 @@ mod tests {
             parsed(Some("notes/a.md")),
             Command::Window(Ask::Open(PathBuf::from("notes/a.md")))
         );
+        // A file named like a command is reached by its path.
+        assert_eq!(
+            parsed(Some("./events")),
+            Command::Window(Ask::Open(PathBuf::from("./events")))
+        );
         // A file named like the option is reached as `./--new`.
         assert_eq!(
             parsed(Some("./--new")),
@@ -614,7 +626,7 @@ mod tests {
             .map(|line| line.trim_start_matches("usage:").trim())
             .collect();
         assert_eq!(forms[0], "rature [file or folder]");
-        assert_eq!(forms.len(), 7, "{forms:?}");
+        assert_eq!(forms.len(), 8, "{forms:?}");
         // Each command on a line of its own.
         let block = format!("\n{block}");
         // The first is shown by examples, a file and a folder.

@@ -27,6 +27,9 @@ const LONGEST_TEXT: u64 = 1024 * 1024;
 /// The most characters of a name given with `--as`: it is shown on one line, and is in the events.
 const LONGEST_NAME: usize = 100;
 
+/// The command that reads a note's comments, as `USAGE` writes it.
+pub const LIST: &str = "rature comment list FILE [--open] [--since TIME]";
+
 pub const USAGE: &str = r##"usage: rature comment list FILE [--open] [--since TIME]
        rature comment list --folder FOLDER [--open] [--since TIME]
        rature comment add FILE --quote WORDS [--line N] --text TEXT [--as NAME] [--picture IMAGE]
@@ -77,15 +80,17 @@ resolve THREAD, reopen THREAD
 
 Events are announced on the session's bus, from app.rature, for any program that listens. Each has
 "file" and "folder" (absolute, links followed), never the text of a comment nor its words:
-  CommentsSent       the user sent comments from the window: "count", and "comments", each
-                     {"thread", "message"}; too many to fit, "comments" is cut and "cut" is true
+  CommentsSent       the user sent comments from the window: "count", "comments", each
+                     {"thread", "message"}, and "cut", true when they were too many to fit and
+                     "comments" is cut, else false
   CommentResolved, CommentReopened
                      the user did, from the window: "thread"
   CommentAdded, CommentAnswered
                      add and reply did: "thread", "message", "as"
   CommentResolvedBy, CommentReopenedBy
                      resolve and reopen did: "thread", "as"
-An event no program was listening for is gone: list --since gives what it told of.
+`rature events --json` describes each, with an example. An event no program was listening for is
+gone: list --since gives what it told of.
 
 Examples:
   rature comment list notes/plan.md --open
@@ -946,7 +951,12 @@ Oil the pump in March, then the pump house.
                 input: &mut input,
             };
             let done = run(asked, &mut around);
-            (done, events.into_inner())
+            let events = events.into_inner();
+            for event in &events {
+                let listed = comment_events::events();
+                comment_events::as_listed(&listed, event.name, &event.data).unwrap();
+            }
+            (done, events)
         }
 
         fn run(&self, args: &[&str]) -> Value {
@@ -1569,7 +1579,7 @@ Oil the pump in March, then the pump house.
             [
                 (
                     "CommentsSent".to_owned(),
-                    json!({"file": file, "folder": folder, "count": 4, "comments": comments}),
+                    json!({"file": file, "folder": folder, "count": 4, "comments": comments, "cut": false}),
                 ),
                 (
                     "CommentResolved".to_owned(),
@@ -1743,9 +1753,10 @@ Oil the pump in March, then the pump house.
                 let command = format!("rature comment {command} ");
                 assert!(text.contains(&command), "{command} in {name}");
             }
-            for event in comment_events::NAMES {
-                assert!(text.contains(event), "{event} in {name}");
+            for event in comment_events::events() {
+                assert!(text.contains(event.name), "{} in {name}", event.name);
             }
+            assert!(text.contains("rature events --json"), "{name}");
             assert!(text.contains("app.rature"), "{name}");
         }
     }
