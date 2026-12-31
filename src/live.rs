@@ -999,7 +999,10 @@ impl LiveBlock {
         }
         match event.click_count {
             2 => {
-                self.selected = self.word_before(self.next(at))..self.word_after(at);
+                self.selected = match self.in_note {
+                    true => word_around(&self.text, at),
+                    false => self.word_before(self.next(at))..self.word_after(at),
+                };
                 self.reversed = false;
                 cx.notify();
             }
@@ -1227,6 +1230,25 @@ fn floor_char(text: &str, at: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+/// The word at `at` of a note's Markdown, what a double click selects: without the marks nor the
+/// punctuation around it, unless it is nothing else.
+fn word_around(text: &str, at: usize) -> Range<usize> {
+    let ends = |c: char| c.is_whitespace() || "*`[]()<>|~".contains(c);
+    let start = text[..at]
+        .char_indices()
+        .rfind(|(_, c)| ends(*c))
+        .map_or(0, |(ix, c)| ix + c.len_utf8());
+    let end = text[at..].find(ends).map_or(text.len(), |ix| at + ix);
+    let word = &text[start..end];
+    let mark = |c: char| c.is_ascii_punctuation();
+    let bare = word.trim_start_matches(mark);
+    if bare.is_empty() {
+        return start..end;
+    }
+    let start = end - bare.len();
+    start..start + bare.trim_end_matches(mark).len()
 }
 
 /// Where the offset `at` of the text falls in what is drawn of it, `hidden` left out.
@@ -1484,6 +1506,9 @@ impl Render for LiveBlock {
                     move |bounds, _, window, cx| {
                         if placing {
                             entity.update(cx, |this, cx| this.place(window, cx));
+                            // What is asked while a frame is painted draws none: without motion, no
+                            // other would come, and the keys would not reach the text.
+                            cx.defer(move |cx| entity.update(cx, |_, cx| cx.notify()));
                             return;
                         }
                         if closing {
@@ -2204,6 +2229,23 @@ mod tests {
         // Below the text, far past its end: the end of the text, the caret placed there.
         assert_eq!(source_at(text, &hidden, Err(shown.len() + 40)), text.len());
         assert!(!over_link(text, &hidden, Err(shown.len() + 40)));
+    }
+
+    #[test]
+    fn the_word_of_a_double_click_leaves_out_what_is_around_it() {
+        let text = "The **old quay**, [a map](map.md) of l'été.";
+        for (on, word) in [
+            ("old", "old"),
+            ("uay", "quay"),
+            ("**, ", "quay"),
+            ("map]", "map"),
+            ("té.", "l'été"),
+            (".\0", "l'été"),
+        ] {
+            let at = text.find(on).unwrap_or(text.len());
+            assert_eq!(&text[word_around(text, at)], word, "{on:?}");
+        }
+        assert_eq!(word_around("", 0), 0..0);
     }
 
     #[test]

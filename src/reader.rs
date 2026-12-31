@@ -3246,7 +3246,10 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.finish_editing(window, cx);
+        // The drag that opens a block goes on in it.
+        let press = self.press.take();
         self.end_selecting(cx);
+        self.press = press;
         if !self.editable && matches!(self.content, Content::Markdown(_) | Content::Code { .. }) {
             return self.say(NOT_UTF8, cx);
         }
