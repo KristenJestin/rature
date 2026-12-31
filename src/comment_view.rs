@@ -2343,11 +2343,15 @@ impl CommentView {
             }))
             .on_action(cx.listener(|this, _: &SendAll, window, cx| this.send_all(window, cx)))
             .child(signs)
-            .child(frame.on_click(move |_: &ClickEvent, window, cx| {
-                // Under its text too, the frame is the field.
-                let focus = focus.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
-            }))
+            .child(
+                frame
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        // Under its text too, the frame is the field.
+                        let focus = focus.read(cx).focus_handle().clone();
+                        window.focus(&focus, cx);
+                    })
+                    .test_support(),
+            )
             .when(waiting > 0, |d| {
                 d.child(
                     div()
