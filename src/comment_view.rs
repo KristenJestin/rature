@@ -25,7 +25,7 @@ use gpui_design_system::{
 };
 
 use crate::comment_desk::{self, Desk, On, Place, calling, is_new, unseen};
-use crate::comment_place::{Around, BESIDE, FIELD, Kept, LIST, Room, Side, Tall};
+use crate::comment_place::{Around, BESIDE, EDGE, FIELD, Kept, LIST, Room, Side, Tall};
 use crate::comments::{Author, Comments, Message, Origin, Thread};
 use crate::config::{self, Config};
 use crate::document::{Block, Document, Links};
@@ -74,8 +74,10 @@ const FROM_FOOT: Pixels = px(12.);
 const WAITING: f32 = 42.;
 /// More characters than the field of a message shows at its highest.
 const SHOWN: usize = 2000;
-/// How high what can be done with a selection is in the gutter: its three buttons and its edge.
-const STACK: Pixels = px(80.);
+/// How far the cross of a card is from its right edge, and the room its messages leave there for the
+/// cross: they scroll under it.
+const CROSS: Pixels = px(7.);
+const CLEAR: Pixels = px(41.);
 /// Threads whose passages start this near share one button in the gutter.
 const SAME_LINE: Pixels = px(20.);
 
@@ -205,6 +207,8 @@ enum Stays {
     Lifted,
     /// On `side` of its passage.
     Near { around: Around, side: Side },
+    /// Above its passage or under it, further left when it would go past `right`.
+    By { around: Around, right: Pixels },
 }
 
 impl Over {
@@ -226,6 +230,11 @@ impl Over {
             }
             Stays::Near { around, side } => {
                 at.y = page.top() + px(around.y(side, taken.height.into()));
+            }
+            Stays::By { around, right } => {
+                let last = right - px(EDGE) - taken.width;
+                at.x = at.x.min(last).max(page.left() + px(EDGE));
+                at.y = page.top() + px(around.bar(taken.height.into()));
             }
         }
         self.element.prepaint_at(at, window, cx);
@@ -254,6 +263,8 @@ pub struct CommentView {
     bringing: bool,
     /// The one closed last: the passage that does not move as the column makes room for the list.
     last: Option<String>,
+    /// What is selected of the note, once it is offered to be commented, copied or edited.
+    offered: Option<Range<usize>>,
     typed: Option<Typed>,
     written: Option<Written>,
     list: bool,
@@ -330,6 +341,7 @@ impl CommentView {
             sighted: false,
             bringing: false,
             last: None,
+            offered: None,
             typed: None,
             written: None,
             list: false,
@@ -552,6 +564,7 @@ impl CommentView {
     fn at(&self, thread: &str) -> Option<Range<usize>> {
         match thread {
             NEW => self.new_at(),
+            SELECTED => self.offered.clone(),
             id => self.looked.at.get(id).cloned(),
         }
     }
@@ -856,6 +869,15 @@ impl CommentView {
         self.seeing = None;
         self.menu.update(cx, |menu, cx| menu.close(cx));
         cx.notify();
+    }
+
+    /// The cross of a card: what is typed in it is kept as a draft, and the page has the keys back.
+    fn cross(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typing = self.is_typing();
+        self.close(cx);
+        if typing {
+            window.focus(&self.page, cx);
+        }
     }
 
     /// Leaves the thread open, if any, when the page is clicked beside its text.
@@ -1734,7 +1756,7 @@ impl CommentView {
             for thread in threads {
                 out.push(self.thread_row(&thread, row, ix == 1, cx));
                 if self.listed.as_ref() == Some(&thread.id) {
-                    let card = self.card(&thread.id, px(FIELD.1), window, cx);
+                    let card = self.card(&thread.id, px(FIELD.1), false, window, cx);
                     out.push(div().mt(px(2.)).mb(px(8.)).child(card).into_any_element());
                 }
                 row += 1;
@@ -1964,15 +1986,16 @@ impl CommentView {
         said.map_or_else(|| cut(text, 200), |said| said.line.clone())
     }
 
-    /// What the thread `id` holds: its messages, and what is under them, the field of what is typed
-    /// in it at most `high`; none to measure them alone, which draws nothing.
+    /// What the thread `id` holds, the field of what is typed in it at most `high`; none to measure it
+    /// alone, which draws nothing. `crossed`, it leaves room for the cross.
     fn inside(
         &self,
         id: &str,
         high: Option<Pixels>,
+        crossed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Div, Option<Div>) {
+    ) -> Inside {
         let p = palette(cx);
         let measured = high.is_none();
         let thread = self.thread(id).cloned();
@@ -2004,10 +2027,11 @@ impl CommentView {
         let mut rows = Vec::new();
         for (ix, (message, kept)) in shown.iter().enumerate() {
             let head = (ix == 0 && sent).then_some(resolved);
-            rows.push(self.message(message, *kept, head, measured, cx));
+            rows.push(self.message(message, *kept, head, measured, crossed, cx));
         }
+        let bare = rows.is_empty();
         let foot = if is_typed {
-            Some(self.field(sent, waiting, high, window, cx))
+            Some(self.field(sent, waiting, crossed && bare, high, window, cx))
         } else if self.writing {
             None
         } else if let Some(turn) = thread
@@ -2065,7 +2089,12 @@ impl CommentView {
                 .pb(px(12.))
                 .child(foot)
         });
-        (messages, foot)
+        Inside {
+            messages,
+            foot,
+            // On the line of who signs, above the field, or on that of the first message's buttons.
+            cross: px(if bare { 5. } else { 11.5 }),
+        }
     }
 
     /// How high the thread `id` is, `wide` wide, with nothing of it to be scrolled.
@@ -2077,7 +2106,7 @@ impl CommentView {
             AvailableSpace::MinContent,
         );
         let (said, foot) = window.with_element_namespace("measured", |window| {
-            let (messages, foot) = self.inside(id, None, window, cx);
+            let Inside { messages, foot, .. } = self.inside(id, None, true, window, cx);
             let mut high = |part: Div| {
                 let mut part = lettered(div(), cx).w_full().child(part).into_any_element();
                 part.layout_as_root(room, window, cx).height
@@ -2092,16 +2121,28 @@ impl CommentView {
         }
     }
 
-    /// The thread `id`, its messages and what is typed in it, the field of that at most `high`.
+    /// The thread `id`, its messages and what is typed in it, the field of that at most `high`;
+    /// `crossed`, with the cross that closes it, over all that scrolls.
     fn card(
         &self,
         id: &str,
         high: Pixels,
+        crossed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let (messages, foot) = self.inside(id, Some(high), window, cx);
+        let Inside {
+            messages,
+            foot,
+            cross,
+        } = self.inside(id, Some(high), crossed, window, cx);
+        let cross = crossed.then(|| {
+            div().absolute().top(cross).right(CROSS).child(
+                Button::icon("close-thread", Icon::Close, "Close  Esc")
+                    .on_click(cx.listener(|this, _, window, cx| this.cross(window, cx))),
+            )
+        });
         let label = match self.thread(id) {
             Some(thread) => format!("Comments on “{}”", cut(&thread.passage.words, 80)),
             None => "New comment".to_string(),
@@ -2110,6 +2151,7 @@ impl CommentView {
             .id(named("thread", id))
             .role(Role::Group)
             .aria_label(label)
+            .relative()
             .w_full()
             .min_h_0()
             .flex()
@@ -2127,18 +2169,21 @@ impl CommentView {
                     .track_scroll(&self.scroll),
             )
             .children(foot)
+            .children(cross)
             .test_support()
             .into_any_element()
     }
 
     /// A message; `head` for the thread's first, with what is done to the thread, resolved or not.
     /// `measured`, it is not drawn: the menu, a view, is laid out once a frame, and takes no height.
+    /// `crossed`, it leaves the room of the cross free on its right.
     fn message(
         &self,
         message: &Message,
         kept: bool,
         head: Option<bool>,
         measured: bool,
+        crossed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
@@ -2237,7 +2282,8 @@ impl CommentView {
             .id(named("message", id))
             .role(Role::Comment)
             .aria_label(label)
-            .px(px(12.))
+            .pl(px(12.))
+            .pr(if crossed { CLEAR } else { px(12.) })
             .pt(px(10.))
             .child(who)
             .child(
@@ -2255,7 +2301,8 @@ impl CommentView {
                             _ if changes => this.answer(window, cx),
                             _ => {}
                         }
-                    })),
+                    }))
+                    .test_support(),
             )
             .when(cut, |d| {
                 d.child(
@@ -2300,11 +2347,12 @@ impl CommentView {
 
     /// The field a message is typed in, at most `high`, with who signs it, and what came meanwhile.
     /// Measured (`high` is none), it holds the text alone: what is typed in is a view, laid out once
-    /// a frame.
+    /// a frame. `crossed`, who signs leaves room for the cross, on the same line.
     fn field(
         &self,
         answers: bool,
         waiting: usize,
+        crossed: bool,
         high: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2325,6 +2373,7 @@ impl CommentView {
             .role(Role::Button)
             .aria_label(format!("Signed {}, change it in the settings", by.name))
             .mb(px(6.))
+            .when(crossed, |d| d.mr(CLEAR - px(12.)))
             .flex()
             .items_center()
             .gap(px(6.))
@@ -2457,14 +2506,15 @@ impl CommentView {
 
     /// What is drawn over the page, which takes `page`, once its texts are laid out in it: the
     /// open thread beside its passage or by it, the buttons of the threads in the gutter, and what can be
-    /// done with what is selected beside it (`offers`).
+    /// done with what is selected (`offered`) by it.
     pub fn over(
         &mut self,
         page: Bounds<Pixels>,
-        offers: bool,
+        offered: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Over> {
+        self.offered = offered;
         if self.settled.get() {
             self.held = None;
             self.stands.let_go();
@@ -2489,16 +2539,6 @@ impl CommentView {
         let now = cx.background_executor().now();
         let edge = page.left() + px(room.edge() - self.given.value(now));
         let mut out = self.gutter(page, edge, cx);
-        if offers
-            && let Some(y) = self
-                .y_of(SELECTED)
-                .filter(|_| self.stands.of(SELECTED).is_some())
-        {
-            let free = page.right() - edge;
-            let taken: Vec<Pixels> = out.iter().map(|over| over.at.y).collect();
-            let whole = free >= px(270.) && self.open.is_none() && !self.list;
-            out.push(offer(page, edge, y, whole, &taken, cx));
-        }
         if let Some((open, tall)) = open
             && let Some(y) = self.y_of(&open)
             && let Some(around) = self.around(&open)
@@ -2528,7 +2568,7 @@ impl CommentView {
                 }
             };
             let most = most.max(px(80.));
-            let card = self.card(&open, px(tall.field(most.into())), window, cx);
+            let card = self.card(&open, px(tall.field(most.into())), true, window, cx);
             let bubble = div()
                 .occlude()
                 .w(wide)
@@ -2547,18 +2587,20 @@ impl CommentView {
                 stays,
             });
         }
+        // Over an open thread too: it is what was asked for last.
+        out.extend(self.offer(page, cx));
         out
     }
 
-    /// A button in the column's gutter for the threads that start on a line; the open one's
-    /// closes it.
+    /// A button in the column's gutter for the threads that start on a line, none for a comment
+    /// being written; the open one's closes it.
     fn gutter(&self, page: Bounds<Pixels>, edge: Pixels, cx: &mut Context<Self>) -> Vec<Over> {
         let p = palette(cx);
         let mut lines: Vec<(Pixels, Vec<String>)> = Vec::new();
         let mut shown: Vec<(Pixels, String)> = self
             .in_page()
             .into_iter()
-            .filter(|(thread, _)| self.stands.of(thread).is_some())
+            .filter(|(thread, _)| thread != NEW && self.stands.of(thread).is_some())
             .filter_map(|(thread, _)| Some((self.y_of(&thread)?, thread)))
             .filter(|(y, _)| *y > page.top() - px(30.) && *y < page.bottom())
             .collect();
@@ -2573,7 +2615,7 @@ impl CommentView {
             let new: usize = threads
                 .iter()
                 .filter_map(|id| self.thread(id))
-                .map(unseen)
+                .map(calling)
                 .sum();
             let count = threads.len();
             let open = threads.iter().position(|id| self.open.as_ref() == Some(id));
@@ -2584,7 +2626,7 @@ impl CommentView {
                 None if new > 0 => format!("{}, {new} new", plural(count, "thread")),
                 None => plural(count, "thread"),
             };
-            let ink = match (open.is_some(), new > 0 && !ends) {
+            let ink = match (open.is_some(), new > 0) {
                 (_, true) => p.run,
                 (true, false) => p.text,
                 (false, false) => p.faint,
@@ -2609,17 +2651,24 @@ impl CommentView {
                 .medium()
                 .text_color(ink)
                 .cursor_pointer()
-                .child(icon(if ends { Icon::Close } else { icons::COMMENTS }).text_color(ink))
-                .when(count > 1 && !ends, |d| d.child(count.to_string()))
-                .when(new > 0 && !ends, |d| {
+                .child(
+                    icon(icons::COMMENTS)
+                        .id(icons::COMMENTS.glyph_id())
+                        .text_color(ink)
+                        .test_support(),
+                )
+                .when(count > 1, |d| d.child(count.to_string()))
+                .when(new > 0, |d| {
                     d.child(
                         div()
+                            .id(("threads-new", new))
                             .absolute()
                             .top(px(2.))
                             .right(px(2.))
                             .size(px(6.))
                             .rounded_full()
-                            .bg(p.run),
+                            .bg(p.run)
+                            .test_support(),
                     )
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match ends {
@@ -2641,89 +2690,88 @@ impl CommentView {
         };
         lines.into_iter().map(button).collect()
     }
-}
 
-/// "Comment", "Copy" and "Edit" beside the first line of what is selected; where there is no room,
-/// their icons one under the other in the gutter, clear of the buttons already there (`taken`).
-fn offer(
-    page: Bounds<Pixels>,
-    edge: Pixels,
-    y: Pixels,
-    whole: bool,
-    taken: &[Pixels],
-    cx: &mut Context<CommentView>,
-) -> Over {
-    let p = palette(cx);
-    let part = |id: &'static str,
-                (name, key): (&'static str, Option<&'static str>),
-                glyph: Icon,
-                act: fn() -> Box<dyn Action>| {
-        let element = div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(name)
-            .h(px(26.))
-            .px(px(if whole { 8. } else { 6. }))
+    /// "Comment", "Copy" and "Edit" in a small bar by what is selected, from its first letter on.
+    fn offer(&self, page: Bounds<Pixels>, cx: &App) -> Option<Over> {
+        let stand = self
+            .stands
+            .of(SELECTED)
+            .filter(|_| self.offered.is_some())?;
+        let around = self.around(SELECTED)?;
+        let p = palette(cx);
+        let part = |id: &'static str,
+                    (name, key): (&'static str, &'static str),
+                    (glyph, worded): (Icon, bool),
+                    act: fn() -> Box<dyn Action>| {
+            let tip = SharedString::from(format!("{name}  {key}"));
+            let element = div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(name)
+                .h(px(26.))
+                .px(px(if worded { 8. } else { 6. }))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(p.text)
+                .child(icon(glyph).text_color(p.text))
+                .when(worded, |d| d.child(name))
+                .on_click(move |_: &ClickEvent, window, cx| window.dispatch_action(act(), cx))
+                .tooltip(move |_, cx| Tooltip::view(tip.clone(), cx));
+            hoverable(element, move |d, hover| d.bg(p.hover.opacity(hover)))
+        };
+        let bar = div()
+            .occlude()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .text_color(p.text)
-            .child(icon(glyph).text_color(p.text))
-            .when(whole, |d| d.child(name))
-            .when_some(key.filter(|_| whole), |d, key| {
-                d.child(div().mono(11.).text_color(p.faint).child(key))
-            })
-            .on_click(move |_: &ClickEvent, window, cx| window.dispatch_action(act(), cx));
-        hoverable(element, move |d, hover| d.bg(p.hover.opacity(hover)))
-    };
-    let line = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2);
-    let bar = div()
-        .occlude()
-        .flex()
-        .when(!whole, |d| d.flex_col())
-        .items_center()
-        .p(px(if whole { 4. } else { 0. }))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(p.line2)
-        .bg(p.card)
-        .shadow(float(&p))
-        .ui_text()
-        .text_size(px(13.))
-        .child(part(
-            "comment-selection",
-            ("Comment", Some("c")),
-            icons::ADD_COMMENT,
-            || Box::new(Comment),
-        ))
-        .when(whole, |d| d.child(line()))
-        .child(part("copy-selection", ("Copy", None), Icon::Copy, || {
-            Box::new(crate::reader::CopySelection)
-        }))
-        .when(whole, |d| d.child(line()))
-        .child(part(
-            "edit-selection",
-            ("Edit", Some("i")),
-            Icon::Edit,
-            || Box::new(crate::reader::EditBlock),
-        ));
-    let mut top = y.max(page.top() + px(8.)) - px(if whole { 6. } else { 2. });
-    if !whole {
-        for other in taken {
-            if top < *other + px(26.) && top + STACK > *other {
-                top = *other + px(26.);
-            }
-        }
+            .p(px(4.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(p.line2)
+            .bg(p.card)
+            .shadow(float(&p))
+            .ui_text()
+            .text_size(px(13.))
+            .child(part(
+                "comment-selection",
+                ("Comment", "c"),
+                (icons::ADD_COMMENT, true),
+                || Box::new(Comment),
+            ))
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(p.line2))
+            .child(part(
+                "copy-selection",
+                ("Copy", "Ctrl-c"),
+                (Icon::Copy, false),
+                || Box::new(crate::reader::CopySelection),
+            ))
+            .child(part(
+                "edit-selection",
+                ("Edit", "i"),
+                (Icon::Edit, false),
+                || Box::new(crate::reader::EditBlock),
+            ));
+        // The list of the threads is over the page's right.
+        let listed = if self.list { px(LIST) } else { px(0.) };
+        Some(Over {
+            element: enter("comment-offer", 0, bar).into_any_element(),
+            at: point(page.left() + stand.left, page.top()),
+            wide: None,
+            stays: Stays::By {
+                around,
+                right: page.right() - listed,
+            },
+        })
     }
-    let left = if whole { edge + px(4.) } else { edge - px(30.) };
-    Over {
-        element: enter("comment-offer", 0, bar).into_any_element(),
-        at: point(left, top),
-        wide: None,
-        stays: Stays::There,
-    }
+}
+
+/// What a thread holds: its messages, what is under them, and how far down its cross is.
+struct Inside {
+    messages: Div,
+    foot: Option<Div>,
+    cross: Pixels,
 }
 
 impl Host for CommentView {

@@ -278,7 +278,7 @@ impl Note {
     }
 }
 
-/// What is offered beside a selection. Nothing here draws the page: what is seen is what the window
+/// What is offered by a selection. Nothing here draws the page: what is seen is what the window
 /// drew by itself.
 impl Note {
     /// Where a drag from the first letter of `words` starts: on it, or in the margin beside it,
@@ -385,21 +385,22 @@ fn comment_is_offered_once_the_pointer_let_go_outside_is_back(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn comment_and_copy_are_offered_in_the_gutter_of_a_narrow_page(cx: &mut TestAppContext) {
+fn comment_and_copy_are_offered_above_the_line_of_a_narrow_page(cx: &mut TestAppContext) {
     let (note, cx) = Note::open("offered-narrow", cx);
     for wide in [900., 640.] {
         cx.simulate_resize(size(px(wide), px(700.)));
         note.draw(cx);
         let to = note.starts("lighthouse", cx)[0];
+        let first = note.bounds("Sit on", cx);
         for from in note.starts("Sit on", cx) {
             note.drag(from, to, cx);
             assert_eq!(note.offered(cx), (true, true), "{wide}: from {from:?}");
             let button = cx.update(|window, _| window.find("comment-selection").bounds());
-            assert!(button.right() <= px(wide), "{wide}: {button:?}");
-            assert!(button.left() > to.x, "{wide}: {button:?}");
+            assert!(button.left() >= first.left(), "{wide}: {button:?}");
+            assert!(button.right() < to.x, "{wide}: {button:?}");
             assert!(
-                button.top() < from.y && button.bottom() > from.y,
-                "{wide}: on the line of {from:?}: {button:?}"
+                button.bottom() <= first.top(),
+                "{wide}: above {first:?}: {button:?}"
             );
             note.click_comment(cx);
             note.press("escape", cx);
@@ -2179,4 +2180,349 @@ fn the_card_stands_alike_in_both_themes(cx: &mut TestAppContext) {
             }
         }
     }
+}
+
+/// The bar of what can be done with a selection.
+const BAR: &str = "comment-offer";
+
+/// What is by the passage it acts on (#334): the bar of a selection, the cross of a card.
+impl Note {
+    /// The bar covers nothing of what is selected from `from` to `to`, and is `under` it, or above:
+    /// where the bar is.
+    fn bar(
+        &self,
+        (from, to): (&str, &str),
+        under: bool,
+        what: &str,
+        cx: &mut VisualTestContext,
+    ) -> Bounds<Pixels> {
+        assert_eq!(self.offered(cx), (true, true), "{what}");
+        let (bar, first) = (self.found(BAR, cx), self.bounds(from, cx));
+        let letters = self.letters(from, to, cx);
+        for letter in &letters {
+            assert!(!bar.intersects(letter), "{what}: {bar:?} on {letter:?}");
+        }
+        let last = letters.iter().map(|letter| letter.bottom()).max().unwrap();
+        let away = f32::from(match under {
+            true => bar.top() - last,
+            false => first.top() - bar.bottom(),
+        });
+        assert!((0. ..=12.).contains(&away), "{what}: {away} away");
+        bar
+    }
+
+    /// The cross of the card `id` is in its top right corner, over nothing the card holds: where
+    /// the cross is.
+    fn cross(&self, id: &str, what: &str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        let card = self.found(named("thread", id), cx);
+        let cross = self.found("close-thread", cx);
+        let aside = f32::from(card.right() - cross.right());
+        let down = f32::from(cross.top() - card.top());
+        assert!(
+            (0. ..=16.).contains(&aside) && (0. ..=16.).contains(&down),
+            "{what}: {cross:?} in {card:?}"
+        );
+        assert!(cross.bottom() <= card.bottom(), "{what}: {cross:?}");
+        let held = [
+            "comment-signature",
+            "comment-field",
+            "keep-draft",
+            "send-typed",
+            "resolve-thread",
+            "answer-thread",
+        ];
+        let mut held: Vec<ElementId> = held.map(ElementId::from).to_vec();
+        let threads = self.threads().into_iter();
+        for message in threads.flat_map(|thread| thread.messages) {
+            let parts = ["message-text", "send-draft", "change-draft", "delete-draft"];
+            held.extend(parts.map(|part| named(part, &message.id)));
+        }
+        for it in held {
+            let at = cx.update(|window, _| window.try_find(it.clone()).map(|it| it.bounds()));
+            assert!(
+                at.is_none_or(|at| !at.intersects(&cross)),
+                "{what}: {cross:?} on {it:?}, {at:?}"
+            );
+        }
+        cross
+    }
+
+    /// What the button of the line where `thread` starts says. Its icon is always the comments'.
+    fn line_says(&self, thread: &str, cx: &mut VisualTestContext) -> String {
+        let button = named("threads", thread);
+        cx.update(|window, _| {
+            let icon = crate::icons::COMMENTS.glyph_id();
+            let drawn = window.within(button.clone()).try_find(icon).is_some();
+            assert!(drawn, "the comments' icon");
+            let label = window.find(button).label().map(str::to_string);
+            label.expect("a label")
+        })
+    }
+
+    /// Whether that button has the mark of `new` messages.
+    fn line_marks(&self, thread: &str, new: usize, cx: &mut VisualTestContext) -> bool {
+        let button = named("threads", thread);
+        cx.update(|window, _| {
+            let mark = window.within(button).try_find(("threads-new", new));
+            mark.is_some()
+        })
+    }
+
+    fn click_line(&self, thread: &str, cx: &mut VisualTestContext) {
+        let button = self.found(named("threads", thread), cx);
+        cx.simulate_click(button.center(), Modifiers::default());
+    }
+}
+
+#[gpui_kit::test]
+fn the_bar_is_above_the_first_letter_selected(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bar", cx);
+    for wide in [1400., 640.] {
+        note.resize(wide, 900., cx);
+        let text = note.text(cx);
+        // At the left of the text, further on the line, over several lines.
+        for (from, to) in [("Sit on", " the port"), SHORT, ("only way", " as soon as")] {
+            let what = format!("{wide}: {from}");
+            note.select(from, to, cx);
+            let bar = note.bar((from, to), false, &what, cx);
+            let aside = f32::from(bar.left() - note.bounds(from, cx).left());
+            assert!(aside.abs() <= 1., "{what}: {aside} aside");
+            assert_eq!(note.text(cx), text, "{what}: nothing moved");
+            note.press("escape", cx);
+            assert_eq!(note.offered(cx), (false, false), "{what}");
+            assert_eq!(note.text(cx), text, "{what}: nor once it is gone");
+        }
+    }
+    // For a selection made by the keys too.
+    note.press("v", cx);
+    assert_eq!(note.offered(cx), (true, true));
+    for (id, name) in [
+        ("comment-selection", "Comment"),
+        ("copy-selection", "Copy"),
+        ("edit-selection", "Edit"),
+    ] {
+        let label = cx.update(|window, _| window.find(id).label().map(str::to_string));
+        assert_eq!(label.as_deref(), Some(name));
+    }
+}
+
+#[gpui_kit::test]
+fn the_bar_of_a_word_at_the_end_of_a_line_stays_in_the_page(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bar-end", cx);
+    let start = NOTE.find("The boat").unwrap();
+    for wide in [640., 480.] {
+        note.resize(wide, 900., cx);
+        let letters = note.letters("The boat", "\n\nSit on", cx);
+        // The letter furthest right, but where a line wraps: the first one of the next line is
+        // told at the end of the one above.
+        let lines = letters.windows(3).enumerate().filter(|(ix, it)| {
+            let on_a_line = it.iter().all(|letter| letter.top() == it[0].top());
+            on_a_line && NOTE.as_bytes()[start + ix].is_ascii_alphabetic()
+        });
+        let right = |letter: &Bounds<Pixels>| f32::from(letter.left());
+        let last = lines
+            .map(|(_, it)| it[0])
+            .max_by(|a, b| right(a).total_cmp(&right(b)))
+            .unwrap();
+        let from = last.origin + point(px(1.), last.size.height * 0.5);
+        let to = note.starts("lighthouse", cx)[0];
+        note.drag(from, to, cx);
+        note.draw(cx);
+        let (bar, page) = (note.found(BAR, cx), note.found("page", cx));
+        assert!(
+            last.left() + bar.size.width > page.right(),
+            "{wide}: {last:?} has no room for {bar:?}"
+        );
+        assert!(
+            bar.left() >= page.left() && bar.right() <= page.right(),
+            "{wide}: {bar:?} in {page:?}"
+        );
+        assert!(bar.bottom() <= last.top(), "{wide}: {bar:?} on {last:?}");
+        note.press("escape", cx);
+    }
+}
+
+#[gpui_kit::test]
+fn with_no_room_above_the_bar_is_under_the_selection_else_over_it(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bar-under", cx);
+    note.resize(640., 400., cx);
+    let page = note.found("page", cx);
+    let by = note.bounds(SHORT.0, cx).top() - page.top() - px(4.);
+    note.wheel(page.center(), by.into(), cx);
+    note.select(SHORT.0, SHORT.1, cx);
+    let down = f32::from(note.bounds(SHORT.0, cx).top() - page.top());
+    assert!(
+        (0. ..10.).contains(&down),
+        "the first line in sight: {down}"
+    );
+    note.bar(SHORT, true, "the first line", cx);
+    note.press("escape", cx);
+
+    // From above the page to below it.
+    note.press("g g", cx);
+    note.resize(640., 900., cx);
+    note.select(LONG.0, LONG.1, cx);
+    note.resize(640., 300., cx);
+    note.draw(cx);
+    let page = note.found("page", cx);
+    let by = note.bounds(LONG.0, cx).top() - page.top() + px(60.);
+    note.wheel(page.center(), by.into(), cx);
+    note.draw(cx);
+    assert_eq!(note.offered(cx), (true, true));
+    let bar = note.found(BAR, cx);
+    let down = f32::from(bar.top() - page.top());
+    assert!((0. ..=8.).contains(&down), "{bar:?} in {page:?}");
+    assert!(bar.bottom() <= page.bottom(), "{bar:?} in {page:?}");
+}
+
+#[gpui_kit::test]
+fn the_bar_follows_the_page_as_it_scrolls(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("bar-scrolls", cx);
+    for wide in [1400., 640.] {
+        note.resize(wide, 400., cx);
+        note.select(SHORT.0, SHORT.1, cx);
+        let places = |cx: &mut VisualTestContext| {
+            let bar = note.bar(SHORT, false, &format!("{wide}"), cx);
+            (note.bounds(SHORT.0, cx).top(), bar)
+        };
+        let before = places(cx);
+        let middle = note.found("page", cx).center();
+        note.wheel(middle, 30., cx);
+        let after = places(cx);
+        assert_eq!(before.0 - after.0, px(30.), "{wide}: it scrolled");
+        let moved = f32::from(before.1.top() - after.1.top());
+        assert!((moved - 30.).abs() <= 1., "{wide}: the bar went {moved}");
+        assert_eq!(before.1.left(), after.1.left(), "{wide}");
+        // Out of the page with what is selected, and back.
+        note.resize(wide, 300., cx);
+        let middle = note.found("page", cx).center();
+        for (by, offered) in [(5000., (false, false)), (-5000., (true, true))] {
+            note.wheel(middle, by, cx);
+            note.draw(cx);
+            assert_eq!(note.offered(cx), offered, "{wide}: {by}");
+        }
+        note.press("escape", cx);
+        assert_eq!(note.offered(cx), (false, false), "{wide}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_cross_is_in_the_corner_of_its_card_and_closes_it(cx: &mut TestAppContext) {
+    // Beside the text, then over it.
+    for wide in [1400., 640.] {
+        let (note, cx) = Note::open(&format!("cross-{wide}"), cx);
+        let other = note.thread_on("Carry cash", cx);
+        note.resize(wide, 800., cx);
+        let closes = |id: &str, what: &str, cx: &mut VisualTestContext| {
+            let what = format!("{wide}: {what}");
+            let cross = note.cross(id, &what, cx);
+            cx.simulate_click(cross.center(), Modifiers::default());
+            assert_eq!((note.opened(cx), note.typed(cx)), (None, None), "{what}");
+        };
+        note.select(SHORT.0, SHORT.1, cx);
+        cx.simulate_keystrokes("c");
+        cx.simulate_input("Which one?");
+        closes(NEW, "a new comment", cx);
+        note.waits("kept", cx, |view| view.drafts() == 1);
+        let mut threads = note.threads().into_iter();
+        let made = threads.find(|thread| thread.id != other).unwrap();
+        assert_eq!(made.passage.words, "port side");
+        assert_eq!(made.messages[0].text, "Which one?");
+        assert_eq!(made.messages[0].sent, None, "a draft");
+        note.waits("found", cx, |view| view.found_at(&made.id).is_some());
+        // The keys are the page's again.
+        cx.simulate_keystrokes("] t");
+        assert_eq!(note.opened(cx).as_ref(), Some(&made.id), "{wide}");
+        closes(&made.id, "a draft", cx);
+        cx.simulate_keystrokes("[ t");
+        assert_eq!(note.opened(cx).as_ref(), Some(&other), "{wide}");
+        closes(&other, "a thread", cx);
+        cx.simulate_keystrokes("[ t");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Ten.");
+        closes(&other, "an answer", cx);
+        note.waits("kept too", cx, |view| view.drafts() == 2);
+    }
+}
+
+#[gpui_kit::test]
+fn the_cross_stays_in_sight_as_a_thread_scrolls(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("cross-scrolls", cx);
+    let thread = note.talk(SHORT, 20, cx);
+    let last = note.messages(&thread).pop().unwrap();
+    for wide in [1400., 640.] {
+        let what = format!("{wide}");
+        note.resize(wide, 600., cx);
+        cx.simulate_keystrokes("] t");
+        let card = note.found(named("thread", &thread), cx);
+        let cross = note.cross(&thread, &what, cx);
+        let end = note.found(named("message", &last), cx);
+        assert!(end.top() > card.bottom(), "{what}: {end:?} in {card:?}");
+        note.wheel(card.center(), 5000., cx);
+        note.draw(cx);
+        let end = note.found(named("message", &last), cx);
+        assert!(end.bottom() <= card.bottom(), "{what}: {end:?} in {card:?}");
+        assert_eq!(note.cross(&thread, &what, cx), cross, "{what}");
+        cx.simulate_click(cross.center(), Modifiers::default());
+        assert_eq!(note.opened(cx), None, "{what}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_button_of_a_line_keeps_its_icon_and_closes_its_thread(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("line", cx);
+    note.resize(1400., 800., cx);
+    note.select(SHORT.0, SHORT.1, cx);
+    cx.simulate_keystrokes("c");
+    let shown = cx.update(|window, _| window.try_find(named("threads", NEW)).is_some());
+    assert!(!shown, "none for a comment being written");
+    cx.simulate_input("Which one?");
+    cx.simulate_keystrokes("escape");
+    note.waits("kept", cx, |view| {
+        let open = view.opened().unwrap_or_default();
+        !open.is_empty() && view.found_at(open).is_some()
+    });
+    let first = note.opened(cx).unwrap();
+    assert_eq!(note.line_says(&first, cx), "Close  Esc");
+    note.click_line(&first, cx);
+    assert_eq!(note.opened(cx), None);
+    assert_eq!(note.line_says(&first, cx), "1 thread");
+    // Two threads on the line: one, the next, then none.
+    let second = note.thread_on("lighthouse", cx);
+    assert_eq!(note.line_says(&first, cx), "2 threads, 1 new");
+    for (open, says) in [
+        (Some(&first), "Next thread of this line"),
+        (Some(&second), "Close  Esc"),
+        (None, "2 threads, 1 new"),
+    ] {
+        note.click_line(&first, cx);
+        assert_eq!(note.opened(cx).as_ref(), open);
+        assert_eq!(note.line_says(&first, cx), says);
+    }
+}
+
+#[gpui_kit::test]
+fn the_button_of_a_line_counts_nothing_of_a_resolved_thread_open(cx: &mut TestAppContext) {
+    let (note, cx) = Note::open("line-counts", cx);
+    note.resize(1400., 800., cx);
+    let first = note.answered_outside(SHORT.0);
+    let second = note.answered_outside("lighthouse");
+    note.waits("they come", cx, |view| {
+        let found = |thread: &str| view.found_at(thread).is_some();
+        view.unseen() == 2 && found(&first) && found(&second)
+    });
+    note.draw(cx);
+    note.click_line(&first, cx);
+    assert!(note.line_marks(&first, 2, cx), "both are open");
+    note.turn_outside(&first, true);
+    note.waits("resolved", cx, |view| {
+        view.kept().iter().any(Thread::is_resolved)
+    });
+    note.draw(cx);
+    assert_eq!(note.opened(cx).as_ref(), Some(&first), "still on screen");
+    assert!(note.line_marks(&first, 1, cx), "the second's alone");
+    // Left for the second, it is no more in the page.
+    note.click_line(&first, cx);
+    assert_eq!(note.opened(cx).as_ref(), Some(&second));
+    assert!(note.line_marks(&second, 1, cx));
 }

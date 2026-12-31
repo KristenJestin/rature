@@ -235,7 +235,7 @@ impl Note {
         cx.update(|window, _| window.try_find(id).is_some_and(|it| it.visible()))
     }
 
-    /// Whether "Comment", "Copy" and "Edit" are beside a selection.
+    /// Whether "Comment", "Copy" and "Edit" are by a selection.
     fn offered(&self, cx: &mut VisualTestContext) -> [bool; 3] {
         ["comment-selection", "copy-selection", "edit-selection"].map(|id| self.shown(id, cx))
     }
@@ -918,19 +918,19 @@ fn comment_copy_and_edit_are_offered_on_the_words_read(cx: &mut TestAppContext) 
     note.press("comment-selection", cx);
     assert!(note.shown("comment-signature", cx), "a comment is typed");
     note.keys("escape", cx);
-    // In the gutter of a narrower page, all three as well, on the line of the selection.
+    // In a narrower page, all three as well, in a row above the line of the selection.
     cx.simulate_resize(size(px(900.), px(800.)));
     cx.run_until_parked();
     let at = note.at("lighthouse", cx);
     note.click(at, 2, cx);
     assert_eq!(note.offered(cx), [true; 3]);
-    let [comment, edit] = ["comment-selection", "edit-selection"]
+    let [comment, copy, edit] = ["comment-selection", "copy-selection", "edit-selection"]
         .map(|id| cx.update(|window, _| window.find(id).bounds()));
-    assert!(
-        comment.top() < at.y && comment.bottom() > at.y,
-        "{comment:?}"
-    );
-    assert!(edit.top() > comment.bottom() && edit.right() <= px(900.));
+    let line = note.bounds("lighthouse", cx).top();
+    assert!(comment.bottom() <= line, "{comment:?} above {line:?}");
+    assert_eq!((copy.top(), edit.top()), (comment.top(), comment.top()));
+    assert!(comment.right() <= copy.left() && copy.right() <= edit.left());
+    assert!(edit.right() <= px(900.), "{edit:?}");
     note.untouched("commented and copied");
 }
 
